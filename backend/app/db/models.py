@@ -1,0 +1,535 @@
+"""SQLAlchemy 2.0 relational schema for the TMU CAT Platform.
+
+Implements Report §12.1, §14.1, §19.2, §21.2, and §28.1–28.3 with strict
+database-level foreign keys, unique keys, and check constraints, compatible
+with both standalone SQLite (WAL + FK enforcement) and PostgreSQL 15+.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def ensure_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def new_uuid() -> str:
+    return str(uuid.uuid4())
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Organisation(Base):
+    __tablename__ = "organisations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    slug: Mapped[str] = mapped_column(String(120), nullable=False, unique=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class User(Base):
+    __tablename__ = "users"
+    __table_args__ = (
+        CheckConstraint("role IN ('admin','pm','translator','reviewer')", name="ck_users_role"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="RESTRICT"), nullable=False
+    )
+    email: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    display_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    role: Mapped[str] = mapped_column(String(32), nullable=False, default="translator")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class TranslationMemory(Base):
+    __tablename__ = "translation_memories"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="RESTRICT"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    source_locale: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_locale: Mapped[str] = mapped_column(String(32), nullable=False)
+    is_writable: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class Termbase(Base):
+    __tablename__ = "termbases"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="RESTRICT"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class Project(Base):
+    __tablename__ = "projects"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('draft','active','in_review','qa','completed','archived')",
+            name="ck_projects_status",
+        ),
+        CheckConstraint("source_locale <> '' AND target_locale <> ''", name="ck_projects_locales_nonempty"),
+        Index("ix_projects_org_status", "organisation_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="RESTRICT"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    source_locale: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_locale: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
+    segmentation_profile_version: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="srx-default-v1"
+    )
+    primary_tm_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("translation_memories.id", ondelete="SET NULL"), nullable=True
+    )
+    primary_termbase_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("termbases.id", ondelete="SET NULL"), nullable=True
+    )
+    created_by: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class Artifact(Base):
+    __tablename__ = "artifacts"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('source','skeleton','preview','export','xliff_export','report','tm_import','term_import')",
+            name="ck_artifacts_kind",
+        ),
+        CheckConstraint(
+            "lifecycle_state IN ('quarantined','stored','rejected','archived')",
+            name="ck_artifacts_lifecycle",
+        ),
+        CheckConstraint("size_bytes >= 0", name="ck_artifacts_size_nonneg"),
+        UniqueConstraint("organisation_id", "object_key", name="uq_artifacts_org_object_key"),
+        Index("ix_artifacts_org_sha256", "organisation_id", "sha256"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="RESTRICT"), nullable=False
+    )
+    project_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=True
+    )
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    object_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    original_filename: Mapped[str] = mapped_column(String(512), nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), nullable=False)
+    media_type: Mapped[str] = mapped_column(String(160), nullable=False, default="application/octet-stream")
+    lifecycle_state: Mapped[str] = mapped_column(String(32), nullable=False, default="stored")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class SourceFileVersion(Base):
+    __tablename__ = "source_file_versions"
+    __table_args__ = (
+        CheckConstraint(
+            "state IN ('uploaded','parsing','ready','failed','superseded')",
+            name="ck_sfv_state",
+        ),
+        UniqueConstraint("project_id", "version_number", "logical_filename", name="uq_sfv_project_file_version"),
+        Index("ix_sfv_project_state", "project_id", "state"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="RESTRICT"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    source_artifact_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("artifacts.id", ondelete="RESTRICT"), nullable=False
+    )
+    logical_filename: Mapped[str] = mapped_column(String(512), nullable=False)
+    version_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    detected_format: Mapped[str] = mapped_column(String(64), nullable=False)
+    filter_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    filter_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    extraction_options_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    segmentation_profile_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_locale: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_locale: Mapped[str] = mapped_column(String(32), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False, default="uploaded")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class DocumentModel(Base):
+    __tablename__ = "document_models"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    source_file_version_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("source_file_versions.id", ondelete="CASCADE"), nullable=False, unique=True
+    )
+    skeleton_artifact_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("artifacts.id", ondelete="SET NULL"), nullable=True
+    )
+    format: Mapped[str] = mapped_column(String(64), nullable=False)
+    part_inventory_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    warnings_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    stats_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class DocumentNode(Base):
+    __tablename__ = "document_nodes"
+    __table_args__ = (
+        UniqueConstraint("document_id", "order_index", name="uq_doc_nodes_order"),
+        Index("ix_doc_nodes_doc_part", "document_id", "part_name"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    document_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("document_models.id", ondelete="CASCADE"), nullable=False
+    )
+    parent_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("document_nodes.id", ondelete="CASCADE"), nullable=True
+    )
+    node_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    story_kind: Mapped[str] = mapped_column(String(64), nullable=False, default="body")
+    part_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    structural_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    breadcrumb: Mapped[str] = mapped_column(String(512), nullable=False)
+    locator_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    order_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    translatable: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
+class Segment(Base):
+    __tablename__ = "segments"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('untranslated','draft','translated','confirmed','reviewed','locked')",
+            name="ck_segments_status",
+        ),
+        CheckConstraint("ordinal >= 1", name="ck_segments_ordinal_pos"),
+        CheckConstraint("current_revision_no >= 0", name="ck_segments_rev_nonneg"),
+        UniqueConstraint("document_id", "natural_key", name="uq_segments_doc_natural_key"),
+        UniqueConstraint("document_id", "ordinal", name="uq_segments_doc_ordinal"),
+        Index("ix_segments_doc_status", "document_id", "status"),
+        Index("ix_segments_project_hash", "project_id", "source_hash"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="RESTRICT"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("document_models.id", ondelete="CASCADE"), nullable=False
+    )
+    node_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("document_nodes.id", ondelete="CASCADE"), nullable=False
+    )
+    natural_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    ordinal: Mapped[int] = mapped_column(Integer, nullable=False)
+    ordinal_in_node: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_text: Mapped[str] = mapped_column(Text, nullable=False)
+    source_plain: Mapped[str] = mapped_column(Text, nullable=False)
+    source_norm: Mapped[str] = mapped_column(Text, nullable=False)
+    source_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    context_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    tag_signature: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    word_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    char_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="untranslated")
+    current_revision_no: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    current_target_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    current_target_plain: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    has_blocking_qa: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    qa_warning_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    lease_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    inline_tags: Mapped[list["InlineTag"]] = relationship(
+        "InlineTag", back_populates="segment", cascade="all, delete-orphan", order_by="InlineTag.sequence_no"
+    )
+    revisions: Mapped[list["SegmentRevision"]] = relationship(
+        "SegmentRevision", back_populates="segment", cascade="all, delete-orphan", order_by="SegmentRevision.revision_no"
+    )
+    qa_findings: Mapped[list["QaFinding"]] = relationship(
+        "QaFinding", back_populates="segment", cascade="all, delete-orphan"
+    )
+
+
+class InlineTag(Base):
+    __tablename__ = "inline_tags"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('open','close','standalone','placeholder','structure')",
+            name="ck_inline_tags_kind",
+        ),
+        UniqueConstraint("segment_id", "sequence_no", name="uq_inline_tags_seg_seq"),
+        UniqueConstraint("segment_id", "tag_code", "kind", name="uq_inline_tags_code_kind"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    segment_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("segments.id", ondelete="CASCADE"), nullable=False
+    )
+    sequence_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    tag_code: Mapped[str] = mapped_column(String(32), nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    pair_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    display_label: Mapped[str] = mapped_column(String(128), nullable=False)
+    native_ref_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    protected_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    segment: Mapped["Segment"] = relationship("Segment", back_populates="inline_tags")
+
+
+class SegmentRevision(Base):
+    __tablename__ = "segment_revisions"
+    __table_args__ = (
+        CheckConstraint(
+            "origin IN ('human','tm','mt','import','leverage','review_edit')",
+            name="ck_seg_rev_origin",
+        ),
+        CheckConstraint("revision_no >= 1", name="ck_seg_rev_pos"),
+        UniqueConstraint("segment_id", "revision_no", name="uq_seg_rev_no"),
+        UniqueConstraint("segment_id", "idempotency_key", name="uq_seg_rev_idempotency"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    segment_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("segments.id", ondelete="CASCADE"), nullable=False
+    )
+    revision_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    based_on_revision_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    target_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    target_plain: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    tag_snapshot_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="draft")
+    origin: Mapped[str] = mapped_column(String(32), nullable=False, default="human")
+    author_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    comment: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    segment: Mapped["Segment"] = relationship("Segment", back_populates="revisions")
+
+
+class QaFinding(Base):
+    __tablename__ = "qa_findings"
+    __table_args__ = (
+        CheckConstraint("severity IN ('error','warning','info')", name="ck_qa_severity"),
+        CheckConstraint("scope IN ('segment','document','export')", name="ck_qa_scope"),
+        Index("ix_qa_doc_severity", "document_id", "severity", "overridden"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    document_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("document_models.id", ondelete="CASCADE"), nullable=False
+    )
+    segment_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("segments.id", ondelete="CASCADE"), nullable=True
+    )
+    revision_no: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    rule_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    severity: Mapped[str] = mapped_column(String(16), nullable=False)
+    scope: Mapped[str] = mapped_column(String(16), nullable=False, default="segment")
+    can_override: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    overridden: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    override_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    overridden_by: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    overridden_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    details_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    segment: Mapped["Segment | None"] = relationship("Segment", back_populates="qa_findings")
+
+
+class TmEntry(Base):
+    __tablename__ = "tm_entries"
+    __table_args__ = (
+        CheckConstraint("status IN ('approved','unapproved','deprecated')", name="ck_tm_entries_status"),
+        Index("ix_tm_exact", "tm_id", "source_locale", "target_locale", "source_hash"),
+        Index("ix_tm_context", "tm_id", "source_locale", "target_locale", "context_hash"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    tm_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("translation_memories.id", ondelete="CASCADE"), nullable=False
+    )
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="RESTRICT"), nullable=False
+    )
+    source_locale: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_locale: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_text: Mapped[str] = mapped_column(Text, nullable=False)
+    target_text: Mapped[str] = mapped_column(Text, nullable=False)
+    source_plain: Mapped[str] = mapped_column(Text, nullable=False)
+    target_plain: Mapped[str] = mapped_column(Text, nullable=False)
+    source_norm: Mapped[str] = mapped_column(Text, nullable=False)
+    source_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    context_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    tag_signature: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="approved")
+    origin: Mapped[str] = mapped_column(String(32), nullable=False, default="human")
+    provenance_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    usage_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class TermConcept(Base):
+    __tablename__ = "term_concepts"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    termbase_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("termbases.id", ondelete="CASCADE"), nullable=False
+    )
+    domain: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    definition: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    terms: Mapped[list["Term"]] = relationship(
+        "Term", back_populates="concept", cascade="all, delete-orphan"
+    )
+
+
+class Term(Base):
+    __tablename__ = "terms"
+    __table_args__ = (
+        CheckConstraint("status IN ('preferred','admitted','forbidden')", name="ck_terms_status"),
+        Index("ix_terms_tb_locale_norm", "termbase_id", "locale", "term_norm"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    concept_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("term_concepts.id", ondelete="CASCADE"), nullable=False
+    )
+    termbase_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("termbases.id", ondelete="CASCADE"), nullable=False
+    )
+    locale: Mapped[str] = mapped_column(String(32), nullable=False)
+    term_text: Mapped[str] = mapped_column(String(512), nullable=False)
+    term_norm: Mapped[str] = mapped_column(String(512), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="preferred")
+    part_of_speech: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    concept: Mapped["TermConcept"] = relationship("TermConcept", back_populates="terms")
+
+
+class ProcessingJob(Base):
+    __tablename__ = "processing_jobs"
+    __table_args__ = (
+        CheckConstraint(
+            "job_type IN ('ingest','export_docx','export_xliff','tm_import','term_import')",
+            name="ck_jobs_type",
+        ),
+        CheckConstraint(
+            "state IN ('queued','running','succeeded','failed_retryable','failed_final')",
+            name="ck_jobs_state",
+        ),
+        UniqueConstraint("organisation_id", "idempotency_key", name="uq_jobs_org_idempotency"),
+        Index("ix_jobs_project_created", "project_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="RESTRICT"), nullable=False
+    )
+    project_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=True
+    )
+    source_file_version_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("source_file_versions.id", ondelete="SET NULL"), nullable=True
+    )
+    job_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")
+    current_stage: Mapped[str] = mapped_column(String(64), nullable=False, default="upload_stream")
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    input_artifact_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("artifacts.id", ondelete="SET NULL"), nullable=True
+    )
+    output_artifact_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("artifacts.id", ondelete="SET NULL"), nullable=True
+    )
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    user_message: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    diagnostics_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class AuditEvent(Base):
+    __tablename__ = "audit_events"
+    __table_args__ = (Index("ix_audit_project_created", "project_id", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="RESTRICT"), nullable=False
+    )
+    project_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=True
+    )
+    actor_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    action: Mapped[str] = mapped_column(String(64), nullable=False)
+    entity_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    entity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)

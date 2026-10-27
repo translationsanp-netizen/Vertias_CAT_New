@@ -1,0 +1,130 @@
+"""SQLAlchemy engine, WAL/FK pragma enforcement, FTS5 trigram index, and bootstrap."""
+
+from __future__ import annotations
+
+from collections.abc import Generator
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.config import Settings, get_settings
+from app.db.models import Base, Organisation, User
+
+
+def create_db_engine(database_url: str) -> Engine:
+    is_sqlite = database_url.startswith("sqlite")
+    if is_sqlite and database_url != "sqlite:///:memory:":
+        raw_path = database_url.removeprefix("sqlite:///")
+        if raw_path:
+            Path(raw_path).parent.mkdir(parents=True, exist_ok=True)
+
+    connect_args: dict[str, Any] = {}
+    if is_sqlite:
+        connect_args["check_same_thread"] = False
+        connect_args["timeout"] = 10.0
+
+    engine = create_engine(
+        database_url,
+        connect_args=connect_args,
+        future=True,
+        pool_pre_ping=not is_sqlite,
+    )
+
+    if is_sqlite:
+        @event.listens_for(engine, "connect")
+        def _configure_sqlite(dbapi_conn: Any, _connection_record: Any) -> None:
+            cursor = dbapi_conn.cursor()
+            cursor.execute("PRAGMA foreign_keys = ON")
+            cursor.execute("PRAGMA journal_mode = WAL")
+            cursor.execute("PRAGMA synchronous = NORMAL")
+            cursor.execute("PRAGMA busy_timeout = 5000")
+            cursor.close()
+
+    return engine
+
+
+def ensure_search_indexes(engine: Engine) -> None:
+    """Create dialect-specific candidate search structures idempotently."""
+    dialect = engine.dialect.name
+    with engine.begin() as conn:
+        if dialect == "sqlite":
+            conn.execute(
+                text(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS tm_entries_fts USING fts5(
+                        entry_id UNINDEXED,
+                        tm_id UNINDEXED,
+                        source_locale UNINDEXED,
+                        target_locale UNINDEXED,
+                        source_norm,
+                        target_plain,
+                        tokenize='trigram'
+                    )
+                    """
+                )
+            )
+        elif dialect == "postgresql":
+            conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_tm_source_trgm "
+                    "ON tm_entries USING gin (source_norm gin_trgm_ops)"
+                )
+            )
+
+
+def seed_default_identities(session: Session, settings: Settings) -> None:
+    """Seed standalone TMU organisation and default translator/reviewer identities."""
+    org = session.get(Organisation, settings.default_org_id)
+    if org is None:
+        org = Organisation(
+            id=settings.default_org_id,
+            slug=settings.default_org_slug,
+            name=settings.default_org_name,
+        )
+        session.add(org)
+        session.flush()
+
+    default_users = [
+        (settings.default_translator_id, "translator@tmu.local", "TMU Senior Translator", "translator"),
+        (settings.default_reviewer_id, "reviewer@tmu.local", "TMU Lead Reviewer", "reviewer"),
+    ]
+    for uid, email, display_name, role in default_users:
+        if session.get(User, uid) is None:
+            session.add(
+                User(
+                    id=uid,
+                    organisation_id=org.id,
+                    email=email,
+                    display_name=display_name,
+                    role=role,
+                )
+            )
+    session.commit()
+
+
+class DatabaseManager:
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or get_settings()
+        self.engine = create_db_engine(self.settings.database_url)
+        self.session_factory = sessionmaker(
+            bind=self.engine,
+            autoflush=False,
+            autocommit=False,
+            expire_on_commit=False,
+            class_=Session,
+        )
+
+    def initialize_for_runtime(self, create_tables_if_missing: bool = True) -> None:
+        if create_tables_if_missing:
+            Base.metadata.create_all(self.engine)
+        ensure_search_indexes(self.engine)
+        with self.session_factory() as session:
+            seed_default_identities(session, self.settings)
+
+    def get_session(self) -> Generator[Session, None, None]:
+        with self.session_factory() as session:
+            yield session

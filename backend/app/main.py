@@ -1,0 +1,968 @@
+"""FastAPI modular monolith entrypoint for TMU CAT Platform."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, File, Form, Header, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, selectinload
+
+from app.api.schemas import (
+    CreateConceptRequest,
+    CreateProjectRequest,
+    CreateTermbaseRequest,
+    CreateTmRequest,
+    ExportDocxRequest,
+    OverrideQaFindingRequest,
+    SaveSegmentTargetRequest,
+)
+from app.config import Settings, get_settings
+from app.db.models import (
+    Artifact,
+    AuditEvent,
+    DocumentModel,
+    ProcessingJob,
+    Project,
+    Segment,
+    SourceFileVersion,
+    Termbase,
+    TmEntry,
+    TranslationMemory,
+    User,
+)
+from app.db.session import DatabaseManager
+from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode
+from app.domain.identifiers import canonicalize_bcp47, is_rtl_locale
+from app.filters.docx.sample_generator import generate_tmu_sample_docx_bytes
+from app.interchange.tbx import (
+    export_csv_glossary,
+    export_tbx_bytes,
+    import_csv_glossary,
+    import_tbx_bytes,
+)
+from app.interchange.tmx import export_tmx_bytes, import_tmx_bytes
+from app.security.auth import ActorContext, resolve_actor
+from app.services.audit_service import record_audit_event
+from app.services.document_service import (
+    export_document_docx,
+    export_document_xliff_package,
+    get_document_details,
+    ingest_docx_into_project,
+    override_qa_finding,
+)
+from app.services.preview_service import build_tier1_structural_preview
+from app.services.segment_service import (
+    acquire_segment_lease,
+    get_segment_assistance,
+    query_document_segments,
+    save_segment_target,
+)
+from app.services.term_service import add_concept_with_terms, list_termbase_concepts
+from app.services.tm_service import search_concordance
+from app.storage.artifacts import LocalImmutableArtifactStore
+
+
+def create_app(custom_settings: Settings | None = None) -> FastAPI:
+    settings = custom_settings or get_settings()
+    db_manager = DatabaseManager(settings)
+    artifact_store = LocalImmutableArtifactStore(
+        root_dir=settings.storage_root,
+        max_upload_bytes=settings.max_upload_bytes,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+        db_manager.initialize_for_runtime(create_tables_if_missing=True)
+        yield
+        db_manager.engine.dispose()
+
+    app = FastAPI(
+        title=settings.app_name,
+        version=settings.app_version,
+        lifespan=lifespan,
+    )
+    app.state.settings = settings
+    app.state.db_manager = db_manager
+    app.state.artifact_store = artifact_store
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.exception_handler(CatDomainError)
+    async def _handle_domain_error(_request: Request, exc: CatDomainError) -> JSONResponse:
+        return JSONResponse(status_code=exc.http_status, content=exc.to_payload())
+
+    def get_db() -> Any:
+        yield from db_manager.get_session()
+
+    def get_actor(
+        session: Session = Depends(get_db),
+        x_tmu_actor_id: str | None = Header(default=None),
+    ) -> ActorContext:
+        return resolve_actor(session, settings, x_tmu_actor_id)
+
+    # ── Health, Diagnostics & Actors ──────────────────────────────────────────
+
+    @app.get("/api/v1/health")
+    def health_diagnostics(session: Session = Depends(get_db)) -> dict[str, Any]:
+        project_count = session.scalar(select(func.count(Project.id))) or 0
+        artifact_rows = session.scalars(select(Artifact)).all()
+        missing_artifacts = 0
+        for art in artifact_rows[:100]:
+            if not (artifact_store.objects_dir / art.object_key).is_file():
+                missing_artifacts += 1
+
+        return {
+            "status": "healthy" if missing_artifacts == 0 else "degraded",
+            "app_name": settings.app_name,
+            "version": settings.app_version,
+            "environment": settings.environment,
+            "database_dialect": db_manager.engine.dialect.name,
+            "project_count": int(project_count),
+            "artifact_count": len(artifact_rows),
+            "missing_artifacts_detected": missing_artifacts,
+            "supported_formats_v1": {
+                "documents": ["docx"],
+                "interchange": ["tmx (1.4b)", "tbx (ISO 30042)", "csv (glossary)", "xliff (1.2 export)"],
+            },
+            "limits": {
+                "max_upload_bytes": settings.max_upload_bytes,
+                "max_zip_entries": settings.max_zip_entries,
+                "max_uncompressed_bytes": settings.max_uncompressed_bytes,
+                "max_compression_ratio": settings.max_compression_ratio,
+            },
+        }
+
+    @app.get("/api/v1/actors")
+    def list_workspace_actors(session: Session = Depends(get_db)) -> dict[str, Any]:
+        users = session.scalars(
+            select(User)
+            .where(User.organisation_id == settings.default_org_id)
+            .order_by(User.created_at.asc())
+        ).all()
+        return {
+            "items": [
+                {
+                    "id": u.id,
+                    "email": u.email,
+                    "display_name": u.display_name,
+                    "role": u.role,
+                    "organisation_id": u.organisation_id,
+                }
+                for u in users
+            ]
+        }
+
+    # ── Projects ──────────────────────────────────────────────────────────────
+
+    def _serialize_project_summary(session: Session, p: Project) -> dict[str, Any]:
+        sfvs = session.scalars(
+            select(SourceFileVersion)
+            .where(SourceFileVersion.project_id == p.id, SourceFileVersion.state == "ready")
+            .order_by(SourceFileVersion.created_at.desc())
+        ).all()
+        total_segs = session.scalar(
+            select(func.count(Segment.id))
+            .join(DocumentModel, DocumentModel.id == Segment.document_id)
+            .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
+            .where(SourceFileVersion.project_id == p.id, SourceFileVersion.state == "ready")
+        ) or 0
+        confirmed_segs = session.scalar(
+            select(func.count(Segment.id))
+            .join(DocumentModel, DocumentModel.id == Segment.document_id)
+            .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
+            .where(
+                SourceFileVersion.project_id == p.id,
+                SourceFileVersion.state == "ready",
+                Segment.status.in_(["confirmed", "reviewed", "locked"]),
+            )
+        ) or 0
+
+        return {
+            "id": p.id,
+            "name": p.name,
+            "description": p.description,
+            "source_locale": p.source_locale,
+            "target_locale": p.target_locale,
+            "source_rtl": is_rtl_locale(p.source_locale),
+            "target_rtl": is_rtl_locale(p.target_locale),
+            "status": p.status,
+            "segmentation_profile_version": p.segmentation_profile_version,
+            "primary_tm_id": p.primary_tm_id,
+            "primary_termbase_id": p.primary_termbase_id,
+            "active_documents_count": len(sfvs),
+            "total_segments": int(total_segs),
+            "confirmed_segments": int(confirmed_segs),
+            "completion_pct": round(100.0 * confirmed_segs / total_segs, 1) if total_segs else 0.0,
+            "created_at": p.created_at.isoformat() if p.created_at else None,
+            "updated_at": p.updated_at.isoformat() if p.updated_at else None,
+        }
+
+    @app.get("/api/v1/projects")
+    def list_projects(
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        projects = session.scalars(
+            select(Project)
+            .where(Project.organisation_id == actor.organisation_id)
+            .order_by(Project.updated_at.desc())
+        ).all()
+        return {"items": [_serialize_project_summary(session, p) for p in projects]}
+
+    @app.post("/api/v1/projects", status_code=201)
+    def create_project(
+        payload: CreateProjectRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        src_loc = canonicalize_bcp47(payload.source_locale)
+        tgt_loc = canonicalize_bcp47(payload.target_locale)
+
+        tm_id = payload.primary_tm_id
+        tb_id = payload.primary_termbase_id
+
+        if payload.create_default_resources:
+            if not tm_id:
+                tm = TranslationMemory(
+                    organisation_id=actor.organisation_id,
+                    name=f"{payload.name.strip()} — Project TM",
+                    description=f"Writable project TM ({src_loc} -> {tgt_loc})",
+                    source_locale=src_loc,
+                    target_locale=tgt_loc,
+                    is_writable=True,
+                )
+                session.add(tm)
+                session.flush()
+                tm_id = tm.id
+            if not tb_id:
+                tb = Termbase(
+                    organisation_id=actor.organisation_id,
+                    name=f"{payload.name.strip()} — Project Termbase",
+                    description="Concept-oriented project glossary",
+                )
+                session.add(tb)
+                session.flush()
+                tb_id = tb.id
+
+        proj = Project(
+            organisation_id=actor.organisation_id,
+            name=payload.name.strip(),
+            description=payload.description.strip(),
+            source_locale=src_loc,
+            target_locale=tgt_loc,
+            status="active",
+            primary_tm_id=tm_id,
+            primary_termbase_id=tb_id,
+            created_by=actor.user_id,
+        )
+        session.add(proj)
+        session.flush()
+
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=proj.id,
+            actor_id=actor.user_id,
+            action="project.created",
+            entity_type="project",
+            entity_id=proj.id,
+            summary=f"Created project '{proj.name}' ({src_loc} -> {tgt_loc}).",
+        )
+        session.commit()
+        return get_project_detail(proj.id, session=session, actor=actor)
+
+    @app.get("/api/v1/projects/{project_id}")
+    def get_project_detail(
+        project_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        proj = session.get(Project, project_id)
+        if proj is None or proj.organisation_id != actor.organisation_id:
+            raise CatDomainError(
+                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                f"Project '{project_id}' not found.",
+                http_status=404,
+            )
+
+        sfvs = session.scalars(
+            select(SourceFileVersion)
+            .where(SourceFileVersion.project_id == proj.id)
+            .order_by(SourceFileVersion.created_at.desc())
+        ).all()
+
+        documents: list[dict[str, Any]] = []
+        for sfv in sfvs:
+            doc = session.scalar(
+                select(DocumentModel).where(DocumentModel.source_file_version_id == sfv.id)
+            )
+            if doc is not None:
+                documents.append(get_document_details(session, doc.id, actor))
+
+        jobs = session.scalars(
+            select(ProcessingJob)
+            .where(ProcessingJob.project_id == proj.id)
+            .order_by(ProcessingJob.created_at.desc())
+            .limit(25)
+        ).all()
+
+        audits = session.scalars(
+            select(AuditEvent)
+            .where(AuditEvent.project_id == proj.id)
+            .order_by(AuditEvent.created_at.desc())
+            .limit(30)
+        ).all()
+
+        tm_entry_count = 0
+        if proj.primary_tm_id:
+            tm_entry_count = session.scalar(
+                select(func.count(TmEntry.id)).where(TmEntry.tm_id == proj.primary_tm_id)
+            ) or 0
+
+        tb_concepts_count = len(list_termbase_concepts(session, proj.primary_termbase_id)) if proj.primary_termbase_id else 0
+
+        return {
+            **_serialize_project_summary(session, proj),
+            "tm_entry_count": int(tm_entry_count),
+            "termbase_concept_count": tb_concepts_count,
+            "documents": documents,
+            "recent_jobs": [
+                {
+                    "id": j.id,
+                    "job_type": j.job_type,
+                    "state": j.state,
+                    "current_stage": j.current_stage,
+                    "error_code": j.error_code,
+                    "user_message": j.user_message,
+                    "diagnostics": j.diagnostics_json or {},
+                    "output_artifact_id": j.output_artifact_id,
+                    "created_at": j.created_at.isoformat() if j.created_at else None,
+                }
+                for j in jobs
+            ],
+            "audit_events": [
+                {
+                    "id": a.id,
+                    "action": a.action,
+                    "entity_type": a.entity_type,
+                    "entity_id": a.entity_id,
+                    "actor_id": a.actor_id,
+                    "summary": a.summary,
+                    "metadata": a.metadata_json or {},
+                    "created_at": a.created_at.isoformat() if a.created_at else None,
+                }
+                for a in audits
+            ],
+        }
+
+    # ── Document Upload, Sample Generator, Segments, Preview, Export ─────────
+
+    @app.post("/api/v1/projects/{project_id}/documents", status_code=201)
+    async def upload_project_document(
+        project_id: str,
+        file: UploadFile = File(...),
+        translate_headers_footers: bool = Form(default=True),
+        translate_footnotes: bool = Form(default=True),
+        translate_comments: bool = Form(default=True),
+        idempotency_key: str | None = Form(default=None),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        raw = await file.read(settings.max_upload_bytes + 1)
+        return ingest_docx_into_project(
+            session,
+            project_id=project_id,
+            file_bytes=raw,
+            filename=file.filename or "document.docx",
+            extraction_options={
+                "translate_headers_footers": translate_headers_footers,
+                "translate_footnotes": translate_footnotes,
+                "translate_comments": translate_comments,
+            },
+            idempotency_key=idempotency_key,
+            actor=actor,
+            store=artifact_store,
+            settings=settings,
+        )
+
+    @app.post("/api/v1/projects/{project_id}/sample-docx", status_code=201)
+    def ingest_sample_docx_into_project(
+        project_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        sample_bytes = generate_tmu_sample_docx_bytes()
+        return ingest_docx_into_project(
+            session,
+            project_id=project_id,
+            file_bytes=sample_bytes,
+            filename="TMU_Procurement_Agreement_Sample.docx",
+            extraction_options={
+                "translate_headers_footers": True,
+                "translate_footnotes": True,
+                "translate_comments": True,
+            },
+            actor=actor,
+            store=artifact_store,
+            settings=settings,
+        )
+
+    @app.get("/api/v1/documents/{document_id}")
+    def read_document_info(
+        document_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return get_document_details(session, document_id, actor)
+
+    @app.get("/api/v1/documents/{document_id}/segments")
+    def list_document_segments(
+        document_id: str,
+        search: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        story: str | None = Query(default=None),
+        qa: str | None = Query(default=None),
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=500, ge=1, le=2000),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        _ = get_document_details(session, document_id, actor)
+        return query_document_segments(
+            session,
+            document_id=document_id,
+            search=search,
+            status_filter=status,
+            story_filter=story,
+            qa_filter=qa,
+            offset=offset,
+            limit=limit,
+        )
+
+    @app.get("/api/v1/documents/{document_id}/preview")
+    def read_document_structural_preview(
+        document_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        _ = get_document_details(session, document_id, actor)
+        return build_tier1_structural_preview(session, document_id)
+
+    @app.get("/api/v1/documents/{document_id}/qa")
+    def read_document_qa_summary(
+        document_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        _ = get_document_details(session, document_id, actor)
+        segs = session.scalars(
+            select(Segment)
+            .where(Segment.document_id == document_id)
+            .options(selectinload(Segment.qa_findings))
+            .order_by(Segment.ordinal.asc())
+        ).all()
+        findings_out: list[dict[str, Any]] = []
+        open_errors = 0
+        open_warnings = 0
+        for s in segs:
+            for f in s.qa_findings:
+                if f.revision_no != s.current_revision_no:
+                    continue
+                st = "overridden" if f.overridden else "open"
+                if st == "open":
+                    if f.severity == "error":
+                        open_errors += 1
+                    elif f.severity == "warning":
+                        open_warnings += 1
+                findings_out.append(
+                    {
+                        "id": f.id,
+                        "segment_id": s.id,
+                        "segment_ordinal": s.ordinal,
+                        "rule_id": f.rule_id,
+                        "severity": f.severity,
+                        "category": f.scope,
+                        "message": f.message,
+                        "status": st,
+                        "can_override": f.can_override,
+                        "overridden_reason": f.override_reason,
+                    }
+                )
+        return {
+            "document_id": document_id,
+            "total_open_errors": open_errors,
+            "total_open_warnings": open_warnings,
+            "export_ready": open_errors == 0,
+            "findings": findings_out,
+        }
+
+    @app.get("/api/v1/projects/{project_id}/audit")
+    def read_project_audit_trail(
+        project_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        proj = session.get(Project, project_id)
+        if proj is None or proj.organisation_id != actor.organisation_id:
+            raise CatDomainError(
+                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                f"Project '{project_id}' not found.",
+                http_status=404,
+            )
+        audits = session.scalars(
+            select(AuditEvent)
+            .where(AuditEvent.project_id == proj.id)
+            .order_by(AuditEvent.created_at.desc())
+            .limit(100)
+        ).all()
+        return {
+            "items": [
+                {
+                    "id": a.id,
+                    "action": a.action,
+                    "entity_type": a.entity_type,
+                    "entity_id": a.entity_id,
+                    "actor_id": a.actor_id,
+                    "summary": a.summary,
+                    "details": a.metadata_json or {},
+                    "created_at": a.created_at.isoformat() if a.created_at else "",
+                }
+                for a in audits
+            ]
+        }
+
+    @app.post("/api/v1/documents/{document_id}/export")
+    def create_docx_export(
+        document_id: str,
+        payload: ExportDocxRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        artifact, _bytes, report = export_document_docx(
+            session,
+            document_id=document_id,
+            require_all_confirmed=payload.require_all_confirmed,
+            actor=actor,
+            store=artifact_store,
+            settings=settings,
+        )
+        return {
+            **report,
+            "download_url": f"/api/v1/artifacts/{artifact.id}/download",
+        }
+
+    @app.post("/api/v1/documents/{document_id}/export-xliff")
+    def create_xliff_export(
+        document_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        artifact, _bytes = export_document_xliff_package(
+            session,
+            document_id=document_id,
+            actor=actor,
+            store=artifact_store,
+        )
+        return {
+            "export_artifact_id": artifact.id,
+            "export_filename": artifact.original_filename,
+            "sha256": artifact.sha256,
+            "download_url": f"/api/v1/artifacts/{artifact.id}/download",
+        }
+
+    @app.get("/api/v1/artifacts/{artifact_id}/download")
+    def download_verified_artifact(
+        artifact_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> FileResponse:
+        art = session.get(Artifact, artifact_id)
+        if art is None or art.organisation_id != actor.organisation_id:
+            raise CatDomainError(
+                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                f"Artifact '{artifact_id}' not found.",
+                http_status=404,
+            )
+        verified_path = artifact_store.resolve_verified_path(art)
+        return FileResponse(
+            path=verified_path,
+            media_type=art.media_type,
+            filename=art.original_filename,
+        )
+
+    # ── Segment Editing, Assistance, Leases & QA Overrides ───────────────────
+
+    @app.put("/api/v1/segments/{segment_id}/target")
+    def update_segment_target(
+        segment_id: str,
+        payload: SaveSegmentTargetRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return save_segment_target(
+            session,
+            segment_id=segment_id,
+            target_text=payload.target_text,
+            requested_status=payload.status,
+            based_on_revision_no=payload.based_on_revision_no,
+            idempotency_key=payload.idempotency_key,
+            origin=payload.origin,
+            comment=payload.comment,
+            propagate_repetitions=payload.propagate_repetitions,
+            actor=actor,
+            settings=settings,
+        )
+
+    @app.post("/api/v1/segments/{segment_id}/lease")
+    def lease_segment(
+        segment_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return acquire_segment_lease(
+            session,
+            segment_id=segment_id,
+            actor=actor,
+            settings=settings,
+        )
+
+    @app.get("/api/v1/segments/{segment_id}/assistance")
+    def read_segment_assistance(
+        segment_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return get_segment_assistance(session, segment_id=segment_id, actor=actor)
+
+    @app.post("/api/v1/qa-findings/{finding_id}/override")
+    def override_finding(
+        finding_id: str,
+        payload: OverrideQaFindingRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return override_qa_finding(
+            session,
+            finding_id=finding_id,
+            reason=payload.reason,
+            actor=actor,
+        )
+
+    # ── Translation Memory & TMX Endpoints ───────────────────────────────────
+
+    @app.get("/api/v1/tms")
+    def list_tms(
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        tms = session.scalars(
+            select(TranslationMemory)
+            .where(TranslationMemory.organisation_id == actor.organisation_id)
+            .order_by(TranslationMemory.created_at.desc())
+        ).all()
+        items = []
+        for tm in tms:
+            cnt = session.scalar(select(func.count(TmEntry.id)).where(TmEntry.tm_id == tm.id)) or 0
+            items.append(
+                {
+                    "id": tm.id,
+                    "name": tm.name,
+                    "description": tm.description,
+                    "source_locale": tm.source_locale,
+                    "target_locale": tm.target_locale,
+                    "is_writable": tm.is_writable,
+                    "entry_count": int(cnt),
+                }
+            )
+        return {"items": items}
+
+    @app.post("/api/v1/tms", status_code=201)
+    def create_tm(
+        payload: CreateTmRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        tm = TranslationMemory(
+            organisation_id=actor.organisation_id,
+            name=payload.name.strip(),
+            description=payload.description.strip(),
+            source_locale=canonicalize_bcp47(payload.source_locale),
+            target_locale=canonicalize_bcp47(payload.target_locale),
+            is_writable=payload.is_writable,
+        )
+        session.add(tm)
+        session.commit()
+        return {
+            "id": tm.id,
+            "name": tm.name,
+            "source_locale": tm.source_locale,
+            "target_locale": tm.target_locale,
+            "is_writable": tm.is_writable,
+            "entry_count": 0,
+        }
+
+    @app.get("/api/v1/tms/{tm_id}/concordance")
+    def tm_concordance(
+        tm_id: str,
+        q: str = Query(..., min_length=1),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        tm = session.get(TranslationMemory, tm_id)
+        if tm is None or tm.organisation_id != actor.organisation_id:
+            raise CatDomainError(
+                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                f"Translation Memory '{tm_id}' not found.",
+                http_status=404,
+            )
+        hits = search_concordance(session, tm_id=tm.id, query=q, locale=tm.source_locale)
+        return {"tm_id": tm.id, "query": q, "items": hits}
+
+    @app.post("/api/v1/tms/{tm_id}/import-tmx")
+    async def import_tmx_endpoint(
+        tm_id: str,
+        file: UploadFile = File(...),
+        conflict_policy: str = Form(default="keep_existing"),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        tm = session.get(TranslationMemory, tm_id)
+        if tm is None or tm.organisation_id != actor.organisation_id:
+            raise CatDomainError(
+                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                f"Translation Memory '{tm_id}' not found.",
+                http_status=404,
+            )
+        raw = await file.read(settings.max_upload_bytes + 1)
+        report = import_tmx_bytes(
+            session,
+            tm=tm,
+            tmx_bytes=raw,
+            conflict_policy=conflict_policy,
+            settings=settings,
+        )
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=None,
+            actor_id=actor.user_id,
+            action="tm.imported_tmx",
+            entity_type="translation_memory",
+            entity_id=tm.id,
+            summary=f"Imported TMX into '{tm.name}': {report['inserted']} inserted, {report['conflicts_detected']} conflicts.",
+            metadata=report,
+        )
+        session.commit()
+        return report
+
+    @app.get("/api/v1/tms/{tm_id}/export-tmx")
+    def export_tmx_endpoint(
+        tm_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> Response:
+        tm = session.get(TranslationMemory, tm_id)
+        if tm is None or tm.organisation_id != actor.organisation_id:
+            raise CatDomainError(
+                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                f"Translation Memory '{tm_id}' not found.",
+                http_status=404,
+            )
+        xml_bytes = export_tmx_bytes(session, tm=tm)
+        return Response(
+            content=xml_bytes,
+            media_type="application/x-tmx+xml",
+            headers={"Content-Disposition": f'attachment; filename="{tm.id[:8]}_memory.tmx"'},
+        )
+
+    # ── Termbases & TBX/CSV Endpoints ────────────────────────────────────────
+
+    @app.get("/api/v1/termbases")
+    def list_termbases_endpoint(
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        tbs = session.scalars(
+            select(Termbase)
+            .where(Termbase.organisation_id == actor.organisation_id)
+            .order_by(Termbase.created_at.desc())
+        ).all()
+        return {
+            "items": [
+                {
+                    "id": tb.id,
+                    "name": tb.name,
+                    "description": tb.description,
+                    "concept_count": len(list_termbase_concepts(session, tb.id)),
+                }
+                for tb in tbs
+            ]
+        }
+
+    @app.post("/api/v1/termbases", status_code=201)
+    def create_termbase_endpoint(
+        payload: CreateTermbaseRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        tb = Termbase(
+            organisation_id=actor.organisation_id,
+            name=payload.name.strip(),
+            description=payload.description.strip(),
+        )
+        session.add(tb)
+        session.commit()
+        return {"id": tb.id, "name": tb.name, "description": tb.description, "concept_count": 0}
+
+    @app.get("/api/v1/termbases/{tb_id}/concepts")
+    def read_termbase_concepts(
+        tb_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        tb = session.get(Termbase, tb_id)
+        if tb is None or tb.organisation_id != actor.organisation_id:
+            raise CatDomainError(
+                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                f"Termbase '{tb_id}' not found.",
+                http_status=404,
+            )
+        return {"termbase_id": tb.id, "name": tb.name, "items": list_termbase_concepts(session, tb.id)}
+
+    @app.post("/api/v1/termbases/{tb_id}/concepts", status_code=201)
+    def add_termbase_concept(
+        tb_id: str,
+        payload: CreateConceptRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        tb = session.get(Termbase, tb_id)
+        if tb is None or tb.organisation_id != actor.organisation_id:
+            raise CatDomainError(
+                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                f"Termbase '{tb_id}' not found.",
+                http_status=404,
+            )
+        concept = add_concept_with_terms(
+            session,
+            termbase=tb,
+            domain=payload.domain,
+            definition=payload.definition,
+            terms_input=[t.model_dump() for t in payload.terms],
+        )
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=None,
+            actor_id=actor.user_id,
+            action="termbase.concept_added",
+            entity_type="term_concept",
+            entity_id=concept.id,
+            summary=f"Added terminology concept to '{tb.name}'.",
+        )
+        session.commit()
+        return {"concept_id": concept.id, "items": list_termbase_concepts(session, tb.id)}
+
+    @app.post("/api/v1/termbases/{tb_id}/import")
+    async def import_termbase_file(
+        tb_id: str,
+        file: UploadFile = File(...),
+        source_locale: str = Form(default="en-US"),
+        target_locale: str = Form(default="fa-AF"),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        tb = session.get(Termbase, tb_id)
+        if tb is None or tb.organisation_id != actor.organisation_id:
+            raise CatDomainError(
+                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                f"Termbase '{tb_id}' not found.",
+                http_status=404,
+            )
+        raw = await file.read(settings.max_upload_bytes + 1)
+        fname = (file.filename or "").lower()
+        if fname.endswith(".csv"):
+            report = import_csv_glossary(
+                session,
+                termbase=tb,
+                csv_text=raw.decode("utf-8", errors="replace"),
+                default_source_locale=source_locale,
+                default_target_locale=target_locale,
+            )
+        else:
+            report = import_tbx_bytes(session, termbase=tb, tbx_bytes=raw, settings=settings)
+
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=None,
+            actor_id=actor.user_id,
+            action="termbase.imported",
+            entity_type="termbase",
+            entity_id=tb.id,
+            summary=f"Imported {report['concepts_imported']} concepts into '{tb.name}'.",
+            metadata=report,
+        )
+        session.commit()
+        return report
+
+    @app.get("/api/v1/termbases/{tb_id}/export-tbx")
+    def export_tbx_endpoint(
+        tb_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> Response:
+        tb = session.get(Termbase, tb_id)
+        if tb is None or tb.organisation_id != actor.organisation_id:
+            raise CatDomainError(
+                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                f"Termbase '{tb_id}' not found.",
+                http_status=404,
+            )
+        return Response(
+            content=export_tbx_bytes(session, termbase=tb),
+            media_type="application/x-tbx+xml",
+            headers={"Content-Disposition": f'attachment; filename="{tb.id[:8]}_glossary.tbx"'},
+        )
+
+    @app.get("/api/v1/termbases/{tb_id}/export-csv")
+    def export_csv_endpoint(
+        tb_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> Response:
+        tb = session.get(Termbase, tb_id)
+        if tb is None or tb.organisation_id != actor.organisation_id:
+            raise CatDomainError(
+                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                f"Termbase '{tb_id}' not found.",
+                http_status=404,
+            )
+        return Response(
+            content=export_csv_glossary(session, termbase=tb).encode("utf-8"),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{tb.id[:8]}_glossary.csv"'},
+        )
+
+    # Optionally serve built frontend static bundle if present in single-port production mode
+    frontend_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    if frontend_dist.is_dir():
+        app.mount("/", StaticFiles(directory=str(frontend_dist), html=True), name="spa")
+
+    return app
+
+
+app = create_app()
