@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { ApiClientError, catApi } from "../api/client";
+import { ApiClientError, catApi, resolveApiUrl } from "../api/client";
 import type {
   ExportResult,
   PreviewResponse,
@@ -562,7 +562,7 @@ export const RightDock: React.FC<Props> = ({
                     />
                   </label>
                   <a
-                    href={`/api/v1/tms/${project.primary_tm_id}/export-tmx`}
+                    href={resolveApiUrl(`/api/v1/tms/${project.primary_tm_id}/export-tmx`)}
                     className="btn btn-sm"
                     style={{ textDecoration: "none" }}
                   >
@@ -586,14 +586,14 @@ export const RightDock: React.FC<Props> = ({
                     />
                   </label>
                   <a
-                    href={`/api/v1/termbases/${project.primary_termbase_id}/export-tbx`}
+                    href={resolveApiUrl(`/api/v1/termbases/${project.primary_termbase_id}/export-tbx`)}
                     className="btn btn-sm"
                     style={{ textDecoration: "none" }}
                   >
                     Export .tbx
                   </a>
                   <a
-                    href={`/api/v1/termbases/${project.primary_termbase_id}/export-csv`}
+                    href={resolveApiUrl(`/api/v1/termbases/${project.primary_termbase_id}/export-csv`)}
                     className="btn btn-sm"
                     style={{ textDecoration: "none" }}
                   >

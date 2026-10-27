@@ -14,7 +14,18 @@ from app.config import Settings, get_settings
 from app.db.models import Base, Organisation, User
 
 
+def normalize_database_url(database_url: str) -> str:
+    """Normalize cloud provider Postgres URLs (e.g. Render postgres://) for SQLAlchemy 2 + psycopg3."""
+    url = database_url.strip()
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url.removeprefix("postgres://")
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url.removeprefix("postgresql://")
+    return url
+
+
 def create_db_engine(database_url: str) -> Engine:
+    database_url = normalize_database_url(database_url)
     is_sqlite = database_url.startswith("sqlite")
     if is_sqlite and database_url != "sqlite:///:memory:":
         raw_path = database_url.removeprefix("sqlite:///")

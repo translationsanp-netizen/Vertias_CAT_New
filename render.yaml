@@ -1,0 +1,25 @@
+# Render Blueprint for TMU CAT Studio (https://render.com/docs/blueprint-spec)
+# Deploys the unified FastAPI + React SPA container with a Persistent Disk so both
+# the SQLite WAL database and immutable source/exported .docx artifacts survive deploys.
+
+services:
+  - type: web
+    name: tmu-cat-studio
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/v1/health
+    disk:
+      name: tmu-cat-data
+      mountPath: /var/data
+      sizeGB: 5
+    envVars:
+      - key: TMU_CAT_ENVIRONMENT
+        value: production
+      # Note 4 slashes (sqlite:////var/data/...) for an absolute Linux path!
+      # To use Render PostgreSQL instead, replace this with your Render Internal Database URL
+      # (postgres://... and postgresql://... are normalized automatically).
+      - key: TMU_CAT_DATABASE_URL
+        value: sqlite:////var/data/tmu_cat.db
+      - key: TMU_CAT_STORAGE_ROOT
+        value: /var/data/artifacts
