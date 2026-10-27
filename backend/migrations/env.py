@@ -8,7 +8,7 @@ from alembic import context
 
 from app.config import get_settings
 from app.db.models import Base
-from app.db.session import create_db_engine
+from app.db.session import create_db_engine, normalize_database_url
 
 config = context.config
 if config.config_file_name is not None:
@@ -20,8 +20,8 @@ target_metadata = Base.metadata
 def get_url() -> str:
     configured = config.get_main_option("sqlalchemy.url")
     if configured:
-        return configured
-    return get_settings().database_url
+        return normalize_database_url(configured)
+    return normalize_database_url(get_settings().database_url)
 
 
 def run_migrations_offline() -> None:

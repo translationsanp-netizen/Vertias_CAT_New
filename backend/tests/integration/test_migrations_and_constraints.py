@@ -21,7 +21,7 @@ from app.db.models import (
     SegmentRevision,
     SourceFileVersion,
 )
-from app.db.session import create_db_engine, seed_default_identities
+from app.db.session import create_db_engine, normalize_database_url, seed_default_identities
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode
 from app.storage.artifacts import LocalImmutableArtifactStore
 
@@ -248,3 +248,16 @@ def test_artifact_store_sha256_tamper_and_upload_limits(tmp_path: Path) -> None:
         assert exc_tamper.value.code == DiagnosticErrorCode.ARTIFACT_HASH_MISMATCH
 
     engine.dispose()
+
+
+def test_render_postgres_url_normalization() -> None:
+    assert (
+        normalize_database_url("postgres://u:p@dpg-123.oregon-postgres.render.com/catdb")
+        == "postgresql+psycopg://u:p@dpg-123.oregon-postgres.render.com/catdb"
+    )
+    assert (
+        normalize_database_url("postgresql://u:p@localhost:5432/catdb")
+        == "postgresql+psycopg://u:p@localhost:5432/catdb"
+    )
+    assert normalize_database_url("sqlite:////var/data/tmu_cat.db") == "sqlite:////var/data/tmu_cat.db"
+

@@ -155,6 +155,13 @@ function mapSegment(raw: Record<string, unknown>): SegmentDto {
   };
 }
 
+const CONFIGURED_API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
+
+export function resolveApiUrl(path: string): string {
+  if (!path.startsWith("/")) return path;
+  return `${CONFIGURED_API_BASE}${path}`;
+}
+
 async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers || {});
   if (activeActorId) {
@@ -164,7 +171,7 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
     headers.set("Content-Type", "application/json");
   }
 
-  const res = await fetch(path, { ...init, headers });
+  const res = await fetch(resolveApiUrl(path), { ...init, headers });
   if (!res.ok) {
     let payload: Record<string, unknown> | null = null;
     try {
@@ -427,7 +434,7 @@ export const catApi = {
         untouched_parts_verified: Number(raw.untouched_parts_count ?? 0),
         errors: (val.errors as string[]) || [],
       },
-      download_url: String(raw.download_url ?? ""),
+      download_url: resolveApiUrl(String(raw.download_url ?? "")),
     };
   },
 
@@ -441,7 +448,7 @@ export const catApi = {
       filename: String(raw.export_filename ?? "export.xlf"),
       sha256: String(raw.sha256 ?? ""),
       size_bytes: 0,
-      download_url: String(raw.download_url ?? ""),
+      download_url: resolveApiUrl(String(raw.download_url ?? "")),
     };
   },
 
