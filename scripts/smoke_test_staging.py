@@ -154,7 +154,7 @@ def main() -> int:
             f"status={health.get('status')}, dialect={health.get('database_dialect')}, storage={health.get('storage_backend')}",
         )
 
-        # Gate 2: CORS preflight
+        # Gate 2: CORS preflight & Origin Protection
         cors_res = client.options(
             "/api/v1/projects",
             headers={
@@ -163,7 +163,28 @@ def main() -> int:
             },
         )
         assert cors_res.status_code in (200, 204), f"CORS preflight unexpected status: {cors_res.status_code}"
-        record_pass("2. CORS Preflight", f"HTTP {cors_res.status_code}")
+        untrusted_cors = client.options(
+            "/api/v1/projects",
+            headers={
+                "Origin": "https://untrusted-attacker-origin.invalid",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        untrusted_allow = untrusted_cors.headers.get("access-control-allow-origin", "")
+        if args.expect_auth_required:
+            assert untrusted_allow not in {"*", "https://untrusted-attacker-origin.invalid"}, (
+                f"Disallowed Origin received Access-Control-Allow-Origin='{untrusted_allow}'"
+            )
+        if args.origin_token.strip():
+            with httpx.Client(base_url=base, timeout=15.0) as unguarded_client:
+                bypass_res = unguarded_client.get("/api/v1/projects")
+                assert bypass_res.status_code == 403, (
+                    f"Expected 403 ORIGIN_TOKEN_REJECTED without X-TMU-Origin-Token, got {bypass_res.status_code}"
+                )
+        record_pass(
+            "2. CORS & Origin Protection",
+            f"preflight=HTTP {cors_res.status_code}, untrusted_origin_blocked=True, origin_lock={'verified' if args.origin_token.strip() else 'via-gateway'}",
+        )
 
         # Gate 3: Session enforcement & forged header rejection
         if args.expect_auth_required:
@@ -175,18 +196,54 @@ def main() -> int:
         else:
             record_pass("3. Auth Mode Check", "Skipped strict 401 assertion (--expect-auth-required not set)")
 
-        # Gate 4: Login & Admin Diagnostics
+        # Gate 4: Login, Logout Revocation, Role Enforcement (RBAC) & Admin Diagnostics
+        first_login = client.post("/api/v1/auth/login", json={"email": args.email, "password": args.password})
+        assert first_login.status_code == 200, f"Login failed: {first_login.status_code} {first_login.text}"
+        temp_token = first_login.json()["access_token"]
+        logout_res = client.post("/api/v1/auth/logout", headers={"Authorization": f"Bearer {temp_token}"})
+        assert logout_res.status_code == 200, f"Logout failed: {logout_res.status_code}"
+        revoked_me = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {temp_token}"})
+        assert revoked_me.status_code == 401, f"Revoked session token still accepted: {revoked_me.status_code}"
+
         login_res = client.post("/api/v1/auth/login", json={"email": args.email, "password": args.password})
-        assert login_res.status_code == 200, f"Login failed: {login_res.status_code} {login_res.text}"
+        assert login_res.status_code == 200, f"Re-login failed: {login_res.status_code} {login_res.text}"
         token = login_res.json()["access_token"]
         headers = {"Authorization": f"Bearer {token}"}
+
+        synth_tr_pw = f"SynthTr!{uuid.uuid4().hex[:16]}"
+        synth_tr = client.post(
+            "/api/v1/admin/users",
+            headers=headers,
+            json={
+                "email": f"synth-translator-{run_tag}@tmu.local",
+                "display_name": f"Synthetic Translator {run_tag}",
+                "role": "translator",
+                "job_title": "Synthetic Staging Smoke Translator",
+                "password": synth_tr_pw,
+            },
+        )
+        assert synth_tr.status_code == 201, f"Synthetic user create failed: {synth_tr.status_code} {synth_tr.text}"
+        synth_tr_id = synth_tr.json()["id"]
+        tr_login = client.post(
+            "/api/v1/auth/login",
+            json={"email": f"synth-translator-{run_tag}@tmu.local", "password": synth_tr_pw},
+        )
+        assert tr_login.status_code == 200
+        tr_hdrs = {"Authorization": f"Bearer {tr_login.json()['access_token']}"}
+        rbac_block = client.get("/api/v1/admin/diagnostics", headers=tr_hdrs)
+        assert rbac_block.status_code == 403, f"Expected 403 for translator on /admin/diagnostics, got {rbac_block.status_code}"
+        client.patch(f"/api/v1/admin/users/{synth_tr_id}", headers=headers, json={"is_active": False})
+        deactivated_check = client.get("/api/v1/projects", headers=tr_hdrs)
+        assert deactivated_check.status_code in (401, 403), (
+            f"Deactivated user session should be rejected, got {deactivated_check.status_code}"
+        )
 
         diag_res = client.get("/api/v1/admin/diagnostics", headers=headers)
         assert diag_res.status_code == 200, f"Admin diagnostics failed: {diag_res.status_code}"
         diag = diag_res.json()
         record_pass(
-            "4. Session Login & Admin Diagnostics",
-            f"env={diag['environment']}, verified_artifacts={diag['artifact_integrity']['verified_sha256_ok']}/{diag['artifact_integrity']['total_registered']}",
+            "4. Login, Logout, RBAC & Admin Diagnostics",
+            f"env={diag['environment']}, logout_revoked=401, translator_admin_rbac=403, deactivated_rejected={deactivated_check.status_code}",
         )
 
         # Gate 5: Synthetic Termbase, TM & Project (en-US -> fa-AF)
@@ -230,7 +287,23 @@ def main() -> int:
         record_pass("5. Project, TM & Termbase Creation", f"project_id={proj['id']} (en-US -> fa-AF, RTL=True)")
 
         try:
-            # Gate 6: DOCX Upload & Segmentation
+            # Gate 6: Actionable Failure Handling + Valid DOCX Upload & Segmentation
+            bad_upload = client.post(
+                f"/api/v1/projects/{proj['id']}/documents",
+                headers=headers,
+                files={
+                    "file": (
+                        f"corrupted_{run_tag}.docx",
+                        b"not-a-valid-zip-docx-archive",
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    )
+                },
+            )
+            assert bad_upload.status_code == 400, f"Expected 400 for non-ZIP .docx, got {bad_upload.status_code}"
+            bad_payload = bad_upload.json()
+            assert bad_payload.get("error_code") == "EXTENSION_SIGNATURE_MISMATCH"
+            assert bad_payload.get("recovery_hint")
+
             docx_bytes = _build_synthetic_staging_docx()
             up_res = client.post(
                 f"/api/v1/projects/{proj['id']}/documents",
@@ -248,7 +321,10 @@ def main() -> int:
             segs = client.get(f"/api/v1/documents/{doc_id}/segments", headers=headers).json()["items"]
             assert len(segs) >= 7
             assert {"body", "header", "footer"}.issubset({s["story_kind"] for s in segs})
-            record_pass("6. DOCX Ingestion & Segmentation", f"document_id={doc_id}, segments={len(segs)}")
+            record_pass(
+                "6. Failure Handling, DOCX Ingestion & Segmentation",
+                f"invalid_docx_rejected=400({bad_payload['error_code']}), document_id={doc_id}, segments={len(segs)}",
+            )
 
             # Gate 7: QA Blocking & Dari Number Formatting
             seg_rich = next(s for s in segs if "allocates" in s["source_plain"])
@@ -337,7 +413,16 @@ def main() -> int:
 
             opened = docx.Document(io.BytesIO(dl_res.content))
             assert any("موافقت‌نامه کمک بلاعوض" in p.text for p in opened.paragraphs)
-            record_pass("11. DOCX Export & OOXML Validation", f"export_sha256={exp['export_sha256'][:16]}... valid")
+
+            post_diag = client.get("/api/v1/admin/diagnostics", headers=headers).json()
+            if args.expect_r2:
+                assert post_diag.get("storage_backend") == "r2"
+            assert post_diag["artifact_integrity"]["verified_sha256_ok"] >= 2
+            assert post_diag["artifact_integrity"]["issues"] == []
+            record_pass(
+                "11. DOCX Export, OOXML & Artifact Integrity",
+                f"export_sha256={exp['export_sha256'][:16]}... valid, verified_artifacts={post_diag['artifact_integrity']['verified_sha256_ok']}",
+            )
 
         finally:
             if not args.keep_synthetic_data:

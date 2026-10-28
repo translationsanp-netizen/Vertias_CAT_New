@@ -22,6 +22,8 @@ depends_on: Union[str, Sequence[str], None] = None
 def upgrade() -> None:
     bind = op.get_bind()
     is_sqlite = bind.dialect.name == "sqlite"
+    if bind.dialect.name == "postgresql":
+        op.execute("ALTER TABLE alembic_version ALTER COLUMN version_num TYPE VARCHAR(128)")
     big_int = sa.Integer() if is_sqlite else sa.BigInteger()
 
     with op.batch_alter_table("users") as batch_op:

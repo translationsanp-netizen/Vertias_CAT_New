@@ -284,6 +284,18 @@ def _derive_sigv4_signing_key(secret_key: str, date_stamp: str, region: str, ser
     return _hmac_sha256(k_service, "aws4_request")
 
 
+_S3_CODE_RE = re.compile(r"<Code>([A-Za-z0-9._-]+)</Code>")
+
+
+def _extract_s3_error_code(exc: urllib.error.HTTPError) -> str:
+    try:
+        snippet = exc.read(512).decode("utf-8", errors="ignore")
+        match = _S3_CODE_RE.search(snippet)
+        return match.group(1) if match else ""
+    except Exception:
+        return ""
+
+
 class R2ImmutableArtifactStore:
     """Cloudflare R2 (S3-compatible AWS Signature V4) immutable artifact store with verified read-through cache."""
 
@@ -399,6 +411,7 @@ class R2ImmutableArtifactStore:
         url = f"{parsed_ep.scheme}://{parsed_ep.netloc}{canonical_uri}"
         req_headers = {
             "Authorization": auth_header,
+            "User-Agent": "tmu-cat-studio-r2/1.0",
             "x-amz-date": amz_date,
             "x-amz-content-sha256": content_hash,
         }
@@ -445,13 +458,15 @@ class R2ImmutableArtifactStore:
                         http_status=502,
                     )
         except urllib.error.HTTPError as exc:
+            s3_code = _extract_s3_error_code(exc)
+            detail_suffix = f" ({s3_code})" if s3_code else ""
             raise CatDomainError(
                 DiagnosticErrorCode.INTERNAL_UNEXPECTED,
-                f"Failed uploading immutable artifact to Cloudflare R2 (HTTP {exc.code}).",
+                f"Failed uploading immutable artifact to Cloudflare R2 (HTTP {exc.code}{detail_suffix}).",
                 stage=ProcessingStage.QUARANTINE_HASH,
                 http_status=502,
                 recovery_hint="Verify TMU_CAT_R2_* bucket permissions and endpoint connectivity.",
-                diagnostics={"http_status": exc.code, "object_key": object_key},
+                diagnostics={"http_status": exc.code, "s3_error_code": s3_code, "object_key": object_key},
             ) from exc
         except urllib.error.URLError as exc:
             raise CatDomainError(
@@ -539,11 +554,14 @@ class R2ImmutableArtifactStore:
                     recovery_hint="Restore the missing object in R2 or re-upload the original document.",
                     diagnostics={"artifact_id": artifact.id, "kind": artifact.kind, "object_key": artifact.object_key},
                 ) from exc
+            s3_code = _extract_s3_error_code(exc)
+            detail_suffix = f" ({s3_code})" if s3_code else ""
             raise CatDomainError(
                 DiagnosticErrorCode.INTERNAL_UNEXPECTED,
-                f"Cloudflare R2 GET failed with HTTP {exc.code} for artifact '{artifact.id}'.",
+                f"Cloudflare R2 GET failed with HTTP {exc.code}{detail_suffix} for artifact '{artifact.id}'.",
                 stage=ProcessingStage.QUARANTINE_HASH,
                 http_status=502,
+                diagnostics={"http_status": exc.code, "s3_error_code": s3_code, "artifact_id": artifact.id},
             ) from exc
         except urllib.error.URLError as exc:
             fetch_tmp.unlink(missing_ok=True)

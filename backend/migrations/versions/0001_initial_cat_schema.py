@@ -22,6 +22,7 @@ def upgrade() -> None:
     bind = op.get_bind()
     dialect = bind.dialect.name
     if dialect == "postgresql":
+        op.execute("ALTER TABLE alembic_version ALTER COLUMN version_num TYPE VARCHAR(128)")
         op.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
 
     op.create_table(

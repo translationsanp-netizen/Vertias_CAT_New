@@ -9,7 +9,20 @@ from pathlib import Path
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+def _resolve_repo_root() -> Path:
+    explicit = os.getenv("TMU_CAT_APP_ROOT", "").strip()
+    if explicit:
+        return Path(explicit).resolve()
+    candidate = Path(__file__).resolve().parents[2]
+    if (candidate / "backend" / "alembic.ini").is_file():
+        return candidate
+    docker_app = Path("/app")
+    if (docker_app / "backend" / "alembic.ini").is_file():
+        return docker_app
+    return candidate
+
+
+REPO_ROOT = _resolve_repo_root()
 DEFAULT_DEV_SESSION_SECRET = "tmu-cat-standalone-dev-hmac-secret-change-in-prod"
 DEFAULT_DEV_DEMO_PASSWORD = "TmuCat!2026"
 

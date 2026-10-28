@@ -25,7 +25,7 @@ from app.api.schemas import (
     OverrideQaFindingRequest,
     SaveSegmentTargetRequest,
 )
-from app.config import Settings, get_settings, is_serverless_environment
+from app.config import REPO_ROOT, Settings, get_settings, is_serverless_environment
 from app.db.models import (
     Artifact,
     AuditEvent,
@@ -151,11 +151,13 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     @app.get("/api/v1/health")
     def health_diagnostics(session: Session = Depends(get_db)) -> dict[str, Any]:
         project_count = session.scalar(select(func.count(Project.id))) or 0
-        artifact_rows = session.scalars(select(Artifact)).all()
+        artifact_count = session.scalar(select(func.count(Artifact.id))) or 0
         missing_artifacts = 0
-        for art in artifact_rows[:100]:
-            if not artifact_store.is_artifact_present(art):
-                missing_artifacts += 1
+        if artifact_store.backend_kind == "local":
+            artifact_rows = session.scalars(select(Artifact).limit(100)).all()
+            for art in artifact_rows:
+                if not artifact_store.is_artifact_present(art):
+                    missing_artifacts += 1
 
         return {
             "status": "healthy" if missing_artifacts == 0 else "degraded",
@@ -165,7 +167,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             "database_dialect": db_manager.engine.dialect.name,
             "storage_backend": artifact_store.backend_kind,
             "project_count": int(project_count),
-            "artifact_count": len(artifact_rows),
+            "artifact_count": int(artifact_count),
             "missing_artifacts_detected": missing_artifacts,
             "supported_formats_v1": {
                 "documents": ["docx"],
@@ -1153,7 +1155,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
     # Optionally serve built frontend static bundle with SPA deep-link fallback in single-port production mode
     # (On Vercel Multi-Services, `frontend` is served by its own Vite static service.)
-    frontend_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    frontend_dist = REPO_ROOT / "frontend" / "dist"
     if not is_serverless_environment() and frontend_dist.is_dir():
         assets_dir = frontend_dist / "assets"
         if assets_dir.is_dir():
