@@ -43,11 +43,18 @@ class StagedBlob:
 class LocalImmutableArtifactStore:
     """Filesystem-backed immutable object store with clean S3-like key semantics."""
 
-    def __init__(self, root_dir: Path, max_upload_bytes: int) -> None:
+    def __init__(
+        self,
+        root_dir: Path,
+        max_upload_bytes: int,
+        *,
+        persist_blobs_in_db: bool = False,
+    ) -> None:
         self.root_dir = root_dir
         self.quarantine_dir = root_dir / "_quarantine"
         self.objects_dir = root_dir / "objects"
         self.max_upload_bytes = max_upload_bytes
+        self.persist_blobs_in_db = persist_blobs_in_db
         self.quarantine_dir.mkdir(parents=True, exist_ok=True)
         self.objects_dir.mkdir(parents=True, exist_ok=True)
 
@@ -136,6 +143,8 @@ class LocalImmutableArtifactStore:
         except OSError:
             pass
 
+        inline_blob = final_path.read_bytes() if self.persist_blobs_in_db else None
+
         artifact = Artifact(
             id=artifact_id,
             organisation_id=organisation_id,
@@ -147,6 +156,7 @@ class LocalImmutableArtifactStore:
             size_bytes=staged.size_bytes,
             media_type=media_type,
             lifecycle_state=lifecycle_state,
+            inline_blob=inline_blob,
         )
         session.add(artifact)
         session.flush()
@@ -159,6 +169,20 @@ class LocalImmutableArtifactStore:
     def resolve_verified_path(self, artifact: Artifact) -> Path:
         """Verify physical existence and SHA-256 checksum before returning path."""
         path = self.objects_dir / artifact.object_key
+        if not path.is_file() and artifact.inline_blob is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            rehydrate_tmp = self.quarantine_dir / f"rehydrate_{uuid.uuid4().hex}.tmp"
+            try:
+                rehydrate_tmp.write_bytes(artifact.inline_blob)
+                if not path.exists():
+                    os.replace(rehydrate_tmp, path)
+                    try:
+                        os.chmod(path, 0o444)
+                    except OSError:
+                        pass
+            finally:
+                rehydrate_tmp.unlink(missing_ok=True)
+
         if not path.is_file():
             raise CatDomainError(
                 DiagnosticErrorCode.ARTIFACT_MISSING,

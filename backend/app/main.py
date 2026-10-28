@@ -23,7 +23,7 @@ from app.api.schemas import (
     OverrideQaFindingRequest,
     SaveSegmentTargetRequest,
 )
-from app.config import Settings, get_settings
+from app.config import Settings, get_settings, is_serverless_environment
 from app.db.models import (
     Artifact,
     AuditEvent,
@@ -75,6 +75,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     artifact_store = LocalImmutableArtifactStore(
         root_dir=settings.storage_root,
         max_upload_bytes=settings.max_upload_bytes,
+        persist_blobs_in_db=settings.persist_artifacts_in_db,
     )
 
     @asynccontextmanager
@@ -86,6 +87,9 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
+        docs_url="/api/docs",
+        redoc_url="/api/redoc",
+        openapi_url="/api/openapi.json",
         lifespan=lifespan,
     )
     app.state.settings = settings
@@ -121,7 +125,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         artifact_rows = session.scalars(select(Artifact)).all()
         missing_artifacts = 0
         for art in artifact_rows[:100]:
-            if not (artifact_store.objects_dir / art.object_key).is_file():
+            if not (artifact_store.objects_dir / art.object_key).is_file() and art.inline_blob is None:
                 missing_artifacts += 1
 
         return {
@@ -958,11 +962,12 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         )
 
     # Optionally serve built frontend static bundle if present in single-port production mode
+    # (On Vercel Multi-Services, `frontend` is served by its own Vite static service.)
     frontend_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
-    if frontend_dist.is_dir():
+    if not is_serverless_environment() and frontend_dist.is_dir():
         app.mount("/", StaticFiles(directory=str(frontend_dist), html=True), name="spa")
 
     return app
 
 
-app = create_app()
+app: FastAPI = create_app()

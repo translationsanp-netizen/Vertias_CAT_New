@@ -261,3 +261,73 @@ def test_render_postgres_url_normalization() -> None:
     )
     assert normalize_database_url("sqlite:////var/data/tmu_cat.db") == "sqlite:////var/data/tmu_cat.db"
 
+
+def test_vercel_serverless_runtime_defaults_and_cold_start_artifact_rehydration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.db.models import Artifact
+    from app.db.session import DatabaseManager
+
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("VERCEL_ENV", "production")
+    monkeypatch.setenv("POSTGRES_URL", "postgres://u:p@ep-neon.us-east-1.aws.neon.tech/verceldb?sslmode=require")
+    monkeypatch.delenv("TMU_CAT_DATABASE_URL", raising=False)
+
+    vercel_settings = Settings()
+    assert vercel_settings.environment == "vercel-production"
+    assert vercel_settings.persist_artifacts_in_db is True
+    assert "tmu_cat_runtime" in vercel_settings.storage_root.as_posix()
+    assert normalize_database_url(vercel_settings.database_url).startswith(
+        "postgresql+psycopg://u:p@ep-neon.us-east-1.aws.neon.tech/verceldb"
+    )
+
+    # Verify lazy initialization without lifespan + serverless cold-start blob rehydration
+    db_path = tmp_path / "serverless_sim.db"
+    sim_settings = Settings(
+        database_url=f"sqlite:///{db_path.as_posix()}",
+        storage_root=tmp_path / "ephemeral_tmp_instance_a",
+        persist_artifacts_in_db=True,
+    )
+    db_mgr = DatabaseManager(sim_settings)
+    # Call get_session() directly without initialize_for_runtime() (simulates no ASGI lifespan)
+    gen = db_mgr.get_session()
+    session = next(gen)
+    try:
+        store_a = LocalImmutableArtifactStore(
+            sim_settings.storage_root,
+            max_upload_bytes=1024 * 1024,
+            persist_blobs_in_db=True,
+        )
+        staged = store_a.stage_bytes(b"serverless-durable-docx-payload", "contract.docx")
+        art = store_a.promote_staged_blob(
+            session,
+            staged,
+            organisation_id=sim_settings.default_org_id,
+            project_id=None,
+            kind="source",
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+        art_id = art.id
+        session.commit()
+    finally:
+        gen.close()
+
+    # Simulate cold start on Function Instance B with a completely empty /tmp directory
+    store_b = LocalImmutableArtifactStore(
+        tmp_path / "ephemeral_tmp_instance_b",
+        max_upload_bytes=1024 * 1024,
+        persist_blobs_in_db=True,
+    )
+    gen2 = db_mgr.get_session()
+    session2 = next(gen2)
+    try:
+        loaded_art = session2.get(Artifact, art_id)
+        assert loaded_art is not None
+        assert not (store_b.objects_dir / loaded_art.object_key).exists()
+        assert store_b.read_verified_bytes(loaded_art) == b"serverless-durable-docx-payload"
+        assert (store_b.objects_dir / loaded_art.object_key).is_file()
+    finally:
+        gen2.close()
+    db_mgr.engine.dispose()
+
+
