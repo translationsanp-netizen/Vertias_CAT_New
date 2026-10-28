@@ -331,3 +331,25 @@ def test_vercel_serverless_runtime_defaults_and_cold_start_artifact_rehydration(
     db_mgr.engine.dispose()
 
 
+def test_postgresql_alembic_sql_widens_version_num_and_enables_pg_trgm() -> None:
+    """Verify PostgreSQL offline DDL widens alembic_version.version_num before 42-char 0003 revision."""
+    import io
+    from contextlib import redirect_stdout
+
+    cfg = _make_alembic_cfg("postgresql+psycopg://cat_user:cat_pass@localhost:5432/tmu_cat_staging")
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        command.upgrade(cfg, "head", sql=True)
+    sql_text = buf.getvalue()
+
+    widen_idx = sql_text.find("ALTER TABLE alembic_version ALTER COLUMN version_num TYPE VARCHAR(128)")
+    rev3_idx = sql_text.find("0003_enterprise_workflow_and_collaboration")
+    trgm_ext_idx = sql_text.find("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+    trgm_gin_idx = sql_text.find("CREATE INDEX IF NOT EXISTS ix_tm_source_trgm")
+
+    assert widen_idx != -1, "Missing PostgreSQL alembic_version VARCHAR(128) widening DDL"
+    assert widen_idx < rev3_idx, "alembic_version must be widened before writing 42-char revision 0003"
+    assert trgm_ext_idx != -1 and trgm_gin_idx != -1 and trgm_ext_idx < trgm_gin_idx
+
+
+

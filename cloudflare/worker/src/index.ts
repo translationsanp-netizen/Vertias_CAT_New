@@ -99,6 +99,10 @@ export default {
     // 4. Forward `/api/*` request stream to Python CAT runtime
     const targetUrl = `${originBase}${url.pathname}${url.search}`;
     const upstreamHeaders = new Headers(request.headers);
+    upstreamHeaders.delete("host");
+    upstreamHeaders.delete("connection");
+    upstreamHeaders.delete("keep-alive");
+    upstreamHeaders.delete("transfer-encoding");
     upstreamHeaders.set("X-Request-Id", requestId);
     upstreamHeaders.set("X-Forwarded-Host", url.host);
     upstreamHeaders.set("X-Forwarded-Proto", url.protocol.replace(":", ""));

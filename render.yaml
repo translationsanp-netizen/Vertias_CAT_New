@@ -15,10 +15,20 @@ services:
       sizeGB: 5
     envVars:
       - key: TMU_CAT_ENVIRONMENT
-        value: production
-      # Note 4 slashes (sqlite:////var/data/...) for an absolute Linux path!
-      # To use Render PostgreSQL instead, replace this with your Render Internal Database URL
-      # (postgres://... and postgresql://... are normalized automatically).
+        value: staging
+      - key: TMU_CAT_REQUIRE_AUTHENTICATED_SESSION
+        value: "true"
+      - key: TMU_CAT_ALLOW_DEV_ACTOR_HEADER
+        value: "false"
+      - key: TMU_CAT_SESSION_SECRET
+        generateValue: true
+      - key: TMU_CAT_DEFAULT_DEMO_PASSWORD
+        generateValue: true
+      # Set to your exact Cloudflare Worker / custom staging origin (wildcard * is rejected in staging/production):
+      - key: TMU_CAT_CORS_ORIGINS
+        sync: false
+      # For real Cloud Staging, replace sqlite:////var/data/tmu_cat.db with Managed PostgreSQL DSN
+      # and set TMU_CAT_STORAGE_BACKEND=r2 + TMU_CAT_R2_* in Render Environment Secrets:
       - key: TMU_CAT_DATABASE_URL
         value: sqlite:////var/data/tmu_cat.db
       - key: TMU_CAT_STORAGE_ROOT

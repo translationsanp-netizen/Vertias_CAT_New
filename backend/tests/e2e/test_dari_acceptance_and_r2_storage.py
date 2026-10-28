@@ -603,9 +603,16 @@ def test_cloudflare_r2_multi_instance_persistence_and_tamper_detection(tmp_path:
             assert up.status_code == 201
             doc_id = up.json()["id"]
             assert len(r2_state.objects) == 1
+            assert r2_state.requests[-1][2].get("User-Agent") == "tmu-cat-studio-r2/1.0"
 
-        # Instance B (empty local disk!) previews, translates, exports & downloads from Cloudflare R2!
+        # Instance B (empty local disk!) checks fast health probe (zero cold R2 HEADs), then previews & exports!
+        reqs_before_health = len(r2_state.requests)
         with TestClient(create_app(settings_instance_b)) as client_b:
+            health_b = client_b.get("/api/v1/health").json()
+            assert health_b["status"] == "healthy"
+            assert health_b["artifact_count"] == 1
+            assert len(r2_state.requests) == reqs_before_health
+
             prev = client_b.get(f"/api/v1/documents/{doc_id}/preview", headers=hdrs)
             assert prev.status_code == 200
             assert prev.json()["artifact_verification"]["verified"] is True
