@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
@@ -128,14 +129,23 @@ class DatabaseManager:
             expire_on_commit=False,
             class_=Session,
         )
+        self._initialized = False
+        self._init_lock = threading.Lock()
 
     def initialize_for_runtime(self, create_tables_if_missing: bool = True) -> None:
-        if create_tables_if_missing:
-            Base.metadata.create_all(self.engine)
-        ensure_search_indexes(self.engine)
-        with self.session_factory() as session:
-            seed_default_identities(session, self.settings)
+        with self._init_lock:
+            if create_tables_if_missing:
+                Base.metadata.create_all(self.engine)
+            ensure_search_indexes(self.engine)
+            with self.session_factory() as session:
+                seed_default_identities(session, self.settings)
+            self._initialized = True
+
+    def ensure_initialized(self) -> None:
+        if not self._initialized:
+            self.initialize_for_runtime(create_tables_if_missing=True)
 
     def get_session(self) -> Generator[Session, None, None]:
+        self.ensure_initialized()
         with self.session_factory() as session:
             yield session
