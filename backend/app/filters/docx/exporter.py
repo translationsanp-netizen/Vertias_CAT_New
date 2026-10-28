@@ -36,6 +36,114 @@ from app.filters.docx.constants import W, XML
 from app.filters.docx.validator import validate_reconstructed_docx
 from app.security.archive_guard import safe_xml_fromstring
 
+# Canonical ECMA-376 Part 1 child element sequences for Word desktop schema validity
+_PPR_SUCCESSORS_AFTER_BIDI = {
+    W + name
+    for name in (
+        "adjustRightInd",
+        "snapToGrid",
+        "spacing",
+        "ind",
+        "contextualSpacing",
+        "mirrorIndents",
+        "suppressOverlap",
+        "jc",
+        "textDirection",
+        "textAlignment",
+        "textboxTightWrap",
+        "outlineLvl",
+        "divId",
+        "cnfStyle",
+        "rPr",
+        "sectPr",
+        "pPrChange",
+    )
+}
+
+_RPR_TAG_ORDER = [
+    W + name
+    for name in (
+        "rStyle",
+        "rFonts",
+        "b",
+        "bCs",
+        "i",
+        "iCs",
+        "caps",
+        "smallCaps",
+        "strike",
+        "dstrike",
+        "outline",
+        "shadow",
+        "emboss",
+        "imprint",
+        "noProof",
+        "snapToGrid",
+        "vanish",
+        "webHidden",
+        "color",
+        "spacing",
+        "w",
+        "kern",
+        "position",
+        "sz",
+        "szCs",
+        "highlight",
+        "u",
+        "effect",
+        "bdr",
+        "shd",
+        "fitText",
+        "vertAlign",
+        "rtl",
+        "cs",
+        "em",
+        "lang",
+        "eastAsianLayout",
+        "specVanish",
+        "oMath",
+        "rPrChange",
+    )
+]
+_RPR_INDEX_MAP = {tag: idx for idx, tag in enumerate(_RPR_TAG_ORDER)}
+
+_TBLPR_SUCCESSORS_AFTER_BIDIVISUAL = {
+    W + name
+    for name in (
+        "tblStyleRowBandSize",
+        "tblStyleColBandSize",
+        "tblW",
+        "jc",
+        "tblCellSpacing",
+        "tblInd",
+        "tblBorders",
+        "shd",
+        "tblLayout",
+        "tblCellMar",
+        "tblLook",
+        "tblCaption",
+        "tblDescription",
+        "tblPrChange",
+    )
+}
+
+
+def _insert_in_rpr_sequence(rpr: etree._Element, new_child: etree._Element) -> None:
+    target_rank = _RPR_INDEX_MAP.get(new_child.tag, len(_RPR_TAG_ORDER))
+    for idx, existing in enumerate(rpr):
+        existing_rank = _RPR_INDEX_MAP.get(existing.tag, len(_RPR_TAG_ORDER))
+        if existing_rank > target_rank:
+            rpr.insert(idx, new_child)
+            return
+    rpr.append(new_child)
+
+
+def _is_on_off_enabled(el: etree._Element | None) -> bool:
+    if el is None:
+        return False
+    val = (el.attrib.get(W + "val") or el.attrib.get("val") or "true").strip().lower()
+    return val not in {"0", "false", "off", "none"}
+
 
 @dataclass(frozen=True)
 class NodeExportInput:
@@ -79,8 +187,23 @@ def _build_rpr_element(rpr_xml: str, rtl_target: bool) -> etree._Element | None:
         rpr = etree.fromstring(rpr_xml)
     else:
         rpr = etree.Element(W + "rPr")
-    if rtl_target and rpr.find(W + "rtl") is None:
-        etree.SubElement(rpr, W + "rtl")
+    if rtl_target:
+        # Mirror non-CS bold/italic/font-size into Complex Script equivalents (<w:bCs/>, <w:iCs/>, <w:szCs/>)
+        # so Microsoft Word desktop renders formatting on Arabic/Dari/Pashto/Urdu runs accurately.
+        if _is_on_off_enabled(rpr.find(W + "b")) and rpr.find(W + "bCs") is None:
+            _insert_in_rpr_sequence(rpr, etree.Element(W + "bCs"))
+        if _is_on_off_enabled(rpr.find(W + "i")) and rpr.find(W + "iCs") is None:
+            _insert_in_rpr_sequence(rpr, etree.Element(W + "iCs"))
+        sz_el = rpr.find(W + "sz")
+        if sz_el is not None and rpr.find(W + "szCs") is None:
+            sz_val = sz_el.attrib.get(W + "val") or sz_el.attrib.get("val")
+            if sz_val:
+                sz_cs = etree.Element(W + "szCs")
+                sz_cs.set(W + "val", sz_val)
+                _insert_in_rpr_sequence(rpr, sz_cs)
+        if rpr.find(W + "rtl") is None:
+            _insert_in_rpr_sequence(rpr, etree.Element(W + "rtl"))
+        rpr[:] = sorted(list(rpr), key=lambda ch: _RPR_INDEX_MAP.get(ch.tag, len(_RPR_TAG_ORDER)))
     return rpr
 
 
@@ -214,8 +337,53 @@ def _render_ast_to_ooxml_elements(
 
 
 def _ensure_paragraph_rtl(ppr: etree._Element) -> None:
-    if ppr.find(W + "bidi") is None:
-        etree.SubElement(ppr, W + "bidi")
+    had_bidi = ppr.find(W + "bidi") is not None
+    if not had_bidi:
+        bidi_el = etree.Element(W + "bidi")
+        inserted = False
+        for idx, child in enumerate(ppr):
+            if child.tag in _PPR_SUCCESSORS_AFTER_BIDI:
+                ppr.insert(idx, bidi_el)
+                inserted = True
+                break
+        if not inserted:
+            ppr.append(bidi_el)
+
+        # If an LTR paragraph had explicit physical <w:jc w:val="left"/>, adapt it to "right"
+        # so Word desktop does not pin the RTL paragraph against the left margin.
+        jc_el = ppr.find(W + "jc")
+        if jc_el is not None:
+            jc_val = (jc_el.attrib.get(W + "val") or jc_el.attrib.get("val") or "").strip().lower()
+            if jc_val == "left":
+                jc_el.set(W + "val", "right")
+                if "val" in jc_el.attrib:
+                    del jc_el.attrib["val"]
+
+
+def _ensure_ancestor_tables_rtl(p_el: etree._Element) -> None:
+    for anc in p_el.iterancestors(W + "tbl"):
+        tbl_pr = anc.find(W + "tblPr")
+        if tbl_pr is None:
+            tbl_pr = etree.Element(W + "tblPr")
+            anc.insert(0, tbl_pr)
+        if tbl_pr.find(W + "bidiVisual") is None:
+            bv = etree.Element(W + "bidiVisual")
+            inserted = False
+            for idx, child in enumerate(tbl_pr):
+                if child.tag in _TBLPR_SUCCESSORS_AFTER_BIDIVISUAL:
+                    tbl_pr.insert(idx, bv)
+                    inserted = True
+                    break
+            if not inserted:
+                tbl_pr.append(bv)
+
+
+def _collect_ast_text_snippets(ast_nodes: list[AstNode], out: list[str]) -> None:
+    for item in ast_nodes:
+        if isinstance(item, AstTextNode) and item.text.strip():
+            out.append(item.text.strip()[:40])
+        elif isinstance(item, AstPairNode):
+            _collect_ast_text_snippets(item.children, out)
 
 
 def reconstruct_docx_package(
@@ -338,12 +506,15 @@ def reconstruct_docx_package(
                             new_children.append(copy.deepcopy(orig_children[suf_idx]))
 
                     p_el[:] = new_children
+                    if rtl_target:
+                        _ensure_ancestor_tables_rtl(p_el)
                     reconstructed_paragraphs += 1
 
-                    # Record expected text snippet for post-export verification
-                    for item in ast:
-                        if isinstance(item, AstTextNode) and item.text.strip():
-                            expected_plain_snippets_by_part.setdefault(part_name, []).append(item.text.strip()[:40])
+                    # Record expected text snippet for post-export verification (including nested <gN> spans)
+                    _collect_ast_text_snippets(
+                        ast,
+                        expected_plain_snippets_by_part.setdefault(part_name, []),
+                    )
 
                     # Mirror into VML mc:Fallback textbox paragraph if present
                     fb_path = nd.locator_json.get("fallback_dom_index_path")

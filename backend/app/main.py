@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+import hmac
 from pathlib import Path
 from typing import Any
 
@@ -70,17 +71,14 @@ from app.services.segment_service import (
 )
 from app.services.term_service import add_concept_with_terms, list_termbase_concepts
 from app.services.tm_service import search_concordance
-from app.storage.artifacts import LocalImmutableArtifactStore
+from app.storage.artifacts import create_artifact_store
 
 
 def create_app(custom_settings: Settings | None = None) -> FastAPI:
     settings = custom_settings or get_settings()
+    settings.validate_deployment_security()
     db_manager = DatabaseManager(settings)
-    artifact_store = LocalImmutableArtifactStore(
-        root_dir=settings.storage_root,
-        max_upload_bytes=settings.max_upload_bytes,
-        persist_blobs_in_db=settings.persist_artifacts_in_db,
-    )
+    artifact_store = create_artifact_store(settings)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
@@ -102,11 +100,32 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=settings.parsed_cors_origins(),
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    expected_origin_token = settings.origin_shared_token.strip()
+    if expected_origin_token:
+        @app.middleware("http")
+        async def _verify_cloudflare_origin_token(request: Request, call_next: Any) -> Any:
+            if (
+                request.method.upper() != "OPTIONS"
+                and request.url.path.startswith("/api/")
+                and request.url.path != "/api/v1/health"
+            ):
+                supplied = request.headers.get("X-TMU-Origin-Token", "")
+                if not supplied or not hmac.compare_digest(supplied, expected_origin_token):
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "error_code": "ORIGIN_TOKEN_REJECTED",
+                            "stage": "origin_security",
+                            "message": "Direct origin access is forbidden; traffic must traverse the authorized gateway.",
+                        },
+                    )
+            return await call_next(request)
 
     @app.exception_handler(CatDomainError)
     async def _handle_domain_error(_request: Request, exc: CatDomainError) -> JSONResponse:
@@ -135,7 +154,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         artifact_rows = session.scalars(select(Artifact)).all()
         missing_artifacts = 0
         for art in artifact_rows[:100]:
-            if not (artifact_store.objects_dir / art.object_key).is_file() and art.inline_blob is None:
+            if not artifact_store.is_artifact_present(art):
                 missing_artifacts += 1
 
         return {
@@ -144,6 +163,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             "version": settings.app_version,
             "environment": settings.environment,
             "database_dialect": db_manager.engine.dialect.name,
+            "storage_backend": artifact_store.backend_kind,
             "project_count": int(project_count),
             "artifact_count": len(artifact_rows),
             "missing_artifacts_detected": missing_artifacts,

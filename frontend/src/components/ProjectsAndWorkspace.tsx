@@ -780,7 +780,10 @@ export const ProjectDetailView: React.FC<{
               Drop a Microsoft Word <code>.docx</code> file here to parse & segment, or re-upload an updated version to auto-leverage confirmed segments
             </div>
             <div style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 10 }}>
-              Full OOXML structural preservation: headings, tables, merged cells, lists, inline formatting tags, headers/footers, footnotes, and comments.
+              Full OOXML structural preservation: headings, tables, merged cells, lists, inline formatting tags, headers/footers, footnotes, and comments.{" "}
+              <span>
+                (v1 native format: <code>.docx</code> only; <code>.pptx</code>, <code>.xlsx</code>, <code>.idml</code>, and scanned PDF OCR require future format filters.)
+              </span>
             </div>
             <div style={{ display: "inline-flex", gap: 14, flexWrap: "wrap", fontSize: 12 }}>
               <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>

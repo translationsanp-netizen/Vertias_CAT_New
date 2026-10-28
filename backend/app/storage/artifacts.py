@@ -1,28 +1,38 @@
-"""Immutable content-verified artifact storage with upload size guards.
+"""Immutable content-verified artifact storage with Local and Cloudflare R2 (S3 SigV4) backends.
 
 Implements Report §1.2, §8.3, §21.2, and Appendix A:
 - Streams bytes to quarantine before promotion
 - Enforces configurable max_upload_bytes
-- Computes SHA-256 and verifies SHA-256 on every read
+- Computes SHA-256 and verifies SHA-256 on every read (both local disk and Cloudflare R2)
 - Sanitizes filenames and never uses user-supplied filenames as storage paths
+- Pure-Python AWS Signature V4 client for Cloudflare R2 without storing secrets in code
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
 import re
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO, Protocol
 
 from sqlalchemy.orm import Session
 
 from app.db.models import Artifact
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 
+if TYPE_CHECKING:
+    from app.config import Settings
+
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD"
 
 
 def sanitize_display_filename(filename: str) -> str:
@@ -40,8 +50,128 @@ class StagedBlob:
     original_filename: str
 
 
+class ArtifactStore(Protocol):
+    backend_kind: str
+    root_dir: Path
+
+    def stage_bytes(self, data: bytes | BinaryIO, original_filename: str) -> StagedBlob: ...
+
+    def promote_staged_blob(
+        self,
+        session: Session,
+        staged: StagedBlob,
+        *,
+        organisation_id: str,
+        project_id: str | None,
+        kind: str,
+        media_type: str,
+        lifecycle_state: str = "stored",
+    ) -> Artifact: ...
+
+    def cleanup_staged(self, staged: StagedBlob | None) -> None: ...
+
+    def resolve_verified_path(self, artifact: Artifact) -> Path: ...
+
+    def read_verified_bytes(self, artifact: Artifact) -> bytes: ...
+
+    def is_artifact_present(self, artifact: Artifact) -> bool: ...
+
+
+def _stage_to_quarantine(
+    quarantine_dir: Path,
+    max_upload_bytes: int,
+    data: bytes | BinaryIO,
+    original_filename: str,
+) -> StagedBlob:
+    safe_name = sanitize_display_filename(original_filename)
+    quarantine_dir.mkdir(parents=True, exist_ok=True)
+    temp_path = quarantine_dir / f"stage_{uuid.uuid4().hex}.tmp"
+    hasher = hashlib.sha256()
+    total = 0
+
+    try:
+        with temp_path.open("wb") as out:
+            if isinstance(data, (bytes, bytearray)):
+                if len(data) == 0:
+                    raise CatDomainError(
+                        DiagnosticErrorCode.UPLOAD_EMPTY_FILE,
+                        "Uploaded file is empty (0 bytes).",
+                        stage=ProcessingStage.UPLOAD_STREAM,
+                        recovery_hint="Select a non-empty supported document and upload again.",
+                    )
+                if len(data) > max_upload_bytes:
+                    raise CatDomainError(
+                        DiagnosticErrorCode.UPLOAD_TOO_LARGE,
+                        f"Uploaded file ({len(data)} bytes) exceeds configured limit ({max_upload_bytes} bytes).",
+                        stage=ProcessingStage.UPLOAD_STREAM,
+                        http_status=413,
+                        recovery_hint="Reduce embedded media size or adjust TMU_CAT_MAX_UPLOAD_BYTES.",
+                        diagnostics={"size_bytes": len(data), "max_upload_bytes": max_upload_bytes},
+                    )
+                out.write(data)
+                hasher.update(data)
+                total = len(data)
+            else:
+                while True:
+                    chunk = data.read(64 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_upload_bytes:
+                        raise CatDomainError(
+                            DiagnosticErrorCode.UPLOAD_TOO_LARGE,
+                            f"Uploaded stream exceeds configured limit ({max_upload_bytes} bytes).",
+                            stage=ProcessingStage.UPLOAD_STREAM,
+                            http_status=413,
+                            recovery_hint="Reduce embedded media size or adjust TMU_CAT_MAX_UPLOAD_BYTES.",
+                            diagnostics={"max_upload_bytes": max_upload_bytes},
+                        )
+                    out.write(chunk)
+                    hasher.update(chunk)
+                if total == 0:
+                    raise CatDomainError(
+                        DiagnosticErrorCode.UPLOAD_EMPTY_FILE,
+                        "Uploaded file is empty (0 bytes).",
+                        stage=ProcessingStage.UPLOAD_STREAM,
+                        recovery_hint="Select a non-empty supported document and upload again.",
+                    )
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise
+
+    return StagedBlob(
+        temp_path=temp_path,
+        sha256=hasher.hexdigest(),
+        size_bytes=total,
+        original_filename=safe_name,
+    )
+
+
+def _verify_file_sha256(path: Path, artifact: Artifact) -> None:
+    hasher = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(64 * 1024):
+            hasher.update(chunk)
+    actual_sha = hasher.hexdigest()
+    if actual_sha != artifact.sha256:
+        raise CatDomainError(
+            DiagnosticErrorCode.ARTIFACT_HASH_MISMATCH,
+            f"Artifact '{artifact.id}' failed SHA-256 integrity verification.",
+            stage=ProcessingStage.QUARANTINE_HASH,
+            http_status=500,
+            recovery_hint="Storage tampering or bitrot detected; restore verified backup.",
+            diagnostics={
+                "artifact_id": artifact.id,
+                "expected_sha256": artifact.sha256,
+                "actual_sha256": actual_sha,
+            },
+        )
+
+
 class LocalImmutableArtifactStore:
     """Filesystem-backed immutable object store with clean S3-like key semantics."""
+
+    backend_kind: str = "local"
 
     def __init__(
         self,
@@ -59,67 +189,7 @@ class LocalImmutableArtifactStore:
         self.objects_dir.mkdir(parents=True, exist_ok=True)
 
     def stage_bytes(self, data: bytes | BinaryIO, original_filename: str) -> StagedBlob:
-        safe_name = sanitize_display_filename(original_filename)
-        temp_path = self.quarantine_dir / f"stage_{uuid.uuid4().hex}.tmp"
-        hasher = hashlib.sha256()
-        total = 0
-
-        try:
-            with temp_path.open("wb") as out:
-                if isinstance(data, (bytes, bytearray)):
-                    if len(data) == 0:
-                        raise CatDomainError(
-                            DiagnosticErrorCode.UPLOAD_EMPTY_FILE,
-                            "Uploaded file is empty (0 bytes).",
-                            stage=ProcessingStage.UPLOAD_STREAM,
-                            recovery_hint="Select a non-empty supported document and upload again.",
-                        )
-                    if len(data) > self.max_upload_bytes:
-                        raise CatDomainError(
-                            DiagnosticErrorCode.UPLOAD_TOO_LARGE,
-                            f"Uploaded file ({len(data)} bytes) exceeds configured limit ({self.max_upload_bytes} bytes).",
-                            stage=ProcessingStage.UPLOAD_STREAM,
-                            http_status=413,
-                            recovery_hint="Reduce embedded media size or adjust TMU_CAT_MAX_UPLOAD_BYTES.",
-                            diagnostics={"size_bytes": len(data), "max_upload_bytes": self.max_upload_bytes},
-                        )
-                    out.write(data)
-                    hasher.update(data)
-                    total = len(data)
-                else:
-                    while True:
-                        chunk = data.read(64 * 1024)
-                        if not chunk:
-                            break
-                        total += len(chunk)
-                        if total > self.max_upload_bytes:
-                            raise CatDomainError(
-                                DiagnosticErrorCode.UPLOAD_TOO_LARGE,
-                                f"Uploaded stream exceeds configured limit ({self.max_upload_bytes} bytes).",
-                                stage=ProcessingStage.UPLOAD_STREAM,
-                                http_status=413,
-                                recovery_hint="Reduce embedded media size or adjust TMU_CAT_MAX_UPLOAD_BYTES.",
-                                diagnostics={"max_upload_bytes": self.max_upload_bytes},
-                            )
-                        out.write(chunk)
-                        hasher.update(chunk)
-                    if total == 0:
-                        raise CatDomainError(
-                            DiagnosticErrorCode.UPLOAD_EMPTY_FILE,
-                            "Uploaded file is empty (0 bytes).",
-                            stage=ProcessingStage.UPLOAD_STREAM,
-                            recovery_hint="Select a non-empty supported document and upload again.",
-                        )
-        except Exception:
-            temp_path.unlink(missing_ok=True)
-            raise
-
-        return StagedBlob(
-            temp_path=temp_path,
-            sha256=hasher.hexdigest(),
-            size_bytes=total,
-            original_filename=safe_name,
-        )
+        return _stage_to_quarantine(self.quarantine_dir, self.max_upload_bytes, data, original_filename)
 
     def promote_staged_blob(
         self,
@@ -166,6 +236,9 @@ class LocalImmutableArtifactStore:
         if staged is not None:
             staged.temp_path.unlink(missing_ok=True)
 
+    def is_artifact_present(self, artifact: Artifact) -> bool:
+        return (self.objects_dir / artifact.object_key).is_file() or artifact.inline_blob is not None
+
     def resolve_verified_path(self, artifact: Artifact) -> Path:
         """Verify physical existence and SHA-256 checksum before returning path."""
         path = self.objects_dir / artifact.object_key
@@ -192,26 +265,346 @@ class LocalImmutableArtifactStore:
                 recovery_hint="Restore the missing object from backup or re-upload the original document.",
                 diagnostics={"artifact_id": artifact.id, "kind": artifact.kind, "object_key": artifact.object_key},
             )
-        hasher = hashlib.sha256()
-        with path.open("rb") as f:
-            while chunk := f.read(64 * 1024):
-                hasher.update(chunk)
-        actual_sha = hasher.hexdigest()
-        if actual_sha != artifact.sha256:
+        _verify_file_sha256(path, artifact)
+        return path
+
+    def read_verified_bytes(self, artifact: Artifact) -> bytes:
+        path = self.resolve_verified_path(artifact)
+        return path.read_bytes()
+
+
+def _hmac_sha256(key: bytes, msg: str) -> bytes:
+    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+def _derive_sigv4_signing_key(secret_key: str, date_stamp: str, region: str, service: str = "s3") -> bytes:
+    k_date = _hmac_sha256(("AWS4" + secret_key).encode("utf-8"), date_stamp)
+    k_region = _hmac_sha256(k_date, region)
+    k_service = _hmac_sha256(k_region, service)
+    return _hmac_sha256(k_service, "aws4_request")
+
+
+class R2ImmutableArtifactStore:
+    """Cloudflare R2 (S3-compatible AWS Signature V4) immutable artifact store with verified read-through cache."""
+
+    backend_kind: str = "r2"
+
+    def __init__(
+        self,
+        *,
+        root_dir: Path,
+        max_upload_bytes: int,
+        endpoint_url: str,
+        bucket_name: str,
+        access_key_id: str,
+        secret_access_key: str,
+        region: str = "auto",
+        key_prefix: str = "tmu-cat/",
+        timeout_seconds: float = 30.0,
+    ) -> None:
+        self.root_dir = root_dir
+        self.quarantine_dir = root_dir / "_quarantine"
+        self.objects_dir = root_dir / "r2_cache"
+        self.max_upload_bytes = max_upload_bytes
+        self.endpoint_url = endpoint_url.strip().rstrip("/")
+        self.bucket_name = bucket_name.strip().strip("/")
+        self.access_key_id = access_key_id.strip()
+        self.secret_access_key = secret_access_key.strip()
+        self.region = (region.strip() or "auto")
+        self.key_prefix = key_prefix.strip().lstrip("/")
+        if self.key_prefix and not self.key_prefix.endswith("/"):
+            self.key_prefix += "/"
+        self.timeout_seconds = timeout_seconds
+
+        self.quarantine_dir.mkdir(parents=True, exist_ok=True)
+        self.objects_dir.mkdir(parents=True, exist_ok=True)
+
+    def _remote_key(self, object_key: str) -> str:
+        clean = object_key.lstrip("/")
+        if self.key_prefix and not clean.startswith(self.key_prefix):
+            return f"{self.key_prefix}{clean}"
+        return clean
+
+    def _build_signed_request(
+        self,
+        method: str,
+        object_key: str,
+        *,
+        payload: bytes | None = None,
+        payload_sha256: str | None = None,
+        content_type: str | None = None,
+    ) -> urllib.request.Request:
+        parsed_ep = urllib.parse.urlsplit(self.endpoint_url)
+        if not parsed_ep.scheme or not parsed_ep.netloc:
             raise CatDomainError(
-                DiagnosticErrorCode.ARTIFACT_HASH_MISMATCH,
-                f"Artifact '{artifact.id}' failed SHA-256 integrity verification.",
+                DiagnosticErrorCode.INTERNAL_UNEXPECTED,
+                f"Invalid Cloudflare R2 endpoint URL: '{self.endpoint_url}'.",
                 stage=ProcessingStage.QUARANTINE_HASH,
                 http_status=500,
-                recovery_hint="Storage tampering or bitrot detected; restore verified backup.",
+            )
+
+        base_path = parsed_ep.path.rstrip("/")
+        rkey = self._remote_key(object_key)
+        encoded_bucket = urllib.parse.quote(self.bucket_name, safe="-_.~")
+        encoded_key = "/".join(urllib.parse.quote(seg, safe="-_.~") for seg in rkey.split("/"))
+        canonical_uri = f"{base_path}/{encoded_bucket}/{encoded_key}"
+        if not canonical_uri.startswith("/"):
+            canonical_uri = "/" + canonical_uri
+
+        now = datetime.now(timezone.utc)
+        amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+        date_stamp = now.strftime("%Y%m%d")
+        content_hash = payload_sha256 or (
+            hashlib.sha256(payload).hexdigest() if payload is not None else _UNSIGNED_PAYLOAD
+        )
+
+        headers_to_sign: dict[str, str] = {
+            "host": parsed_ep.netloc,
+            "x-amz-content-sha256": content_hash,
+            "x-amz-date": amz_date,
+        }
+        if content_type:
+            headers_to_sign["content-type"] = content_type
+
+        sorted_header_keys = sorted(headers_to_sign.keys())
+        canonical_headers = "".join(f"{k}:{headers_to_sign[k].strip()}\n" for k in sorted_header_keys)
+        signed_headers = ";".join(sorted_header_keys)
+
+        canonical_request = "\n".join(
+            [
+                method.upper(),
+                canonical_uri,
+                "",
+                canonical_headers,
+                signed_headers,
+                content_hash,
+            ]
+        )
+        credential_scope = f"{date_stamp}/{self.region}/s3/aws4_request"
+        string_to_sign = "\n".join(
+            [
+                "AWS4-HMAC-SHA256",
+                amz_date,
+                credential_scope,
+                hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+            ]
+        )
+        signing_key = _derive_sigv4_signing_key(self.secret_access_key, date_stamp, self.region, "s3")
+        signature = hmac.new(signing_key, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+        auth_header = (
+            f"AWS4-HMAC-SHA256 Credential={self.access_key_id}/{credential_scope}, "
+            f"SignedHeaders={signed_headers}, Signature={signature}"
+        )
+
+        url = f"{parsed_ep.scheme}://{parsed_ep.netloc}{canonical_uri}"
+        req_headers = {
+            "Authorization": auth_header,
+            "x-amz-date": amz_date,
+            "x-amz-content-sha256": content_hash,
+        }
+        if content_type:
+            req_headers["Content-Type"] = content_type
+        if payload is not None:
+            req_headers["Content-Length"] = str(len(payload))
+
+        return urllib.request.Request(url=url, data=payload, headers=req_headers, method=method.upper())
+
+    def stage_bytes(self, data: bytes | BinaryIO, original_filename: str) -> StagedBlob:
+        return _stage_to_quarantine(self.quarantine_dir, self.max_upload_bytes, data, original_filename)
+
+    def promote_staged_blob(
+        self,
+        session: Session,
+        staged: StagedBlob,
+        *,
+        organisation_id: str,
+        project_id: str | None,
+        kind: str,
+        media_type: str,
+        lifecycle_state: str = "stored",
+    ) -> Artifact:
+        ext = Path(_SAFE_NAME_RE.sub("_", staged.original_filename)).suffix.lower()[:16]
+        artifact_id = str(uuid.uuid4())
+        object_key = f"{organisation_id}/{kind}/{staged.sha256[:2]}/{artifact_id}_{staged.sha256[:16]}{ext}"
+
+        body_bytes = staged.temp_path.read_bytes()
+        req = self._build_signed_request(
+            "PUT",
+            object_key,
+            payload=body_bytes,
+            payload_sha256=staged.sha256,
+            content_type=media_type,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                if resp.status not in (200, 201, 204):
+                    raise CatDomainError(
+                        DiagnosticErrorCode.INTERNAL_UNEXPECTED,
+                        f"Cloudflare R2 PUT returned unexpected status {resp.status}.",
+                        stage=ProcessingStage.QUARANTINE_HASH,
+                        http_status=502,
+                    )
+        except urllib.error.HTTPError as exc:
+            raise CatDomainError(
+                DiagnosticErrorCode.INTERNAL_UNEXPECTED,
+                f"Failed uploading immutable artifact to Cloudflare R2 (HTTP {exc.code}).",
+                stage=ProcessingStage.QUARANTINE_HASH,
+                http_status=502,
+                recovery_hint="Verify TMU_CAT_R2_* bucket permissions and endpoint connectivity.",
+                diagnostics={"http_status": exc.code, "object_key": object_key},
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise CatDomainError(
+                DiagnosticErrorCode.INTERNAL_UNEXPECTED,
+                f"Failed reaching Cloudflare R2 object storage: {exc.reason}",
+                stage=ProcessingStage.QUARANTINE_HASH,
+                http_status=502,
+                recovery_hint="Verify TMU_CAT_R2_ENDPOINT_URL network reachability.",
+            ) from exc
+
+        cache_path = self.objects_dir / object_key
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(staged.temp_path, cache_path)
+        try:
+            os.chmod(cache_path, 0o444)
+        except OSError:
+            pass
+
+        artifact = Artifact(
+            id=artifact_id,
+            organisation_id=organisation_id,
+            project_id=project_id,
+            kind=kind,
+            object_key=object_key,
+            original_filename=staged.original_filename,
+            sha256=staged.sha256,
+            size_bytes=staged.size_bytes,
+            media_type=media_type,
+            lifecycle_state=lifecycle_state,
+            inline_blob=None,
+        )
+        session.add(artifact)
+        session.flush()
+        return artifact
+
+    def cleanup_staged(self, staged: StagedBlob | None) -> None:
+        if staged is not None:
+            staged.temp_path.unlink(missing_ok=True)
+
+    def is_artifact_present(self, artifact: Artifact) -> bool:
+        cache_path = self.objects_dir / artifact.object_key
+        if cache_path.is_file() or artifact.inline_blob is not None:
+            return True
+        empty_sha = hashlib.sha256(b"").hexdigest()
+        req = self._build_signed_request("HEAD", artifact.object_key, payload_sha256=empty_sha)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                return 200 <= resp.status < 300
+        except Exception:
+            return False
+
+    def resolve_verified_path(self, artifact: Artifact) -> Path:
+        """Return verified local cache path, fetching & SHA-256-verifying from Cloudflare R2 on cache miss."""
+        cache_path = self.objects_dir / artifact.object_key
+        if cache_path.is_file():
+            _verify_file_sha256(cache_path, artifact)
+            return cache_path
+
+        empty_sha = hashlib.sha256(b"").hexdigest()
+        req = self._build_signed_request("GET", artifact.object_key, payload_sha256=empty_sha)
+        fetch_tmp = self.quarantine_dir / f"r2_fetch_{uuid.uuid4().hex}.tmp"
+        hasher = hashlib.sha256()
+
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp, fetch_tmp.open("wb") as out:
+                while True:
+                    chunk = resp.read(64 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    hasher.update(chunk)
+        except urllib.error.HTTPError as exc:
+            fetch_tmp.unlink(missing_ok=True)
+            if exc.code == 404:
+                if artifact.inline_blob is not None:
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    cache_path.write_bytes(artifact.inline_blob)
+                    _verify_file_sha256(cache_path, artifact)
+                    return cache_path
+                raise CatDomainError(
+                    DiagnosticErrorCode.ARTIFACT_MISSING,
+                    f"Registered artifact '{artifact.id}' ({artifact.kind}) is missing from Cloudflare R2 bucket '{self.bucket_name}'.",
+                    stage=ProcessingStage.QUARANTINE_HASH,
+                    http_status=500,
+                    recovery_hint="Restore the missing object in R2 or re-upload the original document.",
+                    diagnostics={"artifact_id": artifact.id, "kind": artifact.kind, "object_key": artifact.object_key},
+                ) from exc
+            raise CatDomainError(
+                DiagnosticErrorCode.INTERNAL_UNEXPECTED,
+                f"Cloudflare R2 GET failed with HTTP {exc.code} for artifact '{artifact.id}'.",
+                stage=ProcessingStage.QUARANTINE_HASH,
+                http_status=502,
+            ) from exc
+        except urllib.error.URLError as exc:
+            fetch_tmp.unlink(missing_ok=True)
+            raise CatDomainError(
+                DiagnosticErrorCode.INTERNAL_UNEXPECTED,
+                f"Failed reaching Cloudflare R2 while retrieving artifact '{artifact.id}': {exc.reason}",
+                stage=ProcessingStage.QUARANTINE_HASH,
+                http_status=502,
+            ) from exc
+
+        actual_sha = hasher.hexdigest()
+        if actual_sha != artifact.sha256:
+            fetch_tmp.unlink(missing_ok=True)
+            raise CatDomainError(
+                DiagnosticErrorCode.ARTIFACT_HASH_MISMATCH,
+                f"Cloudflare R2 object for artifact '{artifact.id}' failed SHA-256 verification.",
+                stage=ProcessingStage.QUARANTINE_HASH,
+                http_status=500,
+                recovery_hint="Object integrity mismatch detected in R2; restore verified backup.",
                 diagnostics={
                     "artifact_id": artifact.id,
                     "expected_sha256": artifact.sha256,
                     "actual_sha256": actual_sha,
                 },
             )
-        return path
+
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if not cache_path.exists():
+                os.replace(fetch_tmp, cache_path)
+                try:
+                    os.chmod(cache_path, 0o444)
+                except OSError:
+                    pass
+        finally:
+            fetch_tmp.unlink(missing_ok=True)
+
+        return cache_path
 
     def read_verified_bytes(self, artifact: Artifact) -> bytes:
         path = self.resolve_verified_path(artifact)
         return path.read_bytes()
+
+
+def create_artifact_store(settings: Settings) -> LocalImmutableArtifactStore | R2ImmutableArtifactStore:
+    """Instantiate the configured artifact storage backend ('local' or 'r2')."""
+    backend = settings.storage_backend.strip().lower()
+    if backend == "r2":
+        return R2ImmutableArtifactStore(
+            root_dir=settings.storage_root,
+            max_upload_bytes=settings.max_upload_bytes,
+            endpoint_url=settings.r2_endpoint_url,
+            bucket_name=settings.r2_bucket_name,
+            access_key_id=settings.r2_access_key_id,
+            secret_access_key=settings.r2_secret_access_key,
+            region=settings.r2_region,
+            key_prefix=settings.r2_key_prefix,
+            timeout_seconds=settings.r2_http_timeout_seconds,
+        )
+    return LocalImmutableArtifactStore(
+        root_dir=settings.storage_root,
+        max_upload_bytes=settings.max_upload_bytes,
+        persist_blobs_in_db=settings.persist_artifacts_in_db,
+    )

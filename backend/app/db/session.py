@@ -26,7 +26,13 @@ def normalize_database_url(database_url: str) -> str:
     return url
 
 
-def create_db_engine(database_url: str) -> Engine:
+def create_db_engine(
+    database_url: str,
+    *,
+    pool_size: int = 5,
+    max_overflow: int = 10,
+    pool_recycle_seconds: int = 1800,
+) -> Engine:
     database_url = normalize_database_url(database_url)
     is_sqlite = database_url.startswith("sqlite")
     if is_sqlite and database_url != "sqlite:///:memory:":
@@ -35,16 +41,20 @@ def create_db_engine(database_url: str) -> Engine:
             Path(raw_path).parent.mkdir(parents=True, exist_ok=True)
 
     connect_args: dict[str, Any] = {}
+    engine_kwargs: dict[str, Any] = {
+        "connect_args": connect_args,
+        "future": True,
+        "pool_pre_ping": not is_sqlite,
+    }
     if is_sqlite:
         connect_args["check_same_thread"] = False
         connect_args["timeout"] = 10.0
+    else:
+        engine_kwargs["pool_size"] = pool_size
+        engine_kwargs["max_overflow"] = max_overflow
+        engine_kwargs["pool_recycle"] = pool_recycle_seconds
 
-    engine = create_engine(
-        database_url,
-        connect_args=connect_args,
-        future=True,
-        pool_pre_ping=not is_sqlite,
-    )
+    engine = create_engine(database_url, **engine_kwargs)
 
     if is_sqlite:
         @event.listens_for(engine, "connect")
@@ -161,7 +171,12 @@ def seed_default_identities(session: Session, settings: Settings) -> None:
 class DatabaseManager:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
-        self.engine = create_db_engine(self.settings.database_url)
+        self.engine = create_db_engine(
+            self.settings.database_url,
+            pool_size=self.settings.db_pool_size,
+            max_overflow=self.settings.db_max_overflow,
+            pool_recycle_seconds=self.settings.db_pool_recycle_seconds,
+        )
         self.session_factory = sessionmaker(
             bind=self.engine,
             autoflush=False,

@@ -32,6 +32,13 @@ data/backups/
 *.sqlite3-shm
 *.sqlite3-wal
 
+# Local / Staging secrets & Cloudflare Wrangler state (never commit credentials)
+.env
+.env.*
+!.env.staging.example
+.wrangler/
+cloudflare/wrangler.toml
+
 # OS / Editor
 .DS_Store
 *.log
