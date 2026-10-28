@@ -19,7 +19,7 @@ from app.db.models import Artifact, DocumentModel, DocumentNode, Segment, Source
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.domain.identifiers import is_rtl_locale
 from app.security.auth import ActorContext
-from app.storage.artifacts import LocalImmutableArtifactStore
+from app.storage.artifacts import ArtifactStore
 
 
 def build_verified_document_preview(
@@ -27,7 +27,7 @@ def build_verified_document_preview(
     *,
     document_or_version_id: str,
     actor: ActorContext,
-    store: LocalImmutableArtifactStore,
+    store: ArtifactStore,
 ) -> dict[str, Any]:
     doc = session.get(DocumentModel, document_or_version_id)
     if doc is None:

@@ -36,7 +36,7 @@ from app.qa.engine import evaluate_document_inconsistencies, evaluate_segment_qa
 from app.security.auth import ActorContext
 from app.services.audit_service import record_audit_event
 from app.services.term_service import recognize_terms_for_segment
-from app.storage.artifacts import LocalImmutableArtifactStore, sanitize_display_filename
+from app.storage.artifacts import ArtifactStore, sanitize_display_filename
 
 DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
@@ -82,7 +82,7 @@ def ingest_docx_into_project(
     extraction_options: dict[str, Any] | None = None,
     idempotency_key: str | None = None,
     actor: ActorContext,
-    store: LocalImmutableArtifactStore,
+    store: ArtifactStore,
     settings: Settings,
 ) -> dict[str, Any]:
     """Validate, parse, segment, and persist a .docx document transactionally.
@@ -584,7 +584,7 @@ def export_document_docx(
     require_all_confirmed: bool = False,
     notes: str = "",
     actor: ActorContext,
-    store: LocalImmutableArtifactStore,
+    store: ArtifactStore,
     settings: Settings,
 ) -> tuple[Artifact, bytes, dict[str, Any]]:
     """Gate QA, verify source hash, reconstruct .docx, validate OPC package, and persist artifact."""
@@ -755,7 +755,7 @@ def export_document_xliff_package(
     *,
     document_id: str,
     actor: ActorContext,
-    store: LocalImmutableArtifactStore,
+    store: ArtifactStore,
 ) -> tuple[Artifact, bytes]:
     doc, sfv = resolve_document_and_version(session, document_id, actor)
 

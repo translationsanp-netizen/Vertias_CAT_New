@@ -19,10 +19,12 @@ from app.domain.tags import TagSpec, render_plain_text, validate_target_tags
 # XML 1.0 illegal control characters (excluding \t \n \r)
 _ILLEGAL_XML_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
 
-# Digits in Western, Arabic-Indic (٠-٩), and Extended Arabic-Indic / Persian / Pashto (۰-۹)
+# Digits and numeric separators in Western, Arabic-Indic (٠-٩), and Extended Arabic-Indic /
+# Persian / Dari / Pashto (۰-۹), including Arabic decimal separator (٫ U+066B) and
+# Arabic thousands separator (٬ U+066C).
 _DIGIT_TRANSLATION = str.maketrans(
-    "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹",
-    "01234567890123456789",
+    "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹\u066b\u066c",
+    "01234567890123456789.,",
 )
 _NUMBER_TOKEN_RE = re.compile(r"\d+(?:[.,]\d+)*")
 _HAS_LETTERS_RE = re.compile(r"[^\W\d_]", re.UNICODE)

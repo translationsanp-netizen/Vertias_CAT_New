@@ -81,7 +81,7 @@ from app.services.document_service import (
     rerun_document_qa,
     resolve_document_and_version,
 )
-from app.storage.artifacts import LocalImmutableArtifactStore
+from app.storage.artifacts import ArtifactStore
 
 
 def parse_iso_datetime(val: str | None) -> datetime | None:
@@ -104,7 +104,7 @@ def parse_iso_datetime(val: str | None) -> datetime | None:
 def build_enterprise_router(
     *,
     settings: Settings,
-    artifact_store: LocalImmutableArtifactStore,
+    artifact_store: ArtifactStore,
     get_db: Callable[..., Any],
     get_actor: Callable[..., ActorContext],
     serialize_project_summary: Callable[[Session, Project], dict[str, Any]],
@@ -1887,12 +1887,21 @@ def build_enterprise_router(
             warnings.append(
                 "Ephemeral SQLite detected in serverless runtime (/tmp). Multi-instance requests will not share state until PostgreSQL (TMU_CAT_DATABASE_URL / POSTGRES_URL) is configured."
             )
+        if artifact_store.backend_kind == "local" and dialect == "postgresql" and not settings.persist_artifacts_in_db:
+            warnings.append(
+                "PostgreSQL is active with local filesystem storage (storage_backend='local') and persist_artifacts_in_db=false. Configure Cloudflare R2 (TMU_CAT_STORAGE_BACKEND=r2) before running multiple container instances."
+            )
+        if settings.allow_dev_actor_header:
+            warnings.append(
+                "Development X-TMU-Actor-Id header switching is enabled. Set TMU_CAT_ALLOW_DEV_ACTOR_HEADER=false and TMU_CAT_REQUIRE_AUTHENTICATED_SESSION=true in staging/production."
+            )
 
         return {
             "status": "healthy" if not missing_or_corrupt and not warnings else "attention_required",
             "app_version": settings.app_version,
             "environment": settings.environment,
             "database_dialect": dialect,
+            "storage_backend": artifact_store.backend_kind,
             "serverless_ephemeral": serverless,
             "persist_artifacts_in_db": settings.persist_artifacts_in_db,
             "artifact_integrity": {

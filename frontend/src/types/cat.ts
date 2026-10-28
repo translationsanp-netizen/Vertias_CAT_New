@@ -558,6 +558,7 @@ export interface AdminDiagnosticsResponse {
   app_version: string;
   environment: string;
   database_dialect: string;
+  storage_backend?: string;
   serverless_ephemeral: boolean;
   persist_artifacts_in_db: boolean;
   artifact_integrity: {

@@ -280,9 +280,10 @@ def lookup_tm_matches(
                 )
             )
 
-    # Stage 2: Candidate recall via SQLite FTS5 trigram OR bounded fallback
+    # Stage 2: Candidate recall via SQLite FTS5 trigram, PostgreSQL pg_trgm GIN index, OR bounded fallback
     candidate_ids: list[str] = []
-    if session.get_bind().dialect.name == "sqlite" and len(s_norm) >= 3:
+    dialect_name = session.get_bind().dialect.name
+    if dialect_name == "sqlite" and len(s_norm) >= 3:
         # Build FTS5 OR expression from informative tokens (>= 3 chars) or sliding 3-grams
         words_3plus = [w for w in _tokenize_norm(s_norm) if len(w) >= 3][:10]
         if not words_3plus:
@@ -302,6 +303,21 @@ def lookup_tm_matches(
                 {"tmid": tm_id, "q": fts_expr},
             ).fetchall()
             candidate_ids = [r[0] for r in rows if r[0] not in seen_ids]
+    elif dialect_name == "postgresql" and len(s_norm) >= 3:
+        rows = session.execute(
+            text(
+                """
+                SELECT id FROM tm_entries
+                WHERE tm_id = :tmid
+                  AND status != 'deprecated'
+                  AND similarity(source_norm, :q) >= 0.18
+                ORDER BY similarity(source_norm, :q) DESC
+                LIMIT 100
+                """
+            ),
+            {"tmid": tm_id, "q": s_norm},
+        ).fetchall()
+        candidate_ids = [r[0] for r in rows if r[0] not in seen_ids]
 
     fuzzy_pool: list[TmEntry] = []
     if candidate_ids:
@@ -376,15 +392,59 @@ def search_concordance(
     if not q_norm:
         return []
 
-    entries = session.scalars(
-        select(TmEntry)
-        .where(TmEntry.tm_id == tm_id, TmEntry.status != "deprecated")
-        .order_by(TmEntry.updated_at.desc())
-        .limit(500)
-    ).all()
+    dialect_name = session.get_bind().dialect.name
+    candidates: list[TmEntry] = []
+    seen_ids: set[str] = set()
+
+    if dialect_name == "sqlite" and len(q_norm) >= 3:
+        escaped = '"' + q_norm.replace('"', '""') + '"'
+        fts_rows = session.execute(
+            text(
+                """
+                SELECT entry_id FROM tm_entries_fts
+                WHERE tm_id = :tmid AND tm_entries_fts MATCH :q
+                LIMIT 250
+                """
+            ),
+            {"tmid": tm_id, "q": escaped},
+        ).fetchall()
+        fts_ids = [r[0] for r in fts_rows]
+        if fts_ids:
+            for row in session.scalars(
+                select(TmEntry).where(TmEntry.id.in_(fts_ids), TmEntry.status != "deprecated")
+            ).all():
+                candidates.append(row)
+                seen_ids.add(row.id)
+    elif dialect_name == "postgresql":
+        like_pat = f"%{q_norm}%"
+        raw_pat = f"%{query.strip()}%"
+        for row in session.scalars(
+            select(TmEntry)
+            .where(
+                TmEntry.tm_id == tm_id,
+                TmEntry.status != "deprecated",
+                (TmEntry.source_norm.ilike(like_pat)) | (TmEntry.target_plain.ilike(raw_pat)),
+            )
+            .order_by(TmEntry.updated_at.desc())
+            .limit(250)
+        ).all():
+            candidates.append(row)
+            seen_ids.add(row.id)
+
+    # Supplement with recent entries so short queries (<3 chars) and script-variant target hits are never missed
+    if len(candidates) < 250:
+        for row in session.scalars(
+            select(TmEntry)
+            .where(TmEntry.tm_id == tm_id, TmEntry.status != "deprecated")
+            .order_by(TmEntry.updated_at.desc())
+            .limit(500)
+        ).all():
+            if row.id not in seen_ids:
+                candidates.append(row)
+                seen_ids.add(row.id)
 
     results: list[dict[str, Any]] = []
-    for e in entries:
+    for e in candidates:
         t_norm = normalize_for_matching(e.target_plain, e.target_locale)
         if q_norm in e.source_norm or q_norm in t_norm:
             results.append(

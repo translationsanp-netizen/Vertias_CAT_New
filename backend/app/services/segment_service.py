@@ -577,6 +577,7 @@ def save_segment_target(
     seg.updated_at = utcnow()
     project.updated_at = utcnow()
     session.flush()
+    session.expire(seg, ["qa_findings"])
 
     # Check document-level repetition consistency for segments sharing this source_hash
     same_hash_segs = session.scalars(

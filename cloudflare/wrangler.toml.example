@@ -1,0 +1,45 @@
+# ==============================================================================
+# TMU CAT Studio — Cloudflare Worker + Static Assets Gateway Configuration
+# ==============================================================================
+# Copy this file to `cloudflare/wrangler.toml` (git-ignored) and fill in your
+# staging values. Store any sensitive origin shared token via:
+#   npx wrangler secret put ORIGIN_SHARED_TOKEN --env staging
+# ==============================================================================
+
+name = "tmu-cat-studio-gateway"
+main = "worker/src/index.ts"
+compatibility_date = "2026-04-01"
+workers_dev = true
+
+# Serve the Vite React SPA (`npm run build --prefix frontend`) directly from
+# Cloudflare's global edge with HTML5 History SPA fallback for all 12 UI routes.
+[assets]
+directory = "../frontend/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
+
+[vars]
+# Default standalone staging configuration (override per environment below)
+ENVIRONMENT = "staging"
+MAX_UPLOAD_BYTES = "26214400"
+# HTTPS URL of the Python FastAPI container runtime (Cloudflare Containers,
+# Render, Cloud Run, or Fly.io) running `Dockerfile` at repository root:
+BACKEND_ORIGIN_URL = "https://<REPLACE_WITH_PYTHON_BACKEND_STAGING_HOST>"
+
+# Optional R2 bucket binding if edge-side presigned/audit inspection is desired
+# (Core OOXML ingestion & SHA-256 verification talk to R2 directly from Python
+# via `R2ImmutableArtifactStore` using S3 SigV4 credentials).
+# [[r2_buckets]]
+# binding = "ARTIFACTS_BUCKET"
+# bucket_name = "tmu-cat-staging-artifacts"
+
+# Optional Cloudflare Queue declaration for Phase-2 async batch pre-translation /
+# large-archive background jobs:
+# [[queues.producers]]
+# binding = "DOC_JOBS_QUEUE"
+# queue = "tmu-cat-staging-doc-jobs"
+
+[env.staging]
+name = "tmu-cat-studio-staging"
+vars = { ENVIRONMENT = "staging", MAX_UPLOAD_BYTES = "26214400", BACKEND_ORIGIN_URL = "https://<REPLACE_WITH_PYTHON_BACKEND_STAGING_HOST>" }

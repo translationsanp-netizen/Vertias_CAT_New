@@ -166,8 +166,11 @@ def test_enterprise_session_auth_production_isolation_rbac_and_collaboration(tmp
     """
     settings = Settings(
         environment="production",
+        session_secret="prod-test-secret-0123456789abcdef0123456789abcdef",
         allow_dev_actor_header=False,
         require_authenticated_session=True,
+        default_demo_password="PrdBootstrap!92aB#4xQ",
+        cors_origins="https://cat.tmu.example.org",
         database_url=f"sqlite:///{(tmp_path / 'enterprise_sec.db').as_posix()}",
         storage_root=tmp_path / "store",
     )

@@ -1,4 +1,4 @@
-"""Application configuration with configurable security and operational limits."""
+"""Application configuration with configurable security, storage, and operational limits."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_DEV_SESSION_SECRET = "tmu-cat-standalone-dev-hmac-secret-change-in-prod"
+DEFAULT_DEV_DEMO_PASSWORD = "TmuCat!2026"
 
 
 def is_serverless_environment() -> bool:
@@ -29,8 +31,6 @@ def _default_runtime_dir() -> Path:
 
 def _default_database_url() -> str:
     if is_serverless_environment():
-        # Support Vercel Marketplace Postgres integrations (Neon, Supabase, Vercel Postgres)
-        # automatically when TMU_CAT_DATABASE_URL is not explicitly set.
         for env_key in ("POSTGRES_URL_NON_POOLING", "POSTGRES_URL", "DATABASE_URL"):
             candidate = os.getenv(env_key, "").strip()
             if candidate:
@@ -62,8 +62,29 @@ class Settings(BaseSettings):
 
     # Persistence & artifact storage (isolated from any legacy VeritasCAT system)
     database_url: str = Field(default_factory=_default_database_url)
+    storage_backend: str = "local"  # "local" | "r2" (Cloudflare R2 S3-compatible object store)
     storage_root: Path = Field(default_factory=_default_storage_root)
     persist_artifacts_in_db: bool = Field(default_factory=is_serverless_environment)
+
+    # Cloudflare R2 / S3-compatible object storage settings (populated strictly via env vars in staging/prod)
+    r2_endpoint_url: str = ""
+    r2_bucket_name: str = ""
+    r2_access_key_id: str = ""
+    r2_secret_access_key: str = ""
+    r2_region: str = "auto"
+    r2_key_prefix: str = "tmu-cat/"
+    r2_http_timeout_seconds: float = 30.0
+
+    # PostgreSQL / Hyperdrive connection pool settings
+    db_pool_size: int = 5
+    db_max_overflow: int = 10
+    db_pool_recycle_seconds: int = 1800
+
+    # CORS configuration ("*" for standalone local dev, comma-separated origins in staging/production)
+    cors_origins: str = "*"
+
+    # Optional shared origin lock between Cloudflare Edge Worker and Python container host
+    origin_shared_token: str = ""
 
     # Configurable archive & parser security limits (Report §24.1, Directive §11)
     max_upload_bytes: int = 25 * 1024 * 1024  # 25 MiB upload cap (configurable)
@@ -77,7 +98,7 @@ class Settings(BaseSettings):
     segment_lease_seconds: int = 120
 
     # Authentication & security mode (Directive Area N)
-    session_secret: str = "tmu-cat-standalone-dev-hmac-secret-change-in-prod"
+    session_secret: str = DEFAULT_DEV_SESSION_SECRET
     session_ttl_hours: int = 24 * 7
     require_authenticated_session: bool = False
     allow_dev_actor_header: bool = True
@@ -90,7 +111,67 @@ class Settings(BaseSettings):
     default_translator_id: str = "00000000-0000-4000-8000-000000000011"
     default_reviewer_id: str = "00000000-0000-4000-8000-000000000012"
     default_pm_id: str = "00000000-0000-4000-8000-000000000013"
-    default_demo_password: str = "TmuCat!2026"
+    default_demo_password: str = DEFAULT_DEV_DEMO_PASSWORD
+
+    def parsed_cors_origins(self) -> list[str]:
+        raw = self.cors_origins.strip()
+        if not raw or raw == "*":
+            return ["*"]
+        return [item.strip() for item in raw.split(",") if item.strip()]
+
+    def validate_deployment_security(self) -> None:
+        """Fail fast if staging/production boots with insecure dev defaults or incomplete R2 config."""
+        env_norm = self.environment.strip().lower()
+        backend_norm = self.storage_backend.strip().lower()
+        if backend_norm not in {"local", "r2"}:
+            raise ValueError(
+                f"Unsupported TMU_CAT_STORAGE_BACKEND='{self.storage_backend}'. Expected 'local' or 'r2'."
+            )
+        if backend_norm == "r2":
+            missing = [
+                name
+                for name, val in (
+                    ("TMU_CAT_R2_ENDPOINT_URL", self.r2_endpoint_url),
+                    ("TMU_CAT_R2_BUCKET_NAME", self.r2_bucket_name),
+                    ("TMU_CAT_R2_ACCESS_KEY_ID", self.r2_access_key_id),
+                    ("TMU_CAT_R2_SECRET_ACCESS_KEY", self.r2_secret_access_key),
+                )
+                if not val.strip()
+            ]
+            if missing:
+                raise ValueError(
+                    f"Cloudflare R2 storage backend requires environment variables: {', '.join(missing)}"
+                )
+        if env_norm in {"staging", "production"}:
+            if (
+                self.session_secret == DEFAULT_DEV_SESSION_SECRET
+                or len(self.session_secret.strip()) < 32
+            ):
+                raise ValueError(
+                    f"Refusing to start in '{self.environment}' with default or short TMU_CAT_SESSION_SECRET "
+                    "(minimum 32 random characters required)."
+                )
+            if not self.require_authenticated_session:
+                raise ValueError(
+                    f"Refusing to start in '{self.environment}' with TMU_CAT_REQUIRE_AUTHENTICATED_SESSION=false."
+                )
+            if self.allow_dev_actor_header:
+                raise ValueError(
+                    f"Refusing to start in '{self.environment}' with TMU_CAT_ALLOW_DEV_ACTOR_HEADER=true."
+                )
+            if (
+                self.default_demo_password == DEFAULT_DEV_DEMO_PASSWORD
+                or len(self.default_demo_password.strip()) < 12
+            ):
+                raise ValueError(
+                    f"Refusing to start in '{self.environment}' with public default or short "
+                    "TMU_CAT_DEFAULT_DEMO_PASSWORD (minimum 12 random characters required)."
+                )
+            origins = self.parsed_cors_origins()
+            if not origins or "*" in origins:
+                raise ValueError(
+                    f"Refusing to start in '{self.environment}' with wildcard or empty TMU_CAT_CORS_ORIGINS."
+                )
 
 
 def get_settings() -> Settings:

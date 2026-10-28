@@ -794,6 +794,17 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
               <div className="kpi-meta">Environment: {diagnostics.environment}</div>
             </div>
             <div className="kpi-card">
+              <div className="kpi-label">Artifact Store</div>
+              <div className="kpi-value" style={{ textTransform: "uppercase" }}>
+                {diagnostics.storage_backend || "local"}
+              </div>
+              <div className="kpi-meta">
+                {diagnostics.storage_backend === "r2"
+                  ? "Cloudflare R2 (SigV4 + SHA-256)"
+                  : "Local content-addressed objects"}
+              </div>
+            </div>
+            <div className="kpi-card">
               <div className="kpi-label">Verified Artifacts</div>
               <div className="kpi-value">
                 {diagnostics.artifact_integrity.verified_sha256_ok} /{" "}
