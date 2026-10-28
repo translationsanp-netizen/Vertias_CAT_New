@@ -25,9 +25,11 @@ from app.db.models import (
     Project,
     QaFinding,
     Segment,
+    SegmentComment,
     SegmentRevision,
     SourceFileVersion,
     TranslationMemory,
+    User,
     ensure_utc,
     utcnow,
 )
@@ -63,6 +65,9 @@ def serialize_segment_dto(
     seg: Segment,
     breadcrumb: str = "",
     story_kind: str = "body",
+    *,
+    is_repetition: bool = False,
+    open_comments_count: int = 0,
 ) -> dict[str, Any]:
     now = utcnow()
     lease_exp = ensure_utc(seg.lease_expires_at)
@@ -101,6 +106,10 @@ def serialize_segment_dto(
         "current_revision_no": seg.current_revision_no,
         "has_blocking_qa": seg.has_blocking_qa,
         "qa_warning_count": seg.qa_warning_count,
+        "is_repetition": is_repetition,
+        "open_comments_count": open_comments_count,
+        "source_hash": seg.source_hash,
+        "context_hash": seg.context_hash,
         "inline_tags": [
             {
                 "sequence_no": t.sequence_no,
@@ -171,7 +180,32 @@ def query_document_segments(
         stmt.order_by(Segment.ordinal.asc()).offset(max(0, offset)).limit(min(max(1, limit), 2000))
     ).all()
 
-    items = [serialize_segment_dto(seg, crumb, skind) for seg, crumb, skind in rows]
+    rep_hashes = set(
+        session.scalars(
+            select(Segment.source_hash)
+            .where(Segment.document_id == document_id)
+            .group_by(Segment.source_hash)
+            .having(func.count(Segment.id) > 1)
+        ).all()
+    )
+    comment_counts = dict(
+        session.execute(
+            select(SegmentComment.segment_id, func.count(SegmentComment.id))
+            .where(SegmentComment.document_id == document_id, SegmentComment.resolved.is_(False))
+            .group_by(SegmentComment.segment_id)
+        ).all()
+    )
+
+    items = [
+        serialize_segment_dto(
+            seg,
+            crumb,
+            skind,
+            is_repetition=seg.source_hash in rep_hashes,
+            open_comments_count=int(comment_counts.get(seg.id, 0)),
+        )
+        for seg, crumb, skind in rows
+    ]
     return {
         "document_id": document_id,
         "total_matching": total_matching,
@@ -264,6 +298,13 @@ def get_segment_assistance(
         target_locale=project.target_locale,
     )
 
+    author_ids = {r.author_id for r in seg.revisions if r.author_id}
+    authors_by_id = (
+        {u.id: u.display_name for u in session.scalars(select(User).where(User.id.in_(author_ids))).all()}
+        if author_ids
+        else {}
+    )
+
     revisions = [
         {
             "revision_no": r.revision_no,
@@ -273,6 +314,7 @@ def get_segment_assistance(
             "status": r.status,
             "origin": r.origin,
             "author_id": r.author_id,
+            "author_name": authors_by_id.get(r.author_id or "", "System"),
             "comment": r.comment,
             "created_at": r.created_at.isoformat() if r.created_at else None,
         }
@@ -311,11 +353,19 @@ def save_segment_target(
     settings: Settings,
 ) -> dict[str, Any]:
     """Persist a segment revision atomically with optimistic concurrency and QA enforcement."""
-    if requested_status not in {"untranslated", "draft", "translated", "confirmed", "reviewed"}:
+    if requested_status not in {"untranslated", "draft", "translated", "confirmed", "reviewed", "locked"}:
         raise CatDomainError(
             DiagnosticErrorCode.TAG_SYNTAX_INVALID,
             f"Unsupported segment status '{requested_status}'.",
             stage=ProcessingStage.PERSIST_MODEL,
+        )
+    if requested_status in {"reviewed", "locked"} and actor.role not in {"reviewer", "pm", "admin"}:
+        raise CatDomainError(
+            DiagnosticErrorCode.AUTHORIZATION_DENIED,
+            f"Role '{actor.role}' cannot mark segments as '{requested_status}'. Reviewer, PM, or Admin role required.",
+            stage=ProcessingStage.PERSIST_MODEL,
+            http_status=403,
+            recovery_hint="Confirm segment as 'confirmed' and submit document for review.",
         )
     if not idempotency_key.strip():
         raise CatDomainError(
@@ -354,6 +404,16 @@ def save_segment_target(
     node = session.get(DocumentNode, seg.node_id)
     project = session.get(Project, seg.project_id)
     assert node is not None and project is not None
+
+    if seg.status == "locked" and actor.role == "translator":
+        session.rollback()
+        raise CatDomainError(
+            DiagnosticErrorCode.AUTHORIZATION_DENIED,
+            f"Segment #{seg.ordinal} is locked by a reviewer or project manager and cannot be modified by a translator.",
+            stage=ProcessingStage.PERSIST_MODEL,
+            http_status=403,
+            recovery_hint="Add a segment comment requesting a reviewer or PM to unlock this segment.",
+        )
 
     # 1. Idempotency check: if this exact idempotency_key already committed, return current state cleanly
     existing_idem = next(

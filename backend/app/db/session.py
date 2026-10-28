@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings, get_settings
 from app.db.models import Base, Organisation, User
+from app.security.auth import hash_password
 
 
 def normalize_database_url(database_url: str) -> str:
@@ -89,7 +90,7 @@ def ensure_search_indexes(engine: Engine) -> None:
 
 
 def seed_default_identities(session: Session, settings: Settings) -> None:
-    """Seed standalone TMU organisation and default translator/reviewer identities."""
+    """Seed standalone TMU organisation and canonical enterprise role accounts."""
     org = session.get(Organisation, settings.default_org_id)
     if org is None:
         org = Organisation(
@@ -101,11 +102,41 @@ def seed_default_identities(session: Session, settings: Settings) -> None:
         session.flush()
 
     default_users = [
-        (settings.default_translator_id, "translator@tmu.local", "TMU Senior Translator", "translator"),
-        (settings.default_reviewer_id, "reviewer@tmu.local", "TMU Lead Reviewer", "reviewer"),
+        (
+            settings.default_admin_id,
+            "admin@tmu.local",
+            "Elena Rostova",
+            "admin",
+            "Platform Administrator",
+        ),
+        (
+            settings.default_pm_id,
+            "pm@tmu.local",
+            "Tariq Mansoor",
+            "pm",
+            "Localization Project Manager",
+        ),
+        (
+            settings.default_translator_id,
+            "translator@tmu.local",
+            "Mariam Karimi",
+            "translator",
+            "Senior Legal & Technical Translator",
+        ),
+        (
+            settings.default_reviewer_id,
+            "reviewer@tmu.local",
+            "Dr. Farhad Rahimi",
+            "reviewer",
+            "Lead Linguistic Reviewer",
+        ),
     ]
-    for uid, email, display_name, role in default_users:
-        if session.get(User, uid) is None:
+    shared_pw_hash: str | None = None
+    for uid, email, display_name, role, job_title in default_users:
+        existing = session.get(User, uid)
+        if existing is None:
+            if shared_pw_hash is None:
+                shared_pw_hash = hash_password(settings.default_demo_password)
             session.add(
                 User(
                     id=uid,
@@ -113,8 +144,17 @@ def seed_default_identities(session: Session, settings: Settings) -> None:
                     email=email,
                     display_name=display_name,
                     role=role,
+                    job_title=job_title,
+                    is_active=True,
+                    password_hash=shared_pw_hash,
                 )
             )
+        elif existing.password_hash is None:
+            if shared_pw_hash is None:
+                shared_pw_hash = hash_password(settings.default_demo_password)
+            existing.password_hash = shared_pw_hash
+            if not existing.job_title:
+                existing.job_title = job_title
     session.commit()
 
 

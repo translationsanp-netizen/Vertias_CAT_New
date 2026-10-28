@@ -1,0 +1,1949 @@
+"""Enterprise platform routes covering Areas A–O of the Master Directive.
+
+Includes:
+- Session authentication, profile & preferences (Area M, N)
+- Workspace dashboard, My Work queue, Global Search, Activity & Notifications (Area A)
+- Project settings, assignments, archive/restore/delete (Area B, K)
+- Document assignment, review workflow transitions, batch QA, delivery ledger (Area C, H, I, J)
+- Segment comments, reviewer approve/lock/return-for-correction actions (Area I)
+- Full Translation Memory & Termbase CRUD + entry/concept editors (Area F, G)
+- Cross-project QA Center & explainable Resource/Workload Reports (Area H, L)
+- Role-gated Enterprise Administration, System Diagnostics & TMU Integration Contracts (Area K, M, O)
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Callable
+
+from fastapi import APIRouter, Depends, Header, Query
+from sqlalchemy import func, or_, select, text
+from sqlalchemy.orm import Session, selectinload
+
+from app.api.schemas import (
+    AdminCreateUserRequest,
+    AdminUpdateUserRequest,
+    CreateConceptRequest,
+    CreateSegmentCommentRequest,
+    DocumentWorkflowTransitionRequest,
+    LoginRequest,
+    ResolveSegmentCommentRequest,
+    SegmentReviewActionRequest,
+    UpdateDocumentRequest,
+    UpdateProfileRequest,
+    UpdateProjectRequest,
+    UpdateTermbaseRequest,
+    UpdateTmRequest,
+    UpsertTmEntryRequest,
+)
+from app.config import Settings, is_serverless_environment
+from app.db.models import (
+    Artifact,
+    AuditEvent,
+    DocumentModel,
+    ExportDelivery,
+    Notification,
+    ProcessingJob,
+    Project,
+    QaFinding,
+    Segment,
+    SegmentComment,
+    SegmentRevision,
+    SourceFileVersion,
+    Term,
+    TermConcept,
+    Termbase,
+    TmEntry,
+    TranslationMemory,
+    User,
+    ensure_utc,
+    utcnow,
+)
+from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
+from app.domain.identifiers import (
+    canonicalize_bcp47,
+    compute_source_hash,
+    normalize_for_matching,
+)
+from app.domain.tags import compute_tag_signature, extract_tag_tokens_snapshot, render_plain_text
+from app.security.auth import (
+    ActorContext,
+    create_user_session,
+    extract_bearer_token,
+    hash_password,
+    require_roles,
+    revoke_session_by_token,
+    verify_password,
+)
+from app.services.audit_service import record_audit_event
+from app.services.document_service import (
+    get_document_details,
+    rerun_document_qa,
+    resolve_document_and_version,
+)
+from app.storage.artifacts import LocalImmutableArtifactStore
+
+
+def parse_iso_datetime(val: str | None) -> datetime | None:
+    if not val or not val.strip():
+        return None
+    raw = val.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+        return ensure_utc(dt)
+    except ValueError as exc:
+        raise CatDomainError(
+            DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+            f"Invalid ISO-8601 date/time '{val}'.",
+            http_status=400,
+        ) from exc
+
+
+def build_enterprise_router(
+    *,
+    settings: Settings,
+    artifact_store: LocalImmutableArtifactStore,
+    get_db: Callable[..., Any],
+    get_actor: Callable[..., ActorContext],
+    serialize_project_summary: Callable[[Session, Project], dict[str, Any]],
+) -> APIRouter:
+    router = APIRouter()
+
+    def _users_map(session: Session, org_id: str) -> dict[str, User]:
+        users = session.scalars(select(User).where(User.organisation_id == org_id)).all()
+        return {u.id: u for u in users}
+
+    def _serialize_user(u: User) -> dict[str, Any]:
+        return {
+            "id": u.id,
+            "organisation_id": u.organisation_id,
+            "email": u.email,
+            "display_name": u.display_name,
+            "role": u.role,
+            "job_title": u.job_title,
+            "is_active": u.is_active,
+            "locale_preference": u.locale_preference,
+            "editor_preferences": u.editor_preferences_json or {},
+            "created_at": u.created_at.isoformat() if u.created_at else None,
+        }
+
+    # ── AREA N & M: Authentication, Session Lifecycle & User Profile ─────────
+
+    @router.post("/api/v1/auth/login")
+    def auth_login(
+        payload: LoginRequest,
+        session: Session = Depends(get_db),
+    ) -> dict[str, Any]:
+        email_norm = payload.email.strip().lower()
+        user = session.scalar(select(User).where(func.lower(User.email) == email_norm))
+        if user is None or not verify_password(payload.password, user.password_hash):
+            raise CatDomainError(
+                DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                "Invalid email address or password.",
+                stage=ProcessingStage.UPLOAD_STREAM,
+                http_status=401,
+                recovery_hint="Verify your email and password and try again.",
+            )
+        if not user.is_active:
+            raise CatDomainError(
+                DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                "This user account has been deactivated by an administrator.",
+                stage=ProcessingStage.UPLOAD_STREAM,
+                http_status=403,
+            )
+
+        raw_token, sess_row = create_user_session(session, user, settings)
+        record_audit_event(
+            session,
+            organisation_id=user.organisation_id,
+            project_id=None,
+            actor_id=user.id,
+            action="auth.login",
+            entity_type="user",
+            entity_id=user.id,
+            summary=f"User '{user.display_name}' ({user.role}) signed in.",
+        )
+        session.commit()
+        return {
+            "access_token": raw_token,
+            "token_type": "bearer",
+            "expires_at": sess_row.expires_at.isoformat(),
+            "user": _serialize_user(user),
+        }
+
+    @router.post("/api/v1/auth/logout")
+    def auth_logout(
+        authorization: str | None = Header(default=None),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        bearer = extract_bearer_token(authorization)
+        revoked = False
+        if bearer:
+            revoked = revoke_session_by_token(session, bearer, settings)
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=None,
+            actor_id=actor.user_id,
+            action="auth.logout",
+            entity_type="user",
+            entity_id=actor.user_id,
+            summary=f"User '{actor.display_name}' signed out.",
+        )
+        session.commit()
+        return {"status": "signed_out", "session_revoked": revoked}
+
+    @router.get("/api/v1/auth/me")
+    def auth_me(
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        user = session.get(User, actor.user_id)
+        assert user is not None
+        unread_notifications = session.scalar(
+            select(func.count(Notification.id)).where(
+                Notification.recipient_user_id == user.id,
+                Notification.is_read.is_(False),
+            )
+        ) or 0
+        is_prod = settings.environment.lower().startswith(("prod", "vercel-production"))
+        return {
+            "user": _serialize_user(user),
+            "auth_method": actor.auth_method,
+            "unread_notifications_count": int(unread_notifications),
+            "security_mode": {
+                "require_authenticated_session": settings.require_authenticated_session,
+                "dev_quick_switch_enabled": bool(settings.allow_dev_actor_header and not is_prod),
+            },
+        }
+
+    @router.patch("/api/v1/auth/profile")
+    def update_own_profile(
+        payload: UpdateProfileRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        user = session.get(User, actor.user_id)
+        assert user is not None
+        if payload.display_name is not None:
+            user.display_name = payload.display_name.strip()
+        if payload.job_title is not None:
+            user.job_title = payload.job_title.strip()
+        if payload.locale_preference is not None:
+            user.locale_preference = canonicalize_bcp47(payload.locale_preference)
+        if payload.editor_preferences is not None:
+            merged = {**(user.editor_preferences_json or {}), **payload.editor_preferences}
+            user.editor_preferences_json = merged
+        if payload.new_password:
+            if not payload.current_password or not verify_password(payload.current_password, user.password_hash):
+                raise CatDomainError(
+                    DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                    "Current password is incorrect.",
+                    http_status=400,
+                )
+            user.password_hash = hash_password(payload.new_password)
+
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=None,
+            actor_id=actor.user_id,
+            action="user.profile_updated",
+            entity_type="user",
+            entity_id=user.id,
+            summary=f"Updated profile preferences for '{user.display_name}'.",
+        )
+        session.commit()
+        return {"user": _serialize_user(user)}
+
+    # ── AREA A: Dashboard, My Work, Global Search, Activity & Notifications ──
+
+    @router.get("/api/v1/dashboard")
+    def read_operational_dashboard(
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        now = utcnow()
+        projects = session.scalars(
+            select(Project)
+            .where(Project.organisation_id == actor.organisation_id)
+            .order_by(Project.updated_at.desc())
+        ).all()
+        project_summaries = [serialize_project_summary(session, p) for p in projects]
+        active_projects = [ps for ps in project_summaries if ps["status"] != "archived"]
+
+        ready_sfvs = session.scalars(
+            select(SourceFileVersion)
+            .where(
+                SourceFileVersion.organisation_id == actor.organisation_id,
+                SourceFileVersion.state == "ready",
+            )
+            .order_by(SourceFileVersion.updated_at.desc())
+        ).all()
+
+        projects_by_id = {p.id: p for p in projects}
+        active_sfvs = [
+            sfv for sfv in ready_sfvs
+            if sfv.project_id in projects_by_id and projects_by_id[sfv.project_id].status != "archived"
+        ]
+
+        my_assigned_count = 0
+        pending_reviews_count = 0
+        overdue_count = 0
+        recent_documents: list[dict[str, Any]] = []
+
+        for sfv in active_sfvs:
+            doc = session.scalar(
+                select(DocumentModel).where(DocumentModel.source_file_version_id == sfv.id)
+            )
+            if doc is None:
+                continue
+            is_mine = (
+                sfv.assigned_translator_id == actor.user_id
+                or sfv.assigned_reviewer_id == actor.user_id
+            )
+            if is_mine:
+                my_assigned_count += 1
+            if sfv.workflow_status == "in_review":
+                pending_reviews_count += 1
+            due_dt = ensure_utc(sfv.due_at)
+            if due_dt and due_dt < now and sfv.workflow_status not in {"approved", "delivered"}:
+                overdue_count += 1
+
+            if len(recent_documents) < 8:
+                details = get_document_details(session, doc.id, actor)
+                details["project_name"] = projects_by_id[sfv.project_id].name
+                recent_documents.append(details)
+
+        total_segments = sum(p["total_segments"] for p in active_projects)
+        confirmed_segments = sum(p["confirmed_segments"] for p in active_projects)
+        total_words = sum(p["total_words"] for p in active_projects)
+        confirmed_words = sum(p["confirmed_words"] for p in active_projects)
+        open_qa_errors = sum(p["qa_open_errors"] for p in active_projects)
+        open_qa_warnings = sum(p["qa_open_warnings"] for p in active_projects)
+
+        users_by_id = _users_map(session, actor.organisation_id)
+        audits = session.scalars(
+            select(AuditEvent)
+            .where(AuditEvent.organisation_id == actor.organisation_id)
+            .order_by(AuditEvent.created_at.desc())
+            .limit(12)
+        ).all()
+
+        return {
+            "kpis": {
+                "active_projects_count": len(active_projects),
+                "archived_projects_count": len(project_summaries) - len(active_projects),
+                "active_documents_count": len(active_sfvs),
+                "my_assigned_documents_count": my_assigned_count,
+                "pending_reviews_count": pending_reviews_count,
+                "overdue_documents_count": overdue_count,
+                "total_segments": total_segments,
+                "confirmed_segments": confirmed_segments,
+                "total_words": total_words,
+                "confirmed_words": confirmed_words,
+                "overall_completion_pct": round(100.0 * confirmed_segments / total_segments, 1) if total_segments else 0.0,
+                "open_qa_errors": open_qa_errors,
+                "open_qa_warnings": open_qa_warnings,
+            },
+            "recent_projects": active_projects[:6],
+            "recent_documents": recent_documents,
+            "recent_activity": [
+                {
+                    "id": a.id,
+                    "action": a.action,
+                    "entity_type": a.entity_type,
+                    "entity_id": a.entity_id,
+                    "project_id": a.project_id,
+                    "project_name": projects_by_id[a.project_id].name if a.project_id in projects_by_id else None,
+                    "actor_id": a.actor_id,
+                    "actor_name": users_by_id[a.actor_id].display_name if a.actor_id in users_by_id else "System",
+                    "summary": a.summary,
+                    "created_at": a.created_at.isoformat() if a.created_at else None,
+                }
+                for a in audits
+            ],
+        }
+
+    @router.get("/api/v1/my-work")
+    def read_my_work_queue(
+        scope: str = Query(default="assigned_or_open"),  # assigned_to_me | assigned_or_open | review_queue
+        workflow_status: str | None = Query(default=None),
+        search: str | None = Query(default=None),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        now = utcnow()
+        projects = {
+            p.id: p
+            for p in session.scalars(
+                select(Project).where(
+                    Project.organisation_id == actor.organisation_id,
+                    Project.status != "archived",
+                )
+            ).all()
+        }
+        sfvs = session.scalars(
+            select(SourceFileVersion)
+            .where(
+                SourceFileVersion.organisation_id == actor.organisation_id,
+                SourceFileVersion.state == "ready",
+            )
+            .order_by(SourceFileVersion.updated_at.desc())
+        ).all()
+
+        items: list[dict[str, Any]] = []
+        q = (search or "").strip().lower()
+        for sfv in sfvs:
+            proj = projects.get(sfv.project_id)
+            if proj is None:
+                continue
+            if workflow_status and workflow_status != "all" and sfv.workflow_status != workflow_status:
+                continue
+            is_mine_trans = sfv.assigned_translator_id == actor.user_id
+            is_mine_rev = sfv.assigned_reviewer_id == actor.user_id
+            is_unassigned = sfv.assigned_translator_id is None and sfv.assigned_reviewer_id is None
+
+            if scope == "assigned_to_me" and not (is_mine_trans or is_mine_rev):
+                continue
+            if scope == "review_queue" and sfv.workflow_status != "in_review" and not is_mine_rev:
+                continue
+            if scope == "assigned_or_open" and not (is_mine_trans or is_mine_rev or is_unassigned or actor.role in {"admin", "pm"}):
+                continue
+
+            if q and q not in sfv.logical_filename.lower() and q not in proj.name.lower():
+                continue
+
+            doc = session.scalar(select(DocumentModel).where(DocumentModel.source_file_version_id == sfv.id))
+            if doc is None:
+                continue
+            detail = get_document_details(session, doc.id, actor)
+            due_dt = ensure_utc(sfv.due_at)
+            detail["project_name"] = proj.name
+            detail["client_name"] = proj.client_name
+            detail["domain"] = proj.domain
+            detail["assignment_role"] = (
+                "translator" if is_mine_trans else ("reviewer" if is_mine_rev else "open")
+            )
+            detail["is_overdue"] = bool(
+                due_dt and due_dt < now and sfv.workflow_status not in {"approved", "delivered"}
+            )
+            items.append(detail)
+
+        return {"total": len(items), "items": items}
+
+    @router.get("/api/v1/search")
+    def global_workspace_search(
+        q: str = Query(min_length=1, max_length=200),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        needle = f"%{q.strip()}%"
+        projects = session.scalars(
+            select(Project)
+            .where(
+                Project.organisation_id == actor.organisation_id,
+                or_(
+                    Project.name.ilike(needle),
+                    Project.description.ilike(needle),
+                    Project.client_name.ilike(needle),
+                    Project.domain.ilike(needle),
+                ),
+            )
+            .limit(8)
+        ).all()
+
+        sfvs = session.scalars(
+            select(SourceFileVersion)
+            .where(
+                SourceFileVersion.organisation_id == actor.organisation_id,
+                SourceFileVersion.state == "ready",
+                SourceFileVersion.logical_filename.ilike(needle),
+            )
+            .limit(8)
+        ).all()
+        doc_hits: list[dict[str, Any]] = []
+        for sfv in sfvs:
+            doc = session.scalar(select(DocumentModel).where(DocumentModel.source_file_version_id == sfv.id))
+            proj = session.get(Project, sfv.project_id)
+            if doc and proj:
+                doc_hits.append(
+                    {
+                        "document_id": doc.id,
+                        "project_id": proj.id,
+                        "project_name": proj.name,
+                        "filename": sfv.logical_filename,
+                        "version_number": sfv.version_number,
+                        "locale_pair": f"{sfv.source_locale} → {sfv.target_locale}",
+                    }
+                )
+
+        seg_rows = session.execute(
+            select(Segment, DocumentModel.id, SourceFileVersion.logical_filename, SourceFileVersion.project_id)
+            .join(DocumentModel, DocumentModel.id == Segment.document_id)
+            .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
+            .where(
+                Segment.organisation_id == actor.organisation_id,
+                SourceFileVersion.state == "ready",
+                or_(Segment.source_plain.ilike(needle), Segment.current_target_plain.ilike(needle)),
+            )
+            .limit(10)
+        ).all()
+
+        tm_hits = session.scalars(
+            select(TmEntry)
+            .where(
+                TmEntry.organisation_id == actor.organisation_id,
+                or_(TmEntry.source_plain.ilike(needle), TmEntry.target_plain.ilike(needle)),
+            )
+            .limit(8)
+        ).all()
+
+        term_hits = session.scalars(
+            select(Term)
+            .join(Termbase, Termbase.id == Term.termbase_id)
+            .where(
+                Termbase.organisation_id == actor.organisation_id,
+                Term.term_text.ilike(needle),
+            )
+            .limit(8)
+        ).all()
+
+        return {
+            "query": q.strip(),
+            "projects": [
+                {
+                    "id": p.id,
+                    "name": p.name,
+                    "status": p.status,
+                    "locale_pair": f"{p.source_locale} → {p.target_locale}",
+                }
+                for p in projects
+            ],
+            "documents": doc_hits,
+            "segments": [
+                {
+                    "segment_id": seg.id,
+                    "ordinal": seg.ordinal,
+                    "document_id": doc_id,
+                    "project_id": proj_id,
+                    "filename": fname,
+                    "source_plain": seg.source_plain[:140],
+                    "target_plain": seg.current_target_plain[:140],
+                }
+                for seg, doc_id, fname, proj_id in seg_rows
+            ],
+            "tm_entries": [
+                {
+                    "id": e.id,
+                    "tm_id": e.tm_id,
+                    "source_plain": e.source_plain[:120],
+                    "target_plain": e.target_plain[:120],
+                    "locale_pair": f"{e.source_locale} → {e.target_locale}",
+                }
+                for e in tm_hits
+            ],
+            "terms": [
+                {
+                    "id": t.id,
+                    "termbase_id": t.termbase_id,
+                    "term_text": t.term_text,
+                    "locale": t.locale,
+                    "status": t.status,
+                }
+                for t in term_hits
+            ],
+        }
+
+    @router.get("/api/v1/activity")
+    def list_workspace_activity(
+        project_id: str | None = Query(default=None),
+        action_prefix: str | None = Query(default=None),
+        limit: int = Query(default=80, ge=1, le=300),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        stmt = select(AuditEvent).where(AuditEvent.organisation_id == actor.organisation_id)
+        if project_id:
+            stmt = stmt.where(AuditEvent.project_id == project_id)
+        if action_prefix:
+            stmt = stmt.where(AuditEvent.action.like(f"{action_prefix}%"))
+        events = session.scalars(stmt.order_by(AuditEvent.created_at.desc()).limit(limit)).all()
+        users_by_id = _users_map(session, actor.organisation_id)
+        projects_by_id = {
+            p.id: p.name
+            for p in session.scalars(
+                select(Project).where(Project.organisation_id == actor.organisation_id)
+            ).all()
+        }
+        return {
+            "items": [
+                {
+                    "id": a.id,
+                    "action": a.action,
+                    "entity_type": a.entity_type,
+                    "entity_id": a.entity_id,
+                    "project_id": a.project_id,
+                    "project_name": projects_by_id.get(a.project_id or ""),
+                    "actor_id": a.actor_id,
+                    "actor_name": users_by_id[a.actor_id].display_name if a.actor_id in users_by_id else "System",
+                    "actor_role": users_by_id[a.actor_id].role if a.actor_id in users_by_id else None,
+                    "summary": a.summary,
+                    "details": a.metadata_json or {},
+                    "created_at": a.created_at.isoformat() if a.created_at else None,
+                }
+                for a in events
+            ]
+        }
+
+    @router.get("/api/v1/notifications")
+    def list_notifications(
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        rows = session.scalars(
+            select(Notification)
+            .where(Notification.recipient_user_id == actor.user_id)
+            .order_by(Notification.created_at.desc())
+            .limit(40)
+        ).all()
+        return {
+            "unread_count": sum(1 for r in rows if not r.is_read),
+            "items": [
+                {
+                    "id": r.id,
+                    "kind": r.kind,
+                    "title": r.title,
+                    "body": r.body,
+                    "link_path": r.link_path,
+                    "is_read": r.is_read,
+                    "created_at": r.created_at.isoformat() if r.created_at else None,
+                }
+                for r in rows
+            ],
+        }
+
+    @router.post("/api/v1/notifications/{notification_id}/read")
+    def mark_notification_read(
+        notification_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        row = session.get(Notification, notification_id)
+        if row is None or row.recipient_user_id != actor.user_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Notification not found.", http_status=404)
+        row.is_read = True
+        session.commit()
+        return {"id": row.id, "is_read": True}
+
+    @router.post("/api/v1/notifications/read-all")
+    def mark_all_notifications_read(
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        rows = session.scalars(
+            select(Notification).where(
+                Notification.recipient_user_id == actor.user_id,
+                Notification.is_read.is_(False),
+            )
+        ).all()
+        for r in rows:
+            r.is_read = True
+        session.commit()
+        return {"marked_read": len(rows)}
+
+    # ── AREA B: Project Settings, Assignments, Archive, Restore & Delete ─────
+
+    @router.patch("/api/v1/projects/{project_id}")
+    def update_project_settings(
+        project_id: str,
+        payload: UpdateProjectRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin", "pm"}, "update project settings")
+        proj = session.get(Project, project_id)
+        if proj is None or proj.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Project not found.", http_status=404)
+
+        if payload.name is not None:
+            proj.name = payload.name.strip()
+        if payload.description is not None:
+            proj.description = payload.description.strip()
+        if payload.client_name is not None:
+            proj.client_name = payload.client_name.strip()
+        if payload.domain is not None:
+            proj.domain = payload.domain.strip() or "general"
+        if payload.status is not None:
+            if payload.status not in {"draft", "active", "in_review", "qa", "completed", "archived"}:
+                raise CatDomainError(DiagnosticErrorCode.TAG_SYNTAX_INVALID, f"Invalid project status '{payload.status}'.")
+            proj.status = payload.status
+            if payload.status == "archived" and proj.archived_at is None:
+                proj.archived_at = utcnow()
+            elif payload.status != "archived":
+                proj.archived_at = None
+        if payload.project_manager_id is not None:
+            proj.project_manager_id = payload.project_manager_id or None
+        if payload.default_translator_id is not None:
+            proj.default_translator_id = payload.default_translator_id or None
+        if payload.default_reviewer_id is not None:
+            proj.default_reviewer_id = payload.default_reviewer_id or None
+        if payload.due_at is not None:
+            proj.due_at = parse_iso_datetime(payload.due_at) if payload.due_at != "" else None
+        if payload.primary_tm_id is not None:
+            proj.primary_tm_id = payload.primary_tm_id or None
+        if payload.primary_termbase_id is not None:
+            proj.primary_termbase_id = payload.primary_termbase_id or None
+        if payload.qa_settings is not None:
+            proj.qa_settings_json = payload.qa_settings
+
+        proj.updated_at = utcnow()
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=proj.id,
+            actor_id=actor.user_id,
+            action="project.updated",
+            entity_type="project",
+            entity_id=proj.id,
+            summary=f"Updated settings and assignments for project '{proj.name}'.",
+        )
+        session.commit()
+        return serialize_project_summary(session, proj)
+
+    @router.post("/api/v1/projects/{project_id}/archive")
+    def archive_project(
+        project_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin", "pm"}, "archive project")
+        proj = session.get(Project, project_id)
+        if proj is None or proj.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Project not found.", http_status=404)
+        proj.status = "archived"
+        proj.archived_at = utcnow()
+        proj.updated_at = utcnow()
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=proj.id,
+            actor_id=actor.user_id,
+            action="project.archived",
+            entity_type="project",
+            entity_id=proj.id,
+            summary=f"Archived project '{proj.name}'. All translations and artifacts remain preserved.",
+        )
+        session.commit()
+        return serialize_project_summary(session, proj)
+
+    @router.post("/api/v1/projects/{project_id}/restore")
+    def restore_project(
+        project_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin", "pm"}, "restore project")
+        proj = session.get(Project, project_id)
+        if proj is None or proj.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Project not found.", http_status=404)
+        proj.status = "active"
+        proj.archived_at = None
+        proj.updated_at = utcnow()
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=proj.id,
+            actor_id=actor.user_id,
+            action="project.restored",
+            entity_type="project",
+            entity_id=proj.id,
+            summary=f"Restored project '{proj.name}' to active workspace.",
+        )
+        session.commit()
+        return serialize_project_summary(session, proj)
+
+    @router.delete("/api/v1/projects/{project_id}")
+    def delete_project_controlled(
+        project_id: str,
+        confirm_name: str = Query(default=""),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin"}, "permanently delete project")
+        proj = session.get(Project, project_id)
+        if proj is None or proj.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Project not found.", http_status=404)
+        if proj.status != "archived":
+            raise CatDomainError(
+                DiagnosticErrorCode.EXPORT_BLOCKED_BY_QA,
+                "Active projects cannot be permanently deleted directly. Archive the project first to protect completed translation work.",
+                http_status=422,
+                recovery_hint="Archive the project first, then confirm deletion by exact project name if permanent removal is required.",
+            )
+        if confirm_name.strip() != proj.name:
+            raise CatDomainError(
+                DiagnosticErrorCode.EXPORT_BLOCKED_BY_QA,
+                "Confirmation project name does not match.",
+                http_status=422,
+                recovery_hint=f"Pass confirm_name='{proj.name}' to confirm permanent deletion.",
+            )
+        pname = proj.name
+        session.delete(proj)
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=None,
+            actor_id=actor.user_id,
+            action="project.deleted",
+            entity_type="project",
+            entity_id=project_id,
+            summary=f"Permanently deleted archived project '{pname}'.",
+        )
+        session.commit()
+        return {"deleted_project_id": project_id, "name": pname}
+
+    # ── AREA C, H, I, J: Document Assignment, Workflow, Batch QA & Deliveries ─
+
+    @router.patch("/api/v1/documents/{document_id}")
+    def update_document_assignment(
+        document_id: str,
+        payload: UpdateDocumentRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin", "pm", "reviewer"}, "update document assignments")
+        doc, sfv = resolve_document_and_version(session, document_id, actor)
+        proj = session.get(Project, sfv.project_id)
+        assert proj is not None
+
+        if payload.assigned_translator_id is not None:
+            new_t = payload.assigned_translator_id or None
+            if new_t and new_t != sfv.assigned_translator_id and new_t != actor.user_id:
+                session.add(
+                    Notification(
+                        organisation_id=actor.organisation_id,
+                        recipient_user_id=new_t,
+                        kind="assignment",
+                        title=f"Assigned as Translator: {sfv.logical_filename}",
+                        body=f"You have been assigned to translate '{sfv.logical_filename}' in '{proj.name}'.",
+                        link_path=f"/projects/{proj.id}/documents/{doc.id}/editor",
+                    )
+                )
+            sfv.assigned_translator_id = new_t
+
+        if payload.assigned_reviewer_id is not None:
+            new_r = payload.assigned_reviewer_id or None
+            if new_r and new_r != sfv.assigned_reviewer_id and new_r != actor.user_id:
+                session.add(
+                    Notification(
+                        organisation_id=actor.organisation_id,
+                        recipient_user_id=new_r,
+                        kind="assignment",
+                        title=f"Assigned as Reviewer: {sfv.logical_filename}",
+                        body=f"You have been assigned to review '{sfv.logical_filename}' in '{proj.name}'.",
+                        link_path=f"/projects/{proj.id}/documents/{doc.id}/editor",
+                    )
+                )
+            sfv.assigned_reviewer_id = new_r
+
+        if payload.due_at is not None:
+            sfv.due_at = parse_iso_datetime(payload.due_at) if payload.due_at != "" else None
+
+        if payload.workflow_status is not None:
+            valid_wf = {"in_translation", "in_review", "qa_check", "approved", "delivered"}
+            if payload.workflow_status not in valid_wf:
+                raise CatDomainError(DiagnosticErrorCode.TAG_SYNTAX_INVALID, "Invalid workflow status.")
+            sfv.workflow_status = payload.workflow_status
+
+        sfv.updated_at = utcnow()
+        proj.updated_at = utcnow()
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=proj.id,
+            actor_id=actor.user_id,
+            action="document.assignment_updated",
+            entity_type="document",
+            entity_id=doc.id,
+            summary=f"Updated assignments/deadline for '{sfv.logical_filename}' v{sfv.version_number}.",
+        )
+        session.commit()
+        return get_document_details(session, doc.id, actor)
+
+    @router.post("/api/v1/documents/{document_id}/workflow")
+    def transition_document_workflow(
+        document_id: str,
+        payload: DocumentWorkflowTransitionRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        doc, sfv = resolve_document_and_version(session, document_id, actor)
+        proj = session.get(Project, sfv.project_id)
+        assert proj is not None
+
+        target = payload.target_workflow_status.strip()
+        allowed = {"in_translation", "in_review", "qa_check", "approved", "delivered"}
+        if target not in allowed:
+            raise CatDomainError(
+                DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+                f"Invalid workflow stage '{target}'.",
+                http_status=400,
+            )
+
+        if target in {"approved", "delivered"}:
+            require_roles(actor, {"reviewer", "pm", "admin"}, f"mark document as '{target}'")
+            blocking = session.scalar(
+                select(func.count(Segment.id)).where(
+                    Segment.document_id == doc.id,
+                    Segment.has_blocking_qa.is_(True),
+                )
+            ) or 0
+            if blocking > 0:
+                raise CatDomainError(
+                    DiagnosticErrorCode.EXPORT_BLOCKED_BY_QA,
+                    f"Cannot mark document '{target}' while {blocking} segment(s) have unresolved blocking QA errors.",
+                    http_status=422,
+                    recovery_hint="Resolve blocking QA errors in the CAT Editor before approving or delivering.",
+                )
+
+        prev = sfv.workflow_status
+        sfv.workflow_status = target
+        sfv.updated_at = utcnow()
+        proj.updated_at = utcnow()
+
+        if target == "in_review" and sfv.assigned_reviewer_id and sfv.assigned_reviewer_id != actor.user_id:
+            session.add(
+                Notification(
+                    organisation_id=actor.organisation_id,
+                    recipient_user_id=sfv.assigned_reviewer_id,
+                    kind="review_ready",
+                    title=f"Ready for Review: {sfv.logical_filename}",
+                    body=payload.note.strip() or f"'{sfv.logical_filename}' was submitted for review by {actor.display_name}.",
+                    link_path=f"/projects/{proj.id}/documents/{doc.id}/editor",
+                )
+            )
+        elif target == "in_translation" and prev in {"in_review", "qa_check", "approved"} and sfv.assigned_translator_id:
+            session.add(
+                Notification(
+                    organisation_id=actor.organisation_id,
+                    recipient_user_id=sfv.assigned_translator_id,
+                    kind="returned",
+                    title=f"Returned for Revision: {sfv.logical_filename}",
+                    body=payload.note.strip() or f"Reviewer {actor.display_name} returned '{sfv.logical_filename}' for corrections.",
+                    link_path=f"/projects/{proj.id}/documents/{doc.id}/editor",
+                )
+            )
+
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=proj.id,
+            actor_id=actor.user_id,
+            action="document.workflow_changed",
+            entity_type="document",
+            entity_id=doc.id,
+            summary=f"Changed '{sfv.logical_filename}' workflow stage from '{prev}' to '{target}'.",
+            metadata={"from": prev, "to": target, "note": payload.note.strip()},
+        )
+        session.commit()
+        return get_document_details(session, doc.id, actor)
+
+    @router.post("/api/v1/documents/{document_id}/qa/run")
+    def execute_batch_document_qa(
+        document_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return rerun_document_qa(session, document_id=document_id, actor=actor)
+
+    @router.get("/api/v1/documents/{document_id}/deliveries")
+    def list_document_deliveries(
+        document_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        doc, _sfv = resolve_document_and_version(session, document_id, actor)
+        users_by_id = _users_map(session, actor.organisation_id)
+        rows = session.scalars(
+            select(ExportDelivery)
+            .where(ExportDelivery.document_id == doc.id)
+            .order_by(ExportDelivery.created_at.desc())
+        ).all()
+        return {
+            "items": [
+                {
+                    "id": d.id,
+                    "document_id": d.document_id,
+                    "project_id": d.project_id,
+                    "artifact_id": d.artifact_id,
+                    "export_format": d.export_format,
+                    "filename": d.filename,
+                    "sha256": d.sha256,
+                    "size_bytes": int(d.size_bytes),
+                    "exported_by": d.exported_by,
+                    "exported_by_name": users_by_id[d.exported_by].display_name if d.exported_by in users_by_id else "System",
+                    "qa_errors_count": d.qa_errors_count,
+                    "qa_warnings_count": d.qa_warnings_count,
+                    "validation": d.validation_json or {},
+                    "notes": d.notes,
+                    "download_url": f"/api/v1/artifacts/{d.artifact_id}/download",
+                    "created_at": d.created_at.isoformat() if d.created_at else None,
+                }
+                for d in rows
+            ]
+        }
+
+    @router.get("/api/v1/deliveries")
+    def list_project_or_org_deliveries(
+        project_id: str | None = Query(default=None),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        stmt = select(ExportDelivery).where(ExportDelivery.organisation_id == actor.organisation_id)
+        if project_id:
+            stmt = stmt.where(ExportDelivery.project_id == project_id)
+        rows = session.scalars(stmt.order_by(ExportDelivery.created_at.desc()).limit(60)).all()
+        users_by_id = _users_map(session, actor.organisation_id)
+        return {
+            "items": [
+                {
+                    "id": d.id,
+                    "document_id": d.document_id,
+                    "project_id": d.project_id,
+                    "artifact_id": d.artifact_id,
+                    "export_format": d.export_format,
+                    "filename": d.filename,
+                    "sha256": d.sha256,
+                    "size_bytes": int(d.size_bytes),
+                    "exported_by_name": users_by_id[d.exported_by].display_name if d.exported_by in users_by_id else "System",
+                    "qa_errors_count": d.qa_errors_count,
+                    "qa_warnings_count": d.qa_warnings_count,
+                    "validation": d.validation_json or {},
+                    "notes": d.notes,
+                    "download_url": f"/api/v1/artifacts/{d.artifact_id}/download",
+                    "created_at": d.created_at.isoformat() if d.created_at else None,
+                }
+                for d in rows
+            ]
+        }
+
+    # ── AREA I: Segment Comments & Reviewer Segment Actions ──────────────────
+
+    @router.get("/api/v1/segments/{segment_id}/comments")
+    def list_segment_comments(
+        segment_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        seg = session.get(Segment, segment_id)
+        if seg is None or seg.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Segment not found.", http_status=404)
+        users_by_id = _users_map(session, actor.organisation_id)
+        rows = session.scalars(
+            select(SegmentComment)
+            .where(SegmentComment.segment_id == seg.id)
+            .order_by(SegmentComment.created_at.asc())
+        ).all()
+        return {
+            "items": [
+                {
+                    "id": c.id,
+                    "segment_id": c.segment_id,
+                    "document_id": c.document_id,
+                    "author_id": c.author_id,
+                    "author_name": users_by_id[c.author_id].display_name if c.author_id in users_by_id else "System",
+                    "author_role": users_by_id[c.author_id].role if c.author_id in users_by_id else None,
+                    "comment_kind": c.comment_kind,
+                    "body": c.body,
+                    "resolved": c.resolved,
+                    "resolved_by_name": users_by_id[c.resolved_by].display_name if c.resolved_by in users_by_id else None,
+                    "resolved_at": c.resolved_at.isoformat() if c.resolved_at else None,
+                    "created_at": c.created_at.isoformat() if c.created_at else None,
+                }
+                for c in rows
+            ]
+        }
+
+    @router.post("/api/v1/segments/{segment_id}/comments", status_code=201)
+    def add_segment_comment(
+        segment_id: str,
+        payload: CreateSegmentCommentRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        seg = session.get(Segment, segment_id)
+        if seg is None or seg.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Segment not found.", http_status=404)
+
+        kind = payload.comment_kind.strip()
+        if kind not in {"comment", "issue", "review_feedback", "return_for_correction"}:
+            raise CatDomainError(DiagnosticErrorCode.TAG_SYNTAX_INVALID, f"Unsupported comment kind '{kind}'.")
+        if kind == "return_for_correction":
+            require_roles(actor, {"reviewer", "pm", "admin"}, "return segment for correction")
+
+        row = SegmentComment(
+            organisation_id=actor.organisation_id,
+            project_id=seg.project_id,
+            document_id=seg.document_id,
+            segment_id=seg.id,
+            author_id=actor.user_id,
+            comment_kind=kind,
+            body=payload.body.strip(),
+            resolved=False,
+        )
+        session.add(row)
+
+        if kind == "return_for_correction":
+            next_rev = seg.current_revision_no + 1
+            seg.current_revision_no = next_rev
+            seg.status = "draft"
+            seg.updated_at = utcnow()
+            session.add(
+                SegmentRevision(
+                    segment_id=seg.id,
+                    revision_no=next_rev,
+                    based_on_revision_no=next_rev - 1,
+                    target_text=seg.current_target_text,
+                    target_plain=seg.current_target_plain,
+                    tag_snapshot_json=extract_tag_tokens_snapshot(seg.current_target_text),
+                    status="draft",
+                    origin="review_edit",
+                    author_id=actor.user_id,
+                    idempotency_key=f"return:{seg.id}:r{next_rev}",
+                    comment=f"Returned for correction: {payload.body.strip()[:200]}",
+                )
+            )
+            doc = session.get(DocumentModel, seg.document_id)
+            sfv = session.get(SourceFileVersion, doc.source_file_version_id) if doc else None
+            if sfv and sfv.assigned_translator_id and sfv.assigned_translator_id != actor.user_id:
+                session.add(
+                    Notification(
+                        organisation_id=actor.organisation_id,
+                        recipient_user_id=sfv.assigned_translator_id,
+                        kind="segment_returned",
+                        title=f"Segment #{seg.ordinal} returned for correction",
+                        body=payload.body.strip()[:240],
+                        link_path=f"/projects/{seg.project_id}/documents/{seg.document_id}/editor",
+                    )
+                )
+
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=seg.project_id,
+            actor_id=actor.user_id,
+            action=f"segment.comment_{kind}",
+            entity_type="segment",
+            entity_id=seg.id,
+            summary=f"Added {kind.replace('_', ' ')} on segment #{seg.ordinal}.",
+        )
+        session.commit()
+        return {
+            "id": row.id,
+            "segment_id": seg.id,
+            "segment_status": seg.status,
+            "current_revision_no": seg.current_revision_no,
+            "comment_kind": row.comment_kind,
+            "body": row.body,
+            "author_name": actor.display_name,
+            "resolved": False,
+            "created_at": row.created_at.isoformat(),
+        }
+
+    @router.patch("/api/v1/comments/{comment_id}")
+    def resolve_or_reopen_comment(
+        comment_id: str,
+        payload: ResolveSegmentCommentRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        row = session.get(SegmentComment, comment_id)
+        if row is None or row.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Comment not found.", http_status=404)
+        row.resolved = payload.resolved
+        row.resolved_by = actor.user_id if payload.resolved else None
+        row.resolved_at = utcnow() if payload.resolved else None
+        session.commit()
+        return {"id": row.id, "resolved": row.resolved}
+
+    @router.post("/api/v1/segments/{segment_id}/review-action")
+    def perform_segment_review_action(
+        segment_id: str,
+        payload: SegmentReviewActionRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"reviewer", "pm", "admin"}, f"segment review action '{payload.action}'")
+        seg = session.get(Segment, segment_id)
+        if seg is None or seg.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Segment not found.", http_status=404)
+
+        action = payload.action.strip()
+        status_map = {
+            "approve": "reviewed",
+            "lock": "locked",
+            "unlock": "confirmed" if seg.current_target_plain.strip() else "untranslated",
+            "return_for_correction": "draft",
+        }
+        if action not in status_map:
+            raise CatDomainError(DiagnosticErrorCode.TAG_SYNTAX_INVALID, f"Unknown review action '{action}'.")
+
+        if action in {"approve", "lock"} and (not seg.current_target_plain.strip() or seg.has_blocking_qa):
+            raise CatDomainError(
+                DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,
+                "Cannot approve or lock an empty segment or a segment with unresolved blocking QA errors.",
+                http_status=422,
+            )
+
+        next_status = status_map[action]
+        next_rev = seg.current_revision_no + 1
+        seg.current_revision_no = next_rev
+        seg.status = next_status
+        seg.updated_at = utcnow()
+
+        session.add(
+            SegmentRevision(
+                segment_id=seg.id,
+                revision_no=next_rev,
+                based_on_revision_no=next_rev - 1,
+                target_text=seg.current_target_text,
+                target_plain=seg.current_target_plain,
+                tag_snapshot_json=extract_tag_tokens_snapshot(seg.current_target_text),
+                status=next_status,
+                origin="review_edit",
+                author_id=actor.user_id,
+                idempotency_key=f"review:{action}:{seg.id}:r{next_rev}",
+                comment=payload.note.strip() or f"Reviewer action: {action}",
+            )
+        )
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=seg.project_id,
+            actor_id=actor.user_id,
+            action=f"segment.review_{action}",
+            entity_type="segment",
+            entity_id=seg.id,
+            summary=f"Reviewer '{actor.display_name}' applied '{action}' on segment #{seg.ordinal} (→ {next_status}).",
+        )
+        session.commit()
+        return {
+            "segment_id": seg.id,
+            "status": seg.status,
+            "current_revision_no": seg.current_revision_no,
+        }
+
+    # ── AREA F & G: Dedicated Translation Memory & Termbase CRUD ─────────────
+
+    @router.get("/api/v1/tms/{tm_id}")
+    def read_tm_detail(
+        tm_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        tm = session.get(TranslationMemory, tm_id)
+        if tm is None or tm.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Translation memory not found.", http_status=404)
+        cnt = session.scalar(select(func.count(TmEntry.id)).where(TmEntry.tm_id == tm.id)) or 0
+        linked_projects = session.scalars(
+            select(Project).where(Project.primary_tm_id == tm.id, Project.organisation_id == actor.organisation_id)
+        ).all()
+        return {
+            "id": tm.id,
+            "name": tm.name,
+            "description": tm.description,
+            "source_locale": tm.source_locale,
+            "target_locale": tm.target_locale,
+            "is_writable": tm.is_writable,
+            "entry_count": int(cnt),
+            "linked_projects": [{"id": p.id, "name": p.name} for p in linked_projects],
+            "created_at": tm.created_at.isoformat() if tm.created_at else None,
+        }
+
+    @router.patch("/api/v1/tms/{tm_id}")
+    def update_tm_metadata(
+        tm_id: str,
+        payload: UpdateTmRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin", "pm", "reviewer"}, "update translation memory")
+        tm = session.get(TranslationMemory, tm_id)
+        if tm is None or tm.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Translation memory not found.", http_status=404)
+        if payload.name is not None:
+            tm.name = payload.name.strip()
+        if payload.description is not None:
+            tm.description = payload.description.strip()
+        if payload.is_writable is not None:
+            tm.is_writable = payload.is_writable
+        session.commit()
+        return read_tm_detail(tm.id, session=session, actor=actor)
+
+    @router.delete("/api/v1/tms/{tm_id}")
+    def delete_tm(
+        tm_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin", "pm"}, "delete translation memory")
+        tm = session.get(TranslationMemory, tm_id)
+        if tm is None or tm.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Translation memory not found.", http_status=404)
+        if session.get_bind().dialect.name == "sqlite":
+            session.execute(text("DELETE FROM tm_entries_fts WHERE tm_id = :tmid"), {"tmid": tm.id})
+        name = tm.name
+        session.delete(tm)
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=None,
+            actor_id=actor.user_id,
+            action="tm.deleted",
+            entity_type="tm",
+            entity_id=tm_id,
+            summary=f"Deleted translation memory '{name}'.",
+        )
+        session.commit()
+        return {"deleted_tm_id": tm_id}
+
+    @router.get("/api/v1/tms/{tm_id}/entries")
+    def list_tm_entries(
+        tm_id: str,
+        search: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=100, ge=1, le=500),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        tm = session.get(TranslationMemory, tm_id)
+        if tm is None or tm.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Translation memory not found.", http_status=404)
+        stmt = select(TmEntry).where(TmEntry.tm_id == tm.id)
+        if search and search.strip():
+            q = f"%{search.strip()}%"
+            stmt = stmt.where(or_(TmEntry.source_plain.ilike(q), TmEntry.target_plain.ilike(q)))
+        if status and status != "all":
+            stmt = stmt.where(TmEntry.status == status)
+        total = session.scalar(stmt.with_only_columns(func.count(TmEntry.id)).order_by(None)) or 0
+        rows = session.scalars(stmt.order_by(TmEntry.updated_at.desc()).offset(offset).limit(limit)).all()
+        return {
+            "tm_id": tm.id,
+            "total": int(total),
+            "items": [
+                {
+                    "id": r.id,
+                    "source_locale": r.source_locale,
+                    "target_locale": r.target_locale,
+                    "source_text": r.source_text,
+                    "target_text": r.target_text,
+                    "source_plain": r.source_plain,
+                    "target_plain": r.target_plain,
+                    "status": r.status,
+                    "origin": r.origin,
+                    "usage_count": r.usage_count,
+                    "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+                }
+                for r in rows
+            ],
+        }
+
+    @router.post("/api/v1/tms/{tm_id}/entries", status_code=201)
+    def add_manual_tm_entry(
+        tm_id: str,
+        payload: UpsertTmEntryRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin", "pm", "reviewer", "translator"}, "add TM entry")
+        tm = session.get(TranslationMemory, tm_id)
+        if tm is None or tm.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Translation memory not found.", http_status=404)
+        src_plain = render_plain_text(payload.source_text.strip())
+        tgt_plain = render_plain_text(payload.target_text.strip())
+        src_norm = normalize_for_matching(src_plain, tm.source_locale)
+        entry = TmEntry(
+            tm_id=tm.id,
+            organisation_id=actor.organisation_id,
+            source_locale=tm.source_locale,
+            target_locale=tm.target_locale,
+            source_text=payload.source_text.strip(),
+            target_text=payload.target_text.strip(),
+            source_plain=src_plain,
+            target_plain=tgt_plain,
+            source_norm=src_norm,
+            source_hash=compute_source_hash(src_norm),
+            context_hash=None,
+            tag_signature=compute_tag_signature(payload.source_text.strip()),
+            status=payload.status if payload.status in {"approved", "unapproved", "deprecated"} else "approved",
+            origin="human",
+            provenance_json={"added_by": actor.user_id},
+            usage_count=1,
+        )
+        session.add(entry)
+        session.flush()
+        if session.get_bind().dialect.name == "sqlite":
+            session.execute(
+                text(
+                    "INSERT INTO tm_entries_fts (entry_id, tm_id, source_locale, target_locale, source_norm, target_plain) "
+                    "VALUES (:eid, :tmid, :sloc, :tloc, :snorm, :tplain)"
+                ),
+                {
+                    "eid": entry.id,
+                    "tmid": tm.id,
+                    "sloc": entry.source_locale,
+                    "tloc": entry.target_locale,
+                    "snorm": entry.source_norm,
+                    "tplain": entry.target_plain,
+                },
+            )
+        session.commit()
+        return {"id": entry.id, "status": entry.status}
+
+    @router.patch("/api/v1/tms/{tm_id}/entries/{entry_id}")
+    def update_tm_entry(
+        tm_id: str,
+        entry_id: str,
+        payload: UpsertTmEntryRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin", "pm", "reviewer"}, "edit TM entry")
+        entry = session.get(TmEntry, entry_id)
+        if entry is None or entry.tm_id != tm_id or entry.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "TM entry not found.", http_status=404)
+        entry.source_text = payload.source_text.strip()
+        entry.target_text = payload.target_text.strip()
+        entry.source_plain = render_plain_text(entry.source_text)
+        entry.target_plain = render_plain_text(entry.target_text)
+        entry.source_norm = normalize_for_matching(entry.source_plain, entry.source_locale)
+        entry.source_hash = compute_source_hash(entry.source_norm)
+        entry.tag_signature = compute_tag_signature(entry.source_text)
+        if payload.status in {"approved", "unapproved", "deprecated"}:
+            entry.status = payload.status
+        entry.updated_at = utcnow()
+        if session.get_bind().dialect.name == "sqlite":
+            session.execute(text("DELETE FROM tm_entries_fts WHERE entry_id = :eid"), {"eid": entry.id})
+            session.execute(
+                text(
+                    "INSERT INTO tm_entries_fts (entry_id, tm_id, source_locale, target_locale, source_norm, target_plain) "
+                    "VALUES (:eid, :tmid, :sloc, :tloc, :snorm, :tplain)"
+                ),
+                {
+                    "eid": entry.id,
+                    "tmid": entry.tm_id,
+                    "sloc": entry.source_locale,
+                    "tloc": entry.target_locale,
+                    "snorm": entry.source_norm,
+                    "tplain": entry.target_plain,
+                },
+            )
+        session.commit()
+        return {"id": entry.id, "status": entry.status}
+
+    @router.delete("/api/v1/tms/{tm_id}/entries/{entry_id}")
+    def delete_tm_entry(
+        tm_id: str,
+        entry_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin", "pm", "reviewer"}, "delete TM entry")
+        entry = session.get(TmEntry, entry_id)
+        if entry is None or entry.tm_id != tm_id or entry.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "TM entry not found.", http_status=404)
+        if session.get_bind().dialect.name == "sqlite":
+            session.execute(text("DELETE FROM tm_entries_fts WHERE entry_id = :eid"), {"eid": entry.id})
+        session.delete(entry)
+        session.commit()
+        return {"deleted_entry_id": entry_id}
+
+    @router.patch("/api/v1/termbases/{tb_id}")
+    def update_termbase_metadata(
+        tb_id: str,
+        payload: UpdateTermbaseRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin", "pm", "reviewer"}, "update termbase")
+        tb = session.get(Termbase, tb_id)
+        if tb is None or tb.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Termbase not found.", http_status=404)
+        if payload.name is not None:
+            tb.name = payload.name.strip()
+        if payload.description is not None:
+            tb.description = payload.description.strip()
+        session.commit()
+        return {"id": tb.id, "name": tb.name, "description": tb.description}
+
+    @router.delete("/api/v1/termbases/{tb_id}")
+    def delete_termbase(
+        tb_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin", "pm"}, "delete termbase")
+        tb = session.get(Termbase, tb_id)
+        if tb is None or tb.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Termbase not found.", http_status=404)
+        session.delete(tb)
+        session.commit()
+        return {"deleted_termbase_id": tb_id}
+
+    @router.put("/api/v1/termbases/{tb_id}/concepts/{concept_id}")
+    def replace_term_concept(
+        tb_id: str,
+        concept_id: str,
+        payload: CreateConceptRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin", "pm", "reviewer"}, "edit terminology concept")
+        tb = session.get(Termbase, tb_id)
+        concept = session.get(TermConcept, concept_id)
+        if tb is None or tb.organisation_id != actor.organisation_id or concept is None or concept.termbase_id != tb.id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Term concept not found.", http_status=404)
+
+        concept.domain = payload.domain.strip()
+        concept.definition = payload.definition.strip()
+        for existing_term in list(concept.terms):
+            session.delete(existing_term)
+        session.flush()
+        for item in payload.terms:
+            loc = canonicalize_bcp47(item.locale)
+            t_text = item.term_text.strip()
+            if not t_text:
+                continue
+            status = item.status.strip().lower()
+            if status not in {"preferred", "admitted", "forbidden"}:
+                status = "preferred"
+            session.add(
+                Term(
+                    concept_id=concept.id,
+                    termbase_id=tb.id,
+                    locale=loc,
+                    term_text=t_text,
+                    term_norm=normalize_for_matching(t_text, loc),
+                    status=status,
+                    part_of_speech=item.part_of_speech.strip(),
+                    note=item.note.strip(),
+                )
+            )
+        session.commit()
+        return {"concept_id": concept.id}
+
+    @router.delete("/api/v1/termbases/{tb_id}/concepts/{concept_id}")
+    def delete_term_concept(
+        tb_id: str,
+        concept_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin", "pm", "reviewer"}, "delete terminology concept")
+        tb = session.get(Termbase, tb_id)
+        concept = session.get(TermConcept, concept_id)
+        if tb is None or tb.organisation_id != actor.organisation_id or concept is None or concept.termbase_id != tb.id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Term concept not found.", http_status=404)
+        session.delete(concept)
+        session.commit()
+        return {"deleted_concept_id": concept_id}
+
+    # ── AREA H & L: Cross-Project QA Center & Explainable Reports ────────────
+
+    @router.get("/api/v1/qa/overview")
+    def read_qa_workspace_overview(
+        project_id: str | None = Query(default=None),
+        severity: str | None = Query(default=None),
+        status: str | None = Query(default="open"),  # open | overridden | all
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        projects = {
+            p.id: p
+            for p in session.scalars(
+                select(Project).where(
+                    Project.organisation_id == actor.organisation_id,
+                    Project.status != "archived",
+                )
+            ).all()
+        }
+        sfv_stmt = select(SourceFileVersion).where(
+            SourceFileVersion.organisation_id == actor.organisation_id,
+            SourceFileVersion.state == "ready",
+        )
+        if project_id:
+            sfv_stmt = sfv_stmt.where(SourceFileVersion.project_id == project_id)
+        sfvs = session.scalars(sfv_stmt).all()
+
+        findings_out: list[dict[str, Any]] = []
+        rule_counts: dict[str, int] = {}
+        open_errors = 0
+        open_warnings = 0
+        overridden_total = 0
+
+        for sfv in sfvs:
+            proj = projects.get(sfv.project_id)
+            if proj is None:
+                continue
+            doc = session.scalar(select(DocumentModel).where(DocumentModel.source_file_version_id == sfv.id))
+            if doc is None:
+                continue
+            segs = session.scalars(
+                select(Segment)
+                .where(Segment.document_id == doc.id)
+                .options(selectinload(Segment.qa_findings))
+                .order_by(Segment.ordinal.asc())
+            ).all()
+            for s in segs:
+                for f in s.qa_findings:
+                    if f.revision_no != s.current_revision_no:
+                        continue
+                    st = "overridden" if f.overridden else "open"
+                    if st == "open":
+                        rule_counts[f.rule_id] = rule_counts.get(f.rule_id, 0) + 1
+                        if f.severity == "error":
+                            open_errors += 1
+                        elif f.severity == "warning":
+                            open_warnings += 1
+                    else:
+                        overridden_total += 1
+
+                    if severity and severity != "all" and f.severity != severity:
+                        continue
+                    if status and status != "all" and st != status:
+                        continue
+
+                    findings_out.append(
+                        {
+                            "id": f.id,
+                            "project_id": proj.id,
+                            "project_name": proj.name,
+                            "document_id": doc.id,
+                            "filename": sfv.logical_filename,
+                            "segment_id": s.id,
+                            "segment_ordinal": s.ordinal,
+                            "source_plain": s.source_plain[:160],
+                            "target_plain": s.current_target_plain[:160],
+                            "rule_id": f.rule_id,
+                            "severity": f.severity,
+                            "scope": f.scope,
+                            "message": f.message,
+                            "status": st,
+                            "can_override": f.can_override,
+                            "overridden_reason": f.override_reason,
+                        }
+                    )
+
+        return {
+            "summary": {
+                "open_errors": open_errors,
+                "open_warnings": open_warnings,
+                "overridden_count": overridden_total,
+                "by_rule": rule_counts,
+            },
+            "findings": findings_out[:300],
+        }
+
+    @router.get("/api/v1/reports/summary")
+    def read_enterprise_reports(
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        projects = session.scalars(
+            select(Project)
+            .where(Project.organisation_id == actor.organisation_id)
+            .order_by(Project.updated_at.desc())
+        ).all()
+        project_rows = [serialize_project_summary(session, p) for p in projects if p.status != "archived"]
+
+        users = session.scalars(
+            select(User).where(User.organisation_id == actor.organisation_id).order_by(User.display_name.asc())
+        ).all()
+        sfvs = session.scalars(
+            select(SourceFileVersion).where(
+                SourceFileVersion.organisation_id == actor.organisation_id,
+                SourceFileVersion.state == "ready",
+            )
+        ).all()
+
+        workload_by_user: dict[str, dict[str, Any]] = {
+            u.id: {
+                "user_id": u.id,
+                "display_name": u.display_name,
+                "role": u.role,
+                "job_title": u.job_title,
+                "assigned_translation_docs": 0,
+                "assigned_review_docs": 0,
+                "assigned_words": 0,
+                "revisions_authored": 0,
+            }
+            for u in users
+        }
+        for sfv in sfvs:
+            doc = session.scalar(select(DocumentModel).where(DocumentModel.source_file_version_id == sfv.id))
+            words = 0
+            if doc:
+                words = int(
+                    session.scalar(
+                        select(func.coalesce(func.sum(Segment.word_count), 0)).where(Segment.document_id == doc.id)
+                    )
+                    or 0
+                )
+            if sfv.assigned_translator_id in workload_by_user:
+                workload_by_user[sfv.assigned_translator_id]["assigned_translation_docs"] += 1
+                workload_by_user[sfv.assigned_translator_id]["assigned_words"] += words
+            if sfv.assigned_reviewer_id in workload_by_user:
+                workload_by_user[sfv.assigned_reviewer_id]["assigned_review_docs"] += 1
+
+        rev_counts = session.execute(
+            select(SegmentRevision.author_id, func.count(SegmentRevision.id))
+            .join(Segment, Segment.id == SegmentRevision.segment_id)
+            .where(Segment.organisation_id == actor.organisation_id, SegmentRevision.author_id.is_not(None))
+            .group_by(SegmentRevision.author_id)
+        ).all()
+        for uid, cnt in rev_counts:
+            if uid in workload_by_user:
+                workload_by_user[uid]["revisions_authored"] = int(cnt)
+
+        tms_count = session.scalar(
+            select(func.count(TranslationMemory.id)).where(TranslationMemory.organisation_id == actor.organisation_id)
+        ) or 0
+        tm_entries_count = session.scalar(
+            select(func.count(TmEntry.id)).where(TmEntry.organisation_id == actor.organisation_id)
+        ) or 0
+        tbs_count = session.scalar(
+            select(func.count(Termbase.id)).where(Termbase.organisation_id == actor.organisation_id)
+        ) or 0
+        terms_count = session.scalar(
+            select(func.count(Term.id))
+            .join(Termbase, Termbase.id == Term.termbase_id)
+            .where(Termbase.organisation_id == actor.organisation_id)
+        ) or 0
+        deliveries_count = session.scalar(
+            select(func.count(ExportDelivery.id)).where(ExportDelivery.organisation_id == actor.organisation_id)
+        ) or 0
+
+        return {
+            "metric_definitions": {
+                "word_count_method": "Unicode whitespace/punctuation token count computed on plain source text excluding inline formatting tags.",
+                "completion_pct_method": "Percentage of segments in confirmed, reviewed, or locked state out of total segments in active (ready) document versions.",
+            },
+            "projects": project_rows,
+            "team_workload": list(workload_by_user.values()),
+            "resources": {
+                "translation_memories": int(tms_count),
+                "tm_entries": int(tm_entries_count),
+                "termbases": int(tbs_count),
+                "terms": int(terms_count),
+                "exported_deliverables": int(deliveries_count),
+            },
+        }
+
+    # ── AREA K, M, O: Enterprise Administration & Diagnostics ────────────────
+
+    @router.get("/api/v1/admin/users")
+    def admin_list_users(
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin", "pm"}, "view workspace team")
+        users = session.scalars(
+            select(User)
+            .where(User.organisation_id == actor.organisation_id)
+            .order_by(User.created_at.asc())
+        ).all()
+        return {"items": [_serialize_user(u) for u in users]}
+
+    @router.post("/api/v1/admin/users", status_code=201)
+    def admin_create_user(
+        payload: AdminCreateUserRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin"}, "create workspace user")
+        role = payload.role.strip().lower()
+        if role not in {"admin", "pm", "translator", "reviewer"}:
+            raise CatDomainError(DiagnosticErrorCode.TAG_SYNTAX_INVALID, f"Invalid role '{role}'.")
+        email_norm = payload.email.strip().lower()
+        existing = session.scalar(select(User).where(func.lower(User.email) == email_norm))
+        if existing is not None:
+            raise CatDomainError(
+                DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+                f"A user with email '{email_norm}' already exists.",
+                http_status=409,
+            )
+        user = User(
+            organisation_id=actor.organisation_id,
+            email=email_norm,
+            display_name=payload.display_name.strip(),
+            role=role,
+            job_title=payload.job_title.strip(),
+            is_active=True,
+            password_hash=hash_password(payload.password),
+        )
+        session.add(user)
+        session.flush()
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=None,
+            actor_id=actor.user_id,
+            action="admin.user_created",
+            entity_type="user",
+            entity_id=user.id,
+            summary=f"Created user '{user.display_name}' ({user.email}) with role '{user.role}'.",
+        )
+        session.commit()
+        return _serialize_user(user)
+
+    @router.patch("/api/v1/admin/users/{user_id}")
+    def admin_update_user(
+        user_id: str,
+        payload: AdminUpdateUserRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin"}, "modify user role or status")
+        user = session.get(User, user_id)
+        if user is None or user.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "User not found.", http_status=404)
+
+        if user.id == actor.user_id and payload.is_active is False:
+            raise CatDomainError(
+                DiagnosticErrorCode.EXPORT_BLOCKED_BY_QA,
+                "Administrators cannot deactivate their own active account.",
+                http_status=422,
+            )
+        if payload.role is not None:
+            role = payload.role.strip().lower()
+            if role not in {"admin", "pm", "translator", "reviewer"}:
+                raise CatDomainError(DiagnosticErrorCode.TAG_SYNTAX_INVALID, f"Invalid role '{role}'.")
+            if user.id == actor.user_id and role != "admin":
+                raise CatDomainError(
+                    DiagnosticErrorCode.EXPORT_BLOCKED_BY_QA,
+                    "Administrators cannot demote their own account.",
+                    http_status=422,
+                )
+            user.role = role
+        if payload.display_name is not None:
+            user.display_name = payload.display_name.strip()
+        if payload.job_title is not None:
+            user.job_title = payload.job_title.strip()
+        if payload.is_active is not None:
+            user.is_active = payload.is_active
+        if payload.reset_password:
+            user.password_hash = hash_password(payload.reset_password)
+
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=None,
+            actor_id=actor.user_id,
+            action="admin.user_updated",
+            entity_type="user",
+            entity_id=user.id,
+            summary=f"Updated user '{user.display_name}' (role={user.role}, active={user.is_active}).",
+        )
+        session.commit()
+        return _serialize_user(user)
+
+    @router.get("/api/v1/admin/diagnostics")
+    def admin_system_diagnostics(
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin"}, "inspect system infrastructure diagnostics")
+        dialect = session.get_bind().dialect.name
+        serverless = is_serverless_environment()
+        artifacts = session.scalars(
+            select(Artifact).where(Artifact.organisation_id == actor.organisation_id)
+        ).all()
+        verified_ok = 0
+        missing_or_corrupt: list[dict[str, str]] = []
+        for art in artifacts[:200]:
+            try:
+                _ = artifact_store.resolve_verified_path(art)
+                verified_ok += 1
+            except CatDomainError as exc:
+                missing_or_corrupt.append(
+                    {"artifact_id": art.id, "kind": art.kind, "error_code": str(exc.code)}
+                )
+
+        job_counts = dict(
+            session.execute(
+                select(ProcessingJob.state, func.count(ProcessingJob.id))
+                .where(ProcessingJob.organisation_id == actor.organisation_id)
+                .group_by(ProcessingJob.state)
+            ).all()
+        )
+
+        warnings: list[str] = []
+        if serverless and dialect == "sqlite":
+            warnings.append(
+                "Ephemeral SQLite detected in serverless runtime (/tmp). Multi-instance requests will not share state until PostgreSQL (TMU_CAT_DATABASE_URL / POSTGRES_URL) is configured."
+            )
+
+        return {
+            "status": "healthy" if not missing_or_corrupt and not warnings else "attention_required",
+            "app_version": settings.app_version,
+            "environment": settings.environment,
+            "database_dialect": dialect,
+            "serverless_ephemeral": serverless,
+            "persist_artifacts_in_db": settings.persist_artifacts_in_db,
+            "artifact_integrity": {
+                "total_registered": len(artifacts),
+                "verified_sha256_ok": verified_ok,
+                "issues": missing_or_corrupt,
+            },
+            "job_states": {k: int(v) for k, v in job_counts.items()},
+            "security_limits": {
+                "max_upload_bytes": settings.max_upload_bytes,
+                "max_zip_entries": settings.max_zip_entries,
+                "max_uncompressed_bytes": settings.max_uncompressed_bytes,
+                "max_compression_ratio": settings.max_compression_ratio,
+                "max_single_xml_bytes": settings.max_single_xml_bytes,
+                "max_xml_depth": settings.max_xml_depth,
+                "segment_lease_seconds": settings.segment_lease_seconds,
+            },
+            "operational_warnings": warnings,
+        }
+
+    @router.get("/api/v1/admin/integration-readiness")
+    def admin_tmu_integration_readiness(
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin", "pm"}, "view TMU integration readiness")
+        return {
+            "isolation_status": "standalone_isolated",
+            "production_tmu_connected": False,
+            "legacy_veritascat_untouched": True,
+            "contracts": [
+                {
+                    "domain": "Identity & Authentication",
+                    "interface": "OIDC / JWT Bearer mapping into ActorContext (organisation_id, user_id, role)",
+                    "status": "ready_disconnected",
+                },
+                {
+                    "domain": "Project & Job Synchronization",
+                    "interface": "REST /api/v1/projects + idempotency-keyed ingestion & delivery webhooks",
+                    "status": "ready_disconnected",
+                },
+                {
+                    "domain": "Artifact Storage Boundary",
+                    "interface": "SHA-256 content-addressed object_key contract compatible with S3/R2/Supabase Storage",
+                    "status": "ready_disconnected",
+                },
+                {
+                    "domain": "Linguistic Interchange",
+                    "interface": "OASIS XLIFF 1.2, TMX 1.4b, ISO 30042 TBX, and validated OOXML .docx",
+                    "status": "verified",
+                },
+            ],
+        }
+
+    return router
