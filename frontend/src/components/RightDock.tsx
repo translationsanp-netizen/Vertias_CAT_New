@@ -1,664 +1,673 @@
-import React, { useState } from "react";
-import { ApiClientError, catApi, resolveApiUrl } from "../api/client";
+import React, { useEffect, useState } from "react";
+import {
+  CheckCircle2,
+  Database,
+  Download,
+  FileCheck2,
+  History,
+  MessageSquare,
+  RefreshCw,
+  Search,
+  Send,
+  ShieldAlert,
+} from "lucide-react";
+import { api, resolveApiUrl } from "../api/client";
 import type {
-  ExportResult,
-  PreviewResponse,
-  ProjectDetail,
+  DocumentQaSummary,
+  ExportDeliveryItem,
+  ExportDocxResponse,
   SegmentAssistanceResponse,
+  SegmentCommentItem,
   SegmentDto,
-  TmHitDto,
+  UserRole,
 } from "../types/cat";
 
-type DockTab = "assist" | "qa_export" | "tm_glossary" | "preview" | "audit";
+export type DockTab = "matches" | "concordance" | "comments" | "qa_export" | "history";
 
-interface Props {
-  project: ProjectDetail;
-  documentId: string;
+interface RightDockProps {
+  activeTab: DockTab;
+  onChangeTab: (tab: DockTab) => void;
   activeSegment: SegmentDto | null;
   assistance: SegmentAssistanceResponse | null;
-  onApplyTextToActive: (text: string, append?: boolean) => void;
+  primaryTmId: string | null;
+  documentId: string;
+  currentRole: UserRole;
+  onApplyTmTranslation: (targetText: string) => void;
+  onInsertTermText: (termText: string) => void;
   onJumpToSegmentId: (segmentId: string) => void;
-  onRefreshSegmentsAndQa: () => Promise<void>;
+  onDocumentMutated: () => Promise<void>;
+  concordanceInputRef: React.MutableRefObject<HTMLInputElement | null>;
 }
 
-export const RightDock: React.FC<Props> = ({
-  project,
-  documentId,
+export const RightDock: React.FC<RightDockProps> = ({
+  activeTab,
+  onChangeTab,
   activeSegment,
   assistance,
-  onApplyTextToActive,
+  primaryTmId,
+  documentId,
+  currentRole,
+  onApplyTmTranslation,
+  onInsertTermText,
   onJumpToSegmentId,
-  onRefreshSegmentsAndQa,
+  onDocumentMutated,
+  concordanceInputRef,
 }) => {
-  const [tab, setTab] = useState<DockTab>("assist");
-
   // Concordance state
   const [concQuery, setConcQuery] = useState("");
-  const [concResults, setConcResults] = useState<TmHitDto[]>([]);
-
-  // QA & Export state
-  const [docQa, setDocQa] = useState<{
-    total_open_errors: number;
-    total_open_warnings: number;
-    export_ready: boolean;
-    findings: Array<{
-      id: string;
-      segment_id: string;
-      segment_ordinal: number;
-      rule_id: string;
-      severity: string;
-      message: string;
-      status: string;
-      can_override: boolean;
-      overridden_reason: string | null;
-    }>;
-  } | null>(null);
-  const [overrideReasons, setOverrideReasons] = useState<Record<string, string>>({});
-  const [exportResult, setExportResult] = useState<ExportResult | null>(null);
-  const [xliffResult, setXliffResult] = useState<ExportResult | null>(null);
-  const [dockMessage, setDockMessage] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
-
-  // Glossary & TMX state
-  const [srcTerm, setSrcTerm] = useState("");
-  const [prefTerm, setPrefTerm] = useState("");
-  const [forbTerm, setForbTerm] = useState("");
-  const [tmxPolicy, setTmxPolicy] = useState("keep_existing");
-
-  // Preview & Audit state
-  const [preview, setPreview] = useState<PreviewResponse | null>(null);
-  const [auditEntries, setAuditEntries] = useState<
-    Array<{ id: string; action: string; entity_type: string; created_at: string; details: Record<string, unknown> }>
+  const [concSide, setConcSide] = useState<"source" | "target">("source");
+  const [concHits, setConcHits] = useState<
+    Array<{ entry_id: string; source_plain: string; target_plain: string }>
   >([]);
 
-  const switchTab = async (next: DockTab) => {
-    setTab(next);
-    setDockMessage(null);
-    try {
-      if (next === "qa_export") {
-        setDocQa(await catApi.getDocumentQa(documentId));
-      } else if (next === "preview") {
-        setPreview(await catApi.getDocumentPreview(documentId));
-      } else if (next === "audit") {
-        setAuditEntries(await catApi.getAuditLog(project.id));
-      }
-    } catch (err) {
-      setDockMessage({ kind: "err", text: err instanceof Error ? err.message : String(err) });
-    }
+  // Segment comments state
+  const [comments, setComments] = useState<SegmentCommentItem[]>([]);
+  const [commentBody, setCommentBody] = useState("");
+  const [commentKind, setCommentKind] = useState<SegmentCommentItem["comment_kind"]>("comment");
+
+  // Document QA & Export state
+  const [qaSummary, setQaSummary] = useState<DocumentQaSummary | null>(null);
+  const [deliveries, setDeliveries] = useState<ExportDeliveryItem[]>([]);
+  const [overrideReasonById, setOverrideReasonById] = useState<Record<string, string>>({});
+  const [requireAllConfirmed, setRequireAllConfirmed] = useState(false);
+  const [exportResult, setExportResult] = useState<ExportDocxResponse | null>(null);
+  const [xliffResult, setXliffResult] = useState<{
+    export_filename: string;
+    download_url: string;
+  } | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+
+  const canReview = currentRole === "reviewer" || currentRole === "pm" || currentRole === "admin";
+
+  useEffect(() => {
+    if (!activeSegment || activeTab !== "comments") return;
+    void api.listSegmentComments(activeSegment.id).then((r) => setComments(r.items));
+  }, [activeSegment, activeTab]);
+
+  const loadQaAndDeliveries = async () => {
+    const [qa, deliv] = await Promise.all([
+      api.getDocumentQa(documentId),
+      api.listDocumentDeliveries(documentId),
+    ]);
+    setQaSummary(qa);
+    setDeliveries(deliv.items);
   };
 
-  const handleConcordance = async (e: React.FormEvent) => {
+  useEffect(() => {
+    if (activeTab === "qa_export") {
+      void loadQaAndDeliveries();
+    }
+  }, [activeTab, documentId]);
+
+  const handleConcordanceSearch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!project.primary_tm_id || !concQuery.trim()) return;
-    try {
-      setConcResults(await catApi.searchConcordance(project.primary_tm_id, concQuery.trim()));
-    } catch (err) {
-      setDockMessage({ kind: "err", text: err instanceof Error ? err.message : String(err) });
-    }
+    if (!primaryTmId || !concQuery.trim()) return;
+    const res = await api.searchConcordance(primaryTmId, concQuery.trim(), concSide);
+    setConcHits(res.items);
   };
 
-  const handleOverride = async (findingId: string) => {
-    const reason = (overrideReasons[findingId] || "").trim();
-    if (reason.length < 3) {
-      setDockMessage({ kind: "err", text: "Provide an override reason (min 3 chars) for audit." });
-      return;
-    }
-    try {
-      await catApi.overrideQaFinding(findingId, reason);
-      setDocQa(await catApi.getDocumentQa(documentId));
-      await onRefreshSegmentsAndQa();
-      setDockMessage({ kind: "ok", text: "QA finding overridden and recorded in audit trail." });
-    } catch (err) {
-      setDockMessage({ kind: "err", text: err instanceof Error ? err.message : String(err) });
-    }
+  const handleAddComment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeSegment || !commentBody.trim()) return;
+    await api.addSegmentComment(activeSegment.id, commentKind, commentBody.trim());
+    setCommentBody("");
+    const updated = await api.listSegmentComments(activeSegment.id);
+    setComments(updated.items);
+    await onDocumentMutated();
   };
 
   const handleExportDocx = async () => {
-    setDockMessage(null);
-    setExportResult(null);
+    setExporting(true);
+    setExportError(null);
     try {
-      const res = await catApi.exportDocx(documentId, false);
+      const res = await api.exportDocx(documentId, requireAllConfirmed);
       setExportResult(res);
-      setDockMessage({
-        kind: "ok",
-        text: `Validated DOCX exported (${res.validation?.untouched_parts_verified ?? 0} untouched parts byte-identical).`,
-      });
+      await loadQaAndDeliveries();
     } catch (err) {
-      if (err instanceof ApiClientError) {
-        setDockMessage({ kind: "err", text: `[${err.errorCode}] ${err.message}` });
-        setDocQa(await catApi.getDocumentQa(documentId));
-      } else {
-        setDockMessage({ kind: "err", text: String(err) });
-      }
+      setExportError(err instanceof Error ? err.message : "DOCX reconstruction failed.");
+    } finally {
+      setExporting(false);
     }
   };
 
   const handleExportXliff = async () => {
-    setDockMessage(null);
+    setExporting(true);
+    setExportError(null);
     try {
-      const res = await catApi.exportXliff(documentId);
+      const res = await api.exportXliff(documentId);
       setXliffResult(res);
-      setDockMessage({ kind: "ok", text: "OASIS XLIFF 1.2 bilingual file exported." });
+      await loadQaAndDeliveries();
     } catch (err) {
-      setDockMessage({ kind: "err", text: err instanceof Error ? err.message : String(err) });
-    }
-  };
-
-  const handleAddTerm = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!project.primary_termbase_id || !srcTerm.trim() || !prefTerm.trim()) return;
-    try {
-      const terms: Array<{ locale: string; term_text: string; status: string }> = [
-        { locale: project.source_locale, term_text: srcTerm.trim(), status: "preferred" },
-        { locale: project.target_locale, term_text: prefTerm.trim(), status: "preferred" },
-      ];
-      if (forbTerm.trim()) {
-        terms.push({ locale: project.target_locale, term_text: forbTerm.trim(), status: "forbidden" });
-      }
-      await catApi.addConcept(project.primary_termbase_id, { domain: "project", terms });
-      setSrcTerm("");
-      setPrefTerm("");
-      setForbTerm("");
-      await onRefreshSegmentsAndQa();
-      setDockMessage({ kind: "ok", text: "Terminology concept added to project termbase." });
-    } catch (err) {
-      setDockMessage({ kind: "err", text: err instanceof Error ? err.message : String(err) });
-    }
-  };
-
-  const handleTmxUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file || !project.primary_tm_id) return;
-    try {
-      const rep = await catApi.importTmx(project.primary_tm_id, file, tmxPolicy);
-      await onRefreshSegmentsAndQa();
-      setDockMessage({
-        kind: "ok",
-        text: `TMX Imported: ${rep.inserted} inserted, ${rep.exact_duplicates_skipped} duplicates skipped, ${rep.conflicts_detected} conflicts (${tmxPolicy}).`,
-      });
-    } catch (err) {
-      setDockMessage({ kind: "err", text: err instanceof Error ? err.message : String(err) });
-    }
-  };
-
-  const handleGlossaryUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file || !project.primary_termbase_id) return;
-    try {
-      const rep = await catApi.importTermbase(
-        project.primary_termbase_id,
-        file,
-        project.source_locale,
-        project.target_locale
-      );
-      await onRefreshSegmentsAndQa();
-      setDockMessage({
-        kind: "ok",
-        text: `Glossary Imported: ${rep.concepts_imported} concepts (${rep.terms_imported} terms).`,
-      });
-    } catch (err) {
-      setDockMessage({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+      setExportError(err instanceof Error ? err.message : "XLIFF export failed.");
+    } finally {
+      setExporting(false);
     }
   };
 
   return (
-    <aside className="right-dock">
-      <div className="dock-tabs" role="tablist">
+    <aside className="cat-dock" aria-label="Translation Assistance & QA Dock">
+      <div className="cat-dock-tabs" role="tablist">
         <button
           type="button"
           role="tab"
-          aria-selected={tab === "assist"}
-          className={`dock-tab ${tab === "assist" ? "active" : ""}`}
-          onClick={() => void switchTab("assist")}
+          aria-selected={activeTab === "matches"}
+          className={`cat-dock-tab ${activeTab === "matches" ? "active" : ""}`}
+          onClick={() => onChangeTab("matches")}
         >
-          TM & Terms
+          <Database size={12} /> Matches
         </button>
         <button
           type="button"
           role="tab"
-          aria-selected={tab === "qa_export"}
-          className={`dock-tab ${tab === "qa_export" ? "active" : ""}`}
-          onClick={() => void switchTab("qa_export")}
+          aria-selected={activeTab === "concordance"}
+          className={`cat-dock-tab ${activeTab === "concordance" ? "active" : ""}`}
+          onClick={() => onChangeTab("concordance")}
         >
-          QA & Export
+          <Search size={12} /> Concordance
         </button>
         <button
           type="button"
           role="tab"
-          aria-selected={tab === "tm_glossary"}
-          className={`dock-tab ${tab === "tm_glossary" ? "active" : ""}`}
-          onClick={() => void switchTab("tm_glossary")}
+          aria-selected={activeTab === "comments"}
+          className={`cat-dock-tab ${activeTab === "comments" ? "active" : ""}`}
+          onClick={() => onChangeTab("comments")}
         >
-          Manage TM/TB
+          <MessageSquare size={12} /> Comments
         </button>
         <button
           type="button"
           role="tab"
-          aria-selected={tab === "preview"}
-          className={`dock-tab ${tab === "preview" ? "active" : ""}`}
-          onClick={() => void switchTab("preview")}
+          aria-selected={activeTab === "qa_export"}
+          className={`cat-dock-tab ${activeTab === "qa_export" ? "active" : ""}`}
+          onClick={() => onChangeTab("qa_export")}
         >
-          Preview
+          <ShieldAlert size={12} /> QA & Export
         </button>
         <button
           type="button"
           role="tab"
-          aria-selected={tab === "audit"}
-          className={`dock-tab ${tab === "audit" ? "active" : ""}`}
-          onClick={() => void switchTab("audit")}
+          aria-selected={activeTab === "history"}
+          className={`cat-dock-tab ${activeTab === "history" ? "active" : ""}`}
+          onClick={() => onChangeTab("history")}
         >
-          Audit
+          <History size={12} /> History
         </button>
       </div>
 
-      <div className="dock-body">
-        {dockMessage && (
-          <div className={`alert ${dockMessage.kind === "ok" ? "alert-success" : "alert-error"}`}>
-            {dockMessage.text}
-          </div>
-        )}
-
-        {/* TAB 1: TM MATCHES, TERMINOLOGY & REVISIONS */}
-        {tab === "assist" && (
-          <div>
-            <h4 style={{ margin: "0 0 0.45rem 0" }}>
-              Translation Memory Matches ({assistance?.tm_matches.length ?? 0})
-            </h4>
-            {!assistance || assistance.tm_matches.length === 0 ? (
-              <p style={{ fontSize: "0.8rem", color: "var(--text-muted)" }}>
-                No TM matches for active segment yet. Confirmed segments automatically populate the
-                project TM.
-              </p>
-            ) : (
-              assistance.tm_matches.map((hit, idx) => (
-                <div key={hit.entry_id} className="assist-card">
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <span className="status-pill status-confirmed">
-                      {hit.score}% ({hit.match_band})
-                    </span>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => onApplyTextToActive(hit.target_text, false)}
-                      title={`Shortcut: Ctrl+${idx + 1}`}
-                    >
-                      Apply (Ctrl+{idx + 1})
-                    </button>
-                  </div>
-                  <div style={{ fontSize: "0.78rem", marginTop: "0.3rem", color: "var(--text-muted)" }}>
-                    {hit.source_text}
-                  </div>
-                  <div
-                    style={{ fontSize: "0.83rem", marginTop: "0.2rem", fontWeight: 500 }}
-                    dir={project.target_direction}
-                  >
-                    {hit.target_text}
-                  </div>
-                  {hit.explanations.length > 0 && (
-                    <div style={{ fontSize: "0.72rem", color: "var(--warning)", marginTop: "0.2rem" }}>
-                      {hit.explanations.join(" • ")}
-                    </div>
-                  )}
-                </div>
-              ))
-            )}
-
-            <h4 style={{ margin: "0.9rem 0 0.45rem 0" }}>
-              Recognized Terminology ({assistance?.recognized_terms.length ?? 0})
-            </h4>
-            {!assistance || assistance.recognized_terms.length === 0 ? (
-              <p style={{ fontSize: "0.8rem", color: "var(--text-muted)" }}>
-                No glossary terms recognized in this segment.
-              </p>
-            ) : (
-              assistance.recognized_terms.map((t) => (
-                <div key={t.concept_id} className="assist-card">
-                  <div>
-                    <strong>{t.source_term}</strong>
-                  </div>
-                  {t.preferred_targets.map((pt, i) => (
-                    <button
-                      key={i}
-                      type="button"
-                      className="btn btn-sm"
-                      style={{ marginTop: "0.25rem", marginRight: "0.3rem", borderColor: "var(--success)", color: "var(--success)" }}
-                      onClick={() => onApplyTextToActive(pt, true)}
-                    >
-                      + Preferred: {pt}
-                    </button>
-                  ))}
-                  {t.forbidden_targets.length > 0 && (
-                    <div style={{ fontSize: "0.75rem", color: "var(--danger)", marginTop: "0.25rem" }}>
-                      Forbidden: {t.forbidden_targets.join(", ")}
-                    </div>
-                  )}
-                </div>
-              ))
-            )}
-
-            <h4 style={{ margin: "0.9rem 0 0.45rem 0" }}>Concordance Search</h4>
-            <form onSubmit={handleConcordance} style={{ display: "flex", gap: "0.35rem", marginBottom: "0.5rem" }}>
-              <input
-                className="input"
-                style={{ flex: 1 }}
-                placeholder="Search phrase in TM…"
-                value={concQuery}
-                onChange={(e) => setConcQuery(e.target.value)}
-              />
-              <button type="submit" className="btn btn-sm">
-                Search
-              </button>
-            </form>
-            {concResults.map((c) => (
-              <div key={c.entry_id} className="assist-card" style={{ fontSize: "0.78rem" }}>
-                <div>{c.source_plain}</div>
-                <div dir={project.target_direction} style={{ fontWeight: 600, marginTop: "0.15rem" }}>
-                  {c.target_plain}
-                </div>
+      <div className="cat-dock-body">
+        {/* 1. TM MATCHES & TERMINOLOGY RECOGNITION */}
+        {activeTab === "matches" && (
+          <>
+            <div className="card">
+              <div className="card-header" style={{ padding: "8px 12px" }}>
+                <strong style={{ fontSize: 12 }}>Translation Memory Matches</strong>
+                <span style={{ fontSize: 11, color: "var(--text-secondary)" }}>Ctrl+1..5</span>
               </div>
-            ))}
-
-            {activeSegment && assistance && assistance.revisions.length > 0 && (
-              <>
-                <h4 style={{ margin: "0.9rem 0 0.45rem 0" }}>
-                  Segment #{activeSegment.ordinal} Revision History
-                </h4>
-                {assistance.revisions.map((r) => (
-                  <div key={r.revision_no} className="assist-card" style={{ fontSize: "0.76rem" }}>
-                    <strong>rev {r.revision_no}</strong> ({r.status} • {r.change_kind})
-                    <div dir={project.target_direction} style={{ marginTop: "0.15rem" }}>
-                      {r.target_text || "(empty)"}
-                    </div>
+              <div className="card-body" style={{ padding: 10 }}>
+                {!assistance || assistance.tm_matches.length === 0 ? (
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                    No TM matches for this segment yet. Confirming segments automatically indexes them into the writable Project TM.
                   </div>
-                ))}
-              </>
-            )}
-          </div>
-        )}
-
-        {/* TAB 2: DOCUMENT QA GATES & RECONSTRUCTED DOCX EXPORT */}
-        {tab === "qa_export" && (
-          <div>
-            <div className="assist-card">
-              <h4 style={{ margin: "0 0 0.4rem 0" }}>Reconstruction & Export Gate</h4>
-              <p style={{ fontSize: "0.78rem", color: "var(--text-muted)", margin: "0 0 0.55rem 0" }}>
-                Exports preserve original OOXML package parts byte-for-byte unless modified, and
-                validate ZIP, XML, relationships, and inline tags before download.
-              </p>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: "0.45rem" }}>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => void handleExportDocx()}
-                  data-testid="export-docx-btn"
-                >
-                  Export Validated .docx
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => void handleExportXliff()}
-                >
-                  Export XLIFF 1.2 (.xlf)
-                </button>
-              </div>
-
-              {exportResult && (
-                <div className="alert alert-success" style={{ marginTop: "0.55rem", marginBottom: 0 }}>
-                  <div>
-                    <strong>Ready:</strong> {exportResult.filename} ({exportResult.size_bytes} B)
-                  </div>
-                  <div style={{ fontSize: "0.74rem" }}>
-                    SHA-256: <code>{exportResult.sha256.slice(0, 16)}…</code>
-                  </div>
-                  <a
-                    href={exportResult.download_url}
-                    download={exportResult.filename}
-                    className="btn btn-sm btn-success"
-                    style={{ marginTop: "0.35rem", textDecoration: "none" }}
-                    data-testid="download-docx-link"
-                  >
-                    Download Reconstructed .docx
-                  </a>
-                </div>
-              )}
-
-              {xliffResult && (
-                <div style={{ marginTop: "0.45rem" }}>
-                  <a
-                    href={xliffResult.download_url}
-                    download={xliffResult.filename}
-                    className="btn btn-sm"
-                    style={{ textDecoration: "none" }}
-                  >
-                    Download {xliffResult.filename}
-                  </a>
-                </div>
-              )}
-            </div>
-
-            <h4 style={{ margin: "0.8rem 0 0.4rem 0" }}>
-              Document QA Findings (
-              {docQa ? `${docQa.total_open_errors} errors, ${docQa.total_open_warnings} warnings` : "…"}
-              )
-            </h4>
-            {docQa && docQa.findings.length === 0 && (
-              <p style={{ fontSize: "0.8rem", color: "var(--success)" }}>
-                Zero QA findings — document passes all structural and linguistic checks!
-              </p>
-            )}
-            {docQa?.findings.map((f) => (
-              <div key={f.id} className="assist-card" style={{ fontSize: "0.78rem" }}>
-                <div style={{ display: "flex", justifyContent: "space-between" }}>
-                  <strong>
-                    Seg #{f.segment_ordinal} • [{f.rule_id}] ({f.status})
-                  </strong>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => onJumpToSegmentId(f.segment_id)}
-                  >
-                    Jump
-                  </button>
-                </div>
-                <div style={{ marginTop: "0.2rem" }}>{f.message}</div>
-                {f.status === "open" && f.can_override && (
-                  <div style={{ display: "flex", gap: "0.3rem", marginTop: "0.35rem" }}>
-                    <input
-                      className="input"
-                      style={{ flex: 1, fontSize: "0.75rem", padding: "0.2rem 0.4rem" }}
-                      placeholder="Audit reason for override…"
-                      value={overrideReasons[f.id] || ""}
-                      onChange={(e) =>
-                        setOverrideReasons((prev) => ({ ...prev, [f.id]: e.target.value }))
-                      }
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => void handleOverride(f.id)}
-                    >
-                      Override
-                    </button>
-                  </div>
-                )}
-                {!f.can_override && f.status === "open" && (
-                  <div style={{ fontSize: "0.72rem", color: "var(--danger)", marginTop: "0.2rem" }}>
-                    Structural integrity error — must be fixed in segment editor before export.
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-
-        {/* TAB 3: GLOSARY & TMX IMPORT/EXPORT */}
-        {tab === "tm_glossary" && (
-          <div>
-            <div className="assist-card">
-              <h4 style={{ margin: "0 0 0.4rem 0" }}>Add Terminology Rule</h4>
-              <form onSubmit={handleAddTerm}>
-                <div className="form-row">
-                  <label>Source Term ({project.source_locale})</label>
-                  <input
-                    className="input"
-                    value={srcTerm}
-                    onChange={(e) => setSrcTerm(e.target.value)}
-                    placeholder="e.g. quality assurance"
-                    required
-                  />
-                </div>
-                <div className="form-row">
-                  <label>Preferred Target ({project.target_locale})</label>
-                  <input
-                    className="input"
-                    dir={project.target_direction}
-                    value={prefTerm}
-                    onChange={(e) => setPrefTerm(e.target.value)}
-                    placeholder="Preferred translation"
-                    required
-                  />
-                </div>
-                <div className="form-row">
-                  <label>Forbidden Target (optional)</label>
-                  <input
-                    className="input"
-                    dir={project.target_direction}
-                    value={forbTerm}
-                    onChange={(e) => setForbTerm(e.target.value)}
-                    placeholder="Triggers QA error if used"
-                  />
-                </div>
-                <button type="submit" className="btn btn-sm btn-primary">
-                  Save Term Concept
-                </button>
-              </form>
-            </div>
-
-            {project.primary_tm_id && (
-              <div className="assist-card">
-                <h4 style={{ margin: "0 0 0.4rem 0" }}>TMX 1.4b Memory Interchange</h4>
-                <div className="form-row">
-                  <label>Conflict Governance Policy</label>
-                  <select
-                    className="input"
-                    value={tmxPolicy}
-                    onChange={(e) => setTmxPolicy(e.target.value)}
-                  >
-                    <option value="keep_existing">Keep Existing Approved Translation</option>
-                    <option value="overwrite_with_imported">Overwrite with Imported TU</option>
-                    <option value="keep_both_unapproved">Keep Both (Imported Unapproved)</option>
-                  </select>
-                </div>
-                <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap" }}>
-                  <label className="btn btn-sm" style={{ cursor: "pointer" }}>
-                    Import .tmx
-                    <input
-                      type="file"
-                      accept=".tmx,.xml"
-                      onChange={handleTmxUpload}
-                      style={{ display: "none" }}
-                    />
-                  </label>
-                  <a
-                    href={resolveApiUrl(`/api/v1/tms/${project.primary_tm_id}/export-tmx`)}
-                    className="btn btn-sm"
-                    style={{ textDecoration: "none" }}
-                  >
-                    Export .tmx
-                  </a>
-                </div>
-              </div>
-            )}
-
-            {project.primary_termbase_id && (
-              <div className="assist-card">
-                <h4 style={{ margin: "0 0 0.4rem 0" }}>TBX / CSV Glossary Interchange</h4>
-                <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap" }}>
-                  <label className="btn btn-sm" style={{ cursor: "pointer" }}>
-                    Import .tbx / .csv
-                    <input
-                      type="file"
-                      accept=".tbx,.csv,.xml"
-                      onChange={handleGlossaryUpload}
-                      style={{ display: "none" }}
-                    />
-                  </label>
-                  <a
-                    href={resolveApiUrl(`/api/v1/termbases/${project.primary_termbase_id}/export-tbx`)}
-                    className="btn btn-sm"
-                    style={{ textDecoration: "none" }}
-                  >
-                    Export .tbx
-                  </a>
-                  <a
-                    href={resolveApiUrl(`/api/v1/termbases/${project.primary_termbase_id}/export-csv`)}
-                    className="btn btn-sm"
-                    style={{ textDecoration: "none" }}
-                  >
-                    Export .csv
-                  </a>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* TAB 4: SYNCHRONIZED TIER-1 STRUCTURAL PREVIEW */}
-        {tab === "preview" && preview && (
-          <div>
-            <div className="alert alert-warning" style={{ fontSize: "0.75rem" }}>
-              <strong>Fidelity Notice:</strong> {preview.fidelity_label}
-            </div>
-            {preview.blocks.map((blk) => (
-              <div
-                key={blk.node_id}
-                style={{
-                  padding: "0.45rem 0.55rem",
-                  marginBottom: "0.4rem",
-                  borderRadius: 5,
-                  border: "1px solid var(--border)",
-                  background: blk.story_kind === "body" ? "#fff" : "#f8fafc",
-                }}
-                dir={preview.target_direction}
-              >
-                <div style={{ fontSize: "0.68rem", color: "var(--text-muted)", direction: "ltr" }}>
-                  {blk.breadcrumb} {blk.style_name ? `(${blk.style_name})` : ""}
-                </div>
-                <div style={{ marginTop: "0.2rem" }}>
-                  {blk.segments.map((ps) => (
-                    <span
-                      key={ps.segment_id}
-                      onClick={() => onJumpToSegmentId(ps.segment_id)}
+                ) : (
+                  assistance.tm_matches.map((m, i) => (
+                    <div
+                      key={m.entry_id}
                       style={{
-                        cursor: "pointer",
-                        padding: "0.05rem 0.2rem",
-                        borderRadius: 3,
-                        background:
-                          ps.segment_id === activeSegment?.id ? "#dbeafe" : "transparent",
-                        fontWeight: blk.style_name?.startsWith("Heading") ? 700 : 400,
+                        padding: "7px 8px",
+                        border: "1px solid var(--border)",
+                        borderRadius: 6,
+                        marginBottom: 6,
+                        background: "var(--bg-subtle)",
                       }}
                     >
-                      {ps.display_text}{" "}
-                    </span>
-                  ))}
-                </div>
+                      <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
+                        <span
+                          className={
+                            m.score >= 100 ? "badge badge-success" : "badge badge-warning"
+                          }
+                        >
+                          {m.match_Tier === "context_101" ? "101% Context" : `${m.score}%`}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          onClick={() => onApplyTmTranslation(m.target_text)}
+                        >
+                          Apply (Ctrl+{i + 1})
+                        </button>
+                      </div>
+                      <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                        {m.source_plain}
+                      </div>
+                      <div style={{ fontSize: 12.5, fontWeight: 600, marginTop: 2 }}>
+                        {m.target_text}
+                      </div>
+                    </div>
+                  ))
+                )}
               </div>
-            ))}
+            </div>
+
+            <div className="card">
+              <div className="card-header" style={{ padding: "8px 12px" }}>
+                <strong style={{ fontSize: 12 }}>Recognized Terminology</strong>
+              </div>
+              <div className="card-body" style={{ padding: 10 }}>
+                {!assistance || assistance.term_hits.length === 0 ? (
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                    No glossary terms matched in active source segment.
+                  </div>
+                ) : (
+                  assistance.term_hits.map((hit) => (
+                    <div
+                      key={hit.concept_id}
+                      style={{
+                        padding: "7px 8px",
+                        border: "1px solid var(--border)",
+                        borderRadius: 6,
+                        marginBottom: 6,
+                      }}
+                    >
+                      <div style={{ fontSize: 12, fontWeight: 600 }}>{hit.source_term}</div>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 4 }}>
+                        {hit.target_terms.map((tt, idx) => (
+                          <button
+                            key={`${hit.concept_id}-${idx}`}
+                            type="button"
+                            className={`btn btn-xs ${
+                              tt.status === "forbidden" ? "btn-danger" : "btn-secondary"
+                            }`}
+                            disabled={tt.status === "forbidden"}
+                            onClick={() => onInsertTermText(tt.term_text)}
+                            title={
+                              tt.status === "forbidden"
+                                ? "Forbidden term — do not use"
+                                : "Click to insert target term at cursor"
+                            }
+                          >
+                            {tt.term_text} ({tt.status})
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </>
+        )}
+
+        {/* 2. CONCORDANCE SEARCH */}
+        {activeTab === "concordance" && (
+          <div className="card">
+            <div className="card-header" style={{ padding: "8px 12px" }}>
+              <strong style={{ fontSize: 12 }}>TM Concordance Search</strong>
+            </div>
+            <div className="card-body" style={{ padding: 10 }}>
+              <form onSubmit={handleConcordanceSearch} style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
+                <input
+                  ref={concordanceInputRef}
+                  className="input"
+                  placeholder="Phrase or term in TM…"
+                  value={concQuery}
+                  onChange={(e) => setConcQuery(e.target.value)}
+                />
+                <div style={{ display: "flex", gap: 6 }}>
+                  <select
+                    className="select"
+                    value={concSide}
+                    onChange={(e) => setConcSide(e.target.value as "source" | "target")}
+                  >
+                    <option value="source">Search Source</option>
+                    <option value="target">Search Target</option>
+                  </select>
+                  <button type="submit" className="btn btn-primary">
+                    Search
+                  </button>
+                </div>
+              </form>
+
+              {concHits.map((h) => (
+                <div
+                  key={h.entry_id}
+                  style={{
+                    padding: "6px 0",
+                    borderBottom: "1px solid var(--border)",
+                    fontSize: 12,
+                  }}
+                >
+                  <div style={{ color: "var(--text-secondary)" }}>{h.source_plain}</div>
+                  <div style={{ fontWeight: 600, marginTop: 2 }}>{h.target_plain}</div>
+                </div>
+              ))}
+            </div>
           </div>
         )}
 
-        {/* TAB 5: IMMUTABLE AUDIT LOG */}
-        {tab === "audit" && (
-          <div>
-            <h4 style={{ margin: "0 0 0.45rem 0" }}>Project Audit Trail ({auditEntries.length})</h4>
-            {auditEntries.map((a) => (
-              <div key={a.id} className="assist-card" style={{ fontSize: "0.75rem" }}>
-                <strong>{a.action}</strong> • {a.entity_type}
-                <div style={{ color: "var(--text-muted)" }}>{a.created_at}</div>
+        {/* 3. SEGMENT COMMENTS & REVIEWER FEEDBACK */}
+        {activeTab === "comments" && (
+          <div className="card">
+            <div className="card-header" style={{ padding: "8px 12px" }}>
+              <strong style={{ fontSize: 12 }}>
+                Segment {activeSegment ? `#${activeSegment.ordinal}` : ""} Comments
+              </strong>
+            </div>
+            <div className="card-body" style={{ padding: 10 }}>
+              {!activeSegment ? (
+                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                  Select a segment to view or add comments.
+                </div>
+              ) : (
+                <>
+                  <form onSubmit={handleAddComment} style={{ marginBottom: 12 }}>
+                    <select
+                      className="select"
+                      style={{ marginBottom: 6 }}
+                      value={commentKind}
+                      onChange={(e) =>
+                        setCommentKind(e.target.value as SegmentCommentItem["comment_kind"])
+                      }
+                    >
+                      <option value="comment">General Note / Query</option>
+                      <option value="issue">Source / Terminology Issue</option>
+                      {canReview && <option value="review_feedback">Reviewer Feedback</option>}
+                      {canReview && (
+                        <option value="return_for_correction">
+                          Return Segment for Correction (Reopens to Draft)
+                        </option>
+                      )}
+                    </select>
+                    <textarea
+                      className="textarea"
+                      rows={2}
+                      placeholder="Write comment or reviewer instruction…"
+                      value={commentBody}
+                      onChange={(e) => setCommentBody(e.target.value)}
+                      required
+                    />
+                    <button
+                      type="submit"
+                      className="btn btn-primary btn-xs"
+                      style={{ marginTop: 6 }}
+                    >
+                      <Send size={11} /> Post Comment
+                    </button>
+                  </form>
+
+                  {comments.length === 0 ? (
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                      No comments on this segment.
+                    </div>
+                  ) : (
+                    comments.map((c) => (
+                      <div
+                        key={c.id}
+                        style={{
+                          padding: 8,
+                          borderRadius: 6,
+                          border: "1px solid var(--border)",
+                          marginBottom: 6,
+                          background: c.resolved ? "var(--bg-subtle)" : "#fff",
+                          opacity: c.resolved ? 0.72 : 1,
+                        }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11 }}>
+                          <strong>
+                            {c.author_name}{" "}
+                            <span className="badge" style={{ fontSize: 9.5 }}>
+                              {c.comment_kind.replace(/_/g, " ")}
+                            </span>
+                          </strong>
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            onClick={async () => {
+                              await api.resolveSegmentComment(c.id, !c.resolved);
+                              const refreshed = await api.listSegmentComments(activeSegment.id);
+                              setComments(refreshed.items);
+                              await onDocumentMutated();
+                            }}
+                          >
+                            {c.resolved ? "Reopen" : "Resolve"}
+                          </button>
+                        </div>
+                        <div style={{ fontSize: 12, marginTop: 4 }}>{c.body}</div>
+                      </div>
+                    ))
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* 4. DOCUMENT QA GATES & RECONSTRUCTED EXPORT */}
+        {activeTab === "qa_export" && (
+          <>
+            <div className="card">
+              <div className="card-header" style={{ padding: "8px 12px" }}>
+                <strong style={{ fontSize: 12 }}>Document QA Gate</strong>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={async () => {
+                    await api.rerunDocumentQa(documentId);
+                    await loadQaAndDeliveries();
+                    await onDocumentMutated();
+                  }}
+                >
+                  <RefreshCw size={11} /> Rerun QA
+                </button>
               </div>
-            ))}
+              <div className="card-body" style={{ padding: 10 }}>
+                {qaSummary ? (
+                  <>
+                    <div style={{ display: "flex", gap: 6, marginBottom: 8, flexWrap: "wrap" }}>
+                      <span
+                        className={
+                          qaSummary.total_open_errors === 0
+                            ? "badge badge-success"
+                            : "badge badge-danger"
+                        }
+                      >
+                        {qaSummary.total_open_errors} errors
+                      </span>
+                      <span className="badge badge-warning">
+                        {qaSummary.total_open_warnings} warnings
+                      </span>
+                    </div>
+
+                    {qaSummary.findings.filter((f) => f.status === "open").slice(0, 20).map((f) => (
+                      <div
+                        key={f.id}
+                        style={{
+                          padding: 7,
+                          border: "1px solid var(--border)",
+                          borderRadius: 6,
+                          marginBottom: 6,
+                          fontSize: 11.5,
+                        }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between" }}>
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            onClick={() => onJumpToSegmentId(f.segment_id)}
+                          >
+                            Seg #{f.segment_ordinal} · {f.rule_id}
+                          </button>
+                          <span
+                            className={
+                              f.severity === "error" ? "badge badge-danger" : "badge badge-warning"
+                            }
+                          >
+                            {f.severity}
+                          </span>
+                        </div>
+                        <div style={{ marginTop: 4 }}>{f.message}</div>
+                        {f.can_override && (
+                          <div style={{ display: "flex", gap: 4, marginTop: 6 }}>
+                            <input
+                              className="input"
+                              style={{ height: 25, fontSize: 11 }}
+                              placeholder="Audit reason to override…"
+                              value={overrideReasonById[f.id] || ""}
+                              onChange={(e) =>
+                                setOverrideReasonById((prev) => ({
+                                  ...prev,
+                                  [f.id]: e.target.value,
+                                }))
+                              }
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              onClick={async () => {
+                                const reason = (overrideReasonById[f.id] || "").trim();
+                                if (reason.length < 3) return;
+                                await api.overrideQaFinding(f.id, reason);
+                                await loadQaAndDeliveries();
+                                await onDocumentMutated();
+                              }}
+                            >
+                              Override
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </>
+                ) : (
+                  <div style={{ fontSize: 12 }}>Loading QA summary…</div>
+                )}
+              </div>
+            </div>
+
+            <div className="card">
+              <div className="card-header" style={{ padding: "8px 12px" }}>
+                <strong style={{ fontSize: 12 }}>Validated Deliverable Export</strong>
+              </div>
+              <div className="card-body" style={{ padding: 10 }}>
+                {exportError && <div className="banner banner-error">{exportError}</div>}
+
+                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, marginBottom: 10 }}>
+                  <input
+                    type="checkbox"
+                    checked={requireAllConfirmed}
+                    onChange={(e) => setRequireAllConfirmed(e.target.checked)}
+                  />
+                  Require 100% of segments confirmed before DOCX export
+                </label>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <button
+                    type="button"
+                    data-testid="export-docx-btn"
+                    className="btn btn-primary"
+                    disabled={exporting}
+                    onClick={handleExportDocx}
+                  >
+                    <FileCheck2 size={14} />{" "}
+                    {exporting ? "Reconstructing…" : "Export Reconstructed .docx"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={exporting}
+                    onClick={handleExportXliff}
+                  >
+                    <Download size={14} /> Export Bilingual XLIFF 1.2 (.xlf)
+                  </button>
+                </div>
+
+                {exportResult && (
+                  <div className="banner banner-success" style={{ marginTop: 10, marginBottom: 0, flexDirection: "column" }}>
+                    <div style={{ fontWeight: 600 }}>
+                      <CheckCircle2 size={13} /> Validated OOXML Reconstructed ({exportResult.validation.xml_parts_checked} XML parts verified)
+                    </div>
+                    <a
+                      data-testid="download-docx-link"
+                      className="btn btn-primary btn-xs"
+                      href={resolveApiUrl(exportResult.download_url)}
+                    >
+                      <Download size={12} /> Download {exportResult.export_filename}
+                    </a>
+                  </div>
+                )}
+
+                {xliffResult && (
+                  <div className="banner banner-info" style={{ marginTop: 8, marginBottom: 0 }}>
+                    <a className="btn btn-xs" href={resolveApiUrl(xliffResult.download_url)}>
+                      <Download size={12} /> Download {xliffResult.export_filename}
+                    </a>
+                  </div>
+                )}
+
+                {deliveries.length > 0 && (
+                  <div style={{ marginTop: 12, borderTop: "1px solid var(--border)", paddingTop: 8 }}>
+                    <div style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)", marginBottom: 4 }}>
+                      Delivery Ledger ({deliveries.length})
+                    </div>
+                    {deliveries.slice(0, 4).map((d) => (
+                      <div key={d.id} style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, padding: "3px 0" }}>
+                        <span>
+                          {d.export_format.toUpperCase()} · {d.exported_by_name}
+                        </span>
+                        <a href={resolveApiUrl(d.download_url)}>Download</a>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </>
+        )}
+
+        {/* 5. SEGMENT REVISION LINEAGE */}
+        {activeTab === "history" && (
+          <div className="card">
+            <div className="card-header" style={{ padding: "8px 12px" }}>
+              <strong style={{ fontSize: 12 }}>Segment Revision History</strong>
+            </div>
+            <div className="card-body" style={{ padding: 10 }}>
+              {!assistance || assistance.revisions.length === 0 ? (
+                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                  No saved revisions for this segment yet.
+                </div>
+              ) : (
+                assistance.revisions.map((r) => (
+                  <div
+                    key={r.revision_no}
+                    style={{
+                      padding: "7px 8px",
+                      border: "1px solid var(--border)",
+                      borderRadius: 6,
+                      marginBottom: 6,
+                      fontSize: 12,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 3 }}>
+                      <strong>
+                        r{r.revision_no} · {r.status}
+                      </strong>
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={() => onApplyTmTranslation(r.target_text)}
+                      >
+                        Restore
+                      </button>
+                    </div>
+                    <div>{r.target_text}</div>
+                    <div style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 3 }}>
+                      {r.author_name || "System"} · {r.origin}
+                      {r.comment ? ` — ${r.comment}` : ""}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
           </div>
         )}
       </div>

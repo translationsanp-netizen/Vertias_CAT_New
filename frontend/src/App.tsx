@@ -1,109 +1,255 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { catApi, setActiveActorId } from "./api/client";
+import { KeyRound, LogIn } from "lucide-react";
+import { api } from "./api/client";
 import { CatEditorView } from "./components/CatEditorView";
-import { ProjectWorkspaceView } from "./components/ProjectWorkspaceView";
-import type { ActorSummary, DocumentSummary, ProjectDetail, ProjectSummary } from "./types/cat";
+import { DashboardView, MyWorkView } from "./components/DashboardAndMyWork";
+import { DocumentPreviewView } from "./components/DocumentPreviewView";
+import { EnterpriseShell } from "./components/EnterpriseShell";
+import {
+  AdminView,
+  QaCenterView,
+  ReportsView,
+  SettingsView,
+} from "./components/GovernanceAndAdminViews";
+import {
+  TermbaseManagementView,
+  TmManagementView,
+} from "./components/LinguisticResourcesViews";
+import {
+  ProjectDetailView,
+  ProjectsListView,
+} from "./components/ProjectsAndWorkspace";
+import { matchPath, RouterProvider, useRouter } from "./router";
+import { ApiClientError } from "./types/cat";
+import type { ActorSummary, AuthMeResponse } from "./types/cat";
 
-export const App: React.FC = () => {
+const AppRoutes: React.FC = () => {
+  const { pathname } = useRouter();
+  const [auth, setAuth] = useState<AuthMeResponse | null>(null);
   const [actors, setActors] = useState<ActorSummary[]>([]);
-  const [currentActorId, setCurrentActorId] = useState<string>("");
-  const [projects, setProjects] = useState<ProjectSummary[]>([]);
-  const [selectedProject, setSelectedProject] = useState<ProjectDetail | null>(null);
-  const [activeDocument, setActiveDocument] = useState<DocumentSummary | null>(null);
-  const [healthStatus, setHealthStatus] = useState<string>("checking…");
+  const [requiresLogin, setRequiresLogin] = useState(false);
+  const [bootError, setBootError] = useState<string | null>(null);
 
-  const refreshProjects = useCallback(async () => {
-    const list = await catApi.listProjects();
-    setProjects(list);
-  }, []);
+  // Fullscreen login form state when backend enforces authenticated session
+  const [email, setEmail] = useState("translator@tmu.local");
+  const [password, setPassword] = useState("TmuCat!2026");
+  const [loginErr, setLoginErr] = useState<string | null>(null);
 
-  const selectProject = useCallback(async (projectId: string) => {
-    const detail = await catApi.getProject(projectId);
-    setSelectedProject(detail);
+  const refreshIdentity = useCallback(async () => {
+    try {
+      const [me, actorRes] = await Promise.all([
+        api.getAuthMe(),
+        api.listActors().catch(() => ({ dev_quick_switch_enabled: false, items: [] })),
+      ]);
+      setAuth(me);
+      setActors(actorRes.items);
+      setRequiresLogin(false);
+      setBootError(null);
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) {
+        setRequiresLogin(true);
+        setAuth(null);
+      } else {
+        setBootError(
+          err instanceof Error ? err.message : "Could not reach TMU CAT Studio API."
+        );
+      }
+    }
   }, []);
 
   useEffect(() => {
-    void (async () => {
-      try {
-        const [health, actorList, projectList] = await Promise.all([
-          catApi.getHealth(),
-          catApi.listActors(),
-          catApi.listProjects(),
-        ]);
-        setHealthStatus(`${health.status} (${health.database_dialect})`);
-        setActors(actorList);
-        if (actorList.length > 0) {
-          const defaultTranslator =
-            actorList.find((a) => a.role === "translator") || actorList[0];
-          setCurrentActorId(defaultTranslator.id);
-          setActiveActorId(defaultTranslator.id);
-        }
-        setProjects(projectList);
-        if (projectList.length > 0) {
-          const detail = await catApi.getProject(projectList[0].id);
-          setSelectedProject(detail);
-        }
-      } catch {
-        setHealthStatus("offline");
-      }
-    })();
-  }, []);
+    void refreshIdentity();
+  }, [refreshIdentity]);
 
-  const handleActorChange = (actorId: string) => {
-    setCurrentActorId(actorId);
-    setActiveActorId(actorId);
-  };
+  if (requiresLogin) {
+    return (
+      <div
+        style={{
+          minHeight: "100vh",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          background: "var(--navy-900)",
+          padding: 20,
+        }}
+      >
+        <div className="card" style={{ width: "100%", maxWidth: 420 }}>
+          <div className="card-header">
+            <h1 className="card-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <KeyRound size={16} /> TMU CAT Studio Sign In
+            </h1>
+          </div>
+          <form
+            className="card-body"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setLoginErr(null);
+              try {
+                await api.login(email, password);
+                await refreshIdentity();
+              } catch (err) {
+                setLoginErr(err instanceof Error ? err.message : "Sign-in failed.");
+              }
+            }}
+          >
+            {loginErr && <div className="banner banner-error">{loginErr}</div>}
+            <div style={{ marginBottom: 12 }}>
+              <label className="field-label" htmlFor="gate-email">
+                Email Address
+              </label>
+              <input
+                id="gate-email"
+                type="email"
+                className="input"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                required
+              />
+            </div>
+            <div style={{ marginBottom: 14 }}>
+              <label className="field-label" htmlFor="gate-password">
+                Password
+              </label>
+              <input
+                id="gate-password"
+                type="password"
+                className="input"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+              />
+            </div>
+            <button type="submit" className="btn btn-primary" style={{ width: "100%" }}>
+              <LogIn size={14} /> Sign In to Workspace
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  const currentRole = auth?.user.role || "translator";
+
+  // Match active route
+  const editorMatch = matchPath(
+    "/projects/:projectId/documents/:documentId/editor",
+    pathname
+  );
+  const previewMatch = matchPath(
+    "/projects/:projectId/documents/:documentId/preview",
+    pathname
+  );
+  const projectDetailMatch = matchPath("/projects/:projectId", pathname);
+
+  let breadcrumbs: Array<{ label: string; to?: string }> = [
+    { label: "Workspace", to: "/dashboard" },
+  ];
+  let noScrollViewport = false;
+  let content: React.ReactNode;
+
+  if (editorMatch) {
+    noScrollViewport = true;
+    breadcrumbs = [
+      { label: "Projects", to: "/projects" },
+      { label: "Project Workspace", to: `/projects/${editorMatch.projectId}` },
+      { label: "CAT Translation Editor" },
+    ];
+    content = (
+      <CatEditorView
+        projectId={editorMatch.projectId}
+        documentId={editorMatch.documentId}
+        currentRole={currentRole}
+        defaultAutoPropagate={
+          auth?.user.editor_preferences?.auto_propagate_repetitions ?? true
+        }
+      />
+    );
+  } else if (previewMatch) {
+    breadcrumbs = [
+      { label: "Projects", to: "/projects" },
+      { label: "Project Workspace", to: `/projects/${previewMatch.projectId}` },
+      { label: "Document Preview & Comparison" },
+    ];
+    content = (
+      <DocumentPreviewView
+        projectId={previewMatch.projectId}
+        documentId={previewMatch.documentId}
+      />
+    );
+  } else if (projectDetailMatch) {
+    breadcrumbs = [
+      { label: "Projects", to: "/projects" },
+      { label: "Project Workspace" },
+    ];
+    content = (
+      <ProjectDetailView
+        projectId={projectDetailMatch.projectId}
+        actors={actors}
+        currentRole={currentRole}
+      />
+    );
+  } else if (pathname === "/projects") {
+    breadcrumbs = [{ label: "Workspace", to: "/dashboard" }, { label: "Projects" }];
+    content = <ProjectsListView actors={actors} currentRole={currentRole} />;
+  } else if (pathname === "/my-work") {
+    breadcrumbs = [{ label: "Workspace", to: "/dashboard" }, { label: "My Work Queue" }];
+    content = <MyWorkView />;
+  } else if (pathname === "/resources/tm") {
+    breadcrumbs = [
+      { label: "Linguistic Assets", to: "/resources/tm" },
+      { label: "Translation Memories" },
+    ];
+    content = <TmManagementView currentRole={currentRole} />;
+  } else if (pathname === "/resources/termbases") {
+    breadcrumbs = [
+      { label: "Linguistic Assets", to: "/resources/termbases" },
+      { label: "Termbases" },
+    ];
+    content = <TermbaseManagementView currentRole={currentRole} />;
+  } else if (pathname === "/qa") {
+    breadcrumbs = [{ label: "Governance", to: "/qa" }, { label: "Quality Assurance" }];
+    content = <QaCenterView />;
+  } else if (pathname === "/reports") {
+    breadcrumbs = [{ label: "Governance", to: "/reports" }, { label: "Reports" }];
+    content = <ReportsView />;
+  } else if (pathname === "/settings") {
+    breadcrumbs = [{ label: "Governance", to: "/settings" }, { label: "Settings" }];
+    content = <SettingsView auth={auth} onProfileSaved={refreshIdentity} />;
+  } else if (pathname === "/admin") {
+    breadcrumbs = [
+      { label: "Governance", to: "/admin" },
+      { label: "Enterprise Administration" },
+    ];
+    content = <AdminView currentRole={currentRole} />;
+  } else {
+    breadcrumbs = [{ label: "Workspace" }, { label: "Operational Dashboard" }];
+    content = <DashboardView />;
+  }
 
   return (
-    <div>
-      <header className="app-header">
-        <div className="brand-group">
-          <span className="brand-title">TMU CAT Studio</span>
-          <span className="brand-badge">Standalone Edition • OOXML Fidelity Engine</span>
+    <EnterpriseShell
+      auth={auth}
+      actors={actors}
+      onAuthChanged={refreshIdentity}
+      breadcrumbs={breadcrumbs}
+      noScrollViewport={noScrollViewport}
+    >
+      {bootError && (
+        <div className="page-container" style={{ paddingBottom: 0 }}>
+          <div className="banner banner-error">{bootError}</div>
         </div>
-
-        <div className="header-controls">
-          <span style={{ fontSize: "0.75rem", color: "#94a3b8" }}>
-            API: <strong>{healthStatus}</strong>
-          </span>
-          {actors.length > 0 && (
-            <label style={{ display: "flex", alignItems: "center", gap: "0.35rem", fontSize: "0.78rem" }}>
-              <span>Role:</span>
-              <select
-                className="actor-select"
-                value={currentActorId}
-                onChange={(e) => handleActorChange(e.target.value)}
-                aria-label="Active workspace actor"
-              >
-                {actors.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.display_name} ({a.role})
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-        </div>
-      </header>
-
-      {activeDocument && selectedProject ? (
-        <CatEditorView
-          project={selectedProject}
-          documentSummary={activeDocument}
-          onBackToProject={() => {
-            setActiveDocument(null);
-            void selectProject(selectedProject.id);
-          }}
-        />
-      ) : (
-        <ProjectWorkspaceView
-          projects={projects}
-          selectedProject={selectedProject}
-          onRefreshProjects={refreshProjects}
-          onSelectProject={selectProject}
-          onOpenDocument={(doc) => setActiveDocument(doc)}
-        />
       )}
-    </div>
+      {content}
+    </EnterpriseShell>
   );
 };
+
+export function App() {
+  return (
+    <RouterProvider>
+      <AppRoutes />
+    </RouterProvider>
+  );
+}
+
+export default App;

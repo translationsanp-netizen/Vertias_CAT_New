@@ -6,7 +6,7 @@ import { App } from "../App";
 const liveOrigin = process.env.TMU_CAT_LIVE_API_ORIGIN;
 const originalFetch = globalThis.fetch;
 
-describe.runIf(Boolean(liveOrigin))("Unmocked React UI -> Live FastAPI/SQLite E2E", () => {
+describe.runIf(Boolean(liveOrigin))("Unmocked Enterprise React UI -> Live FastAPI/SQLite E2E", () => {
   beforeAll(() => {
     globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
       if (typeof input === "string" && input.startsWith("/")) {
@@ -21,37 +21,39 @@ describe.runIf(Boolean(liveOrigin))("Unmocked React UI -> Live FastAPI/SQLite E2
   });
 
   it(
-    "creates RTL Dari project, ingests DOCX, blocks broken tags, persists confirmed edit across remount, and exports validated DOCX",
+    "completes full multi-route enterprise lifecycle: project creation, DOCX ingestion, dense CAT editor tag QA gate, verified Document Preview (DEF-001), authoritative counts (DEF-002), clean translator chrome (DEF-003), session auth/Admin RBAC (DEF-004), and validated DOCX export",
     async () => {
+      window.history.replaceState(null, "", "/dashboard");
       const user = userEvent.setup();
       const { unmount } = render(<App />);
 
-      // Wait for live API health check
+      // DEF-003 Verification: Authenticated user identity loads cleanly with ZERO database engine leakage in translator header
       await waitFor(() => {
-        expect(screen.getByText(/healthy \(sqlite\)/i)).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: /Mariam Karimi/i })).toBeInTheDocument();
       });
+      expect(screen.queryByText(/healthy \(sqlite\)/i)).not.toBeInTheDocument();
 
-      // 1. Create a real project (en-US -> fa-AF Dari RTL)
+      // 1. Create a real project (en-US -> fa-AF Dari RTL) from Operational Dashboard
       const nameInput = screen.getByLabelText(/Project Name/i);
       await user.type(nameInput, "UI Live E2E Dari Contract");
       await user.click(screen.getByRole("button", { name: /Create Project/i }));
 
-      // 2. Generate and ingest real OOXML sample DOCX
+      // Navigates to /projects/:projectId -> Generate & ingest real OOXML sample DOCX
       const genBtn = await screen.findByRole("button", { name: /Generate Rich Sample DOCX/i });
       await user.click(genBtn);
 
-      // 3. Wait for CAT Editor Grid to open and verify RTL target textarea direction
+      // 2. Opens Flagship CAT Editor (/projects/:id/documents/:docId/editor) with RTL target textarea
       const firstTextarea = (await screen.findByLabelText(
         /Target segment 1/i
       )) as HTMLTextAreaElement;
       expect(firstTextarea.getAttribute("dir")).toBe("rtl");
       expect(screen.getByTestId("active-save-state")).toHaveTextContent("Saved");
 
-      // 4. Type translation -> verify UI immediately marks "Unsaved Draft" (never falsely Saved!)
+      // 3. Type translation -> immediately transitions to "Unsaved Draft" (never falsely Saved!)
       await user.type(firstTextarea, "موافقتنامه خدمات ترجمه فرامرزی");
       expect(screen.getByTestId("active-save-state")).toHaveTextContent("Unsaved Draft");
 
-      // 5. Confirm & advance -> persists to SQLite and advances to segment #2
+      // 4. Confirm & advance -> persists to SQLite and advances to segment #2
       await user.click(screen.getByRole("button", { name: /Confirm & Next/i }));
       const secondTextarea = (await screen.findByLabelText(
         /Target segment 2/i
@@ -66,7 +68,7 @@ describe.runIf(Boolean(liveOrigin))("Unmocked React UI -> Live FastAPI/SQLite E2
         expect(screen.getByTestId("active-save-state")).toHaveTextContent("Blocked by QA");
       });
 
-      // Click "Insert Missing Tags" helper button to restore all required inline tags & placeholders, then Confirm!
+      // Click "Insert Missing Tags" helper button to restore required tags & placeholders, then Confirm!
       await user.click(screen.getByRole("button", { name: /Insert Missing Tags/i }));
       await user.click(screen.getByRole("button", { name: /Confirm & Next/i }));
 
@@ -74,10 +76,18 @@ describe.runIf(Boolean(liveOrigin))("Unmocked React UI -> Live FastAPI/SQLite E2
         expect(screen.getByLabelText(/Target segment 3/i)).toBeInTheDocument();
       });
 
-      // 6. Unmount entire React tree (simulating full browser refresh) and remount against live DB!
+      // 5. DEF-001 Verification: Open Document Preview directly from CAT Editor -> verifies physical SHA-256 artifact & renders Dari translation with zero "Document not found" error!
+      await user.click(screen.getByRole("button", { name: /Document Preview/i }));
+      await screen.findByText(/SHA-256 Artifact Verified/i);
+      expect(screen.getByText(/موافقتنامه خدمات ترجمه فرامرزی/)).toBeInTheDocument();
+      expect(screen.queryByText(/Document not found/i)).not.toBeInTheDocument();
+
+      // 6. Unmount entire React tree (simulating full browser refresh on /dashboard) and remount against live DB!
       unmount();
+      window.history.replaceState(null, "", "/dashboard");
       render(<App />);
 
+      // DEF-002 Verification: Dashboard shows active document & opens back into CAT Editor with persisted translation
       const openEditorBtn = await screen.findByRole("button", { name: /Open in CAT Editor/i });
       await user.click(openEditorBtn);
 
@@ -101,7 +111,26 @@ describe.runIf(Boolean(liveOrigin))("Unmocked React UI -> Live FastAPI/SQLite E2
       expect(docxRes.status).toBe(200);
       const buf = new Uint8Array(await docxRes.arrayBuffer());
       expect([buf[0], buf[1], buf[2], buf[3]]).toEqual([0x50, 0x4b, 0x03, 0x04]);
+
+      // 8. Navigate across dedicated Linguistic & Governance workspaces (TM, QA, Reports) and verify real session sign-in as Admin
+      await user.click(screen.getByRole("button", { name: /Translation Memories/i }));
+      await screen.findByRole("heading", { name: /TM Vaults/i });
+
+      await user.click(screen.getByRole("button", { name: /Reports/i }));
+      await screen.findByRole("heading", { name: /Project, Team & Asset Reports/i });
+
+      // Sign in with real enterprise session as Elena Rostova (admin@tmu.local) and inspect isolated System Diagnostics
+      await user.click(screen.getByRole("button", { name: /Mariam Karimi/i }));
+      const emailInput = await screen.findByLabelText(/Workspace Email/i);
+      await user.clear(emailInput);
+      await user.type(emailInput, "admin@tmu.local");
+      await user.click(screen.getByRole("button", { name: /^Sign In$/i }));
+
+      await screen.findByRole("button", { name: /Elena Rostova/i });
+      await user.click(screen.getByRole("button", { name: /Administration/i }));
+      await user.click(await screen.findByRole("tab", { name: /System Diagnostics/i }));
+      await screen.findByText(/Verified Artifacts/i);
     },
-    30000
+    40000
   );
 });

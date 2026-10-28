@@ -27,6 +27,7 @@ from app.db.models import (
     utcnow,
 )
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
+from app.domain.identifiers import is_rtl_locale
 from app.domain.tags import TagSpec, extract_tag_tokens_snapshot
 from app.filters.docx.exporter import NodeExportInput, reconstruct_docx_package
 from app.filters.docx.parser import parse_docx_package
@@ -441,6 +442,8 @@ def get_document_details(session: Session, document_id: str, actor: ActorContext
     translator_user = session.get(User, sfv.assigned_translator_id) if sfv.assigned_translator_id else None
     reviewer_user = session.get(User, sfv.assigned_reviewer_id) if sfv.assigned_reviewer_id else None
 
+    completion_pct = round((100.0 * completed_segs / total_segs), 1) if total_segs else 0.0
+
     return {
         "id": doc.id,
         "project_id": sfv.project_id,
@@ -451,6 +454,7 @@ def get_document_details(session: Session, document_id: str, actor: ActorContext
         "filename": sfv.logical_filename,
         "version_number": sfv.version_number,
         "state": sfv.state,
+        "version_state": sfv.state,
         "workflow_status": sfv.workflow_status,
         "assigned_translator_id": sfv.assigned_translator_id,
         "assigned_translator_name": translator_user.display_name if translator_user else None,
@@ -460,9 +464,21 @@ def get_document_details(session: Session, document_id: str, actor: ActorContext
         "format": doc.format,
         "filter_id": sfv.filter_id,
         "filter_version": sfv.filter_version,
+        "parser_version": sfv.filter_version,
         "segmentation_profile_version": sfv.segmentation_profile_version,
+        "segmentation_version": sfv.segmentation_profile_version,
         "source_locale": sfv.source_locale,
         "target_locale": sfv.target_locale,
+        "source_rtl": is_rtl_locale(sfv.source_locale),
+        "target_rtl": is_rtl_locale(sfv.target_locale),
+        "total_segments": total_segs,
+        "total_words": total_words,
+        "confirmed_words": completed_words,
+        "status_counts": by_status,
+        "blocking_qa_segments": int(blocking_count),
+        "open_qa_errors": int(blocking_count),
+        "open_qa_warnings": int(warning_segs),
+        "completion_pct": completion_pct,
         "part_inventory": doc.part_inventory_json or [],
         "warnings": doc.warnings_json or [],
         "open_comments_count": int(open_comments),
@@ -474,7 +490,7 @@ def get_document_details(session: Session, document_id: str, actor: ActorContext
             "confirmed_words": completed_words,
             "reviewed_segments": reviewed_segs,
             "translated_or_confirmed_segments": translated_or_better,
-            "completion_pct": round((100.0 * completed_segs / total_segs), 1) if total_segs else 0.0,
+            "completion_pct": completion_pct,
             "by_status": by_status,
             "segments_with_blocking_qa": int(blocking_count),
             "segments_with_warnings": int(warning_segs),

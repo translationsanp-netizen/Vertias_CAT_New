@@ -1,171 +1,99 @@
-import type {
+import {
   ActorSummary,
+  AdminDiagnosticsResponse,
+  ApiClientError,
+  AuditEventItem,
+  AuthMeResponse,
+  DashboardData,
+  DocumentQaSummary,
   DocumentSummary,
-  ExportResult,
+  ExportDeliveryItem,
+  ExportDocxResponse,
+  GlobalSearchResults,
   InlineTagDto,
-  PreviewResponse,
-  ProgressStats,
+  NotificationItem,
   ProjectDetail,
   ProjectSummary,
   QaFindingDto,
+  QaOverviewResponse,
+  ReportsSummaryResponse,
+  SaveSegmentResponse,
   SegmentAssistanceResponse,
+  SegmentCommentItem,
   SegmentDto,
-  SegmentListResponse,
-  SegmentStatus,
-  TextDirection,
-  TmHitDto,
+  SegmentQueryResponse,
+  TermConceptItem,
+  TermHitDto,
+  TermbaseResource,
+  TmEntryItem,
+  TmMatchDto,
+  TmResource,
+  UserProfile,
+  VerifiedDocumentPreview,
 } from "../types/cat";
 
-export class ApiClientError extends Error {
-  public readonly status: number;
-  public readonly errorCode: string;
-  public readonly stage: string;
-  public readonly recoveryHint: string | null;
-  public readonly diagnostics: Record<string, unknown>;
+const CONFIGURED_API_BASE = (
+  (import.meta.env?.VITE_API_BASE_URL as string | undefined) || ""
+).replace(/\/+$/, "");
 
-  constructor(
-    status: number,
-    message: string,
-    errorCode = "HTTP_ERROR",
-    stage = "api",
-    recoveryHint: string | null = null,
-    diagnostics: Record<string, unknown> = {}
-  ) {
-    super(message);
-    this.name = "ApiClientError";
-    this.status = status;
-    this.errorCode = errorCode;
-    this.stage = stage;
-    this.recoveryHint = recoveryHint;
-    this.diagnostics = diagnostics;
-  }
-}
-
-let activeActorId: string | null = null;
-
-export function setActiveActorId(actorId: string | null): void {
-  activeActorId = actorId;
-}
-
-const RTL_LANG_PREFIXES = new Set(["ar", "fa", "ps", "prs", "ur", "he", "yi", "ckb", "sd", "ug"]);
-
-function inferDirection(locale: string, explicitRtl?: boolean): TextDirection {
-  if (typeof explicitRtl === "boolean") {
-    return explicitRtl ? "rtl" : "ltr";
-  }
-  const primary = (locale || "").toLowerCase().split("-")[0];
-  return RTL_LANG_PREFIXES.has(primary) ? "rtl" : "ltr";
-}
-
-function mapProgress(raw: Record<string, unknown> | undefined): ProgressStats {
-  const total = Number(raw?.total_segments ?? 0);
-  const confirmed = Number(raw?.confirmed_segments ?? 0);
-  const translated = Number(raw?.translated_or_confirmed_segments ?? raw?.translated_segments ?? confirmed);
-  return {
-    total_segments: total,
-    confirmed_segments: confirmed,
-    translated_segments: translated,
-    untranslated_segments: Math.max(0, total - translated),
-    blocking_qa_segments: Number(raw?.segments_with_blocking_qa ?? raw?.blocking_qa_segments ?? 0),
-  };
-}
-
-function mapDocument(raw: Record<string, unknown>): DocumentSummary {
-  return {
-    id: String(raw.id),
-    project_id: String(raw.project_id),
-    version_id: String(raw.source_file_version_id ?? raw.version_id ?? ""),
-    version_number: Number(raw.version_number ?? 1),
-    filename: String(raw.filename ?? "document.docx"),
-    source_format: String(raw.format ?? raw.source_format ?? "docx"),
-    ingest_status: String(raw.state ?? raw.ingest_status ?? "ready"),
-    warnings: (raw.warnings as DocumentSummary["warnings"]) || [],
-    progress: mapProgress(raw.progress as Record<string, unknown> | undefined),
-    source_sha256: String(raw.source_sha256 ?? ""),
-    created_at: String(raw.created_at ?? ""),
-  };
-}
-
-function mapProjectSummary(raw: Record<string, unknown>): ProjectSummary {
-  const srcLoc = String(raw.source_locale ?? "en-US");
-  const tgtLoc = String(raw.target_locale ?? "fr-FR");
-  return {
-    id: String(raw.id),
-    name: String(raw.name),
-    description: (raw.description as string | null) ?? null,
-    source_locale: srcLoc,
-    target_locale: tgtLoc,
-    source_direction: inferDirection(srcLoc, raw.source_rtl as boolean | undefined),
-    target_direction: inferDirection(tgtLoc, raw.target_rtl as boolean | undefined),
-    status: String(raw.status ?? "active"),
-    primary_tm_id: (raw.primary_tm_id as string | null) ?? null,
-    primary_termbase_id: (raw.primary_termbase_id as string | null) ?? null,
-    document_count: Number(raw.active_documents_count ?? raw.document_count ?? 0),
-    created_at: String(raw.created_at ?? ""),
-  };
-}
-
-function mapSegment(raw: Record<string, unknown>): SegmentDto {
-  const rawTags = (raw.inline_tags as Array<Record<string, unknown>>) || [];
-  const tags: InlineTagDto[] = rawTags.map((t) => ({
-    tag_id: String(t.tag_code ?? t.tag_id ?? ""),
-    tag_type: (t.kind ?? t.tag_type ?? "standalone") as InlineTagDto["tag_type"],
-    pair_id: (t.pair_code as string | null) ?? null,
-    display_label: String(t.display_label ?? ""),
-    raw_placeholder: (t.protected_text as string | null) ?? null,
-  }));
-
-  const rawFindings = (raw.qa_findings as Array<Record<string, unknown>>) || [];
-  const qaFindings: QaFindingDto[] = rawFindings.map((f) => ({
-    id: String(f.id),
-    rule_id: String(f.rule_id),
-    severity: (f.severity as QaFindingDto["severity"]) || "warning",
-    category: String(f.scope ?? f.category ?? "segment"),
-    message: String(f.message ?? ""),
-    status: f.overridden ? "overridden" : "open",
-    can_override: Boolean(f.can_override),
-    overridden_reason: (f.override_reason as string | null) ?? null,
-  }));
-
-  const leaseObj = raw.lease as Record<string, unknown> | null;
-  return {
-    id: String(raw.id),
-    document_version_id: String(raw.document_id ?? ""),
-    document_node_id: String(raw.node_id ?? ""),
-    ordinal: Number(raw.ordinal ?? 1),
-    natural_key: String(raw.natural_key ?? ""),
-    story_kind: String(raw.story_kind ?? "body"),
-    breadcrumb: String(raw.breadcrumb ?? ""),
-    source_text: String(raw.source_text ?? ""),
-    source_plain: String(raw.source_plain ?? ""),
-    target_text: String(raw.target_text ?? ""),
-    target_plain: String(raw.target_plain ?? ""),
-    status: (raw.status as SegmentStatus) || "untranslated",
-    match_Score: null,
-    current_revision_no: Number(raw.current_revision_no ?? 0),
-    has_blocking_qa: Boolean(raw.has_blocking_qa),
-    is_repetition: Boolean(raw.is_repetition),
-    source_hash: String(raw.source_hash ?? ""),
-    context_hash: String(raw.context_hash ?? ""),
-    tags,
-    qa_findings: qaFindings,
-    lease_actor_id: leaseObj ? String(leaseObj.user_id ?? "") : null,
-    lease_active: Boolean(leaseObj),
-    updated_at: String(raw.updated_at ?? ""),
-  };
-}
-
-const CONFIGURED_API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
+const SESSION_TOKEN_KEY = "tmu_cat_session_token";
+const DEV_ACTOR_KEY = "tmu_cat_dev_actor_id";
 
 export function resolveApiUrl(path: string): string {
   if (!path.startsWith("/")) return path;
-  return `${CONFIGURED_API_BASE}${path}`;
+  return CONFIGURED_API_BASE ? `${CONFIGURED_API_BASE}${path}` : path;
+}
+
+let sessionToken: string | null = (() => {
+  try {
+    return window.localStorage.getItem(SESSION_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+})();
+
+let devActorId: string | null = (() => {
+  try {
+    return window.localStorage.getItem(DEV_ACTOR_KEY);
+  } catch {
+    return null;
+  }
+})();
+
+export function getStoredSessionToken(): string | null {
+  return sessionToken;
+}
+
+export function setStoredSessionToken(token: string | null): void {
+  sessionToken = token;
+  try {
+    if (token) window.localStorage.setItem(SESSION_TOKEN_KEY, token);
+    else window.localStorage.removeItem(SESSION_TOKEN_KEY);
+  } catch {
+    // ignore storage errors in restricted environments
+  }
+}
+
+export function setDevActorHeader(actorId: string | null): void {
+  devActorId = actorId;
+  try {
+    if (actorId) window.localStorage.setItem(DEV_ACTOR_KEY, actorId);
+    else window.localStorage.removeItem(DEV_ACTOR_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function getDevActorHeader(): string | null {
+  return devActorId;
 }
 
 async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers || {});
-  if (activeActorId) {
-    headers.set("X-TMU-Actor-Id", activeActorId);
+  if (sessionToken) {
+    headers.set("Authorization", `Bearer ${sessionToken}`);
+  } else if (devActorId) {
+    headers.set("X-TMU-Actor-Id", devActorId);
   }
   if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
@@ -173,342 +101,693 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
 
   const res = await fetch(resolveApiUrl(path), { ...init, headers });
   if (!res.ok) {
-    let payload: Record<string, unknown> | null = null;
+    let errBody: Record<string, unknown> = {};
     try {
-      payload = (await res.json()) as Record<string, unknown>;
+      errBody = (await res.json()) as Record<string, unknown>;
     } catch {
-      payload = null;
+      // non-JSON error
     }
-    const msg =
-      (payload?.message as string) ||
-      (payload?.detail as string) ||
-      `Request failed with HTTP ${res.status}`;
-    throw new ApiClientError(
-      res.status,
-      msg,
-      (payload?.error_code as string) || "HTTP_ERROR",
-      (payload?.stage as string) || "api",
-      (payload?.recovery_hint as string) || null,
-      (payload?.diagnostics as Record<string, unknown>) || {}
-    );
+    throw new ApiClientError(res.status, errBody, `Request failed with HTTP ${res.status}`);
   }
   return (await res.json()) as T;
 }
 
-export const catApi = {
-  getHealth: () =>
-    requestJson<{ status: string; app_name: string; version: string; database_dialect: string }>(
-      "/api/v1/health"
-    ),
+/* ── DTO Normalizers ────────────────────────────────────────────────────── */
 
-  listActors: async (): Promise<ActorSummary[]> => {
-    const res = await requestJson<{ items: ActorSummary[] }>("/api/v1/actors");
-    return res.items || [];
+function mapInlineTag(raw: Record<string, unknown>): InlineTagDto {
+  const kind = String(raw.kind || raw.tag_type || "standalone");
+  return {
+    tag_id: String(raw.tag_code || raw.tag_id || ""),
+    tag_type: (kind === "open" || kind === "close" || kind === "placeholder"
+      ? kind
+      : "standalone") as InlineTagDto["tag_type"],
+    pair_id: raw.pair_code ? String(raw.pair_code) : raw.pair_id ? String(raw.pair_id) : null,
+    display_label: String(raw.display_label || raw.tag_code || ""),
+    raw_placeholder: raw.protected_text
+      ? String(raw.protected_text)
+      : raw.raw_placeholder
+        ? String(raw.raw_placeholder)
+        : null,
+  };
+}
+
+function mapQaFinding(raw: Record<string, unknown>): QaFindingDto {
+  const overridden = Boolean(raw.overridden) || raw.status === "overridden";
+  return {
+    id: String(raw.id || ""),
+    rule_id: String(raw.rule_id || ""),
+    severity: (raw.severity as QaFindingDto["severity"]) || "warning",
+    category: String(raw.scope || raw.category || "segment"),
+    message: String(raw.message || ""),
+    status: overridden ? "overridden" : "open",
+    can_override: Boolean(raw.can_override),
+    overridden_reason: raw.override_reason
+      ? String(raw.override_reason)
+      : raw.overridden_reason
+        ? String(raw.overridden_reason)
+        : null,
+  };
+}
+
+function mapSegmentDto(raw: Record<string, unknown>): SegmentDto {
+  const lease = (raw.lease as Record<string, unknown> | null) || null;
+  const rawTags = (raw.inline_tags as Array<Record<string, unknown>>) || [];
+  const rawFindings = (raw.qa_findings as Array<Record<string, unknown>>) || [];
+  return {
+    id: String(raw.id),
+    document_id: String(raw.document_id),
+    node_id: String(raw.node_id),
+    ordinal: Number(raw.ordinal),
+    story_type: String(raw.story_kind || raw.story_type || "body"),
+    context_path: String(raw.breadcrumb || raw.context_path || ""),
+    source_text: String(raw.source_text || ""),
+    source_plain: String(raw.source_plain || ""),
+    target_text: String(raw.target_text ?? ""),
+    target_plain: String(raw.target_plain ?? ""),
+    status: (raw.status as SegmentDto["status"]) || "untranslated",
+    word_count: Number(raw.word_count || 0),
+    char_count: Number(raw.char_count || 0),
+    current_revision_no: Number(raw.current_revision_no || 0),
+    has_blocking_qa: Boolean(raw.has_blocking_qa),
+    qa_warning_count: Number(raw.qa_warning_count || 0),
+    is_repetition: Boolean(raw.is_repetition),
+    open_comments_count: Number(raw.open_comments_count || 0),
+    inline_tags: rawTags.map(mapInlineTag),
+    qa_findings: rawFindings.map(mapQaFinding),
+    lease_holder_id: lease?.user_id ? String(lease.user_id) : null,
+    lease_expires_at: lease?.expires_at ? String(lease.expires_at) : null,
+    updated_at: raw.updated_at ? String(raw.updated_at) : null,
+  };
+}
+
+export const api = {
+  /* Auth & Session */
+  login: async (email: string, password: string) => {
+    const res = await requestJson<{
+      access_token: string;
+      expires_at: string;
+      user: UserProfile;
+    }>("/api/v1/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ email, password }),
+    });
+    setStoredSessionToken(res.access_token);
+    setDevActorHeader(null);
+    return res;
   },
 
-  listProjects: async (): Promise<ProjectSummary[]> => {
-    const res = await requestJson<{ items: Array<Record<string, unknown>> }>("/api/v1/projects");
-    return (res.items || []).map(mapProjectSummary);
+  logout: async () => {
+    try {
+      await requestJson<{ status: string }>("/api/v1/auth/logout", { method: "POST" });
+    } finally {
+      setStoredSessionToken(null);
+    }
   },
 
-  createProject: async (body: {
+  getAuthMe: () => requestJson<AuthMeResponse>("/api/v1/auth/me"),
+
+  updateProfile: (payload: {
+    display_name?: string;
+    job_title?: string;
+    locale_preference?: string;
+    editor_preferences?: Record<string, unknown>;
+    current_password?: string;
+    new_password?: string;
+  }) =>
+    requestJson<{ user: UserProfile }>("/api/v1/auth/profile", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  listActors: () =>
+    requestJson<{
+      dev_quick_switch_enabled: boolean;
+      items: ActorSummary[];
+    }>("/api/v1/actors"),
+
+  /* Workspace, Dashboard, My Work, Search, Activity, Notifications */
+  getDashboard: () => requestJson<DashboardData>("/api/v1/dashboard"),
+
+  getMyWork: (params?: { scope?: string; workflow_status?: string; search?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.scope) qs.set("scope", params.scope);
+    if (params?.workflow_status && params.workflow_status !== "all") {
+      qs.set("workflow_status", params.workflow_status);
+    }
+    if (params?.search) qs.set("search", params.search);
+    return requestJson<{ total: number; items: DocumentSummary[] }>(
+      `/api/v1/my-work?${qs.toString()}`
+    );
+  },
+
+  globalSearch: (q: string) =>
+    requestJson<GlobalSearchResults>(`/api/v1/search?q=${encodeURIComponent(q)}`),
+
+  listActivity: (params?: { project_id?: string; action_prefix?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.project_id) qs.set("project_id", params.project_id);
+    if (params?.action_prefix) qs.set("action_prefix", params.action_prefix);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    return requestJson<{ items: AuditEventItem[] }>(`/api/v1/activity?${qs.toString()}`);
+  },
+
+  listNotifications: () =>
+    requestJson<{ unread_count: number; items: NotificationItem[] }>("/api/v1/notifications"),
+
+  markNotificationRead: (id: string) =>
+    requestJson<{ id: string; is_read: boolean }>(`/api/v1/notifications/${id}/read`, {
+      method: "POST",
+    }),
+
+  markAllNotificationsRead: () =>
+    requestJson<{ marked_read: number }>("/api/v1/notifications/read-all", {
+      method: "POST",
+    }),
+
+  /* Projects */
+  listProjects: async (params?: {
+    search?: string;
+    status?: string;
+    include_archived?: boolean;
+    sort_by?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set("search", params.search);
+    if (params?.status) qs.set("status", params.status);
+    if (params?.include_archived) qs.set("include_archived", "true");
+    if (params?.sort_by) qs.set("sort_by", params.sort_by);
+    return requestJson<{ total: number; items: ProjectSummary[] }>(
+      `/api/v1/projects?${qs.toString()}`
+    );
+  },
+
+  createProject: (payload: {
     name: string;
     description?: string;
+    client_name?: string;
+    domain?: string;
     source_locale: string;
     target_locale: string;
-  }): Promise<ProjectSummary> => {
-    const raw = await requestJson<Record<string, unknown>>("/api/v1/projects", {
+    default_translator_id?: string | null;
+    default_reviewer_id?: string | null;
+    due_at?: string | null;
+    create_default_resources?: boolean;
+    primary_tm_id?: string | null;
+    primary_termbase_id?: string | null;
+  }) =>
+    requestJson<ProjectDetail>("/api/v1/projects", {
       method: "POST",
-      body: JSON.stringify(body),
-    });
-    return mapProjectSummary(raw);
-  },
+      body: JSON.stringify(payload),
+    }),
 
-  getProject: async (projectId: string): Promise<ProjectDetail> => {
-    const raw = await requestJson<Record<string, unknown>>(`/api/v1/projects/${projectId}`);
-    const summary = mapProjectSummary(raw);
-    const docs = ((raw.documents as Array<Record<string, unknown>>) || []).map(mapDocument);
-    const jobs = ((raw.recent_jobs as Array<Record<string, unknown>>) || []).map((j) => ({
-      id: String(j.id),
-      job_type: String(j.job_type),
-      state: String(j.state),
-      stage: String(j.current_stage ?? j.stage ?? ""),
-      error_code: (j.error_code as string | null) ?? null,
-      error_message: (j.user_message as string | null) ?? null,
-      diagnostics: (j.diagnostics as Record<string, unknown>) || {},
-      created_at: String(j.created_at ?? ""),
-    }));
-    return {
-      ...summary,
-      documents: docs,
-      recent_jobs: jobs,
-    };
-  },
+  getProject: (projectId: string) => requestJson<ProjectDetail>(`/api/v1/projects/${projectId}`),
 
-  uploadDocument: async (projectId: string, file: File): Promise<DocumentSummary> => {
+  updateProject: (projectId: string, payload: Record<string, unknown>) =>
+    requestJson<ProjectSummary>(`/api/v1/projects/${projectId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  archiveProject: (projectId: string) =>
+    requestJson<ProjectSummary>(`/api/v1/projects/${projectId}/archive`, { method: "POST" }),
+
+  restoreProject: (projectId: string) =>
+    requestJson<ProjectSummary>(`/api/v1/projects/${projectId}/restore`, { method: "POST" }),
+
+  deleteProject: (projectId: string, confirmName: string) =>
+    requestJson<{ deleted_project_id: string }>(`/api/v1/projects/${projectId}?confirm_name=${encodeURIComponent(confirmName)}`, {
+      method: "DELETE",
+    }),
+
+  /* Documents & DEF-001 Single-Request Verified Preview */
+  uploadDocument: (
+    projectId: string,
+    file: File,
+    options: {
+      translate_headers_footers?: boolean;
+      translate_footnotes?: boolean;
+      translate_comments?: boolean;
+    } = {}
+  ) => {
     const fd = new FormData();
     fd.append("file", file);
-    const raw = await requestJson<Record<string, unknown>>(
-      `/api/v1/projects/${projectId}/documents`,
-      { method: "POST", body: fd }
-    );
-    return mapDocument(raw);
+    fd.append("translate_headers_footers", String(options.translate_headers_footers ?? true));
+    fd.append("translate_footnotes", String(options.translate_footnotes ?? true));
+    fd.append("translate_comments", String(options.translate_comments ?? true));
+    return requestJson<DocumentSummary>(`/api/v1/projects/${projectId}/documents`, {
+      method: "POST",
+      body: fd,
+    });
   },
 
-  generateSampleDocx: async (projectId: string): Promise<DocumentSummary> => {
-    const raw = await requestJson<Record<string, unknown>>(
-      `/api/v1/projects/${projectId}/sample-docx`,
-      { method: "POST" }
-    );
-    return mapDocument(raw);
-  },
+  ingestSampleDocx: (projectId: string) =>
+    requestJson<DocumentSummary>(`/api/v1/projects/${projectId}/sample-docx`, {
+      method: "POST",
+    }),
 
-  listSegments: async (
+  getDocument: (documentId: string) =>
+    requestJson<DocumentSummary>(`/api/v1/documents/${documentId}`),
+
+  updateDocumentAssignment: (
+    documentId: string,
+    payload: {
+      assigned_translator_id?: string | null;
+      assigned_reviewer_id?: string | null;
+      due_at?: string | null;
+      workflow_status?: string;
+    }
+  ) =>
+    requestJson<DocumentSummary>(`/api/v1/documents/${documentId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  transitionDocumentWorkflow: (
+    documentId: string,
+    target_workflow_status: string,
+    note = ""
+  ) =>
+    requestJson<DocumentSummary>(`/api/v1/documents/${documentId}/workflow`, {
+      method: "POST",
+      body: JSON.stringify({ target_workflow_status, note }),
+    }),
+
+  getDocumentPreview: (documentId: string) =>
+    requestJson<VerifiedDocumentPreview>(`/api/v1/documents/${documentId}/preview`),
+
+  getDocumentQa: (documentId: string) =>
+    requestJson<DocumentQaSummary>(`/api/v1/documents/${documentId}/qa`),
+
+  rerunDocumentQa: (documentId: string) =>
+    requestJson<{
+      status: string;
+      document_id: string;
+      segments_checked: number;
+      blocking_segments: number;
+      warning_count: number;
+    }>(`/api/v1/documents/${documentId}/qa/run`, { method: "POST" }),
+
+  exportDocx: (documentId: string, requireAllConfirmed = false, notes = "") =>
+    requestJson<ExportDocxResponse>(`/api/v1/documents/${documentId}/export`, {
+      method: "POST",
+      body: JSON.stringify({ require_all_confirmed: requireAllConfirmed, notes }),
+    }),
+
+  exportXliff: (documentId: string) =>
+    requestJson<{
+      export_artifact_id: string;
+      export_filename: string;
+      sha256: string;
+      download_url: string;
+    }>(`/api/v1/documents/${documentId}/export-xliff`, { method: "POST" }),
+
+  listDocumentDeliveries: (documentId: string) =>
+    requestJson<{ items: ExportDeliveryItem[] }>(`/api/v1/documents/${documentId}/deliveries`),
+
+  listDeliveries: (projectId?: string) =>
+    requestJson<{ items: ExportDeliveryItem[] }>(
+      `/api/v1/deliveries${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`
+    ),
+
+  /* Segments, Assistance, Review & Comments */
+  querySegments: async (
     documentId: string,
     params: {
       search?: string;
       status?: string;
-      only_qa_issues?: boolean;
-      story_kind?: string;
+      story?: string;
+      qa?: string;
       offset?: number;
       limit?: number;
     } = {}
-  ): Promise<SegmentListResponse> => {
+  ): Promise<SegmentQueryResponse> => {
     const qs = new URLSearchParams();
     if (params.search) qs.set("search", params.search);
     if (params.status && params.status !== "all") qs.set("status", params.status);
-    if (params.only_qa_issues) qs.set("qa", "any_issue");
-    if (params.story_kind && params.story_kind !== "all") qs.set("story", params.story_kind);
+    if (params.story && params.story !== "all") qs.set("story", params.story);
+    if (params.qa && params.qa !== "all") qs.set("qa", params.qa);
     qs.set("offset", String(params.offset ?? 0));
-    qs.set("limit", String(params.limit ?? 500));
-
-    const [docMeta, segRes] = await Promise.all([
-      requestJson<Record<string, unknown>>(`/api/v1/documents/${documentId}`),
-      requestJson<Record<string, unknown>>(`/api/v1/documents/${documentId}/segments?${qs.toString()}`),
-    ]);
-    const srcLoc = String(docMeta.source_locale ?? "en-US");
-    const tgtLoc = String(docMeta.target_locale ?? "fr-FR");
-    const items = ((segRes.items as Array<Record<string, unknown>>) || []).map(mapSegment);
+    qs.set("limit", String(params.limit ?? 1000));
+    const raw = await requestJson<Record<string, unknown>>(
+      `/api/v1/documents/${documentId}/segments?${qs.toString()}`
+    );
+    const rawItems = (raw.items as Array<Record<string, unknown>>) || [];
     return {
-      document_id: documentId,
-      version_id: String(docMeta.source_file_version_id ?? ""),
-      source_locale: srcLoc,
-      target_locale: tgtLoc,
-      source_direction: inferDirection(srcLoc),
-      target_direction: inferDirection(tgtLoc),
-      total: Number(segRes.total_matching ?? items.length),
-      offset: Number(segRes.offset ?? 0),
-      limit: Number(segRes.limit ?? 500),
-      progress: mapProgress(docMeta.progress as Record<string, unknown> | undefined),
-      items,
+      total_in_document: Number(raw.total_in_document ?? rawItems.length),
+      matched_count: Number(raw.total_matching ?? raw.matched_count ?? rawItems.length),
+      status_breakdown: (raw.status_counts as Record<string, number>) || {},
+      offset: Number(raw.offset || 0),
+      limit: Number(raw.limit || 1000),
+      items: rawItems.map(mapSegmentDto),
+    };
+  },
+
+  saveSegmentTarget: async (
+    segmentId: string,
+    payload: {
+      target_text: string;
+      status: string;
+      based_on_revision_no: number;
+      idempotency_key: string;
+      origin?: string;
+      comment?: string;
+      propagate_repetitions?: boolean;
+    }
+  ): Promise<SaveSegmentResponse> => {
+    const raw = await requestJson<Record<string, unknown>>(
+      `/api/v1/segments/${segmentId}/target`,
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }
+    );
+    return {
+      segment: mapSegmentDto(raw.segment as Record<string, unknown>),
+      tm_updated: Boolean(raw.tm_updated),
+      propagated_segment_ids: ((raw.propagated_segment_ids as string[]) || []).map(String),
+      idempotent_replay: Boolean(raw.idempotent_replay),
     };
   },
 
   acquireLease: (segmentId: string) =>
-    requestJson<{ segment_id: string; lease_expires_at: string; current_revision_no: number }>(
+    requestJson<{ segment_id: string; lease_user_id: string; lease_expires_at: string }>(
       `/api/v1/segments/${segmentId}/lease`,
       { method: "POST" }
     ),
-
-  saveSegmentTarget: async (
-    segmentId: string,
-    body: {
-      target_text: string;
-      status: SegmentStatus;
-      based_on_revision_no: number;
-      idempotency_key: string;
-      propagate_repetitions?: boolean;
-    }
-  ) => {
-    const raw = await requestJson<Record<string, unknown>>(`/api/v1/segments/${segmentId}/target`, {
-      method: "PUT",
-      body: JSON.stringify(body),
-    });
-    const seg = mapSegment(raw.segment as Record<string, unknown>);
-    const docMeta = await requestJson<Record<string, unknown>>(`/api/v1/documents/${seg.document_version_id}`);
-    return {
-      segment: seg,
-      idempotent_replay: Boolean(raw.idempotent_replay),
-      propagated_segment_ids: (raw.propagated_segment_ids as string[]) || [],
-      progress: mapProgress(docMeta.progress as Record<string, unknown> | undefined),
-    };
-  },
 
   getSegmentAssistance: async (segmentId: string): Promise<SegmentAssistanceResponse> => {
     const raw = await requestJson<Record<string, unknown>>(
       `/api/v1/segments/${segmentId}/assistance`
     );
-    const revs = ((raw.revisions as Array<Record<string, unknown>>) || []).map((r) => ({
-      revision_no: Number(r.revision_no),
-      target_text: String(r.target_text ?? ""),
-      status: String(r.status ?? ""),
-      change_kind: String(r.origin ?? r.change_kind ?? "manual"),
-      created_by_id: (r.author_id as string | null) ?? null,
-      created_at: String(r.created_at ?? ""),
-    }));
+    const rawTm = (raw.tm_matches as Array<Record<string, unknown>>) || [];
+    const rawTerms = (raw.term_hits as Array<Record<string, unknown>>) || [];
+    const rawRevs = (raw.revisions as Array<Record<string, unknown>>) || [];
     return {
-      segment_id: String(raw.segment_id ?? segmentId),
-      tm_matches: (raw.tm_matches as TmHitDto[]) || [],
-      recognized_terms: (raw.recognized_terms as SegmentAssistanceResponse["recognized_terms"]) || [],
-      revisions: revs,
+      segment_id: String(raw.segment_id || segmentId),
+      tm_matches: rawTm.map(
+        (m): TmMatchDto => ({
+          entry_id: String(m.entry_id || ""),
+          tm_id: String(m.tm_id || ""),
+          source_text: String(m.source_text || ""),
+          target_text: String(m.target_text || ""),
+          source_plain: String(m.source_plain || ""),
+          target_plain: String(m.target_plain || ""),
+          score: Number(m.score || 0),
+          match_Tier:
+            m.match_type === "context"
+              ? "context_101"
+              : m.match_type === "exact"
+                ? "exact_100"
+                : "fuzzy",
+          origin: String(m.origin || "human"),
+          usage_count: Number(m.usage_count || 1),
+          updated_at: String(m.updated_at || ""),
+        })
+      ),
+      term_hits: rawTerms.map(
+        (h): TermHitDto => ({
+          concept_id: String(h.concept_id || ""),
+          domain: String(h.domain || ""),
+          definition: String(h.definition || ""),
+          source_term: String(h.source_term || ""),
+          source_status: String(h.source_status || "preferred"),
+          target_terms: ((h.target_terms as Array<Record<string, unknown>>) || []).map((tt) => ({
+            term_text: String(tt.term_text || ""),
+            status: (tt.status as "preferred" | "admitted" | "forbidden") || "preferred",
+            note: String(tt.note || ""),
+          })),
+        })
+      ),
+      revisions: rawRevs.map((r) => ({
+        revision_no: Number(r.revision_no || 0),
+        based_on_revision_no: r.based_on_revision_no !== null ? Number(r.based_on_revision_no) : null,
+        target_text: String(r.target_text || ""),
+        target_plain: String(r.target_plain || ""),
+        status: String(r.status || ""),
+        origin: String(r.origin || ""),
+        author_id: r.author_id ? String(r.author_id) : null,
+        author_name: r.author_name ? String(r.author_name) : "System",
+        comment: String(r.comment || ""),
+        created_at: r.created_at ? String(r.created_at) : null,
+      })),
     };
   },
 
-  getDocumentQa: (documentId: string) =>
-    requestJson<{
-      document_id: string;
-      total_open_errors: number;
-      total_open_warnings: number;
-      export_ready: boolean;
-      findings: Array<{
-        id: string;
-        segment_id: string;
-        segment_ordinal: number;
-        rule_id: string;
-        severity: string;
-        category: string;
-        message: string;
-        status: string;
-        can_override: boolean;
-        overridden_reason: string | null;
-      }>;
-    }>(`/api/v1/documents/${documentId}/qa`),
+  listSegmentComments: (segmentId: string) =>
+    requestJson<{ items: SegmentCommentItem[] }>(`/api/v1/segments/${segmentId}/comments`),
 
-  overrideQaFinding: (findingId: string, reason: string) =>
-    requestJson<Record<string, unknown>>(`/api/v1/qa-findings/${findingId}/override`, {
+  addSegmentComment: (
+    segmentId: string,
+    comment_kind: SegmentCommentItem["comment_kind"],
+    body: string
+  ) =>
+    requestJson<{
+      id: string;
+      segment_id: string;
+      segment_status: string;
+      current_revision_no: number;
+      comment_kind: string;
+      body: string;
+      author_name: string;
+      resolved: boolean;
+      created_at: string;
+    }>(`/api/v1/segments/${segmentId}/comments`, {
       method: "POST",
-      body: JSON.stringify({ reason }),
+      body: JSON.stringify({ comment_kind, body }),
     }),
 
-  getDocumentPreview: async (documentId: string): Promise<PreviewResponse> => {
-    const [docMeta, raw] = await Promise.all([
-      requestJson<Record<string, unknown>>(`/api/v1/documents/${documentId}`),
-      requestJson<Record<string, unknown>>(`/api/v1/documents/${documentId}/preview`),
-    ]);
-    const blocks = ((raw.blocks as Array<Record<string, unknown>>) || []).map((b) => ({
-      node_id: String(b.node_id),
-      story_kind: String(b.story_kind ?? "body"),
-      node_type: String(b.block_kind ?? "paragraph"),
-      style_name: b.heading_level ? `Heading ${b.heading_level}` : null,
-      breadcrumb: String(b.breadcrumb ?? ""),
-      table_coord: (b.table_coords as Record<string, number> | null) ?? null,
-      segments: ((b.segments as Array<Record<string, unknown>>) || []).map((s) => ({
-        segment_id: String(s.segment_id),
-        ordinal: Number(s.ordinal),
-        status: (s.status as SegmentStatus) || "untranslated",
-        display_text: String(s.display_plain ?? s.source_plain ?? ""),
-        source_plain: String(s.source_plain ?? ""),
-        target_plain: String(s.target_plain ?? ""),
-        has_blocking_qa: Boolean(s.has_blocking_qa),
-      })),
-    }));
-    return {
-      document_id: documentId,
-      version_id: String(docMeta.source_file_version_id ?? ""),
-      fidelity_tier: Number(raw.fidelity_tier ?? 1),
-      fidelity_label: String(raw.fidelity_label ?? "Tier 1 — Structural Preview"),
-      source_direction: inferDirection(String(docMeta.source_locale ?? "en-US")),
-      target_direction: inferDirection(String(docMeta.target_locale ?? "fr-FR")),
-      blocks,
-    };
-  },
+  resolveSegmentComment: (commentId: string, resolved: boolean) =>
+    requestJson<{ id: string; resolved: boolean }>(`/api/v1/comments/${commentId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ resolved }),
+    }),
 
-  exportDocx: async (documentId: string, requireAllConfirmed = false): Promise<ExportResult> => {
-    const raw = await requestJson<Record<string, unknown>>(
-      `/api/v1/documents/${documentId}/export`,
+  reviewSegmentAction: (
+    segmentId: string,
+    action: "approve" | "lock" | "unlock" | "return_for_correction",
+    note = ""
+  ) =>
+    requestJson<{ segment_id: string; status: string; current_revision_no: number }>(
+      `/api/v1/segments/${segmentId}/review-action`,
       {
         method: "POST",
-        body: JSON.stringify({ require_all_confirmed: requireAllConfirmed }),
+        body: JSON.stringify({ action, note }),
       }
+    ),
+
+  overrideQaFinding: (findingId: string, reason: string) =>
+    requestJson<{ finding_id: string; overridden: boolean; segment_has_blocking_qa: boolean }>(
+      `/api/v1/qa-findings/${findingId}/override`,
+      {
+        method: "POST",
+        body: JSON.stringify({ reason }),
+      }
+    ),
+
+  /* Translation Memory & Termbase Workspaces */
+  listTms: () => requestJson<{ items: TmResource[] }>("/api/v1/tms"),
+
+  createTm: (payload: {
+    name: string;
+    description?: string;
+    source_locale: string;
+    target_locale: string;
+    is_writable?: boolean;
+  }) =>
+    requestJson<TmResource>("/api/v1/tms", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteTm: (tmId: string) =>
+    requestJson<{ deleted_tm_id: string }>(`/api/v1/tms/${tmId}`, { method: "DELETE" }),
+
+  listTmEntries: (tmId: string, search = "", status = "all", offset = 0, limit = 100) => {
+    const qs = new URLSearchParams({
+      offset: String(offset),
+      limit: String(limit),
+    });
+    if (search) qs.set("search", search);
+    if (status && status !== "all") qs.set("status", status);
+    return requestJson<{ tm_id: string; total: number; items: TmEntryItem[] }>(
+      `/api/v1/tms/${tmId}/entries?${qs.toString()}`
     );
-    const val = (raw.validation as Record<string, unknown>) || {};
-    return {
-      artifact_id: String(raw.export_artifact_id ?? ""),
-      filename: String(raw.export_filename ?? "export.docx"),
-      sha256: String(raw.export_sha256 ?? ""),
-      size_bytes: Number(val.archive_size_bytes ?? raw.size_bytes ?? 0),
-      modified_parts: (raw.modified_parts as string[]) || [],
-      validation: {
-        valid: Boolean(val.valid ?? true),
-        checked_parts: Number(val.xml_parts_parsed ?? 0),
-        untouched_parts_verified: Number(raw.untouched_parts_count ?? 0),
-        errors: (val.errors as string[]) || [],
-      },
-      download_url: resolveApiUrl(String(raw.download_url ?? "")),
-    };
   },
 
-  exportXliff: async (documentId: string): Promise<ExportResult> => {
-    const raw = await requestJson<Record<string, unknown>>(
-      `/api/v1/documents/${documentId}/export-xliff`,
-      { method: "POST" }
-    );
-    return {
-      artifact_id: String(raw.export_artifact_id ?? ""),
-      filename: String(raw.export_filename ?? "export.xlf"),
-      sha256: String(raw.sha256 ?? ""),
-      size_bytes: 0,
-      download_url: resolveApiUrl(String(raw.download_url ?? "")),
-    };
-  },
+  addTmEntry: (tmId: string, payload: { source_text: string; target_text: string; status?: string }) =>
+    requestJson<{ id: string; status: string }>(`/api/v1/tms/${tmId}/entries`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
-  getAuditLog: async (projectId: string) => {
-    const raw = await requestJson<{
+  updateTmEntry: (
+    tmId: string,
+    entryId: string,
+    payload: { source_text: string; target_text: string; status?: string }
+  ) =>
+    requestJson<{ id: string; status: string }>(`/api/v1/tms/${tmId}/entries/${entryId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteTmEntry: (tmId: string, entryId: string) =>
+    requestJson<{ deleted_entry_id: string }>(`/api/v1/tms/${tmId}/entries/${entryId}`, {
+      method: "DELETE",
+    }),
+
+  searchConcordance: (
+    tmId: string,
+    query: string,
+    searchIn: "source" | "target" = "source"
+  ) =>
+    requestJson<{
       items: Array<{
-        id: string;
-        action: string;
-        entity_type: string;
-        entity_id: string;
-        actor_id: string | null;
-        summary?: string;
-        details: Record<string, unknown>;
-        created_at: string;
+        entry_id: string;
+        source_plain: string;
+        target_plain: string;
+        source_locale: string;
+        target_locale: string;
+        status: string;
+        updated_at: string;
       }>;
-    }>(`/api/v1/projects/${projectId}/audit`);
-    return raw.items || [];
-  },
+    }>(
+      `/api/v1/tms/${tmId}/concordance?q=${encodeURIComponent(query)}&side=${searchIn}`
+    ),
 
-  searchConcordance: async (tmId: string, query: string): Promise<TmHitDto[]> => {
-    const raw = await requestJson<{ items: TmHitDto[] }>(
-      `/api/v1/tms/${tmId}/concordance?q=${encodeURIComponent(query)}`
-    );
-    return raw.items || [];
-  },
-
-  importTmx: (tmId: string, file: File, conflictPolicy: string) => {
+  importTmx: (tmId: string, file: File, conflictPolicy = "keep_newest") => {
     const fd = new FormData();
     fd.append("file", file);
     fd.append("conflict_policy", conflictPolicy);
     return requestJson<{
-      total_tus_read: number;
-      inserted: number;
-      updated: number;
-      exact_duplicates_skipped: number;
+      entries_imported: number;
+      entries_updated: number;
+      duplicates_skipped: number;
       conflicts_detected: number;
     }>(`/api/v1/tms/${tmId}/import-tmx`, { method: "POST", body: fd });
   },
 
+  listTermbases: () => requestJson<{ items: TermbaseResource[] }>("/api/v1/termbases"),
+
+  createTermbase: (payload: { name: string; description?: string }) =>
+    requestJson<TermbaseResource>("/api/v1/termbases", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteTermbase: (tbId: string) =>
+    requestJson<{ deleted_termbase_id: string }>(`/api/v1/termbases/${tbId}`, {
+      method: "DELETE",
+    }),
+
+  listConcepts: (termbaseId: string) =>
+    requestJson<{ items: TermConceptItem[] }>(`/api/v1/termbases/${termbaseId}/concepts`),
+
   addConcept: (
-    tbId: string,
-    body: {
-      domain?: string;
-      definition?: string;
-      terms: Array<{ locale: string; term_text: string; status: string }>;
+    termbaseId: string,
+    payload: {
+      domain: string;
+      definition: string;
+      terms: Array<{
+        locale: string;
+        term_text: string;
+        status: "preferred" | "admitted" | "forbidden";
+        note?: string;
+      }>;
     }
   ) =>
-    requestJson<{ concept_id: string }>(
-      `/api/v1/termbases/${tbId}/concepts`,
-      { method: "POST", body: JSON.stringify(body) }
+    requestJson<{ id: string }>(`/api/v1/termbases/${termbaseId}/concepts`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateConcept: (
+    termbaseId: string,
+    conceptId: string,
+    payload: {
+      domain: string;
+      definition: string;
+      terms: Array<{
+        locale: string;
+        term_text: string;
+        status: "preferred" | "admitted" | "forbidden";
+        note?: string;
+      }>;
+    }
+  ) =>
+    requestJson<{ concept_id: string }>(`/api/v1/termbases/${termbaseId}/concepts/${conceptId}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteConcept: (termbaseId: string, conceptId: string) =>
+    requestJson<{ deleted_concept_id: string }>(
+      `/api/v1/termbases/${termbaseId}/concepts/${conceptId}`,
+      { method: "DELETE" }
     ),
 
-  importTermbase: (tbId: string, file: File, sourceLocale: string, targetLocale: string) => {
+  importGlossary: (
+    termbaseId: string,
+    file: File,
+    sourceLocale = "en-US",
+    targetLocale = "fr-FR"
+  ) => {
     const fd = new FormData();
     fd.append("file", file);
     fd.append("source_locale", sourceLocale);
     fd.append("target_locale", targetLocale);
     return requestJson<{ concepts_imported: number; terms_imported: number }>(
-      `/api/v1/termbases/${tbId}/import`,
+      `/api/v1/termbases/${termbaseId}/import`,
       { method: "POST", body: fd }
     );
   },
+
+  /* Cross-Project QA, Reports & Administration */
+  getQaOverview: (params?: { project_id?: string; severity?: string; status?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.project_id) qs.set("project_id", params.project_id);
+    if (params?.severity) qs.set("severity", params.severity);
+    if (params?.status) qs.set("status", params.status);
+    return requestJson<QaOverviewResponse>(`/api/v1/qa/overview?${qs.toString()}`);
+  },
+
+  getReportsSummary: () => requestJson<ReportsSummaryResponse>("/api/v1/reports/summary"),
+
+  adminListUsers: () => requestJson<{ items: UserProfile[] }>("/api/v1/admin/users"),
+
+  adminCreateUser: (payload: {
+    email: string;
+    display_name: string;
+    role: string;
+    job_title?: string;
+    password: string;
+  }) =>
+    requestJson<UserProfile>("/api/v1/admin/users", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  adminUpdateUser: (
+    userId: string,
+    payload: {
+      display_name?: string;
+      role?: string;
+      job_title?: string;
+      is_active?: boolean;
+      reset_password?: string;
+    }
+  ) =>
+    requestJson<UserProfile>(`/api/v1/admin/users/${userId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  adminGetDiagnostics: () => requestJson<AdminDiagnosticsResponse>("/api/v1/admin/diagnostics"),
+
+  adminGetIntegrationReadiness: () =>
+    requestJson<{
+      isolation_status: string;
+      production_tmu_connected: boolean;
+      legacy_veritascat_untouched: boolean;
+      contracts: Array<{ domain: string; interface: string; status: string }>;
+    }>("/api/v1/admin/integration-readiness"),
 };
