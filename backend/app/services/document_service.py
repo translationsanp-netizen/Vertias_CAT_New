@@ -13,25 +13,64 @@ from app.db.models import (
     Artifact,
     DocumentModel,
     DocumentNode,
+    ExportDelivery,
     InlineTag,
+    Notification,
     ProcessingJob,
     Project,
     QaFinding,
     Segment,
+    SegmentComment,
     SegmentRevision,
     SourceFileVersion,
+    User,
     utcnow,
 )
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
-from app.domain.tags import extract_tag_tokens_snapshot
+from app.domain.identifiers import is_rtl_locale
+from app.domain.tags import TagSpec, extract_tag_tokens_snapshot
 from app.filters.docx.exporter import NodeExportInput, reconstruct_docx_package
 from app.filters.docx.parser import parse_docx_package
 from app.interchange.xliff import export_document_xliff12
+from app.qa.engine import evaluate_document_inconsistencies, evaluate_segment_qa
 from app.security.auth import ActorContext
 from app.services.audit_service import record_audit_event
+from app.services.term_service import recognize_terms_for_segment
 from app.storage.artifacts import LocalImmutableArtifactStore, sanitize_display_filename
 
 DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+def resolve_document_and_version(
+    session: Session,
+    document_or_version_id: str,
+    actor: ActorContext,
+) -> tuple[DocumentModel, SourceFileVersion]:
+    doc = session.get(DocumentModel, document_or_version_id)
+    if doc is None:
+        doc = session.scalar(
+            select(DocumentModel).where(DocumentModel.source_file_version_id == document_or_version_id)
+        )
+    if doc is None:
+        raise CatDomainError(
+            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+            f"Document '{document_or_version_id}' not found.",
+            http_status=404,
+        )
+    sfv = session.get(SourceFileVersion, doc.source_file_version_id)
+    if sfv is None:
+        raise CatDomainError(
+            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+            f"Source version for document '{doc.id}' not found.",
+            http_status=404,
+        )
+    if sfv.organisation_id != actor.organisation_id:
+        raise CatDomainError(
+            DiagnosticErrorCode.AUTHORIZATION_DENIED,
+            "Access denied to document.",
+            http_status=403,
+        )
+    return doc, sfv
 
 
 def ingest_docx_into_project(
@@ -128,6 +167,10 @@ def ingest_docx_into_project(
             source_locale=project.source_locale,
             target_locale=project.target_locale,
             state="ready",
+            workflow_status="in_translation",
+            assigned_translator_id=project.default_translator_id,
+            assigned_reviewer_id=project.default_reviewer_id,
+            due_at=project.due_at,
         )
         session.add(sfv)
         session.flush()
@@ -283,6 +326,18 @@ def ingest_docx_into_project(
         session.add(job)
         project.updated_at = utcnow()
 
+        if project.default_translator_id and project.default_translator_id != actor.user_id:
+            session.add(
+                Notification(
+                    organisation_id=actor.organisation_id,
+                    recipient_user_id=project.default_translator_id,
+                    kind="assignment",
+                    title=f"New document assigned: {safe_filename}",
+                    body=f"Project '{project.name}' ({project.source_locale} → {project.target_locale}) has a new document ready for translation.",
+                    link_path=f"/projects/{project.id}/documents/{doc_model.id}/editor",
+                )
+            )
+
         record_audit_event(
             session,
             organisation_id=actor.organisation_id,
@@ -334,21 +389,8 @@ def ingest_docx_into_project(
 
 
 def get_document_details(session: Session, document_id: str, actor: ActorContext) -> dict[str, Any]:
-    doc = session.get(DocumentModel, document_id)
-    if doc is None:
-        raise CatDomainError(
-            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-            f"Document '{document_id}' not found.",
-            http_status=404,
-        )
-    sfv = session.get(SourceFileVersion, doc.source_file_version_id)
-    assert sfv is not None
-    if sfv.organisation_id != actor.organisation_id:
-        raise CatDomainError(
-            DiagnosticErrorCode.AUTHORIZATION_DENIED,
-            "Access denied to document.",
-            http_status=403,
-        )
+    doc, sfv = resolve_document_and_version(session, document_id, actor)
+    src_art = session.get(Artifact, sfv.source_artifact_id)
 
     status_rows = session.execute(
         select(Segment.status, func.count(Segment.id), func.coalesce(func.sum(Segment.word_count), 0))
@@ -361,6 +403,14 @@ def get_document_details(session: Session, document_id: str, actor: ActorContext
     completed_segs = sum(
         by_status.get(s, {"segments": 0})["segments"]
         for s in ("confirmed", "reviewed", "locked")
+    )
+    completed_words = sum(
+        by_status.get(s, {"words": 0})["words"]
+        for s in ("confirmed", "reviewed", "locked")
+    )
+    reviewed_segs = sum(
+        by_status.get(s, {"segments": 0})["segments"]
+        for s in ("reviewed", "locked")
     )
     translated_or_better = sum(
         by_status.get(s, {"segments": 0})["segments"]
@@ -379,32 +429,74 @@ def get_document_details(session: Session, document_id: str, actor: ActorContext
             Segment.qa_warning_count > 0,
         )
     ) or 0
+    open_comments = session.scalar(
+        select(func.count(SegmentComment.id)).where(
+            SegmentComment.document_id == doc.id,
+            SegmentComment.resolved.is_(False),
+        )
+    ) or 0
+    deliveries_count = session.scalar(
+        select(func.count(ExportDelivery.id)).where(ExportDelivery.document_id == doc.id)
+    ) or 0
+
+    translator_user = session.get(User, sfv.assigned_translator_id) if sfv.assigned_translator_id else None
+    reviewer_user = session.get(User, sfv.assigned_reviewer_id) if sfv.assigned_reviewer_id else None
+
+    completion_pct = round((100.0 * completed_segs / total_segs), 1) if total_segs else 0.0
 
     return {
         "id": doc.id,
         "project_id": sfv.project_id,
         "source_file_version_id": sfv.id,
+        "source_artifact_id": sfv.source_artifact_id,
+        "source_sha256": src_art.sha256 if src_art else "",
+        "size_bytes": int(src_art.size_bytes) if src_art else 0,
         "filename": sfv.logical_filename,
         "version_number": sfv.version_number,
         "state": sfv.state,
+        "version_state": sfv.state,
+        "workflow_status": sfv.workflow_status,
+        "assigned_translator_id": sfv.assigned_translator_id,
+        "assigned_translator_name": translator_user.display_name if translator_user else None,
+        "assigned_reviewer_id": sfv.assigned_reviewer_id,
+        "assigned_reviewer_name": reviewer_user.display_name if reviewer_user else None,
+        "due_at": sfv.due_at.isoformat() if sfv.due_at else None,
         "format": doc.format,
         "filter_id": sfv.filter_id,
         "filter_version": sfv.filter_version,
+        "parser_version": sfv.filter_version,
         "segmentation_profile_version": sfv.segmentation_profile_version,
+        "segmentation_version": sfv.segmentation_profile_version,
         "source_locale": sfv.source_locale,
         "target_locale": sfv.target_locale,
+        "source_rtl": is_rtl_locale(sfv.source_locale),
+        "target_rtl": is_rtl_locale(sfv.target_locale),
+        "total_segments": total_segs,
+        "total_words": total_words,
+        "confirmed_words": completed_words,
+        "status_counts": by_status,
+        "blocking_qa_segments": int(blocking_count),
+        "open_qa_errors": int(blocking_count),
+        "open_qa_warnings": int(warning_segs),
+        "completion_pct": completion_pct,
+        "part_inventory": doc.part_inventory_json or [],
         "warnings": doc.warnings_json or [],
+        "open_comments_count": int(open_comments),
+        "deliveries_count": int(deliveries_count),
         "progress": {
             "total_segments": total_segs,
             "total_words": total_words,
             "confirmed_segments": completed_segs,
+            "confirmed_words": completed_words,
+            "reviewed_segments": reviewed_segs,
             "translated_or_confirmed_segments": translated_or_better,
-            "completion_pct": round((100.0 * completed_segs / total_segs), 1) if total_segs else 0.0,
+            "completion_pct": completion_pct,
             "by_status": by_status,
             "segments_with_blocking_qa": int(blocking_count),
             "segments_with_warnings": int(warning_segs),
         },
         "created_at": doc.created_at.isoformat() if doc.created_at else None,
+        "updated_at": sfv.updated_at.isoformat() if sfv.updated_at else (doc.created_at.isoformat() if doc.created_at else None),
     }
 
 
@@ -490,26 +582,13 @@ def export_document_docx(
     *,
     document_id: str,
     require_all_confirmed: bool = False,
+    notes: str = "",
     actor: ActorContext,
     store: LocalImmutableArtifactStore,
     settings: Settings,
 ) -> tuple[Artifact, bytes, dict[str, Any]]:
     """Gate QA, verify source hash, reconstruct .docx, validate OPC package, and persist artifact."""
-    doc = session.get(DocumentModel, document_id)
-    if doc is None:
-        raise CatDomainError(
-            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-            f"Document '{document_id}' not found.",
-            http_status=404,
-        )
-    sfv = session.get(SourceFileVersion, doc.source_file_version_id)
-    assert sfv is not None
-    if sfv.organisation_id != actor.organisation_id:
-        raise CatDomainError(
-            DiagnosticErrorCode.AUTHORIZATION_DENIED,
-            "Access denied.",
-            http_status=403,
-        )
+    doc, sfv = resolve_document_and_version(session, document_id, actor)
 
     source_artifact = session.get(Artifact, sfv.source_artifact_id)
     assert source_artifact is not None
@@ -606,7 +685,28 @@ def export_document_docx(
         lifecycle_state="stored",
     )
 
+    open_warnings_total = sum(s.qa_warning_count for s in segments)
+    delivery = ExportDelivery(
+        organisation_id=actor.organisation_id,
+        project_id=sfv.project_id,
+        document_id=doc.id,
+        source_file_version_id=sfv.id,
+        artifact_id=export_artifact.id,
+        export_format="docx",
+        filename=export_filename,
+        sha256=export_artifact.sha256,
+        size_bytes=len(summary.docx_bytes),
+        exported_by=actor.user_id,
+        qa_errors_count=0,
+        qa_warnings_count=open_warnings_total,
+        validation_json=summary.validation_report,
+        notes=notes.strip(),
+    )
+    session.add(delivery)
+    session.flush()
+
     report_meta = {
+        "delivery_id": delivery.id,
         "export_artifact_id": export_artifact.id,
         "export_filename": export_filename,
         "export_sha256": export_artifact.sha256,
@@ -657,21 +757,7 @@ def export_document_xliff_package(
     actor: ActorContext,
     store: LocalImmutableArtifactStore,
 ) -> tuple[Artifact, bytes]:
-    doc = session.get(DocumentModel, document_id)
-    if doc is None:
-        raise CatDomainError(
-            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-            f"Document '{document_id}' not found.",
-            http_status=404,
-        )
-    sfv = session.get(SourceFileVersion, doc.source_file_version_id)
-    assert sfv is not None
-    if sfv.organisation_id != actor.organisation_id:
-        raise CatDomainError(
-            DiagnosticErrorCode.AUTHORIZATION_DENIED,
-            "Access denied.",
-            http_status=403,
-        )
+    doc, sfv = resolve_document_and_version(session, document_id, actor)
 
     nodes = session.scalars(select(DocumentNode).where(DocumentNode.document_id == doc.id)).all()
     segments = session.scalars(
@@ -700,6 +786,22 @@ def export_document_xliff_package(
         media_type="application/xliff+xml",
         lifecycle_state="stored",
     )
+    delivery = ExportDelivery(
+        organisation_id=actor.organisation_id,
+        project_id=sfv.project_id,
+        document_id=doc.id,
+        source_file_version_id=sfv.id,
+        artifact_id=art.id,
+        export_format="xliff12",
+        filename=xliff_name,
+        sha256=art.sha256,
+        size_bytes=len(xliff_bytes),
+        exported_by=actor.user_id,
+        qa_errors_count=sum(1 for s in segments if s.has_blocking_qa),
+        qa_warnings_count=sum(s.qa_warning_count for s in segments),
+        validation_json={"valid": True, "format": "OASIS XLIFF 1.2"},
+    )
+    session.add(delivery)
     record_audit_event(
         session,
         organisation_id=actor.organisation_id,
@@ -712,3 +814,138 @@ def export_document_xliff_package(
     )
     session.commit()
     return art, xliff_bytes
+
+
+def rerun_document_qa(
+    session: Session,
+    *,
+    document_id: str,
+    actor: ActorContext,
+) -> dict[str, Any]:
+    """Re-evaluate segment, terminology, and document-level inconsistency QA across all segments."""
+    doc, sfv = resolve_document_and_version(session, document_id, actor)
+    project = session.get(Project, sfv.project_id)
+    assert project is not None
+
+    segments = session.scalars(
+        select(Segment)
+        .where(Segment.document_id == doc.id)
+        .options(selectinload(Segment.inline_tags), selectinload(Segment.qa_findings))
+        .order_by(Segment.ordinal.asc())
+    ).all()
+
+    for seg in segments:
+        if seg.current_revision_no == 0 and not seg.current_target_text.strip():
+            continue
+        existing_overrides = {
+            f.rule_id: (f.overridden, f.override_reason, f.overridden_by, f.overridden_at)
+            for f in seg.qa_findings
+            if f.revision_no == seg.current_revision_no and f.overridden
+        }
+        for old_f in list(seg.qa_findings):
+            if old_f.revision_no == seg.current_revision_no and old_f.scope == "segment":
+                session.delete(old_f)
+        session.flush()
+
+        tag_specs = [
+            TagSpec(
+                tag_code=t.tag_code,
+                kind=t.kind,
+                pair_code=t.pair_code,
+                display_label=t.display_label,
+                native_ref=t.native_ref_json or {},
+                protected_text=t.protected_text,
+            )
+            for t in sorted(seg.inline_tags, key=lambda x: x.sequence_no)
+        ]
+        terms = recognize_terms_for_segment(
+            session,
+            termbase_id=project.primary_termbase_id,
+            source_plain=seg.source_plain,
+            source_locale=sfv.source_locale,
+            target_locale=sfv.target_locale,
+        )
+        issues = evaluate_segment_qa(
+            source_text=seg.source_text,
+            source_plain=seg.source_plain,
+            target_text=seg.current_target_text,
+            source_tags=tag_specs,
+            source_locale=sfv.source_locale,
+            target_locale=sfv.target_locale,
+            recognized_terms=terms,
+            require_non_empty=seg.status in {"confirmed", "reviewed", "locked"},
+        )
+        new_rows: list[QaFinding] = []
+        for iss in issues:
+            ovr = existing_overrides.get(iss.rule_id)
+            row = QaFinding(
+                document_id=doc.id,
+                segment_id=seg.id,
+                revision_no=seg.current_revision_no,
+                rule_id=iss.rule_id,
+                severity=iss.severity,
+                scope=iss.scope,
+                can_override=iss.can_override,
+                overridden=bool(ovr and iss.can_override and ovr[0]),
+                override_reason=ovr[1] if (ovr and iss.can_override) else None,
+                overridden_by=ovr[2] if (ovr and iss.can_override) else None,
+                overridden_at=ovr[3] if (ovr and iss.can_override) else None,
+                message=iss.message,
+                details_json=iss.details,
+            )
+            session.add(row)
+            new_rows.append(row)
+        session.flush()
+        seg.has_blocking_qa = any(r.severity == "error" and not r.overridden for r in new_rows)
+        seg.qa_warning_count = sum(1 for r in new_rows if r.severity == "warning" and not r.overridden)
+
+    # Also evaluate document-wide translation consistency
+    pairs = [
+        (s.id, s.ordinal, s.source_hash, s.current_target_plain.strip())
+        for s in segments
+    ]
+    inconsistencies = evaluate_document_inconsistencies(pairs)
+    for old_doc_f in session.scalars(
+        select(QaFinding).where(QaFinding.document_id == doc.id, QaFinding.scope == "document")
+    ).all():
+        session.delete(old_doc_f)
+    session.flush()
+    for seg_id, iss in inconsistencies.items():
+        seg_obj = next((s for s in segments if s.id == seg_id), None)
+        if seg_obj is not None:
+            session.add(
+                QaFinding(
+                    document_id=doc.id,
+                    segment_id=seg_obj.id,
+                    revision_no=seg_obj.current_revision_no,
+                    rule_id=iss.rule_id,
+                    severity=iss.severity,
+                    scope=iss.scope,
+                    can_override=iss.can_override,
+                    overridden=False,
+                    message=iss.message,
+                    details_json=iss.details,
+                )
+            )
+            seg_obj.qa_warning_count += 1
+
+    record_audit_event(
+        session,
+        organisation_id=actor.organisation_id,
+        project_id=sfv.project_id,
+        actor_id=actor.user_id,
+        action="qa.batch_executed",
+        entity_type="document",
+        entity_id=doc.id,
+        summary=f"Executed batch QA verification on '{sfv.logical_filename}' v{sfv.version_number}.",
+    )
+    blocking_segs = sum(1 for s in segments if s.has_blocking_qa)
+    total_warnings = sum(s.qa_warning_count for s in segments)
+    session.commit()
+    return {
+        "status": "completed",
+        "document_id": doc.id,
+        "segments_checked": len(segments),
+        "blocking_segments": blocking_segs,
+        "warning_count": total_warnings,
+    }

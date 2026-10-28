@@ -76,12 +76,21 @@ class Settings(BaseSettings):
     # Concurrency & soft lease settings (Report §20.2)
     segment_lease_seconds: int = 120
 
+    # Authentication & security mode (Directive Area N)
+    session_secret: str = "tmu-cat-standalone-dev-hmac-secret-change-in-prod"
+    session_ttl_hours: int = 24 * 7
+    require_authenticated_session: bool = False
+    allow_dev_actor_header: bool = True
+
     # Default standalone tenant/user bootstrap
     default_org_id: str = "00000000-0000-4000-8000-000000000001"
     default_org_slug: str = "tmu-standalone"
-    default_org_name: str = "Translation Management Unit (Standalone)"
+    default_org_name: str = "Translation Management Unit"
+    default_admin_id: str = "00000000-0000-4000-8000-000000000010"
     default_translator_id: str = "00000000-0000-4000-8000-000000000011"
     default_reviewer_id: str = "00000000-0000-4000-8000-000000000012"
+    default_pm_id: str = "00000000-0000-4000-8000-000000000013"
+    default_demo_password: str = "TmuCat!2026"
 
 
 def get_settings() -> Settings:

@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
+from app.api.enterprise_routes import build_enterprise_router, parse_iso_datetime
 from app.api.schemas import (
     CreateConceptRequest,
     CreateProjectRequest,
@@ -30,12 +31,15 @@ from app.db.models import (
     DocumentModel,
     ProcessingJob,
     Project,
+    QaFinding,
     Segment,
     SourceFileVersion,
     Termbase,
     TmEntry,
     TranslationMemory,
     User,
+    ensure_utc,
+    utcnow,
 )
 from app.db.session import DatabaseManager
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode
@@ -57,7 +61,7 @@ from app.services.document_service import (
     ingest_docx_into_project,
     override_qa_finding,
 )
-from app.services.preview_service import build_tier1_structural_preview
+from app.services.preview_service import build_verified_document_preview
 from app.services.segment_service import (
     acquire_segment_lease,
     get_segment_assistance,
@@ -113,9 +117,15 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
     def get_actor(
         session: Session = Depends(get_db),
+        authorization: str | None = Header(default=None),
         x_tmu_actor_id: str | None = Header(default=None),
     ) -> ActorContext:
-        return resolve_actor(session, settings, x_tmu_actor_id)
+        return resolve_actor(
+            session,
+            settings,
+            actor_header=x_tmu_actor_id,
+            authorization_header=authorization,
+        )
 
     # ── Health, Diagnostics & Actors ──────────────────────────────────────────
 
@@ -153,30 +163,46 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     def list_workspace_actors(session: Session = Depends(get_db)) -> dict[str, Any]:
         users = session.scalars(
             select(User)
-            .where(User.organisation_id == settings.default_org_id)
+            .where(User.organisation_id == settings.default_org_id, User.is_active.is_(True))
             .order_by(User.created_at.asc())
         ).all()
+        is_prod = settings.environment.lower().startswith(("prod", "vercel-production"))
         return {
+            "dev_quick_switch_enabled": bool(settings.allow_dev_actor_header and not is_prod),
             "items": [
                 {
                     "id": u.id,
                     "email": u.email,
                     "display_name": u.display_name,
                     "role": u.role,
+                    "job_title": u.job_title,
                     "organisation_id": u.organisation_id,
                 }
                 for u in users
-            ]
+            ],
         }
 
-    # ── Projects ──────────────────────────────────────────────────────────────
+    # ── Projects (DEF-002 Single Authoritative Source of Truth) ──────────────
 
     def _serialize_project_summary(session: Session, p: Project) -> dict[str, Any]:
-        sfvs = session.scalars(
+        active_sfvs = session.scalars(
             select(SourceFileVersion)
             .where(SourceFileVersion.project_id == p.id, SourceFileVersion.state == "ready")
             .order_by(SourceFileVersion.created_at.desc())
         ).all()
+        superseded_count = session.scalar(
+            select(func.count(SourceFileVersion.id)).where(
+                SourceFileVersion.project_id == p.id,
+                SourceFileVersion.state == "superseded",
+            )
+        ) or 0
+        failed_jobs_count = session.scalar(
+            select(func.count(ProcessingJob.id)).where(
+                ProcessingJob.project_id == p.id,
+                ProcessingJob.state.in_(["failed_retryable", "failed_final"]),
+            )
+        ) or 0
+
         total_segs = session.scalar(
             select(func.count(Segment.id))
             .join(DocumentModel, DocumentModel.id == Segment.document_id)
@@ -193,11 +219,78 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                 Segment.status.in_(["confirmed", "reviewed", "locked"]),
             )
         ) or 0
+        reviewed_segs = session.scalar(
+            select(func.count(Segment.id))
+            .join(DocumentModel, DocumentModel.id == Segment.document_id)
+            .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
+            .where(
+                SourceFileVersion.project_id == p.id,
+                SourceFileVersion.state == "ready",
+                Segment.status.in_(["reviewed", "locked"]),
+            )
+        ) or 0
+        total_words = session.scalar(
+            select(func.coalesce(func.sum(Segment.word_count), 0))
+            .join(DocumentModel, DocumentModel.id == Segment.document_id)
+            .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
+            .where(SourceFileVersion.project_id == p.id, SourceFileVersion.state == "ready")
+        ) or 0
+        confirmed_words = session.scalar(
+            select(func.coalesce(func.sum(Segment.word_count), 0))
+            .join(DocumentModel, DocumentModel.id == Segment.document_id)
+            .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
+            .where(
+                SourceFileVersion.project_id == p.id,
+                SourceFileVersion.state == "ready",
+                Segment.status.in_(["confirmed", "reviewed", "locked"]),
+            )
+        ) or 0
+        qa_open_errors = session.scalar(
+            select(func.count(QaFinding.id))
+            .join(Segment, Segment.id == QaFinding.segment_id)
+            .join(DocumentModel, DocumentModel.id == Segment.document_id)
+            .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
+            .where(
+                SourceFileVersion.project_id == p.id,
+                SourceFileVersion.state == "ready",
+                QaFinding.revision_no == Segment.current_revision_no,
+                QaFinding.overridden.is_(False),
+                QaFinding.severity == "error",
+            )
+        ) or 0
+        qa_open_warnings = session.scalar(
+            select(func.count(QaFinding.id))
+            .join(Segment, Segment.id == QaFinding.segment_id)
+            .join(DocumentModel, DocumentModel.id == Segment.document_id)
+            .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
+            .where(
+                SourceFileVersion.project_id == p.id,
+                SourceFileVersion.state == "ready",
+                QaFinding.revision_no == Segment.current_revision_no,
+                QaFinding.overridden.is_(False),
+                QaFinding.severity == "warning",
+            )
+        ) or 0
+
+        user_ids = {
+            uid
+            for uid in [p.project_manager_id, p.default_translator_id, p.default_reviewer_id]
+            if uid
+        }
+        users_by_id = (
+            {u.id: u.display_name for u in session.scalars(select(User).where(User.id.in_(user_ids))).all()}
+            if user_ids
+            else {}
+        )
+        due_dt = ensure_utc(p.due_at)
+        is_overdue = bool(due_dt and due_dt < utcnow() and p.status not in {"completed", "archived"})
 
         return {
             "id": p.id,
             "name": p.name,
             "description": p.description,
+            "client_name": p.client_name,
+            "domain": p.domain,
             "source_locale": p.source_locale,
             "target_locale": p.target_locale,
             "source_rtl": is_rtl_locale(p.source_locale),
@@ -206,9 +299,26 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             "segmentation_profile_version": p.segmentation_profile_version,
             "primary_tm_id": p.primary_tm_id,
             "primary_termbase_id": p.primary_termbase_id,
-            "active_documents_count": len(sfvs),
+            "project_manager_id": p.project_manager_id,
+            "project_manager_name": users_by_id.get(p.project_manager_id or ""),
+            "default_translator_id": p.default_translator_id,
+            "default_translator_name": users_by_id.get(p.default_translator_id or ""),
+            "default_reviewer_id": p.default_reviewer_id,
+            "default_reviewer_name": users_by_id.get(p.default_reviewer_id or ""),
+            "due_at": p.due_at.isoformat() if p.due_at else None,
+            "archived_at": p.archived_at.isoformat() if p.archived_at else None,
+            "is_overdue": is_overdue,
+            "active_documents_count": len(active_sfvs),
+            "superseded_versions_count": int(superseded_count),
+            "total_versions_count": len(active_sfvs) + int(superseded_count),
+            "failed_jobs_count": int(failed_jobs_count),
             "total_segments": int(total_segs),
             "confirmed_segments": int(confirmed_segs),
+            "reviewed_segments": int(reviewed_segs),
+            "total_words": int(total_words),
+            "confirmed_words": int(confirmed_words),
+            "qa_open_errors": int(qa_open_errors),
+            "qa_open_warnings": int(qa_open_warnings),
             "completion_pct": round(100.0 * confirmed_segs / total_segs, 1) if total_segs else 0.0,
             "created_at": p.created_at.isoformat() if p.created_at else None,
             "updated_at": p.updated_at.isoformat() if p.updated_at else None,
@@ -216,15 +326,43 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/v1/projects")
     def list_projects(
+        search: str | None = Query(default=None),
+        status: str | None = Query(default=None),  # active | archived | all | specific
+        include_archived: bool = Query(default=False),
+        sort_by: str = Query(default="updated_desc"),  # updated_desc | name_asc | due_asc | progress_desc
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=100, ge=1, le=500),
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        projects = session.scalars(
-            select(Project)
-            .where(Project.organisation_id == actor.organisation_id)
-            .order_by(Project.updated_at.desc())
-        ).all()
-        return {"items": [_serialize_project_summary(session, p) for p in projects]}
+        stmt = select(Project).where(Project.organisation_id == actor.organisation_id)
+        if status and status != "all":
+            stmt = stmt.where(Project.status == status)
+        elif not include_archived and status != "all":
+            stmt = stmt.where(Project.status != "archived")
+
+        if search and search.strip():
+            q = f"%{search.strip()}%"
+            stmt = stmt.where(
+                Project.name.ilike(q)
+                | Project.description.ilike(q)
+                | Project.client_name.ilike(q)
+                | Project.domain.ilike(q)
+            )
+
+        projects = session.scalars(stmt.order_by(Project.updated_at.desc())).all()
+        summaries = [_serialize_project_summary(session, p) for p in projects]
+
+        if sort_by == "name_asc":
+            summaries.sort(key=lambda x: x["name"].lower())
+        elif sort_by == "due_asc":
+            summaries.sort(key=lambda x: (x["due_at"] is None, x["due_at"] or ""))
+        elif sort_by == "progress_desc":
+            summaries.sort(key=lambda x: x["completion_pct"], reverse=True)
+
+        total = len(summaries)
+        paged = summaries[offset : offset + limit]
+        return {"total": total, "items": paged}
 
     @app.post("/api/v1/projects", status_code=201)
     def create_project(
@@ -265,11 +403,18 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             organisation_id=actor.organisation_id,
             name=payload.name.strip(),
             description=payload.description.strip(),
+            client_name=payload.client_name.strip(),
+            domain=payload.domain.strip() or "general",
             source_locale=src_loc,
             target_locale=tgt_loc,
             status="active",
             primary_tm_id=tm_id,
             primary_termbase_id=tb_id,
+            project_manager_id=payload.project_manager_id or (actor.user_id if actor.role in {"pm", "admin"} else None),
+            default_translator_id=payload.default_translator_id or None,
+            default_reviewer_id=payload.default_reviewer_id or None,
+            due_at=parse_iso_datetime(payload.due_at),
+            qa_settings_json=payload.qa_settings or {},
             created_by=actor.user_id,
         )
         session.add(proj)
@@ -308,13 +453,21 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             .order_by(SourceFileVersion.created_at.desc())
         ).all()
 
+        # DEF-002 Fix: `documents` strictly contains active ('ready') document versions so
+        # len(documents) ALWAYS matches `active_documents_count` 1:1. Superseded historical
+        # versions are returned explicitly in `version_history`.
         documents: list[dict[str, Any]] = []
+        version_history: list[dict[str, Any]] = []
         for sfv in sfvs:
             doc = session.scalar(
                 select(DocumentModel).where(DocumentModel.source_file_version_id == sfv.id)
             )
             if doc is not None:
-                documents.append(get_document_details(session, doc.id, actor))
+                detail = get_document_details(session, doc.id, actor)
+                if sfv.state == "ready":
+                    documents.append(detail)
+                else:
+                    version_history.append(detail)
 
         jobs = session.scalars(
             select(ProcessingJob)
@@ -340,9 +493,11 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
         return {
             **_serialize_project_summary(session, proj),
+            "qa_settings": proj.qa_settings_json or {},
             "tm_entry_count": int(tm_entry_count),
             "termbase_concept_count": tb_concepts_count,
             "documents": documents,
+            "version_history": version_history,
             "recent_jobs": [
                 {
                     "id": j.id,
@@ -444,10 +599,10 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        _ = get_document_details(session, document_id, actor)
+        doc_info = get_document_details(session, document_id, actor)
         return query_document_segments(
             session,
-            document_id=document_id,
+            document_id=doc_info["id"],
             search=search,
             status_filter=status,
             story_filter=story,
@@ -462,8 +617,12 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        _ = get_document_details(session, document_id, actor)
-        return build_tier1_structural_preview(session, document_id)
+        return build_verified_document_preview(
+            session,
+            document_or_version_id=document_id,
+            actor=actor,
+            store=artifact_store,
+        )
 
     @app.get("/api/v1/documents/{document_id}/qa")
     def read_document_qa_summary(
@@ -471,10 +630,10 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        _ = get_document_details(session, document_id, actor)
+        doc_info = get_document_details(session, document_id, actor)
         segs = session.scalars(
             select(Segment)
-            .where(Segment.document_id == document_id)
+            .where(Segment.document_id == doc_info["id"])
             .options(selectinload(Segment.qa_findings))
             .order_by(Segment.ordinal.asc())
         ).all()
@@ -562,6 +721,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             actor=actor,
             store=artifact_store,
             settings=settings,
+            notes=payload.notes,
         )
         return {
             **report,
@@ -961,11 +1121,32 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             headers={"Content-Disposition": f'attachment; filename="{tb.id[:8]}_glossary.csv"'},
         )
 
-    # Optionally serve built frontend static bundle if present in single-port production mode
+    app.include_router(
+        build_enterprise_router(
+            settings=settings,
+            artifact_store=artifact_store,
+            get_db=get_db,
+            get_actor=get_actor,
+            serialize_project_summary=_serialize_project_summary,
+        )
+    )
+
+    # Optionally serve built frontend static bundle with SPA deep-link fallback in single-port production mode
     # (On Vercel Multi-Services, `frontend` is served by its own Vite static service.)
     frontend_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
     if not is_serverless_environment() and frontend_dist.is_dir():
-        app.mount("/", StaticFiles(directory=str(frontend_dist), html=True), name="spa")
+        assets_dir = frontend_dist / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="spa-assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa_or_static(full_path: str) -> Response:
+            if full_path.startswith("api/"):
+                return JSONResponse(status_code=404, content={"detail": "API endpoint not found."})
+            candidate = (frontend_dist / full_path).resolve()
+            if full_path and candidate.is_file() and str(candidate).startswith(str(frontend_dist.resolve())):
+                return FileResponse(path=candidate)
+            return FileResponse(path=frontend_dist / "index.html")
 
     return app
 
