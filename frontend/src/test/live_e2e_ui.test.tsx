@@ -1,6 +1,6 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 
 const liveOrigin = process.env.TMU_CAT_LIVE_API_ORIGIN;
@@ -102,14 +102,34 @@ describe.runIf(Boolean(liveOrigin))("Unmocked Enterprise React UI -> Live FastAP
       const exportBtn = await screen.findByTestId("export-docx-btn");
       await user.click(exportBtn);
 
-      const dlLink = await screen.findByTestId("download-docx-link");
-      const href = dlLink.getAttribute("href")!;
-      expect(href).toMatch(/^\/api\/v1\/artifacts\//);
+      const dlBtn = await screen.findByTestId("download-docx-link");
+      let capturedDocxBlob: Blob | null = null;
+      const createUrlSpy = vi
+        .spyOn(URL, "createObjectURL")
+        .mockImplementation((obj: Blob | MediaSource) => {
+          capturedDocxBlob = obj as Blob;
+          return "blob:http://localhost/live-e2e-export-docx";
+        });
+      const revokeUrlSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+      const anchorClickSpy = vi
+        .spyOn(HTMLAnchorElement.prototype, "click")
+        .mockImplementation(() => {});
 
-      // Fetch actual reconstructed .docx bytes from the live server and verify PK ZIP magic signature!
-      const docxRes = await fetch(href);
-      expect(docxRes.status).toBe(200);
-      const buf = new Uint8Array(await docxRes.arrayBuffer());
+      try {
+        await user.click(dlBtn);
+        await waitFor(() => {
+          expect(createUrlSpy).toHaveBeenCalledTimes(1);
+          expect(revokeUrlSpy).toHaveBeenCalledWith("blob:http://localhost/live-e2e-export-docx");
+        });
+      } finally {
+        anchorClickSpy.mockRestore();
+        createUrlSpy.mockRestore();
+        revokeUrlSpy.mockRestore();
+      }
+
+      // Verify actual reconstructed .docx bytes retrieved via authenticated Blob helper have PK ZIP magic signature!
+      expect(capturedDocxBlob).not.toBeNull();
+      const buf = new Uint8Array(await new Response(capturedDocxBlob!).arrayBuffer());
       expect([buf[0], buf[1], buf[2], buf[3]]).toEqual([0x50, 0x4b, 0x03, 0x04]);
 
       // 8. Navigate across dedicated Linguistic & Governance workspaces (TM, QA, Reports) and verify real session sign-in as Admin

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { KeyRound, LogIn } from "lucide-react";
-import { api } from "./api/client";
+import { api, AUTH_SESSION_EXPIRED_EVENT } from "./api/client";
 import { CatEditorView } from "./components/CatEditorView";
 import { DashboardView, MyWorkView } from "./components/DashboardAndMyWork";
 import { DocumentPreviewView } from "./components/DocumentPreviewView";
@@ -60,6 +60,18 @@ const AppRoutes: React.FC = () => {
   useEffect(() => {
     void refreshIdentity();
   }, [refreshIdentity]);
+
+  useEffect(() => {
+    const onSessionExpired = () => {
+      setRequiresLogin(true);
+      setAuth(null);
+      setLoginErr((prev) => prev || "Session expired or authentication required. Please sign in again.");
+    };
+    window.addEventListener(AUTH_SESSION_EXPIRED_EVENT, onSessionExpired);
+    return () => {
+      window.removeEventListener(AUTH_SESSION_EXPIRED_EVENT, onSessionExpired);
+    };
+  }, []);
 
   if (requiresLogin) {
     return (

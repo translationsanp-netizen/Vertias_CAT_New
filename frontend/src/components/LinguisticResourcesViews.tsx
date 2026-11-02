@@ -8,7 +8,7 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { api, resolveApiUrl } from "../api/client";
+import { api, downloadAuthenticatedFile } from "../api/client";
 import { useRouter } from "../router";
 import type {
   TermConceptItem,
@@ -35,6 +35,7 @@ export const TmManagementView: React.FC<{ currentRole: UserRole }> = ({
   const [search, setSearch] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [exportingTmx, setExportingTmx] = useState(false);
 
   // Create TM form
   const [newName, setNewName] = useState("");
@@ -82,6 +83,21 @@ export const TmManagementView: React.FC<{ currentRole: UserRole }> = ({
   }, [loadEntries]);
 
   const activeTm = tms.find((t) => t.id === selectedTmId) || null;
+
+  const handleExportTmx = async (tmId: string) => {
+    setExportingTmx(true);
+    setError(null);
+    try {
+      await downloadAuthenticatedFile(`/api/v1/tms/${tmId}/export-tmx`, {
+        fallbackFilename: `${tmId.slice(0, 8)}_memory.tmx`,
+        expectedExtension: ".tmx",
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "TMX export failed.");
+    } finally {
+      setExportingTmx(false);
+    }
+  };
 
   return (
     <div className="page-container">
@@ -239,12 +255,15 @@ export const TmManagementView: React.FC<{ currentRole: UserRole }> = ({
                       e.target.value = "";
                     }}
                   />
-                  <a
+                  <button
+                    type="button"
+                    data-testid="tm-export-tmx-btn"
                     className="btn btn-xs"
-                    href={resolveApiUrl(`/api/v1/tms/${activeTm.id}/export-tmx`)}
+                    disabled={exportingTmx}
+                    onClick={() => void handleExportTmx(activeTm.id)}
                   >
                     <Download size={12} /> Export TMX
-                  </a>
+                  </button>
                   {canDeleteResource && (
                     <button
                       type="button"
@@ -378,6 +397,8 @@ export const TermbaseManagementView: React.FC<{ currentRole: UserRole }> = ({
   const [concepts, setConcepts] = useState<TermConceptItem[]>([]);
   const [search, setSearch] = useState("");
   const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [exportingFormat, setExportingFormat] = useState<"tbx" | "csv" | null>(null);
 
   // Create Termbase
   const [tbName, setTbName] = useState("");
@@ -424,6 +445,27 @@ export const TermbaseManagementView: React.FC<{ currentRole: UserRole }> = ({
   }, [loadConcepts]);
 
   const activeTb = tbs.find((x) => x.id === selectedTbId) || null;
+
+  const handleExportTermbase = async (tbId: string, format: "tbx" | "csv") => {
+    setExportingFormat(format);
+    setError(null);
+    try {
+      const path =
+        format === "tbx"
+          ? `/api/v1/termbases/${tbId}/export-tbx`
+          : `/api/v1/termbases/${tbId}/export-csv`;
+      await downloadAuthenticatedFile(path, {
+        fallbackFilename: `${tbId.slice(0, 8)}_glossary.${format}`,
+        expectedExtension: `.${format}`,
+      });
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : `${format.toUpperCase()} export failed.`
+      );
+    } finally {
+      setExportingFormat(null);
+    }
+  };
   const filteredConcepts = concepts.filter((c) => {
     if (!search.trim()) return true;
     const q = search.trim().toLowerCase();
@@ -446,6 +488,7 @@ export const TermbaseManagementView: React.FC<{ currentRole: UserRole }> = ({
       </div>
 
       {message && <div className="banner banner-success">{message}</div>}
+      {error && <div className="banner banner-error">{error}</div>}
 
       <div style={{ display: "grid", gridTemplateColumns: "320px minmax(0, 1fr)", gap: 16, alignItems: "start" }}>
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -557,18 +600,24 @@ export const TermbaseManagementView: React.FC<{ currentRole: UserRole }> = ({
                       e.target.value = "";
                     }}
                   />
-                  <a
+                  <button
+                    type="button"
+                    data-testid="tb-export-tbx-btn"
                     className="btn btn-xs"
-                    href={resolveApiUrl(`/api/v1/termbases/${activeTb.id}/export-tbx`)}
+                    disabled={exportingFormat === "tbx"}
+                    onClick={() => void handleExportTermbase(activeTb.id, "tbx")}
                   >
                     <Download size={12} /> Export TBX
-                  </a>
-                  <a
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="tb-export-csv-btn"
                     className="btn btn-xs"
-                    href={resolveApiUrl(`/api/v1/termbases/${activeTb.id}/export-csv`)}
+                    disabled={exportingFormat === "csv"}
+                    onClick={() => void handleExportTermbase(activeTb.id, "csv")}
                   >
                     <Download size={12} /> Export CSV
-                  </a>
+                  </button>
                   {canDeleteResource && (
                     <button
                       type="button"

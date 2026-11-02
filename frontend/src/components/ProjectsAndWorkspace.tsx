@@ -18,7 +18,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { api, resolveApiUrl } from "../api/client";
+import { api, downloadAuthenticatedFile } from "../api/client";
 import { useRouter } from "../router";
 import type {
   ActorSummary,
@@ -556,6 +556,7 @@ export const ProjectDetailView: React.FC<{
   const [editDomain, setEditDomain] = useState("general");
   const [editDesc, setEditDesc] = useState("");
   const [deleteConfirmName, setDeleteConfirmName] = useState("");
+  const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -616,6 +617,26 @@ export const ProjectDetailView: React.FC<{
       setError(err instanceof Error ? err.message : "Sample ingestion failed.");
     } finally {
       setBusyMessage(null);
+    }
+  };
+
+  const handleDownloadResourceOrDelivery = async (
+    key: string,
+    downloadPath: string,
+    fallbackFilename: string,
+    expectedExtension: string
+  ) => {
+    setDownloadingKey(key);
+    setError(null);
+    try {
+      await downloadAuthenticatedFile(downloadPath, {
+        fallbackFilename,
+        expectedExtension,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "File download failed.");
+    } finally {
+      setDownloadingKey(null);
     }
   };
 
@@ -1100,14 +1121,27 @@ export const ProjectDetailView: React.FC<{
               <p style={{ marginTop: 0 }}>
                 <strong>{project.tm_entry_count}</strong> translation unit(s) indexed for exact (100%), context (101%), fuzzy, and FTS5 concordance lookup.
               </p>
-              {project.primary_tm_id && (
-                <a
-                  className="btn btn-xs"
-                  href={resolveApiUrl(`/api/v1/tms/${project.primary_tm_id}/export-tmx`)}
-                >
-                  <Download size={12} /> Export TMX 1.4b
-                </a>
-              )}
+              {project.primary_tm_id && (() => {
+                const linkedTmId = project.primary_tm_id;
+                return (
+                  <button
+                    type="button"
+                    data-testid="project-export-tmx-btn"
+                    className="btn btn-xs"
+                    disabled={downloadingKey === `tmx:${linkedTmId}`}
+                    onClick={() =>
+                      void handleDownloadResourceOrDelivery(
+                        `tmx:${linkedTmId}`,
+                        `/api/v1/tms/${linkedTmId}/export-tmx`,
+                        `${linkedTmId.slice(0, 8)}_memory.tmx`,
+                        ".tmx"
+                      )
+                    }
+                  >
+                    <Download size={12} /> Export TMX 1.4b
+                  </button>
+                );
+              })()}
             </div>
           </div>
 
@@ -1245,9 +1279,21 @@ export const ProjectDetailView: React.FC<{
                       </td>
                       <td>{d.exported_by_name}</td>
                       <td style={{ textAlign: "right" }}>
-                        <a className="btn btn-primary btn-xs" href={resolveApiUrl(d.download_url)}>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-xs"
+                          disabled={downloadingKey === `delivery:${d.id}`}
+                          onClick={() =>
+                            void handleDownloadResourceOrDelivery(
+                              `delivery:${d.id}`,
+                              d.download_url,
+                              d.filename,
+                              d.export_format === "docx" ? ".docx" : ".xlf"
+                            )
+                          }
+                        >
                           <Download size={12} /> Download
-                        </a>
+                        </button>
                       </td>
                     </tr>
                   ))}
