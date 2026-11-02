@@ -10,7 +10,7 @@ import {
   Layers,
   ShieldCheck,
 } from "lucide-react";
-import { api, resolveApiUrl } from "../api/client";
+import { api, downloadAuthenticatedFile } from "../api/client";
 import { useRouter } from "../router";
 import type { ExportDocxResponse, VerifiedDocumentPreview } from "../types/cat";
 
@@ -28,7 +28,9 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
   const [mode, setMode] = useState<"target_flow" | "comparison" | "structure">("target_flow");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [downloading, setDownloading] = useState(false);
   const [exportRes, setExportRes] = useState<ExportDocxResponse | null>(null);
 
   const load = useCallback(async () => {
@@ -55,13 +57,30 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
 
   const handleExport = async () => {
     setExporting(true);
+    setActionError(null);
     try {
       const res = await api.exportDocx(documentId, false);
       setExportRes(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Export failed.");
+      setActionError(err instanceof Error ? err.message : "Export failed.");
     } finally {
       setExporting(false);
+    }
+  };
+
+  const handleDownloadExport = async () => {
+    if (!exportRes) return;
+    setDownloading(true);
+    setActionError(null);
+    try {
+      await downloadAuthenticatedFile(exportRes.download_url, {
+        fallbackFilename: exportRes.export_filename,
+        expectedExtension: ".docx",
+      });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Download failed.");
+    } finally {
+      setDownloading(false);
     }
   };
 
@@ -138,14 +157,22 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
         </div>
       </div>
 
+      {actionError && <div className="banner banner-error">{actionError}</div>}
+
       {exportRes && (
         <div className="banner banner-success">
           <span>
             <CheckCircle2 size={14} /> Validated <code>{exportRes.export_filename}</code> ({exportRes.validation.xml_parts_checked} XML parts verified).
           </span>
-          <a className="btn btn-primary btn-xs" href={resolveApiUrl(exportRes.download_url)}>
+          <button
+            type="button"
+            data-testid="preview-download-docx-btn"
+            className="btn btn-primary btn-xs"
+            disabled={downloading}
+            onClick={() => void handleDownloadExport()}
+          >
             <Download size={12} /> Download .docx
-          </a>
+          </button>
         </div>
       )}
 

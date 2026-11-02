@@ -88,24 +88,205 @@ export function getDevActorHeader(): string | null {
   return devActorId;
 }
 
-async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const headers = new Headers(init.headers || {});
+export const AUTH_SESSION_EXPIRED_EVENT = "tmu-cat:session-expired";
+
+export interface AuthenticatedDownloadOptions {
+  fallbackFilename: string;
+  expectedExtension?: string;
+  revokeDelayMs?: number;
+}
+
+export interface AuthenticatedDownloadResult {
+  filename: string;
+  contentType: string;
+  size: number;
+  blob: Blob;
+}
+
+function buildAuthHeaders(extra?: HeadersInit): Headers {
+  const headers = new Headers(extra || {});
   if (sessionToken) {
     headers.set("Authorization", `Bearer ${sessionToken}`);
   } else if (devActorId) {
     headers.set("X-TMU-Actor-Id", devActorId);
   }
+  return headers;
+}
+
+function handleUnauthorizedResponse(path: string): void {
+  if (path === "/api/v1/auth/login") {
+    return;
+  }
+  if (sessionToken) {
+    setStoredSessionToken(null);
+  }
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+    window.dispatchEvent(new CustomEvent(AUTH_SESSION_EXPIRED_EVENT));
+  }
+}
+
+async function parseErrorPayload(res: Response): Promise<Record<string, unknown>> {
+  try {
+    return (await res.json()) as Record<string, unknown>;
+  } catch {
+    return {};
+  }
+}
+
+function sanitizeDownloadFilename(raw: string): string {
+  const leaf = raw.split(/[\\/]/).pop() || "";
+  return leaf
+    .replace(/[\u0000-\u001f\u007f<>:"|?*]/g, "_")
+    .replace(/^\.+/, "")
+    .trim();
+}
+
+function extractFilenameFromContentDisposition(headerValue: string | null): string | null {
+  if (!headerValue) return null;
+
+  // RFC 5987 / RFC 8187 extended parameter: filename*=UTF-8''encoded%20name.docx
+  const starMatch = headerValue.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;]+)/i);
+  if (starMatch?.[1]) {
+    const rawVal = starMatch[1].trim().replace(/^"(.*)"$/, "$1");
+    try {
+      const decoded = sanitizeDownloadFilename(decodeURIComponent(rawVal));
+      if (decoded) return decoded;
+    } catch {
+      const fallbackDecoded = sanitizeDownloadFilename(rawVal);
+      if (fallbackDecoded) return fallbackDecoded;
+    }
+  }
+
+  const quotedMatch = headerValue.match(/filename\s*=\s*"([^"]+)"/i);
+  if (quotedMatch?.[1]) {
+    const cleaned = sanitizeDownloadFilename(quotedMatch[1]);
+    if (cleaned) return cleaned;
+  }
+
+  const plainMatch = headerValue.match(/filename\s*=\s*([^;\s]+)/i);
+  if (plainMatch?.[1]) {
+    const cleaned = sanitizeDownloadFilename(plainMatch[1]);
+    if (cleaned) return cleaned;
+  }
+
+  return null;
+}
+
+function normalizeExtension(ext?: string): string {
+  if (!ext) return "";
+  const trimmed = ext.trim().toLowerCase();
+  if (!trimmed) return "";
+  return trimmed.startsWith(".") ? trimmed : `.${trimmed}`;
+}
+
+function extractExtension(filename: string): string {
+  const clean = sanitizeDownloadFilename(filename);
+  const idx = clean.lastIndexOf(".");
+  if (idx <= 0 || idx === clean.length - 1) return "";
+  return clean.slice(idx).toLowerCase();
+}
+
+export function resolveDownloadFilename(
+  contentDisposition: string | null,
+  fallbackFilename: string,
+  expectedExtension?: string
+): string {
+  const fromHeader = extractFilenameFromContentDisposition(contentDisposition);
+  const cleanFallback = sanitizeDownloadFilename(fallbackFilename);
+  let resolved = fromHeader || cleanFallback || "download";
+
+  const requiredExt = normalizeExtension(expectedExtension) || extractExtension(cleanFallback);
+  if (requiredExt) {
+    const lower = resolved.toLowerCase();
+    const hasMatchingExt =
+      lower.endsWith(requiredExt) ||
+      (requiredExt === ".xlf" && lower.endsWith(".xliff")) ||
+      (requiredExt === ".xliff" && lower.endsWith(".xlf"));
+    if (!hasMatchingExt) {
+      resolved = `${resolved}${requiredExt}`;
+    }
+  }
+
+  return resolved;
+}
+
+export async function downloadAuthenticatedFile(
+  path: string,
+  options: AuthenticatedDownloadOptions
+): Promise<AuthenticatedDownloadResult> {
+  const headers = buildAuthHeaders();
+  const res = await fetch(resolveApiUrl(path), {
+    method: "GET",
+    headers,
+  });
+
+  if (!res.ok) {
+    const errBody = await parseErrorPayload(res);
+    if (res.status === 401) {
+      handleUnauthorizedResponse(path);
+      throw new ApiClientError(
+        401,
+        errBody,
+        "Your session has expired or authentication is required. Please sign in again."
+      );
+    }
+    throw new ApiClientError(res.status, errBody, `Download failed with HTTP ${res.status}`);
+  }
+
+  const blob = await res.blob();
+  const contentType = res.headers.get("Content-Type") || blob.type || "application/octet-stream";
+  const filename = resolveDownloadFilename(
+    res.headers.get("Content-Disposition"),
+    options.fallbackFilename,
+    options.expectedExtension
+  );
+
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  anchor.rel = "noopener";
+  anchor.style.display = "none";
+  document.body.appendChild(anchor);
+
+  let clickSucceeded = false;
+  try {
+    anchor.click();
+    clickSucceeded = true;
+  } finally {
+    anchor.remove();
+    if (!clickSucceeded) {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+
+  const revokeDelayMs = Math.max(0, options.revokeDelayMs ?? 0);
+  await new Promise<void>((resolve) => {
+    globalThis.setTimeout(() => {
+      URL.revokeObjectURL(objectUrl);
+      resolve();
+    }, revokeDelayMs);
+  });
+
+  return {
+    filename,
+    contentType,
+    size: blob.size,
+    blob,
+  };
+}
+
+async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = buildAuthHeaders(init.headers);
   if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
 
   const res = await fetch(resolveApiUrl(path), { ...init, headers });
   if (!res.ok) {
-    let errBody: Record<string, unknown> = {};
-    try {
-      errBody = (await res.json()) as Record<string, unknown>;
-    } catch {
-      // non-JSON error
+    const errBody = await parseErrorPayload(res);
+    if (res.status === 401) {
+      handleUnauthorizedResponse(path);
     }
     throw new ApiClientError(res.status, errBody, `Request failed with HTTP ${res.status}`);
   }
@@ -790,4 +971,26 @@ export const api = {
       legacy_veritascat_untouched: boolean;
       contracts: Array<{ domain: string; interface: string; status: string }>;
     }>("/api/v1/admin/integration-readiness"),
+
+  /* Authenticated Binary & Interchange Downloads */
+  downloadArtifact: (downloadPath: string, fallbackFilename: string, expectedExtension?: string) =>
+    downloadAuthenticatedFile(downloadPath, { fallbackFilename, expectedExtension }),
+
+  downloadTmx: (tmId: string, fallbackFilename?: string) =>
+    downloadAuthenticatedFile(`/api/v1/tms/${tmId}/export-tmx`, {
+      fallbackFilename: fallbackFilename || `${tmId.slice(0, 8)}_memory.tmx`,
+      expectedExtension: ".tmx",
+    }),
+
+  downloadTbx: (tbId: string, fallbackFilename?: string) =>
+    downloadAuthenticatedFile(`/api/v1/termbases/${tbId}/export-tbx`, {
+      fallbackFilename: fallbackFilename || `${tbId.slice(0, 8)}_glossary.tbx`,
+      expectedExtension: ".tbx",
+    }),
+
+  downloadCsv: (tbId: string, fallbackFilename?: string) =>
+    downloadAuthenticatedFile(`/api/v1/termbases/${tbId}/export-csv`, {
+      fallbackFilename: fallbackFilename || `${tbId.slice(0, 8)}_glossary.csv`,
+      expectedExtension: ".csv",
+    }),
 };

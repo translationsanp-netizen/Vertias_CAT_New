@@ -11,7 +11,7 @@ import {
   Send,
   ShieldAlert,
 } from "lucide-react";
-import { api, resolveApiUrl } from "../api/client";
+import { api, downloadAuthenticatedFile } from "../api/client";
 import type {
   DocumentQaSummary,
   ExportDeliveryItem,
@@ -77,6 +77,7 @@ export const RightDock: React.FC<RightDockProps> = ({
   } | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
 
   const canReview = currentRole === "reviewer" || currentRole === "pm" || currentRole === "admin";
 
@@ -128,6 +129,26 @@ export const RightDock: React.FC<RightDockProps> = ({
       setExportError(err instanceof Error ? err.message : "DOCX reconstruction failed.");
     } finally {
       setExporting(false);
+    }
+  };
+
+  const handleDownloadFile = async (
+    key: string,
+    downloadPath: string,
+    fallbackFilename: string,
+    expectedExtension: string
+  ) => {
+    setDownloadingKey(key);
+    setExportError(null);
+    try {
+      await downloadAuthenticatedFile(downloadPath, {
+        fallbackFilename,
+        expectedExtension,
+      });
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : "File download failed.");
+    } finally {
+      setDownloadingKey(null);
     }
   };
 
@@ -586,21 +607,43 @@ export const RightDock: React.FC<RightDockProps> = ({
                     <div style={{ fontWeight: 600 }}>
                       <CheckCircle2 size={13} /> Validated OOXML Reconstructed ({exportResult.validation.xml_parts_checked} XML parts verified)
                     </div>
-                    <a
+                    <button
+                      type="button"
                       data-testid="download-docx-link"
                       className="btn btn-primary btn-xs"
-                      href={resolveApiUrl(exportResult.download_url)}
+                      disabled={downloadingKey === `docx:${exportResult.download_url}`}
+                      onClick={() =>
+                        void handleDownloadFile(
+                          `docx:${exportResult.download_url}`,
+                          exportResult.download_url,
+                          exportResult.export_filename,
+                          ".docx"
+                        )
+                      }
                     >
                       <Download size={12} /> Download {exportResult.export_filename}
-                    </a>
+                    </button>
                   </div>
                 )}
 
                 {xliffResult && (
                   <div className="banner banner-info" style={{ marginTop: 8, marginBottom: 0 }}>
-                    <a className="btn btn-xs" href={resolveApiUrl(xliffResult.download_url)}>
+                    <button
+                      type="button"
+                      data-testid="download-xliff-link"
+                      className="btn btn-xs"
+                      disabled={downloadingKey === `xlf:${xliffResult.download_url}`}
+                      onClick={() =>
+                        void handleDownloadFile(
+                          `xlf:${xliffResult.download_url}`,
+                          xliffResult.download_url,
+                          xliffResult.export_filename,
+                          ".xlf"
+                        )
+                      }
+                    >
                       <Download size={12} /> Download {xliffResult.export_filename}
-                    </a>
+                    </button>
                   </div>
                 )}
 
@@ -610,11 +653,25 @@ export const RightDock: React.FC<RightDockProps> = ({
                       Delivery Ledger ({deliveries.length})
                     </div>
                     {deliveries.slice(0, 4).map((d) => (
-                      <div key={d.id} style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, padding: "3px 0" }}>
+                      <div key={d.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, padding: "3px 0" }}>
                         <span>
                           {d.export_format.toUpperCase()} · {d.exported_by_name}
                         </span>
-                        <a href={resolveApiUrl(d.download_url)}>Download</a>
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          disabled={downloadingKey === `ledger:${d.id}`}
+                          onClick={() =>
+                            void handleDownloadFile(
+                              `ledger:${d.id}`,
+                              d.download_url,
+                              d.filename,
+                              d.export_format === "docx" ? ".docx" : ".xlf"
+                            )
+                          }
+                        >
+                          <Download size={11} /> Download
+                        </button>
                       </div>
                     ))}
                   </div>
