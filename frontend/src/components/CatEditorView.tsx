@@ -1,18 +1,25 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
+  BarChart3,
   CheckCircle2,
   Eye,
   Keyboard,
   RefreshCw,
+  Replace,
   Search,
   Send,
+  Sparkles,
   X,
 } from "lucide-react";
 import { api } from "../api/client";
 import { useRouter } from "../router";
 import { ApiClientError } from "../types/cat";
 import type {
+  ConcurrencyConflictState,
+  DocumentFindReplaceResponse,
+  DocumentLeverageAnalysis,
   DocumentSummary,
   ProjectDetail,
   SegmentAssistanceResponse,
@@ -29,6 +36,41 @@ interface CatEditorViewProps {
   documentId: string;
   currentRole: UserRole;
   defaultAutoPropagate?: boolean;
+}
+
+interface StoredLocalDraft {
+  target_text: string;
+  based_on_revision_no: number;
+  saved_at: string;
+}
+
+function localDraftStorageKey(docId: string, segId: string): string {
+  return `tmu_cat_local_draft:${docId}:${segId}`;
+}
+
+function readLocalDraft(docId: string, segId: string): StoredLocalDraft | null {
+  try {
+    const raw = window.localStorage.getItem(localDraftStorageKey(docId, segId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StoredLocalDraft;
+    if (typeof parsed.target_text === "string") return parsed;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalDraft(docId: string, segId: string, draft: StoredLocalDraft | null): void {
+  try {
+    const key = localDraftStorageKey(docId, segId);
+    if (!draft) {
+      window.localStorage.removeItem(key);
+    } else {
+      window.localStorage.setItem(key, JSON.stringify(draft));
+    }
+  } catch {
+    // Ignore storage quota errors safely
+  }
 }
 
 export const CatEditorView: React.FC<CatEditorViewProps> = ({
@@ -49,21 +91,73 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
   const [statusFilter, setStatusFilter] = useState("all");
   const [storyFilter, setStoryFilter] = useState("all");
   const [qaFilter, setQaFilter] = useState("all");
+  const [originFilter, setOriginFilter] = useState("all");
+  const [repetitionsOnly, setRepetitionsOnly] = useState(false);
+  const [hasCommentsOnly, setHasCommentsOnly] = useState(false);
   const [propagateReps, setPropagateReps] = useState(defaultAutoPropagate);
+  const [autosaveEnabled, setAutosaveEnabled] = useState(true);
 
   // Active segment & editing state
   const [activeSegmentId, setActiveSegmentId] = useState<string | null>(null);
   const [draftText, setDraftText] = useState("");
   const [saveState, setSaveState] = useState<ActiveSaveState>("saved");
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [infoBanner, setInfoBanner] = useState<string | null>(null);
   const [assistance, setAssistance] = useState<SegmentAssistanceResponse | null>(null);
   const [dockTab, setDockTab] = useState<DockTab>("matches");
+  const [quickTermOpen, setQuickTermOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+
+  // Local crash/offline draft recovery & 3-way conflict state
+  const [recoveredLocalDraft, setRecoveredLocalDraft] = useState<StoredLocalDraft | null>(null);
+  const [conflictState, setConflictState] = useState<ConcurrencyConflictState | null>(null);
+
+  // Jump-to-segment (#N) state
+  const [jumpOpen, setJumpOpen] = useState(false);
+  const [jumpOrdinalInput, setJumpOrdinalInput] = useState("");
+  const jumpInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Find & Replace state
+  const [findReplaceOpen, setFindReplaceOpen] = useState(false);
+  const [findText, setFindText] = useState("");
+  const [replaceText, setReplaceText] = useState("");
+  const [replaceSide, setReplaceSide] = useState<"target" | "source">("target");
+  const [matchCase, setMatchCase] = useState(false);
+  const [wholeWord, setWholeWord] = useState(false);
+  const [keepConfirmed, setKeepConfirmed] = useState(false);
+  const [replacePreview, setReplacePreview] = useState<DocumentFindReplaceResponse | null>(null);
+  const [replaceBusy, setReplaceBusy] = useState(false);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+
+  // TM Leverage Analysis & Pre-Translation modal state
+  const [leverageOpen, setLeverageOpen] = useState(false);
+  const [leverageData, setLeverageData] = useState<DocumentLeverageAnalysis | null>(null);
+  const [leverageLoading, setLeverageLoading] = useState(false);
+  const [pretransMinScore, setPretransMinScore] = useState(100);
+  const [pretransConfirmExact, setPretransConfirmExact] = useState(true);
+  const [pretransOverwriteDrafts, setPretransOverwriteDrafts] = useState(false);
+  const [pretransBusy, setPretransBusy] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const concordanceInputRef = useRef<HTMLInputElement | null>(null);
+  const lastAutosavedAttemptRef = useRef<string>("");
 
   const activeSegment = segments.find((s) => s.id === activeSegmentId) || null;
+
+  const inspectRecoverableDraft = useCallback(
+    (seg: SegmentDto) => {
+      const stored = readLocalDraft(documentId, seg.id);
+      if (stored && stored.target_text !== seg.target_text && stored.target_text.trim() !== "") {
+        setRecoveredLocalDraft(stored);
+      } else {
+        if (stored && stored.target_text === seg.target_text) {
+          writeLocalDraft(documentId, seg.id, null);
+        }
+        setRecoveredLocalDraft(null);
+      }
+    },
+    [documentId]
+  );
 
   const loadWorkspace = useCallback(
     async (preserveSelection = true) => {
@@ -75,6 +169,9 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
           status: statusFilter,
           story: storyFilter,
           qa: qaFilter,
+          origin: originFilter,
+          repetitions_only: repetitionsOnly,
+          has_comments: hasCommentsOnly,
           limit: 1500,
         }),
       ]);
@@ -94,12 +191,21 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
           const targetSeg = requestedSeg || segRes.items[0];
           setActiveSegmentId(targetSeg.id);
           setDraftText(targetSeg.target_text);
+          lastAutosavedAttemptRef.current = targetSeg.target_text;
           setSaveState(targetSeg.status === "locked" ? "locked" : "saved");
+          inspectRecoverableDraft(targetSeg);
         } else {
           const updatedActive = segRes.items.find((s) => s.id === activeSegmentId);
           if (updatedActive && saveState !== "dirty") {
             setDraftText(updatedActive.target_text);
-            setSaveState(updatedActive.status === "locked" ? "locked" : "saved");
+            lastAutosavedAttemptRef.current = updatedActive.target_text;
+            setSaveState(
+              updatedActive.status === "locked"
+                ? "locked"
+                : updatedActive.has_blocking_qa
+                  ? "qa_blocked"
+                  : "saved"
+            );
           }
         }
       }
@@ -111,16 +217,40 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
       statusFilter,
       storyFilter,
       qaFilter,
+      originFilter,
+      repetitionsOnly,
+      hasCommentsOnly,
       activeSegmentId,
       saveState,
       searchParams,
+      inspectRecoverableDraft,
     ]
   );
 
   useEffect(() => {
     void loadWorkspace(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId, documentId, searchFilter, statusFilter, storyFilter, qaFilter]);
+  }, [
+    projectId,
+    documentId,
+    searchFilter,
+    statusFilter,
+    storyFilter,
+    qaFilter,
+    originFilter,
+    repetitionsOnly,
+    hasCommentsOnly,
+  ]);
+
+  const refreshActiveAssistance = useCallback(async () => {
+    if (!activeSegmentId) return;
+    try {
+      const res = await api.getSegmentAssistance(activeSegmentId);
+      setAssistance(res);
+    } catch {
+      // Non-fatal
+    }
+  }, [activeSegmentId]);
 
   useEffect(() => {
     if (!activeSegmentId) {
@@ -128,42 +258,74 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
       return;
     }
     void api.acquireLease(activeSegmentId).catch(() => undefined);
-    void api
-      .getSegmentAssistance(activeSegmentId)
-      .then((res) => setAssistance(res))
-      .catch(() => undefined);
-  }, [activeSegmentId]);
+    void refreshActiveAssistance();
+  }, [activeSegmentId, refreshActiveAssistance]);
 
-  const selectSegment = useCallback((seg: SegmentDto) => {
-    setActiveSegmentId(seg.id);
-    setDraftText(seg.target_text);
-    setSaveState(
-      seg.status === "locked"
-        ? "locked"
-        : seg.has_blocking_qa
-          ? "qa_blocked"
-          : "saved"
-    );
-    setStatusBanner(null);
-  }, []);
+  const selectSegment = useCallback(
+    (seg: SegmentDto) => {
+      setActiveSegmentId(seg.id);
+      setDraftText(seg.target_text);
+      lastAutosavedAttemptRef.current = seg.target_text;
+      setSaveState(
+        seg.status === "locked"
+          ? "locked"
+          : seg.has_blocking_qa
+            ? "qa_blocked"
+            : "saved"
+      );
+      setStatusBanner(null);
+      inspectRecoverableDraft(seg);
+    },
+    [inspectRecoverableDraft]
+  );
+
+  const updateDraftWithLocalBackup = useCallback(
+    (nextText: string) => {
+      setDraftText(nextText);
+      setSaveState("dirty");
+      if (activeSegment) {
+        if (nextText === activeSegment.target_text) {
+          writeLocalDraft(documentId, activeSegment.id, null);
+        } else {
+          writeLocalDraft(documentId, activeSegment.id, {
+            target_text: nextText,
+            based_on_revision_no: activeSegment.current_revision_no,
+            saved_at: new Date().toISOString(),
+          });
+        }
+      }
+    },
+    [activeSegment, documentId]
+  );
 
   const persistActiveSegment = useCallback(
-    async (requestedStatus: "draft" | "confirmed", advanceOnSuccess: boolean) => {
+    async (
+      requestedStatus: "draft" | "confirmed",
+      advanceOnSuccess: boolean,
+      overrideRevisionNo?: number,
+      overrideTargetText?: string
+    ) => {
       if (!activeSegment) return;
+      const textToSave = overrideTargetText !== undefined ? overrideTargetText : draftText;
+      const baseRevNo =
+        overrideRevisionNo !== undefined ? overrideRevisionNo : activeSegment.current_revision_no;
+
+      lastAutosavedAttemptRef.current = textToSave;
       setSaveState("saving");
       setStatusBanner(null);
       try {
         const res = await api.saveSegmentTarget(activeSegment.id, {
-          target_text: draftText,
+          target_text: textToSave,
           status: requestedStatus,
-          based_on_revision_no: activeSegment.current_revision_no,
-          idempotency_key: makeIdempotencyKey(
-            activeSegment.id,
-            activeSegment.current_revision_no
-          ),
+          based_on_revision_no: baseRevNo,
+          idempotency_key: makeIdempotencyKey(activeSegment.id, baseRevNo),
           origin: "human",
           propagate_repetitions: requestedStatus === "confirmed" && propagateReps,
         });
+
+        writeLocalDraft(documentId, activeSegment.id, null);
+        setRecoveredLocalDraft(null);
+        setConflictState(null);
 
         setSegments((prev) =>
           prev.map((s) => {
@@ -173,8 +335,9 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
                 ...s,
                 target_text: res.segment.target_text,
                 target_plain: res.segment.target_plain,
-                status: "confirmed",
+                status: "translated",
                 current_revision_no: s.current_revision_no + 1,
+                last_origin: "tm",
               };
             }
             return s;
@@ -190,8 +353,12 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
           const nextSeg =
             segments
               .slice(curIdx + 1)
-              .find((s) => s.status !== "confirmed" && s.status !== "reviewed" && s.status !== "locked") ||
-            segments[curIdx + 1];
+              .find(
+                (s) =>
+                  s.status !== "confirmed" &&
+                  s.status !== "reviewed" &&
+                  s.status !== "locked"
+              ) || segments[curIdx + 1];
           if (nextSeg) {
             selectSegment(nextSeg);
           }
@@ -200,9 +367,22 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
         if (err instanceof ApiClientError) {
           if (err.status === 409) {
             setSaveState("conflict");
-            setStatusBanner(
-              `Revision conflict detected (${err.errorCode}): ${err.message} Reloading latest server state safely.`
-            );
+            const det = err.details || {};
+            if (typeof det.current_revision_no === "number") {
+              setConflictState({
+                segment_id: String(det.segment_id || activeSegment.id),
+                based_on_revision_no: Number(det.based_on_revision_no ?? baseRevNo),
+                current_revision_no: Number(det.current_revision_no),
+                base_target_text: String(det.base_target_text ?? ""),
+                current_target_text: String(det.current_target_text ?? ""),
+                current_status: String(det.current_status ?? "draft"),
+                attempted_target_text: String(det.attempted_target_text ?? textToSave),
+              });
+            } else {
+              setStatusBanner(
+                `Revision conflict detected (${err.errorCode}): ${err.message}`
+              );
+            }
             return;
           }
           if (err.status === 422) {
@@ -213,6 +393,9 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
               status: statusFilter,
               story: storyFilter,
               qa: qaFilter,
+              origin: originFilter,
+              repetitions_only: repetitionsOnly,
+              has_comments: hasCommentsOnly,
               limit: 1500,
             });
             setSegments(refreshed.items);
@@ -220,7 +403,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
           }
           setStatusBanner(err.message);
         } else {
-          setStatusBanner("Network error while saving segment.");
+          setStatusBanner("Network error while saving segment. Your draft is safely preserved locally.");
         }
         setSaveState("dirty");
       }
@@ -236,29 +419,60 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
       statusFilter,
       storyFilter,
       qaFilter,
+      originFilter,
+      repetitionsOnly,
+      hasCommentsOnly,
     ]
   );
+
+  // Debounced Background Draft Autosave (1.8s idle)
+  useEffect(() => {
+    if (
+      !autosaveEnabled ||
+      !activeSegment ||
+      saveState !== "dirty" ||
+      conflictState !== null ||
+      !draftText.trim() ||
+      draftText === activeSegment.target_text ||
+      draftText === lastAutosavedAttemptRef.current ||
+      (activeSegment.status === "locked" && currentRole === "translator")
+    ) {
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      void persistActiveSegment("draft", false);
+    }, 1800);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    autosaveEnabled,
+    activeSegment,
+    saveState,
+    conflictState,
+    draftText,
+    currentRole,
+    persistActiveSegment,
+  ]);
 
   const insertAtCursor = useCallback(
     (snippet: string) => {
       const el = textareaRef.current;
       if (!el) {
-        setDraftText((prev) => prev + snippet);
-        setSaveState("dirty");
+        updateDraftWithLocalBackup(draftText + snippet);
         return;
       }
       const start = el.selectionStart ?? draftText.length;
       const end = el.selectionEnd ?? draftText.length;
       const next = draftText.slice(0, start) + snippet + draftText.slice(end);
-      setDraftText(next);
-      setSaveState("dirty");
+      updateDraftWithLocalBackup(next);
       requestAnimationFrame(() => {
         el.focus();
         const pos = start + snippet.length;
         el.setSelectionRange(pos, pos);
       });
     },
-    [draftText]
+    [draftText, updateDraftWithLocalBackup]
   );
 
   const handleInsertMissingTags = useCallback(() => {
@@ -270,9 +484,98 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
 
   const handleCopySource = useCallback(() => {
     if (!activeSegment) return;
-    setDraftText(activeSegment.source_text);
-    setSaveState("dirty");
-  }, [activeSegment]);
+    updateDraftWithLocalBackup(activeSegment.source_text);
+  }, [activeSegment, updateDraftWithLocalBackup]);
+
+  const jumpToNextUnconfirmed = useCallback(() => {
+    if (segments.length === 0) return;
+    const curIdx = activeSegment ? segments.findIndex((s) => s.id === activeSegment.id) : -1;
+    const ordered = [...segments.slice(curIdx + 1), ...segments.slice(0, Math.max(0, curIdx))];
+    const nextUnconf = ordered.find(
+      (s) => s.status !== "confirmed" && s.status !== "reviewed" && s.status !== "locked"
+    );
+    if (nextUnconf) selectSegment(nextUnconf);
+  }, [segments, activeSegment, selectSegment]);
+
+  const jumpToNextQaIssue = useCallback(() => {
+    if (segments.length === 0) return;
+    const curIdx = activeSegment ? segments.findIndex((s) => s.id === activeSegment.id) : -1;
+    const ordered = [...segments.slice(curIdx + 1), ...segments.slice(0, Math.max(0, curIdx))];
+    const nextIssue = ordered.find((s) => s.has_blocking_qa || s.qa_warning_count > 0);
+    if (nextIssue) selectSegment(nextIssue);
+  }, [segments, activeSegment, selectSegment]);
+
+  const openLeverageModal = async () => {
+    setLeverageOpen(true);
+    setLeverageLoading(true);
+    try {
+      const analysis = await api.analyzeDocumentLeverage(documentId);
+      setLeverageData(analysis);
+    } catch (err) {
+      setStatusBanner(err instanceof Error ? err.message : "Leverage analysis failed.");
+    } finally {
+      setLeverageLoading(false);
+    }
+  };
+
+  const handleRunPretranslate = async () => {
+    setPretransBusy(true);
+    setStatusBanner(null);
+    try {
+      const res = await api.pretranslateDocument(documentId, {
+        min_score: pretransMinScore,
+        confirm_exact: pretransConfirmExact,
+        overwrite_drafts: pretransOverwriteDrafts,
+        propagate_repetitions: true,
+      });
+      setInfoBanner(
+        `Pre-translated ${res.segments_pretranslated} segment(s) (${res.confirmed_count} confirmed, ${res.draft_count} draft at >= ${res.min_score}%).`
+      );
+      setLeverageOpen(false);
+      await loadWorkspace(true);
+    } catch (err) {
+      setStatusBanner(err instanceof Error ? err.message : "Pre-translation failed.");
+    } finally {
+      setPretransBusy(false);
+    }
+  };
+
+  const handleFindReplaceAction = async (
+    mode: "preview" | "replace_current" | "replace_all"
+  ) => {
+    if (!findText) return;
+    setReplaceBusy(true);
+    setStatusBanner(null);
+    try {
+      const res = await api.findAndReplaceDocument(documentId, {
+        find_text: findText,
+        replace_text: replaceText,
+        search_in: mode === "preview" ? replaceSide : "target",
+        match_case: matchCase,
+        whole_word: wholeWord,
+        segment_ids:
+          mode === "replace_current" && activeSegment ? [activeSegment.id] : undefined,
+        preview_only: mode === "preview",
+        keep_confirmed: keepConfirmed,
+      });
+      setReplacePreview(res);
+      if (mode !== "preview") {
+        setInfoBanner(
+          `Replaced ${res.replacements_made} occurrence(s) across ${res.affected_segments_count} segment(s)${
+            res.skipped_locked_count > 0 ? ` (${res.skipped_locked_count} locked skipped)` : ""
+          }.`
+        );
+        await loadWorkspace(true);
+        if (mode === "replace_current" && activeSegment) {
+          writeLocalDraft(documentId, activeSegment.id, null);
+        }
+      }
+    } catch (err) {
+      setStatusBanner(err instanceof Error ? err.message : "Find & Replace failed.");
+    } finally {
+      setReplaceBusy(false);
+    }
+  };
 
   // Professional CAT Keyboard Shortcuts
   useEffect(() => {
@@ -288,6 +591,30 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
         void persistActiveSegment("draft", false);
         return;
       }
+      if (mod && !e.shiftKey && e.key.toLowerCase() === "h") {
+        e.preventDefault();
+        setFindReplaceOpen((prev) => {
+          const next = !prev;
+          if (next) setTimeout(() => findInputRef.current?.focus(), 40);
+          return next;
+        });
+        return;
+      }
+      if (mod && !e.shiftKey && e.key.toLowerCase() === "g") {
+        e.preventDefault();
+        setJumpOpen((prev) => {
+          const next = !prev;
+          if (next) setTimeout(() => jumpInputRef.current?.focus(), 40);
+          return next;
+        });
+        return;
+      }
+      if (mod && e.shiftKey && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        setDockTab("matches");
+        setQuickTermOpen(true);
+        return;
+      }
       if (mod && e.shiftKey && e.key.toLowerCase() === "t") {
         e.preventDefault();
         if (activeSegment) {
@@ -299,6 +626,16 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
       if (e.ctrlKey && e.key === "Insert") {
         e.preventDefault();
         handleCopySource();
+        return;
+      }
+      if (mod && e.altKey && e.key === "ArrowDown") {
+        e.preventDefault();
+        jumpToNextUnconfirmed();
+        return;
+      }
+      if (e.key === "F8") {
+        e.preventDefault();
+        jumpToNextQaIssue();
         return;
       }
       if (e.altKey && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
@@ -316,8 +653,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
         const m = assistance?.tm_matches[matchIdx];
         if (m) {
           e.preventDefault();
-          setDraftText(m.target_text);
-          setSaveState("dirty");
+          updateDraftWithLocalBackup(m.target_text);
         }
         return;
       }
@@ -327,7 +663,12 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
         setTimeout(() => concordanceInputRef.current?.focus(), 40);
         return;
       }
-      if (e.key === "F1" || (e.key === "?" && document.activeElement?.tagName !== "TEXTAREA" && document.activeElement?.tagName !== "INPUT")) {
+      if (
+        e.key === "F1" ||
+        (e.key === "?" &&
+          document.activeElement?.tagName !== "TEXTAREA" &&
+          document.activeElement?.tagName !== "INPUT")
+      ) {
         e.preventDefault();
         setShortcutsOpen((v) => !v);
       }
@@ -340,9 +681,12 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
     draftText,
     insertAtCursor,
     handleCopySource,
+    jumpToNextUnconfirmed,
+    jumpToNextQaIssue,
     segments,
     selectSegment,
     assistance,
+    updateDraftWithLocalBackup,
   ]);
 
   const saveStateLabel: Record<ActiveSaveState, string> = {
@@ -392,7 +736,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
           )}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
           {docMeta && (
             <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
               <strong>{docMeta.completion_pct}%</strong> ({docMeta.confirmed_words}/{docMeta.total_words} words)
@@ -402,6 +746,29 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
           <span data-testid="active-save-state" className={saveStateBadge[saveState]}>
             {saveStateLabel[saveState]}
           </span>
+
+          <button
+            type="button"
+            data-testid="toggle-find-replace-btn"
+            className={`btn btn-xs ${findReplaceOpen ? "btn-secondary" : ""}`}
+            onClick={() => {
+              setFindReplaceOpen((v) => !v);
+              if (!findReplaceOpen) setTimeout(() => findInputRef.current?.focus(), 40);
+            }}
+            title="Find & Replace in document (Ctrl+H)"
+          >
+            <Replace size={12} /> Find & Replace
+          </button>
+
+          <button
+            type="button"
+            data-testid="open-leverage-modal-btn"
+            className="btn btn-xs"
+            onClick={() => void openLeverageModal()}
+            title="Analyze TM Leverage & Run Batch Pre-Translation"
+          >
+            <Sparkles size={12} /> TM Pre-Translate
+          </button>
 
           {docMeta && docMeta.workflow_status === "in_translation" && (
             <button
@@ -457,7 +824,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
       {/* Compact Filter & Dual-Counter Bar */}
       <div className="cat-filter-strip">
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          <div style={{ position: "relative", width: 210 }}>
+          <div style={{ position: "relative", width: 195 }}>
             <Search size={12} style={{ position: "absolute", left: 8, top: 8, color: "var(--text-muted)" }} />
             <input
               className="input"
@@ -471,13 +838,14 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
           <select
             aria-label="Segment status filter"
             className="select"
-            style={{ height: 27, width: 132, fontSize: 12 }}
+            style={{ height: 27, width: 126, fontSize: 12 }}
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
           >
             <option value="all">All Statuses</option>
             <option value="untranslated">Untranslated</option>
             <option value="draft">Draft</option>
+            <option value="translated">Translated</option>
             <option value="confirmed">Confirmed</option>
             <option value="reviewed">Reviewed</option>
             <option value="locked">Locked</option>
@@ -486,7 +854,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
           <select
             aria-label="Document structure filter"
             className="select"
-            style={{ height: 27, width: 132, fontSize: 12 }}
+            style={{ height: 27, width: 122, fontSize: 12 }}
             value={storyFilter}
             onChange={(e) => setStoryFilter(e.target.value)}
           >
@@ -501,14 +869,47 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
           <select
             aria-label="QA issue filter"
             className="select"
-            style={{ height: 27, width: 132, fontSize: 12 }}
+            style={{ height: 27, width: 126, fontSize: 12 }}
             value={qaFilter}
             onChange={(e) => setQaFilter(e.target.value)}
           >
             <option value="all">All QA States</option>
+            <option value="any_issue">Any QA Issue</option>
             <option value="errors">Blocking Errors</option>
             <option value="warnings">Warnings</option>
           </select>
+
+          <select
+            aria-label="Segment origin filter"
+            className="select"
+            style={{ height: 27, width: 126, fontSize: 12 }}
+            value={originFilter}
+            onChange={(e) => setOriginFilter(e.target.value)}
+          >
+            <option value="all">All Origins</option>
+            <option value="tm">TM / Pre-trans</option>
+            <option value="human">Human</option>
+            <option value="leverage">Version Leverage</option>
+            <option value="review_edit">Reviewer Edit</option>
+          </select>
+
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11.5, color: "var(--text-secondary)" }}>
+            <input
+              type="checkbox"
+              checked={repetitionsOnly}
+              onChange={(e) => setRepetitionsOnly(e.target.checked)}
+            />
+            Repetitions
+          </label>
+
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11.5, color: "var(--text-secondary)" }}>
+            <input
+              type="checkbox"
+              checked={hasCommentsOnly}
+              onChange={(e) => setHasCommentsOnly(e.target.checked)}
+            />
+            Comments
+          </label>
 
           <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11.5, color: "var(--text-secondary)" }}>
             <input
@@ -516,11 +917,60 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
               checked={propagateReps}
               onChange={(e) => setPropagateReps(e.target.checked)}
             />
-            Auto-propagate repetitions
+            Auto-propagate
+          </label>
+
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11.5, color: "var(--text-secondary)" }}>
+            <input
+              type="checkbox"
+              checked={autosaveEnabled}
+              onChange={(e) => setAutosaveEnabled(e.target.checked)}
+            />
+            Autosave
           </label>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11.5, color: "var(--text-secondary)" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--text-secondary)" }}>
+          {jumpOpen ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const ord = Number(jumpOrdinalInput);
+                const found = segments.find((s) => s.ordinal === ord);
+                if (found) {
+                  selectSegment(found);
+                  setJumpOpen(false);
+                  setJumpOrdinalInput("");
+                }
+              }}
+              style={{ display: "inline-flex", gap: 4, alignItems: "center" }}
+            >
+              <input
+                ref={jumpInputRef}
+                aria-label="Jump to segment ordinal"
+                className="input"
+                style={{ width: 62, height: 24, fontSize: 11.5 }}
+                placeholder="#Seg"
+                value={jumpOrdinalInput}
+                onChange={(e) => setJumpOrdinalInput(e.target.value)}
+              />
+              <button type="submit" className="btn btn-xs">
+                Go
+              </button>
+            </form>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => {
+                setJumpOpen(true);
+                setTimeout(() => jumpInputRef.current?.focus(), 30);
+              }}
+              title="Jump to segment number (Ctrl+G)"
+            >
+              #Seg
+            </button>
+          )}
           <span>
             Showing <strong>{matchedCount}</strong> of <strong>{totalInDoc}</strong> segments
           </span>
@@ -534,6 +984,167 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Collapsible Tag-Safe Find & Replace Bar (Ctrl+H) */}
+      {findReplaceOpen && (
+        <div className="cat-replace-bar" data-testid="find-replace-bar">
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <input
+              ref={findInputRef}
+              aria-label="Find text in document"
+              className="input"
+              style={{ width: 200, height: 28, fontSize: 12 }}
+              placeholder="Find text…"
+              value={findText}
+              onChange={(e) => setFindText(e.target.value)}
+            />
+            <input
+              aria-label="Replace text in target"
+              className="input"
+              style={{ width: 200, height: 28, fontSize: 12 }}
+              placeholder="Replace in target with…"
+              value={replaceText}
+              disabled={replaceSide === "source"}
+              onChange={(e) => setReplaceText(e.target.value)}
+            />
+            <select
+              aria-label="Find scope"
+              className="select"
+              style={{ width: 124, height: 28, fontSize: 12 }}
+              value={replaceSide}
+              onChange={(e) => setReplaceSide(e.target.value as "target" | "source")}
+            >
+              <option value="target">In Target</option>
+              <option value="source">In Source (Find)</option>
+            </select>
+
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11.5 }}>
+              <input
+                type="checkbox"
+                checked={matchCase}
+                onChange={(e) => setMatchCase(e.target.checked)}
+              />
+              Match case
+            </label>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11.5 }}>
+              <input
+                type="checkbox"
+                checked={wholeWord}
+                onChange={(e) => setWholeWord(e.target.checked)}
+              />
+              Whole word
+            </label>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11.5 }}>
+              <input
+                type="checkbox"
+                checked={keepConfirmed}
+                onChange={(e) => setKeepConfirmed(e.target.checked)}
+              />
+              Keep confirmed
+            </label>
+
+            <button
+              type="button"
+              className="btn btn-xs"
+              disabled={!findText || replaceBusy}
+              onClick={() => void handleFindReplaceAction("preview")}
+            >
+              Preview Matches
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              disabled={!findText || replaceSide !== "target" || !activeSegment || replaceBusy}
+              onClick={() => void handleFindReplaceAction("replace_current")}
+            >
+              Replace Active
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary btn-xs"
+              disabled={!findText || replaceSide !== "target" || replaceBusy}
+              onClick={() => void handleFindReplaceAction("replace_all")}
+            >
+              Replace All
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => {
+                setFindReplaceOpen(false);
+                setReplacePreview(null);
+              }}
+            >
+              <X size={12} />
+            </button>
+          </div>
+
+          {replacePreview && (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 11.5 }}>
+              <span>
+                Found <strong>{replacePreview.matches_found}</strong> match(es) across{" "}
+                <strong>{replacePreview.items.length}</strong> segment(s) (inline tags protected):
+              </span>
+              {replacePreview.items.slice(0, 12).map((item) => (
+                <button
+                  key={item.segment_id}
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => {
+                    const found = segments.find((s) => s.id === item.segment_id);
+                    if (found) selectSegment(found);
+                  }}
+                >
+                  #{item.ordinal} ({item.match_count})
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Local Crash / Offline Draft Recovery Banner */}
+      {recoveredLocalDraft && activeSegment && (
+        <div className="cat-recovery-bar" data-testid="local-draft-recovery-bar">
+          <span>
+            <AlertTriangle size={13} style={{ verticalAlign: "text-bottom", marginRight: 5, color: "var(--warning)" }} />
+            Unsaved local draft recovered for Segment #{activeSegment.ordinal}:{" "}
+            <code>{recoveredLocalDraft.target_text.slice(0, 90)}</code>
+          </span>
+          <div style={{ display: "inline-flex", gap: 6 }}>
+            <button
+              type="button"
+              className="btn btn-primary btn-xs"
+              onClick={() => {
+                setDraftText(recoveredLocalDraft.target_text);
+                setSaveState("dirty");
+                setRecoveredLocalDraft(null);
+              }}
+            >
+              Restore Draft
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => {
+                writeLocalDraft(documentId, activeSegment.id, null);
+                setRecoveredLocalDraft(null);
+              }}
+            >
+              Discard
+            </button>
+          </div>
+        </div>
+      )}
+
+      {infoBanner && (
+        <div className="banner banner-success" style={{ margin: "6px 12px 0", padding: "6px 12px" }}>
+          <span>{infoBanner}</span>
+          <button type="button" className="btn btn-xs" onClick={() => setInfoBanner(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {statusBanner && (
         <div className="banner banner-error" style={{ margin: "6px 12px 0", padding: "6px 12px" }}>
@@ -549,6 +1160,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
         <SegmentGrid
           segments={segments}
           activeSegmentId={activeSegmentId}
+          activeTermHits={assistance?.term_hits}
           draftText={draftText}
           saveState={saveState}
           sourceLocale={docMeta?.source_locale || "en-US"}
@@ -557,10 +1169,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
           targetRtl={Boolean(docMeta?.target_rtl)}
           currentRole={currentRole}
           onSelectSegment={selectSegment}
-          onChangeDraft={(val) => {
-            setDraftText(val);
-            setSaveState("dirty");
-          }}
+          onChangeDraft={updateDraftWithLocalBackup}
           onInsertAtCursor={insertAtCursor}
           onConfirmAndNext={() => void persistActiveSegment("confirmed", true)}
           onSaveDraft={() => void persistActiveSegment("draft", false)}
@@ -582,13 +1191,14 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
           onChangeTab={setDockTab}
           activeSegment={activeSegment}
           assistance={assistance}
+          projectId={projectId}
           primaryTmId={project?.primary_tm_id || null}
           documentId={documentId}
           currentRole={currentRole}
-          onApplyTmTranslation={(txt) => {
-            setDraftText(txt);
-            setSaveState("dirty");
-          }}
+          quickTermOpen={quickTermOpen}
+          onToggleQuickTerm={setQuickTermOpen}
+          onRefreshAssistance={refreshActiveAssistance}
+          onApplyTmTranslation={updateDraftWithLocalBackup}
           onInsertTermText={insertAtCursor}
           onJumpToSegmentId={(segId) => {
             const found = segments.find((s) => s.id === segId);
@@ -601,10 +1211,240 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
         />
       </div>
 
+      {/* 3-Way Optimistic Concurrency Conflict Resolution Modal (Report §§20.2, 28.4) */}
+      {conflictState && activeSegment && (
+        <div className="modal-backdrop">
+          <div
+            className="modal-dialog"
+            data-testid="conflict-resolution-modal"
+            style={{ maxWidth: 740 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="card-header">
+              <h2 className="card-title">
+                Resolve Concurrent Revision Conflict — Segment #{activeSegment.ordinal}
+              </h2>
+              <span className="badge badge-danger">
+                Base r{conflictState.based_on_revision_no} → Server r{conflictState.current_revision_no}
+              </span>
+            </div>
+            <div className="card-body">
+              <p style={{ marginTop: 0, fontSize: 12.5, color: "var(--text-secondary)" }}>
+                Another session saved revision <strong>r{conflictState.current_revision_no}</strong>{" "}
+                ({conflictState.current_status}) while you were editing{" "}
+                <strong>r{conflictState.based_on_revision_no}</strong>. Compare all three versions below so no translation work is lost:
+              </p>
+
+              <div className="conflict-grid">
+                <div className="conflict-pane">
+                  <strong style={{ fontSize: 12 }}>
+                    1. Original Base (r{conflictState.based_on_revision_no})
+                  </strong>
+                  <pre dir={docMeta?.target_rtl ? "rtl" : "ltr"}>
+                    {conflictState.base_target_text || "(Empty)"}
+                  </pre>
+                </div>
+
+                <div className="conflict-pane">
+                  <strong style={{ fontSize: 12 }}>
+                    2. Server Version (r{conflictState.current_revision_no} · {conflictState.current_status})
+                  </strong>
+                  <pre dir={docMeta?.target_rtl ? "rtl" : "ltr"}>
+                    {conflictState.current_target_text || "(Empty)"}
+                  </pre>
+                </div>
+
+                <div className="conflict-pane">
+                  <strong style={{ fontSize: 12 }}>3. Your Unsaved Draft</strong>
+                  <pre dir={docMeta?.target_rtl ? "rtl" : "ltr"}>
+                    {conflictState.attempted_target_text || "(Empty)"}
+                  </pre>
+                </div>
+              </div>
+
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 14, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={async () => {
+                    writeLocalDraft(documentId, activeSegment.id, null);
+                    setConflictState(null);
+                    await loadWorkspace(false);
+                  }}
+                >
+                  Accept Server Version (r{conflictState.current_revision_no})
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={async () => {
+                    const keepText = conflictState.attempted_target_text;
+                    const newRev = conflictState.current_revision_no;
+                    setSegments((prev) =>
+                      prev.map((s) =>
+                        s.id === activeSegment.id ? { ...s, current_revision_no: newRev } : s
+                      )
+                    );
+                    setDraftText(keepText);
+                    setSaveState("dirty");
+                    setConflictState(null);
+                  }}
+                >
+                  Merge Manually in Editor
+                </button>
+                <button
+                  type="button"
+                  data-testid="conflict-keep-mine-btn"
+                  className="btn btn-primary"
+                  onClick={async () => {
+                    const keepText = conflictState.attempted_target_text;
+                    const latestRev = conflictState.current_revision_no;
+                    setSegments((prev) =>
+                      prev.map((s) =>
+                        s.id === activeSegment.id ? { ...s, current_revision_no: latestRev } : s
+                      )
+                    );
+                    await persistActiveSegment("draft", false, latestRev, keepText);
+                  }}
+                >
+                  Keep Mine & Save (r{conflictState.current_revision_no + 1})
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TM Leverage Analysis & Governed Batch Pre-Translation Modal */}
+      {leverageOpen && (
+        <div className="modal-backdrop" onClick={() => setLeverageOpen(false)}>
+          <div
+            className="modal-dialog"
+            data-testid="leverage-pretranslate-modal"
+            style={{ maxWidth: 640 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="card-header">
+              <h2 className="card-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <BarChart3 size={15} /> TM Leverage Analysis & Batch Pre-Translation
+              </h2>
+              <button type="button" className="btn btn-xs" onClick={() => setLeverageOpen(false)}>
+                <X size={14} />
+              </button>
+            </div>
+            <div className="card-body">
+              {leverageLoading || !leverageData ? (
+                <div>Evaluating multi-TM cascade leverage across segments…</div>
+              ) : (
+                <>
+                  <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 12, fontSize: 12.5 }}>
+                    <span className="badge badge-blue">
+                      TM Leverage: {leverageData.tm_leverage_pct}% ({leverageData.leveraged_words}/{leverageData.total_words} words)
+                    </span>
+                    <span className="badge">
+                      Weighted Effort: {leverageData.weighted_effort_words} words
+                    </span>
+                    <span className="badge">
+                      Bound TMs: {leverageData.tm_bindings_used.length}
+                    </span>
+                  </div>
+
+                  <table className="data-table" style={{ marginBottom: 14 }}>
+                    <thead>
+                      <tr>
+                        <th>Match Band</th>
+                        <th>Segments</th>
+                        <th>Words</th>
+                        <th>Share</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {leverageData.bands.map((b) => (
+                        <tr key={b.band}>
+                          <td style={{ fontWeight: 500 }}>{b.label}</td>
+                          <td>{b.segments}</td>
+                          <td>{b.words}</td>
+                          <td>{b.pct_words}%</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+
+                  <div
+                    style={{
+                      padding: 12,
+                      borderRadius: 6,
+                      border: "1px solid var(--border)",
+                      background: "var(--bg-subtle)",
+                    }}
+                  >
+                    <div style={{ fontWeight: 600, marginBottom: 8, fontSize: 12.5 }}>
+                      Governed Batch Pre-Translation (Inline Tags & QA Protected)
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
+                      <div>
+                        <label className="field-label" htmlFor="pretrans-min-score">
+                          Minimum TM Match Threshold
+                        </label>
+                        <select
+                          id="pretrans-min-score"
+                          className="select"
+                          value={pretransMinScore}
+                          onChange={(e) => setPretransMinScore(Number(e.target.value))}
+                        >
+                          <option value={101}>101% Context Matches Only</option>
+                          <option value={100}>100% Exact & 101% Context</option>
+                          <option value={95}>95%+ High Fuzzy & Exact</option>
+                          <option value={85}>85%+ Medium Fuzzy & Above</option>
+                          <option value={75}>75%+ Low Fuzzy & Above</option>
+                        </select>
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", justifyContent: "center", gap: 6, fontSize: 12 }}>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          <input
+                            type="checkbox"
+                            checked={pretransConfirmExact}
+                            onChange={(e) => setPretransConfirmExact(e.target.checked)}
+                          />
+                          Auto-confirm clean 100%/101% matches
+                        </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          <input
+                            type="checkbox"
+                            checked={pretransOverwriteDrafts}
+                            onChange={(e) => setPretransOverwriteDrafts(e.target.checked)}
+                          />
+                          Overwrite existing unconfirmed drafts
+                        </label>
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                      <button type="button" className="btn" onClick={() => setLeverageOpen(false)}>
+                        Close
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="execute-pretranslate-btn"
+                        className="btn btn-primary"
+                        disabled={pretransBusy || leverageData.tm_bindings_used.length === 0}
+                        onClick={() => void handleRunPretranslate()}
+                      >
+                        <Sparkles size={13} />{" "}
+                        {pretransBusy ? "Pre-translating…" : "Run Pre-Translation"}
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Keyboard Shortcut Reference Modal */}
       {shortcutsOpen && (
         <div className="modal-backdrop" onClick={() => setShortcutsOpen(false)}>
-          <div className="modal-dialog" style={{ maxWidth: 500 }} onClick={(e) => e.stopPropagation()}>
+          <div className="modal-dialog" style={{ maxWidth: 540 }} onClick={(e) => e.stopPropagation()}>
             <div className="card-header">
               <h2 className="card-title">CAT Editor Keyboard Shortcuts</h2>
               <button type="button" className="btn btn-xs" onClick={() => setShortcutsOpen(false)}>
@@ -618,10 +1458,15 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
                     ["Ctrl + Enter", "Confirm segment, update TM & advance to next"],
                     ["Ctrl + S", "Save active segment as unconfirmed Draft"],
                     ["Alt + Down / Alt + Up", "Navigate to next / previous segment"],
+                    ["Ctrl + Alt + Down", "Jump to next unconfirmed segment"],
+                    ["F8", "Jump to next segment with QA issues"],
+                    ["Ctrl + G", "Jump directly to segment #ordinal"],
+                    ["Ctrl + H", "Toggle tag-safe Document Find & Replace"],
+                    ["Ctrl + Shift + A", "Quickly add glossary term to Project Termbase"],
                     ["Ctrl + Insert", "Copy source text (including inline tags) to target"],
                     ["Ctrl + Shift + T", "Insert next missing inline tag at cursor"],
                     ["Ctrl + 1 .. 5", "Apply Translation Memory match #1 .. #5"],
-                    ["Ctrl + Shift + K", "Open & focus TM Concordance search"],
+                    ["Ctrl + Shift + K", "Open & focus Multi-TM Concordance search"],
                     ["Ctrl + K", "Global workspace search"],
                     ["F1 / ?", "Open Keyboard Shortcut Reference"],
                   ].map(([keys, desc]) => (

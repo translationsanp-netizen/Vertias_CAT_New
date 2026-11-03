@@ -1,20 +1,23 @@
-"""Segment persistence, optimistic concurrency control, soft leases, and live QA.
+"""Segment persistence, optimistic concurrency control, soft leases, live QA, and tag-safe Find & Replace.
 
-Implements Directive §8, §9 and Report §20.2, §28.3–28.4:
+Implements Directive §8, §9 and Report §17.1, §20.2, §28.3–28.4:
 - Enforces based_on_revision_no (409 Conflict with 3-way payload on stale write)
 - Enforces idempotency_key deduplication (safe retries without duplicate revisions)
 - Acquires BEGIN IMMEDIATE write lock on SQLite / FOR UPDATE on Postgres
-- Evaluates segment + terminology + document consistency QA rules on every save
+- Evaluates segment + multi-termbase terminology + configurable project QA profile + document consistency
 - Blocks confirmation when un-overridden QA error findings exist (422)
-- Updates writable Project TM automatically when a segment is confirmed/reviewed
+- Updates writable Project TM cascade automatically when a segment is confirmed/reviewed
+- Provides AST-parsed tag-safe document Find & Replace across target segments
 """
 
 from __future__ import annotations
 
 from datetime import timedelta
+import re
 from typing import Any
+import uuid
 
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import Settings
@@ -28,7 +31,6 @@ from app.db.models import (
     SegmentComment,
     SegmentRevision,
     SourceFileVersion,
-    TranslationMemory,
     User,
     ensure_utc,
     utcnow,
@@ -39,12 +41,32 @@ from app.domain.diagnostics import (
     DiagnosticErrorCode,
     ProcessingStage,
 )
-from app.domain.tags import TagSpec, extract_tag_tokens_snapshot, render_plain_text
+from app.domain.tags import (
+    AstNode,
+    AstPairNode,
+    AstStandaloneNode,
+    AstTextNode,
+    TagSpec,
+    extract_tag_tokens_snapshot,
+    parse_tagged_text_to_ast,
+    render_plain_text,
+    validate_target_tags,
+)
 from app.qa.engine import evaluate_document_inconsistencies, evaluate_segment_qa
 from app.security.auth import ActorContext
 from app.services.audit_service import record_audit_event
-from app.services.term_service import recognize_terms_for_segment
-from app.services.tm_service import lookup_tm_matches, upsert_tm_entry_from_confirmed_segment
+from app.services.project_resources import get_project_termbase_cascade, get_project_tm_cascade
+from app.services.term_service import build_termbase_matcher, recognize_terms_for_segment
+from app.services.tm_service import (
+    lookup_tm_matches_cascade,
+    upsert_tm_entry_from_confirmed_segment,
+)
+
+_TAG_LIKE_INJECTION_RE = re.compile(
+    r"<(/?)(g\d+|x\d+|ph\d+)(\s*/?)>|</?(?:g|x|ph)\d*[^>]*>|<(?:/?(?:g|x|ph)\b)[^>]*",
+    re.IGNORECASE,
+)
+_WORD_BOUNDARY_CLASS = r"[\w\u0600-\u06ff\u0750-\u077f]"
 
 
 def _inline_tags_to_specs(tags: list[InlineTag]) -> list[TagSpec]:
@@ -67,7 +89,9 @@ def serialize_segment_dto(
     story_kind: str = "body",
     *,
     is_repetition: bool = False,
+    repetition_count: int = 1,
     open_comments_count: int = 0,
+    last_origin: str = "",
 ) -> dict[str, Any]:
     now = utcnow()
     lease_exp = ensure_utc(seg.lease_expires_at)
@@ -107,7 +131,9 @@ def serialize_segment_dto(
         "has_blocking_qa": seg.has_blocking_qa,
         "qa_warning_count": seg.qa_warning_count,
         "is_repetition": is_repetition,
+        "repetition_count": max(1, repetition_count),
         "open_comments_count": open_comments_count,
+        "last_origin": last_origin,
         "source_hash": seg.source_hash,
         "context_hash": seg.context_hash,
         "inline_tags": [
@@ -142,9 +168,40 @@ def query_document_segments(
     status_filter: str | None = None,
     story_filter: str | None = None,
     qa_filter: str | None = None,
+    origin_filter: str | None = None,
+    repetitions_only: bool = False,
+    has_comments: bool = False,
     offset: int = 0,
     limit: int = 500,
 ) -> dict[str, Any]:
+    # 1. Document-wide status breakdown & total count (1 grouped query)
+    status_counts_raw = session.execute(
+        select(Segment.status, func.count(Segment.id))
+        .where(Segment.document_id == document_id)
+        .group_by(Segment.status)
+    ).all()
+    status_counts = {str(st): int(cnt) for st, cnt in status_counts_raw}
+    total_in_document = sum(status_counts.values())
+
+    # 2. Document repetition counts & open comment counts (2 grouped queries)
+    rep_counts = {
+        str(sh): int(cnt)
+        for sh, cnt in session.execute(
+            select(Segment.source_hash, func.count(Segment.id))
+            .where(Segment.document_id == document_id)
+            .group_by(Segment.source_hash)
+            .having(func.count(Segment.id) > 1)
+        ).all()
+    }
+    comment_counts = {
+        str(sid): int(cnt)
+        for sid, cnt in session.execute(
+            select(SegmentComment.segment_id, func.count(SegmentComment.id))
+            .where(SegmentComment.document_id == document_id, SegmentComment.resolved.is_(False))
+            .group_by(SegmentComment.segment_id)
+        ).all()
+    }
+
     stmt = (
         select(Segment, DocumentNode.breadcrumb, DocumentNode.story_kind)
         .join(DocumentNode, DocumentNode.id == Segment.node_id)
@@ -173,42 +230,68 @@ def query_document_segments(
     elif qa_filter == "any_issue":
         stmt = stmt.where(or_(Segment.has_blocking_qa.is_(True), Segment.qa_warning_count > 0))
 
+    if repetitions_only:
+        if rep_hashes := list(rep_counts.keys()):
+            stmt = stmt.where(Segment.source_hash.in_(rep_hashes))
+        else:
+            stmt = stmt.where(text("1 = 0"))
+
+    if has_comments:
+        if commented_ids := list(comment_counts.keys()):
+            stmt = stmt.where(Segment.id.in_(commented_ids))
+        else:
+            stmt = stmt.where(text("1 = 0"))
+
+    if origin_filter and origin_filter != "all":
+        stmt = stmt.join(
+            SegmentRevision,
+            and_(
+                SegmentRevision.segment_id == Segment.id,
+                SegmentRevision.revision_no == Segment.current_revision_no,
+            ),
+        ).where(SegmentRevision.origin == origin_filter)
+
     count_sub = stmt.with_only_columns(func.count(Segment.id)).order_by(None)
-    total_matching = session.scalar(count_sub) or 0
+    total_matching = int(session.scalar(count_sub) or 0)
 
     rows = session.execute(
         stmt.order_by(Segment.ordinal.asc()).offset(max(0, offset)).limit(min(max(1, limit), 2000))
     ).all()
 
-    rep_hashes = set(
-        session.scalars(
-            select(Segment.source_hash)
-            .where(Segment.document_id == document_id)
-            .group_by(Segment.source_hash)
-            .having(func.count(Segment.id) > 1)
-        ).all()
-    )
-    comment_counts = dict(
-        session.execute(
-            select(SegmentComment.segment_id, func.count(SegmentComment.id))
-            .where(SegmentComment.document_id == document_id, SegmentComment.resolved.is_(False))
-            .group_by(SegmentComment.segment_id)
-        ).all()
-    )
+    seg_ids = [seg.id for seg, _, _ in rows if seg.current_revision_no > 0]
+    origins_by_seg_id: dict[str, str] = {}
+    if seg_ids:
+        for sid, orig in session.execute(
+            select(SegmentRevision.segment_id, SegmentRevision.origin)
+            .join(
+                Segment,
+                and_(
+                    Segment.id == SegmentRevision.segment_id,
+                    Segment.current_revision_no == SegmentRevision.revision_no,
+                ),
+            )
+            .where(SegmentRevision.segment_id.in_(seg_ids))
+        ).all():
+            origins_by_seg_id[str(sid)] = str(orig)
 
     items = [
         serialize_segment_dto(
             seg,
             crumb,
             skind,
-            is_repetition=seg.source_hash in rep_hashes,
-            open_comments_count=int(comment_counts.get(seg.id, 0)),
+            is_repetition=seg.source_hash in rep_counts,
+            repetition_count=rep_counts.get(seg.source_hash, 1),
+            open_comments_count=comment_counts.get(seg.id, 0),
+            last_origin=origins_by_seg_id.get(seg.id, ""),
         )
         for seg, crumb, skind in rows
     ]
     return {
         "document_id": document_id,
+        "total_in_document": total_in_document,
         "total_matching": total_matching,
+        "matched_count": total_matching,
+        "status_counts": status_counts,
         "offset": offset,
         "limit": limit,
         "items": items,
@@ -248,7 +331,7 @@ def get_segment_assistance(
     segment_id: str,
     actor: ActorContext,
 ) -> dict[str, Any]:
-    """Return TM matches, recognized terminology concepts, and revision history for one segment."""
+    """Return Multi-TM cascade matches (with source diffs), recognized terminology concepts, and revisions."""
     seg = session.scalar(
         select(Segment)
         .where(Segment.id == segment_id, Segment.organisation_id == actor.organisation_id)
@@ -263,36 +346,43 @@ def get_segment_assistance(
     project = session.get(Project, seg.project_id)
     assert project is not None
 
-    tm_hits = []
-    if project.primary_tm_id:
-        raw_hits = lookup_tm_matches(
-            session,
-            tm_id=project.primary_tm_id,
-            source_locale=project.source_locale,
-            target_locale=project.target_locale,
-            source_text=seg.source_text,
-            source_plain=seg.source_plain,
-            context_hash=seg.context_hash,
-        )
-        tm_hits = [
-            {
-                "entry_id": h.entry_id,
-                "score": h.score,
-                "match_band": h.match_band,
-                "source_text": h.source_text,
-                "target_text": h.target_text,
-                "source_plain": h.source_plain,
-                "target_plain": h.target_plain,
-                "origin": h.origin,
-                "status": h.status,
-                "explanations": h.explanations,
-            }
-            for h in raw_hits
-        ]
+    tm_cascade = get_project_tm_cascade(session, project)
+    raw_hits = lookup_tm_matches_cascade(
+        session,
+        bindings=tm_cascade,
+        source_locale=project.source_locale,
+        target_locale=project.target_locale,
+        source_text=seg.source_text,
+        source_plain=seg.source_plain,
+        context_hash=seg.context_hash,
+    )
+    tm_hits = [
+        {
+            "entry_id": h.entry_id,
+            "tm_id": h.tm_id,
+            "tm_name": h.tm_name,
+            "is_writable_tm": h.is_writable_tm,
+            "penalty_applied": h.penalty_applied,
+            "score": h.score,
+            "match_band": h.match_band,
+            "source_text": h.source_text,
+            "target_text": h.target_text,
+            "source_plain": h.source_plain,
+            "target_plain": h.target_plain,
+            "origin": h.origin,
+            "status": h.status,
+            "usage_count": h.usage_count,
+            "updated_at": h.updated_at,
+            "explanations": h.explanations,
+            "diff_tokens": h.diff_tokens,
+        }
+        for h in raw_hits
+    ]
 
+    tb_cascade = get_project_termbase_cascade(session, project)
     term_hits = recognize_terms_for_segment(
         session,
-        termbase_id=project.primary_termbase_id,
+        termbase_ids=[b.termbase.id for b in tb_cascade],
         source_plain=seg.source_plain,
         source_locale=project.source_locale,
         target_locale=project.target_locale,
@@ -321,9 +411,33 @@ def get_segment_assistance(
         for r in sorted(seg.revisions, key=lambda x: x.revision_no, reverse=True)
     ]
 
+    rich_term_hits = [
+        {
+            "concept_id": th.concept_id,
+            "termbase_id": th.termbase_id,
+            "termbase_name": th.termbase_name,
+            "domain": th.domain,
+            "definition": th.definition,
+            "source_term": th.source_term,
+            "matched_text": th.matched_text or th.source_term,
+            "spans": [[s, e] for s, e in th.spans],
+            "target_terms": (
+                th.target_terms_detail
+                if th.target_terms_detail
+                else [
+                    *[{"term_text": t, "status": "preferred", "part_of_speech": "", "note": ""} for t in th.preferred_targets],
+                    *[{"term_text": t, "status": "admitted", "part_of_speech": "", "note": ""} for t in th.admitted_targets],
+                    *[{"term_text": t, "status": "forbidden", "part_of_speech": "", "note": ""} for t in th.forbidden_targets],
+                ]
+            ),
+        }
+        for th in term_hits
+    ]
+
     return {
         "segment_id": seg.id,
         "tm_matches": tm_hits,
+        "term_hits": rich_term_hits,
         "recognized_terms": [
             {
                 "concept_id": th.concept_id,
@@ -415,7 +529,7 @@ def save_segment_target(
             recovery_hint="Add a segment comment requesting a reviewer or PM to unlock this segment.",
         )
 
-    # 1. Idempotency check: if this exact idempotency_key already committed, return current state cleanly
+    # 1. Idempotency check
     existing_idem = next(
         (r for r in seg.revisions if r.idempotency_key == idempotency_key),
         None,
@@ -424,6 +538,7 @@ def save_segment_target(
         session.commit()
         return {
             "idempotent_replay": True,
+            "tm_updated": False,
             "segment": serialize_segment_dto(seg, node.breadcrumb, node.story_kind),
             "propagated_segment_ids": [],
         }
@@ -449,12 +564,13 @@ def save_segment_target(
             attempted_target_text=target_text,
         )
 
-    # 3. Evaluate segment QA rules (tags, placeholders, XML chars, terms, numbers, whitespace, punctuation)
+    # 3. Evaluate segment QA rules with Multi-Termbase cascade & Project QA Profile
     tag_specs = _inline_tags_to_specs(seg.inline_tags)
     tag_lookup = {t.tag_code: t for t in tag_specs if t.kind != "close"}
+    tb_cascade = get_project_termbase_cascade(session, project)
     term_hits = recognize_terms_for_segment(
         session,
-        termbase_id=project.primary_termbase_id,
+        termbase_ids=[b.termbase.id for b in tb_cascade],
         source_plain=seg.source_plain,
         source_locale=project.source_locale,
         target_locale=project.target_locale,
@@ -469,9 +585,9 @@ def save_segment_target(
         target_locale=project.target_locale,
         recognized_terms=term_hits,
         require_non_empty=is_confirming,
+        qa_settings=project.qa_settings_json,
     )
 
-    # Carry forward active overrides ONLY if target_text did not change and rule_id matches
     prior_overridden_rules = {
         f.rule_id: (f.override_reason, f.overridden_by, f.overridden_at)
         for f in seg.qa_findings
@@ -496,7 +612,7 @@ def save_segment_target(
             ),
             stage=ProcessingStage.QA_GATE,
             http_status=422,
-            recovery_hint="Fix missing/mismatched inline tags or forbidden terms (or override policy errors with a reason) before confirming.",
+            recovery_hint="Fix missing/mismatched inline tags or policy errors (or override policy errors with a reason) before confirming.",
             diagnostics={
                 "segment_id": seg.id,
                 "ordinal": seg.ordinal,
@@ -521,6 +637,10 @@ def save_segment_target(
         else (requested_status if target_text.strip() else "draft")
     )
 
+    effective_origin = origin if origin in {"human", "tm", "mt", "import", "leverage", "review_edit"} else "human"
+    if actor.role == "reviewer" and effective_origin == "human":
+        effective_origin = "review_edit"
+
     rev = SegmentRevision(
         segment_id=seg.id,
         revision_no=new_rev_no,
@@ -529,14 +649,13 @@ def save_segment_target(
         target_plain=target_plain,
         tag_snapshot_json=extract_tag_tokens_snapshot(target_text),
         status=effective_status,
-        origin=origin if actor.role != "reviewer" or origin != "human" else "review_edit",
+        origin=effective_origin,
         author_id=actor.user_id,
         idempotency_key=idempotency_key,
         comment=comment,
     )
     session.add(rev)
 
-    # Replace findings for the new head revision
     for old_f in list(seg.qa_findings):
         session.delete(old_f)
     session.flush()
@@ -579,14 +698,15 @@ def save_segment_target(
     session.flush()
     session.expire(seg, ["qa_findings"])
 
-    # Check document-level repetition consistency for segments sharing this source_hash
+    # Document-level repetition consistency check
     same_hash_segs = session.scalars(
         select(Segment)
         .where(Segment.document_id == seg.document_id, Segment.source_hash == seg.source_hash)
         .options(selectinload(Segment.qa_findings))
     ).all()
     inconsistency_map = evaluate_document_inconsistencies(
-        [(s.id, s.ordinal, s.source_hash, s.current_target_plain) for s in same_hash_segs]
+        [(s.id, s.ordinal, s.source_hash, s.current_target_plain) for s in same_hash_segs],
+        qa_settings=project.qa_settings_json,
     )
     for peer in same_hash_segs:
         for old_inc in [
@@ -604,7 +724,7 @@ def save_segment_target(
                     rule_id=inc_issue.rule_id,
                     severity=inc_issue.severity,
                     scope=inc_issue.scope,
-                    can_override=True,
+                    can_override=inc_issue.can_override,
                     overridden=False,
                     message=inc_issue.message,
                     details_json=inc_issue.details,
@@ -617,30 +737,38 @@ def save_segment_target(
                 QaFinding.revision_no == peer.current_revision_no,
             )
         ).all()
+        peer.has_blocking_qa = any(
+            f.severity == "error" and not f.overridden for f in peer_refreshed_findings
+        )
         peer.qa_warning_count = sum(
             1 for f in peer_refreshed_findings if f.severity == "warning" and not f.overridden
         )
+        if peer.id == seg.id:
+            has_blocking = peer.has_blocking_qa
 
-    # Auto-write to Project writable TM upon confirmation with zero blocking errors
+    # Auto-write to all writable bound TMs upon confirmation with zero blocking errors
+    tm_updated = False
     propagated_ids: list[str] = []
-    if is_confirming and not has_blocking and project.primary_tm_id:
-        tm = session.get(TranslationMemory, project.primary_tm_id)
-        if tm is not None:
-            upsert_tm_entry_from_confirmed_segment(
-                session,
-                tm=tm,
-                source_locale=project.source_locale,
-                target_locale=project.target_locale,
-                source_text=seg.source_text,
-                target_text=target_text,
-                source_plain=seg.source_plain,
-                target_plain=target_plain,
-                context_hash=seg.context_hash,
-                origin="human" if actor.role != "reviewer" else "review_edit",
-                provenance={"project_id": project.id, "segment_id": seg.id, "revision_no": new_rev_no},
-            )
+    if is_confirming and not has_blocking:
+        tm_cascade = get_project_tm_cascade(session, project)
+        for binding in tm_cascade:
+            if binding.is_writable:
+                entry = upsert_tm_entry_from_confirmed_segment(
+                    session,
+                    tm=binding.tm,
+                    source_locale=project.source_locale,
+                    target_locale=project.target_locale,
+                    source_text=seg.source_text,
+                    target_text=target_text,
+                    source_plain=seg.source_plain,
+                    target_plain=target_plain,
+                    context_hash=seg.context_hash,
+                    origin="human" if actor.role != "reviewer" else "review_edit",
+                    provenance={"project_id": project.id, "segment_id": seg.id, "revision_no": new_rev_no},
+                )
+                if entry is not None:
+                    tm_updated = True
 
-        # Optional repetition propagation to untranslated exact-tag repetitions in the same document
         if propagate_repetitions:
             for peer in same_hash_segs:
                 if (
@@ -688,6 +816,379 @@ def save_segment_target(
     session.refresh(seg)
     return {
         "idempotent_replay": False,
-        "segment": serialize_segment_dto(seg, node.breadcrumb, node.story_kind),
+        "tm_updated": tm_updated,
+        "segment": serialize_segment_dto(
+            seg,
+            node.breadcrumb,
+            node.story_kind,
+            is_repetition=len(same_hash_segs) > 1,
+            repetition_count=len(same_hash_segs),
+            last_origin=effective_origin,
+        ),
         "propagated_segment_ids": propagated_ids,
+    }
+
+
+def _serialize_ast_nodes(nodes: list[AstNode]) -> str:
+    parts: list[str] = []
+    for n in nodes:
+        if isinstance(n, AstTextNode):
+            parts.append(n.text)
+        elif isinstance(n, AstStandaloneNode):
+            parts.append(f"<{n.tag_code}/>")
+        elif isinstance(n, AstPairNode):
+            parts.append(f"<{n.tag_code}>{_serialize_ast_nodes(n.children)}</{n.tag_code}>")
+    return "".join(parts)
+
+
+def _replace_in_ast_text_nodes(
+    nodes: list[AstNode],
+    pattern: re.Pattern[str],
+    replacement: str,
+) -> tuple[list[AstNode], int]:
+    out: list[AstNode] = []
+    total_count = 0
+    for n in nodes:
+        if isinstance(n, AstTextNode):
+            new_txt, cnt = pattern.subn(lambda _: replacement, n.text)
+            total_count += cnt
+            out.append(AstTextNode(text=new_txt))
+        elif isinstance(n, AstStandaloneNode):
+            out.append(n)
+        elif isinstance(n, AstPairNode):
+            new_children, cnt = _replace_in_ast_text_nodes(n.children, pattern, replacement)
+            total_count += cnt
+            out.append(AstPairNode(tag_code=n.tag_code, children=new_children))
+    return out, total_count
+
+
+def _build_search_regex(find_text: str, *, match_case: bool, whole_word: bool) -> re.Pattern[str]:
+    escaped = re.escape(find_text)
+    if whole_word:
+        escaped = rf"(?<!{_WORD_BOUNDARY_CLASS}){escaped}(?!{_WORD_BOUNDARY_CLASS})"
+    flags = re.UNICODE if match_case else (re.UNICODE | re.IGNORECASE)
+    return re.compile(escaped, flags=flags)
+
+
+def find_and_replace_in_document(
+    session: Session,
+    *,
+    document_id: str,
+    find_text: str,
+    replace_text: str = "",
+    search_in: str = "target",
+    match_case: bool = False,
+    whole_word: bool = False,
+    segment_ids: list[str] | None = None,
+    preview_only: bool = False,
+    keep_confirmed: bool = False,
+    actor: ActorContext,
+) -> dict[str, Any]:
+    """Search source/target or execute tag-safe AST text replacement across target segments."""
+    if not find_text:
+        raise CatDomainError(
+            DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+            "Search text (`find_text`) cannot be empty.",
+            http_status=400,
+        )
+    side = search_in.strip().lower()
+    if side not in {"source", "target"}:
+        raise CatDomainError(
+            DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+            "search_in must be 'source' or 'target'.",
+            http_status=400,
+        )
+    if not preview_only and side != "target":
+        raise CatDomainError(
+            DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+            "Replacements can only be applied to 'target' translations, never immutable source segments.",
+            http_status=422,
+        )
+    if not preview_only and _TAG_LIKE_INJECTION_RE.search(replace_text):
+        raise CatDomainError(
+            DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+            "Replacement text cannot contain inline CAT tag syntax (<gN>, <xN/>, <phN/>).",
+            http_status=422,
+        )
+
+    doc = session.get(DocumentModel, document_id)
+    if doc is None:
+        doc = session.scalar(
+            select(DocumentModel).where(DocumentModel.source_file_version_id == document_id)
+        )
+    if doc is None:
+        raise CatDomainError(
+            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+            f"Document '{document_id}' not found.",
+            http_status=404,
+        )
+    sfv = session.get(SourceFileVersion, doc.source_file_version_id)
+    if sfv is None or sfv.organisation_id != actor.organisation_id:
+        raise CatDomainError(
+            DiagnosticErrorCode.AUTHORIZATION_DENIED,
+            "Access denied to document.",
+            http_status=403,
+        )
+    if not preview_only and sfv.workflow_status == "approved":
+        raise CatDomainError(
+            DiagnosticErrorCode.WORKFLOW_STATE_INVALID if hasattr(DiagnosticErrorCode, "WORKFLOW_STATE_INVALID") else DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,
+            "Document is approved; reopen workflow before applying batch Find & Replace.",
+            http_status=409,
+        )
+
+    project = session.get(Project, sfv.project_id)
+    assert project is not None
+
+    pattern = _build_search_regex(find_text, match_case=match_case, whole_word=whole_word)
+
+    segments = session.scalars(
+        select(Segment)
+        .where(Segment.document_id == doc.id)
+        .options(selectinload(Segment.inline_tags), selectinload(Segment.qa_findings))
+        .order_by(Segment.ordinal.asc())
+    ).all()
+
+    allowed_ids = set(segment_ids) if segment_ids else None
+    matched_items: list[dict[str, Any]] = []
+    total_matches = 0
+    replacements_made = 0
+    skipped_locked = 0
+
+    tb_cascade = get_project_termbase_cascade(session, project)
+    term_matcher = (
+        build_termbase_matcher(
+            session,
+            termbase_ids=[b.termbase.id for b in tb_cascade],
+            source_locale=project.source_locale,
+            target_locale=project.target_locale,
+        )
+        if not preview_only
+        else None
+    )
+
+    batch_key = f"replace:{uuid.uuid4().hex[:16]}"
+    modified_segments: list[Segment] = []
+
+    for seg in segments:
+        if allowed_ids is not None and seg.id not in allowed_ids:
+            continue
+
+        if side == "source":
+            hits = list(pattern.finditer(seg.source_plain))
+            if hits:
+                total_matches += len(hits)
+                matched_items.append(
+                    {
+                        "segment_id": seg.id,
+                        "ordinal": seg.ordinal,
+                        "match_count": len(hits),
+                        "status": seg.status,
+                        "preview_before": seg.source_plain,
+                        "preview_after": seg.source_plain,
+                    }
+                )
+            continue
+
+        # Target search / replace via AST so inline tags (<g1>, <x1/>, <ph1/>) are never touched
+        if not seg.current_target_text:
+            continue
+        ast, ast_issues = parse_tagged_text_to_ast(seg.current_target_text)
+        if ast is None or ast_issues:
+            continue
+
+        new_ast, count_in_seg = _replace_in_ast_text_nodes(ast, pattern, replace_text)
+        if count_in_seg == 0:
+            continue
+
+        total_matches += count_in_seg
+        is_locked_for_actor = seg.status == "locked" or (
+            seg.status == "reviewed" and actor.role == "translator"
+        )
+        if is_locked_for_actor:
+            skipped_locked += 1
+            matched_items.append(
+                {
+                    "segment_id": seg.id,
+                    "ordinal": seg.ordinal,
+                    "match_count": count_in_seg,
+                    "status": seg.status,
+                    "skipped_locked": True,
+                    "preview_before": seg.current_target_plain,
+                    "preview_after": seg.current_target_plain,
+                }
+            )
+            continue
+
+        new_target_text = _serialize_ast_nodes(new_ast)
+        tag_specs = _inline_tags_to_specs(seg.inline_tags)
+        tag_lookup = {t.tag_code: t for t in tag_specs if t.kind != "close"}
+        tag_validation = validate_target_tags(tag_specs, new_target_text)
+        if any(ti.severity == "error" for ti in tag_validation):
+            # Refuse any replacement that would invalidate inline tags
+            skipped_locked += 1
+            continue
+
+        new_target_plain = render_plain_text(new_target_text, tag_lookup) if new_target_text.strip() else ""
+        matched_items.append(
+            {
+                "segment_id": seg.id,
+                "ordinal": seg.ordinal,
+                "match_count": count_in_seg,
+                "status": seg.status,
+                "skipped_locked": False,
+                "preview_before": seg.current_target_plain,
+                "preview_after": new_target_plain,
+                "preview_after_tagged": new_target_text,
+            }
+        )
+
+        if preview_only:
+            continue
+
+        assert term_matcher is not None
+        term_hits = term_matcher.recognize(seg.source_plain)
+        wants_confirm = keep_confirmed and seg.status in {"confirmed", "reviewed"}
+        qa_issues = evaluate_segment_qa(
+            source_text=seg.source_text,
+            source_plain=seg.source_plain,
+            target_text=new_target_text,
+            source_tags=tag_specs,
+            source_locale=project.source_locale,
+            target_locale=project.target_locale,
+            recognized_terms=term_hits,
+            require_non_empty=wants_confirm,
+            qa_settings=project.qa_settings_json,
+        )
+        has_blocking = any(i.severity == "error" for i in qa_issues)
+        warn_count = sum(1 for i in qa_issues if i.severity == "warning")
+
+        if wants_confirm and not has_blocking and new_target_text.strip():
+            new_status = seg.status
+        else:
+            new_status = "draft" if new_target_text.strip() else "untranslated"
+
+        new_rev_no = seg.current_revision_no + 1
+        eff_origin = "review_edit" if actor.role == "reviewer" else "human"
+        session.add(
+            SegmentRevision(
+                segment_id=seg.id,
+                revision_no=new_rev_no,
+                based_on_revision_no=seg.current_revision_no,
+                target_text=new_target_text,
+                target_plain=new_target_plain,
+                tag_snapshot_json=extract_tag_tokens_snapshot(new_target_text),
+                status=new_status,
+                origin=eff_origin,
+                author_id=actor.user_id,
+                idempotency_key=f"{batch_key}:{seg.id}",
+                comment=f"Find & Replace: '{find_text}' -> '{replace_text}' ({count_in_seg}x)",
+            )
+        )
+
+        for old_f in list(seg.qa_findings):
+            session.delete(old_f)
+        session.flush()
+
+        for iss in qa_issues:
+            session.add(
+                QaFinding(
+                    document_id=doc.id,
+                    segment_id=seg.id,
+                    revision_no=new_rev_no,
+                    rule_id=iss.rule_id,
+                    severity=iss.severity,
+                    scope=iss.scope,
+                    can_override=iss.can_override,
+                    overridden=False,
+                    message=iss.message,
+                    details_json=iss.details,
+                )
+            )
+
+        seg.current_revision_no = new_rev_no
+        seg.current_target_text = new_target_text
+        seg.current_target_plain = new_target_plain
+        seg.status = new_status
+        seg.has_blocking_qa = has_blocking
+        seg.qa_warning_count = warn_count
+        seg.updated_at = utcnow()
+        replacements_made += count_in_seg
+        modified_segments.append(seg)
+
+    if not preview_only and modified_segments:
+        session.flush()
+        # Re-evaluate document-level repetition consistency across all segments
+        for s in segments:
+            session.expire(s, ["qa_findings"])
+        inc_map = evaluate_document_inconsistencies(
+            [(s.id, s.ordinal, s.source_hash, s.current_target_plain.strip()) for s in segments],
+            qa_settings=project.qa_settings_json,
+        )
+        for s in segments:
+            for old_inc in [
+                f for f in list(s.qa_findings) if f.rule_id == "consistency.inconsistent_target"
+            ]:
+                session.delete(old_inc)
+            session.flush()
+            if s.id in inc_map:
+                inc_iss = inc_map[s.id]
+                session.add(
+                    QaFinding(
+                        document_id=doc.id,
+                        segment_id=s.id,
+                        revision_no=s.current_revision_no,
+                        rule_id=inc_iss.rule_id,
+                        severity=inc_iss.severity,
+                        scope=inc_iss.scope,
+                        can_override=inc_iss.can_override,
+                        overridden=False,
+                        message=inc_iss.message,
+                        details_json=inc_iss.details,
+                    )
+                )
+            session.flush()
+            active_fs = session.scalars(
+                select(QaFinding).where(
+                    QaFinding.segment_id == s.id,
+                    QaFinding.revision_no == s.current_revision_no,
+                )
+            ).all()
+            s.has_blocking_qa = any(f.severity == "error" and not f.overridden for f in active_fs)
+            s.qa_warning_count = sum(1 for f in active_fs if f.severity == "warning" and not f.overridden)
+
+        project.updated_at = utcnow()
+        sfv.updated_at = utcnow()
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=project.id,
+            actor_id=actor.user_id,
+            action="document.find_replace",
+            entity_type="document",
+            entity_id=doc.id,
+            summary=(
+                f"Replaced '{find_text}' -> '{replace_text}' ({replacements_made} replacement(s) "
+                f"across {len(modified_segments)} segment(s)) in '{sfv.logical_filename}'."
+            ),
+            metadata={
+                "find_text": find_text,
+                "replace_text": replace_text,
+                "replacements_made": replacements_made,
+                "affected_segments": len(modified_segments),
+                "skipped_locked": skipped_locked,
+            },
+        )
+        session.commit()
+
+    return {
+        "document_id": doc.id,
+        "preview_only": preview_only,
+        "search_in": side,
+        "matches_found": total_matches,
+        "replacements_made": replacements_made,
+        "affected_segments_count": len(modified_segments) if not preview_only else len(
+            [m for m in matched_items if not m.get("skipped_locked")]
+        ),
+        "skipped_locked_count": skipped_locked,
+        "items": matched_items[:200],
     }

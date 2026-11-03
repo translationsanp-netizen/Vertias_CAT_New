@@ -30,14 +30,22 @@ from app.db.models import (
 )
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.domain.identifiers import is_rtl_locale
-from app.domain.tags import TagSpec, extract_tag_tokens_snapshot
+from app.domain.tags import (
+    TagSpec,
+    extract_tag_tokens_snapshot,
+    parse_tagged_text_to_ast,
+    render_plain_text,
+    validate_target_tags,
+)
 from app.filters.docx.exporter import NodeExportInput, reconstruct_docx_package
 from app.filters.docx.parser import parse_docx_package
 from app.interchange.xliff import export_document_xliff12
-from app.qa.engine import evaluate_document_inconsistencies, evaluate_segment_qa
+from app.qa.engine import evaluate_document_inconsistencies, evaluate_segment_qa, normalize_qa_profile
 from app.security.auth import ActorContext
 from app.services.audit_service import record_audit_event
+from app.services.project_resources import get_project_termbase_cascade, get_project_tm_cascade
 from app.services.term_service import build_termbase_matcher
+from app.services.tm_service import lookup_tm_matches_cascade
 from app.storage.artifacts import ArtifactStore, sanitize_display_filename
 
 DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -586,6 +594,7 @@ def serialize_project_summaries_batch(
                 "confirmed_words": conf_words,
                 "qa_open_errors": qa_errors_by_proj.get(p.id, 0),
                 "qa_open_warnings": qa_warnings_by_proj.get(p.id, 0),
+                "qa_settings": normalize_qa_profile(p.qa_settings_json),
                 "completion_pct": round(100.0 * conf_segs / tot_segs, 1) if tot_segs else 0.0,
                 "created_at": p.created_at.isoformat() if p.created_at else None,
                 "updated_at": p.updated_at.isoformat() if p.updated_at else None,
@@ -1134,9 +1143,10 @@ def rerun_document_qa(
     ).all()
     segments_by_id = {s.id: s for s in segments}
 
+    tb_cascade = get_project_termbase_cascade(session, project)
     term_matcher = build_termbase_matcher(
         session,
-        termbase_id=project.primary_termbase_id,
+        termbase_ids=[b.termbase.id for b in tb_cascade],
         source_locale=sfv.source_locale,
         target_locale=sfv.target_locale,
     )
@@ -1217,6 +1227,7 @@ def rerun_document_qa(
             target_locale=sfv.target_locale,
             recognized_terms=terms,
             require_non_empty=seg.status in {"confirmed", "reviewed", "locked"},
+            qa_settings=project.qa_settings_json,
         )
         seg_new_rows: list[QaFinding] = []
         for iss in issues:
@@ -1248,7 +1259,10 @@ def rerun_document_qa(
         (s.id, s.ordinal, s.source_hash, s.current_target_plain.strip())
         for s in segments
     ]
-    inconsistencies = evaluate_document_inconsistencies(pairs)
+    inconsistencies = evaluate_document_inconsistencies(
+        pairs,
+        qa_settings=project.qa_settings_json,
+    )
     for seg_id, iss in inconsistencies.items():
         seg_obj = segments_by_id.get(seg_id)
         if seg_obj is not None:
@@ -1274,7 +1288,10 @@ def rerun_document_qa(
                 )
             )
             if not is_ovr:
-                seg_obj.qa_warning_count += 1
+                if iss.severity == "error":
+                    seg_obj.has_blocking_qa = True
+                else:
+                    seg_obj.qa_warning_count += 1
 
     for start_i in range(0, len(new_qa_rows), 500):
         session.add_all(new_qa_rows[start_i : start_i + 500])
@@ -1300,4 +1317,432 @@ def rerun_document_qa(
         "segments_checked": len(segments),
         "blocking_segments": blocking_segs,
         "warning_count": total_warnings,
+    }
+
+
+_ANALYSIS_BAND_SPECS: tuple[tuple[str, str, float], ...] = (
+    ("context_101", "101% Context Match", 0.0),
+    ("exact_100", "100% Exact Match", 0.10),
+    ("repetitions", "Internal Repetitions", 0.15),
+    ("fuzzy_95_99", "95% – 99% High Fuzzy", 0.25),
+    ("fuzzy_85_94", "85% – 94% Medium Fuzzy", 0.50),
+    ("fuzzy_75_84", "75% – 84% Low Fuzzy", 0.75),
+    ("no_match", "No Match (< 75%)", 1.00),
+)
+
+
+def analyze_document_tm_leverage(
+    session: Session,
+    *,
+    document_id: str,
+    actor: ActorContext,
+) -> dict[str, Any]:
+    """Compute enterprise CAT match-band word/segment scoping analysis across the Project TM cascade."""
+    doc, sfv = resolve_document_and_version(session, document_id, actor)
+    project = session.get(Project, sfv.project_id)
+    assert project is not None
+
+    segments = session.scalars(
+        select(Segment)
+        .where(Segment.document_id == doc.id)
+        .order_by(Segment.ordinal.asc())
+    ).all()
+
+    tm_cascade = get_project_tm_cascade(session, project)
+    band_seg_counts: dict[str, int] = {b: 0 for b, _, _ in _ANALYSIS_BAND_SPECS}
+    band_word_counts: dict[str, int] = {b: 0 for b, _, _ in _ANALYSIS_BAND_SPECS}
+
+    # Cache fuzzy lookup per unique (source_hash, tag_signature) to avoid repeated work on repetitions
+    best_non_context_cache: dict[tuple[str, str], tuple[int, str]] = {}
+    seen_in_doc: set[tuple[str, str]] = set()
+
+    total_words = 0
+    confirmed_segments = 0
+    confirmed_words = 0
+
+    for seg in segments:
+        words = int(seg.word_count or 0)
+        total_words += words
+        if seg.status in {"confirmed", "reviewed", "locked"}:
+            confirmed_segments += 1
+            confirmed_words += words
+
+        rep_key = (seg.source_hash, seg.tag_signature)
+        is_subsequent_occ = rep_key in seen_in_doc
+        seen_in_doc.add(rep_key)
+
+        top_score = 0
+        top_band = "none"
+        if tm_cascade:
+            # Context 101% depends on context_hash, so check cascade when needed; cache fuzzy <100%
+            cached = best_non_context_cache.get(rep_key)
+            hits = lookup_tm_matches_cascade(
+                session,
+                bindings=tm_cascade,
+                source_locale=sfv.source_locale,
+                target_locale=sfv.target_locale,
+                source_text=seg.source_text,
+                source_plain=seg.source_plain,
+                context_hash=seg.context_hash,
+                min_score=75,
+                max_results=1,
+            ) if (cached is None or cached[0] >= 99) else []
+
+            if hits:
+                top_score = hits[0].score
+                top_band = hits[0].match_band
+                if top_score < 101:
+                    best_non_context_cache[rep_key] = (top_score, top_band)
+            elif cached is not None:
+                top_score, top_band = cached
+            else:
+                best_non_context_cache[rep_key] = (0, "none")
+
+        if top_score >= 101 and top_band == "context_101":
+            bucket = "context_101"
+        elif top_score >= 100 and top_band == "exact_100":
+            bucket = "exact_100"
+        elif is_subsequent_occ:
+            bucket = "repetitions"
+        elif top_score >= 95:
+            bucket = "fuzzy_95_99"
+        elif top_score >= 85:
+            bucket = "fuzzy_85_94"
+        elif top_score >= 75:
+            bucket = "fuzzy_75_84"
+        else:
+            bucket = "no_match"
+
+        band_seg_counts[bucket] += 1
+        band_word_counts[bucket] += words
+
+    weighted_words = 0.0
+    bands_payload: list[dict[str, Any]] = []
+    leveraged_words = 0
+    for band_key, label, weight in _ANALYSIS_BAND_SPECS:
+        w_cnt = band_word_counts[band_key]
+        s_cnt = band_seg_counts[band_key]
+        weighted_words += w_cnt * weight
+        if band_key != "no_match":
+            leveraged_words += w_cnt
+        pct = round((w_cnt / total_words) * 100.0, 1) if total_words > 0 else 0.0
+        bands_payload.append(
+            {
+                "band": band_key,
+                "label": label,
+                "weight": weight,
+                "segments": s_cnt,
+                "words": w_cnt,
+                "pct_words": pct,
+            }
+        )
+
+    leverage_pct = round((leveraged_words / total_words) * 100.0, 1) if total_words > 0 else 0.0
+
+    return {
+        "document_id": doc.id,
+        "source_file_version_id": sfv.id,
+        "filename": sfv.logical_filename,
+        "source_locale": sfv.source_locale,
+        "target_locale": sfv.target_locale,
+        "total_segments": len(segments),
+        "total_words": total_words,
+        "confirmed_segments": confirmed_segments,
+        "confirmed_words": confirmed_words,
+        "leveraged_words": leveraged_words,
+        "tm_leverage_pct": leverage_pct,
+        "weighted_effort_words": round(weighted_words, 1),
+        "tm_bindings_used": [
+            {
+                "tm_id": b.tm.id,
+                "name": b.tm.name,
+                "priority": b.priority,
+                "penalty": b.penalty,
+                "is_writable": b.is_writable,
+            }
+            for b in tm_cascade
+        ],
+        "bands": bands_payload,
+    }
+
+
+def pretranslate_document_from_tm(
+    session: Session,
+    *,
+    document_id: str,
+    min_score: int = 100,
+    confirm_exact: bool = False,
+    overwrite_drafts: bool = False,
+    propagate_repetitions: bool = True,
+    actor: ActorContext,
+) -> dict[str, Any]:
+    """Batch pre-translate eligible segments from the Project TM cascade with inline-tag & QA safety."""
+    doc, sfv = resolve_document_and_version(session, document_id, actor)
+    if sfv.workflow_status == "approved":
+        raise CatDomainError(
+            DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,
+            "Cannot pre-translate an approved document. Reopen workflow to translation first.",
+            http_status=409,
+        )
+
+    project = session.get(Project, sfv.project_id)
+    assert project is not None
+
+    eff_min_score = max(50, min(101, int(min_score)))
+    tm_cascade = get_project_tm_cascade(session, project)
+    if not tm_cascade:
+        return {
+            "document_id": doc.id,
+            "min_score": eff_min_score,
+            "segments_examined": 0,
+            "segments_pretranslated": 0,
+            "confirmed_count": 0,
+            "draft_count": 0,
+            "skipped_locked_or_confirmed": 0,
+        }
+
+    segments = session.scalars(
+        select(Segment)
+        .where(Segment.document_id == doc.id)
+        .options(selectinload(Segment.inline_tags), selectinload(Segment.qa_findings))
+        .order_by(Segment.ordinal.asc())
+    ).all()
+
+    tb_cascade = get_project_termbase_cascade(session, project)
+    term_matcher = build_termbase_matcher(
+        session,
+        termbase_ids=[b.termbase.id for b in tb_cascade],
+        source_locale=sfv.source_locale,
+        target_locale=sfv.target_locale,
+    )
+
+    eligible_statuses = {"untranslated", "draft"} if overwrite_drafts else {"untranslated"}
+    batch_idem = f"pretrans:{uuid.uuid4().hex[:16]}"
+    now_ts = utcnow()
+
+    examined = 0
+    pretranslated = 0
+    confirmed_cnt = 0
+    draft_cnt = 0
+    skipped = 0
+
+    rep_propagation_cache: dict[tuple[str, str], tuple[str, int, str]] = {}
+
+    for seg in segments:
+        if seg.status not in eligible_statuses:
+            skipped += 1
+            continue
+        examined += 1
+
+        hits = lookup_tm_matches_cascade(
+            session,
+            bindings=tm_cascade,
+            source_locale=sfv.source_locale,
+            target_locale=sfv.target_locale,
+            source_text=seg.source_text,
+            source_plain=seg.source_plain,
+            context_hash=seg.context_hash,
+            min_score=eff_min_score,
+            max_results=1,
+        )
+
+        chosen_target: str | None = None
+        chosen_score = 0
+        chosen_band = "fuzzy"
+        chosen_tm_name = ""
+
+        if hits:
+            best = hits[0]
+            chosen_target = best.target_text
+            chosen_score = best.score
+            chosen_band = best.match_band
+            chosen_tm_name = best.tm_name
+            if propagate_repetitions:
+                rep_propagation_cache[(seg.source_hash, seg.tag_signature)] = (
+                    chosen_target,
+                    chosen_score,
+                    chosen_tm_name,
+                )
+        elif propagate_repetitions and (seg.source_hash, seg.tag_signature) in rep_propagation_cache:
+            chosen_target, chosen_score, chosen_tm_name = rep_propagation_cache[
+                (seg.source_hash, seg.tag_signature)
+            ]
+            chosen_band = "exact_100" if chosen_score >= 100 else "fuzzy"
+
+        if not chosen_target or not chosen_target.strip():
+            continue
+
+        tag_specs = [
+            TagSpec(
+                tag_code=t.tag_code,
+                kind=t.kind,
+                pair_code=t.pair_code,
+                display_label=t.display_label,
+                native_ref=t.native_ref_json or {},
+                protected_text=t.protected_text,
+            )
+            for t in sorted(seg.inline_tags, key=lambda x: x.sequence_no)
+        ]
+        tag_lookup = {t.tag_code: t for t in tag_specs if t.kind != "close"}
+
+        # If fuzzy match omits required inline tags from source, never corrupt syntax; keep valid text
+        ast, ast_issues = parse_tagged_text_to_ast(chosen_target)
+        if ast is None or ast_issues:
+            # Strip to plain text if imported TM text had non-matching raw brackets
+            chosen_target = render_plain_text(chosen_target, {})
+
+        tag_issues = validate_target_tags(tag_specs, chosen_target)
+        has_tag_errors = any(ti.severity == "error" for ti in tag_issues)
+
+        can_confirm_candidate = (
+            confirm_exact
+            and chosen_score >= 100
+            and chosen_band in {"context_101", "exact_100"}
+            and not has_tag_errors
+        )
+
+        term_hits = term_matcher.recognize(seg.source_plain)
+        qa_issues = evaluate_segment_qa(
+            source_text=seg.source_text,
+            source_plain=seg.source_plain,
+            target_text=chosen_target,
+            source_tags=tag_specs,
+            source_locale=sfv.source_locale,
+            target_locale=sfv.target_locale,
+            recognized_terms=term_hits,
+            require_non_empty=can_confirm_candidate,
+            qa_settings=project.qa_settings_json,
+        )
+        has_blocking = any(i.severity == "error" for i in qa_issues)
+        warn_count = sum(1 for i in qa_issues if i.severity == "warning")
+
+        eff_status = "confirmed" if (can_confirm_candidate and not has_blocking) else "draft"
+        if eff_status == "confirmed":
+            confirmed_cnt += 1
+        else:
+            draft_cnt += 1
+
+        target_plain = render_plain_text(chosen_target, tag_lookup)
+        new_rev = seg.current_revision_no + 1
+        session.add(
+            SegmentRevision(
+                segment_id=seg.id,
+                revision_no=new_rev,
+                based_on_revision_no=seg.current_revision_no,
+                target_text=chosen_target,
+                target_plain=target_plain,
+                tag_snapshot_json=extract_tag_tokens_snapshot(chosen_target),
+                status=eff_status,
+                origin="tm",
+                author_id=actor.user_id,
+                idempotency_key=f"{batch_idem}:{seg.id}",
+                comment=f"Pre-translated ({chosen_score}%) from TM '{chosen_tm_name or 'Project TM'}'",
+                created_at=now_ts,
+            )
+        )
+
+        for old_f in list(seg.qa_findings):
+            session.delete(old_f)
+        session.flush()
+
+        for iss in qa_issues:
+            session.add(
+                QaFinding(
+                    document_id=doc.id,
+                    segment_id=seg.id,
+                    revision_no=new_rev,
+                    rule_id=iss.rule_id,
+                    severity=iss.severity,
+                    scope=iss.scope,
+                    can_override=iss.can_override,
+                    overridden=False,
+                    message=iss.message,
+                    details_json=iss.details,
+                    created_at=now_ts,
+                )
+            )
+
+        seg.current_revision_no = new_rev
+        seg.current_target_text = chosen_target
+        seg.current_target_plain = target_plain
+        seg.status = eff_status
+        seg.has_blocking_qa = has_blocking
+        seg.qa_warning_count = warn_count
+        seg.updated_at = now_ts
+        pretranslated += 1
+
+    if pretranslated > 0:
+        session.flush()
+        for s in segments:
+            session.expire(s, ["qa_findings"])
+        inc_map = evaluate_document_inconsistencies(
+            [(s.id, s.ordinal, s.source_hash, s.current_target_plain.strip()) for s in segments],
+            qa_settings=project.qa_settings_json,
+        )
+        for s in segments:
+            for old_inc in [
+                f for f in list(s.qa_findings) if f.rule_id == "consistency.inconsistent_target"
+            ]:
+                session.delete(old_inc)
+            session.flush()
+            if s.id in inc_map:
+                inc_iss = inc_map[s.id]
+                session.add(
+                    QaFinding(
+                        document_id=doc.id,
+                        segment_id=s.id,
+                        revision_no=s.current_revision_no,
+                        rule_id=inc_iss.rule_id,
+                        severity=inc_iss.severity,
+                        scope=inc_iss.scope,
+                        can_override=inc_iss.can_override,
+                        overridden=False,
+                        message=inc_iss.message,
+                        details_json=inc_iss.details,
+                        created_at=now_ts,
+                    )
+                )
+            session.flush()
+            active_fs = session.scalars(
+                select(QaFinding).where(
+                    QaFinding.segment_id == s.id,
+                    QaFinding.revision_no == s.current_revision_no,
+                )
+            ).all()
+            s.has_blocking_qa = any(f.severity == "error" and not f.overridden for f in active_fs)
+            s.qa_warning_count = sum(1 for f in active_fs if f.severity == "warning" and not f.overridden)
+
+        sfv.updated_at = now_ts
+        project.updated_at = now_ts
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=project.id,
+            actor_id=actor.user_id,
+            action="document.pretranslated",
+            entity_type="document",
+            entity_id=doc.id,
+            summary=(
+                f"Pre-translated {pretranslated} segment(s) ({confirmed_cnt} confirmed, {draft_cnt} draft, "
+                f"threshold >= {eff_min_score}%) in '{sfv.logical_filename}'."
+            ),
+            metadata={
+                "min_score": eff_min_score,
+                "confirm_exact": confirm_exact,
+                "overwrite_drafts": overwrite_drafts,
+                "segments_pretranslated": pretranslated,
+                "confirmed_count": confirmed_cnt,
+                "draft_count": draft_cnt,
+            },
+        )
+        session.commit()
+
+    return {
+        "document_id": doc.id,
+        "min_score": eff_min_score,
+        "segments_examined": examined,
+        "segments_pretranslated": pretranslated,
+        "confirmed_count": confirmed_cnt,
+        "draft_count": draft_cnt,
+        "skipped_locked_or_confirmed": skipped,
     }

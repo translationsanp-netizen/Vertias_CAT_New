@@ -5,6 +5,8 @@ import {
   AuditEventItem,
   AuthMeResponse,
   DashboardData,
+  DocumentFindReplaceResponse,
+  DocumentLeverageAnalysis,
   DocumentQaSummary,
   DocumentSummary,
   ExportDeliveryItem,
@@ -13,10 +15,13 @@ import {
   InlineTagDto,
   LoginResponse,
   NotificationItem,
+  PretranslateDocumentResponse,
   ProjectDetail,
+  ProjectResourceBindings,
   ProjectSummary,
   QaFindingDto,
   QaOverviewResponse,
+  QaProfileSettings,
   ReportsSummaryResponse,
   SaveSegmentResponse,
   SegmentAssistanceResponse,
@@ -26,6 +31,7 @@ import {
   TermConceptItem,
   TermHitDto,
   TermbaseResource,
+  TmDiffToken,
   TmEntryItem,
   TmMatchDto,
   TmResource,
@@ -436,7 +442,9 @@ function mapSegmentDto(raw: Record<string, unknown>): SegmentDto {
     has_blocking_qa: Boolean(raw.has_blocking_qa),
     qa_warning_count: Number(raw.qa_warning_count || 0),
     is_repetition: Boolean(raw.is_repetition),
+    repetition_count: Number(raw.repetition_count || (raw.is_repetition ? 2 : 1)),
     open_comments_count: Number(raw.open_comments_count || 0),
+    last_origin: raw.last_origin ? String(raw.last_origin) : "",
     inline_tags: rawTags.map(mapInlineTag),
     qa_findings: rawFindings.map(mapQaFinding),
     lease_holder_id: lease?.user_id ? String(lease.user_id) : null,
@@ -577,6 +585,62 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  getProjectResources: (projectId: string) =>
+    requestJson<
+      ProjectResourceBindings & { project_id: string; qa_settings: QaProfileSettings }
+    >(`/api/v1/projects/${projectId}/resources`),
+
+  updateProjectResources: (
+    projectId: string,
+    payload: {
+      tm_bindings?: Array<{
+        tm_id: string;
+        priority: number;
+        is_writable: boolean;
+        penalty: number;
+      }>;
+      termbase_bindings?: Array<{
+        termbase_id: string;
+        priority: number;
+      }>;
+    }
+  ) =>
+    requestJson<
+      ProjectResourceBindings & {
+        project_id: string;
+        primary_tm_id: string | null;
+        primary_termbase_id: string | null;
+      }
+    >(`/api/v1/projects/${projectId}/resources`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  quickAddProjectTerm: (
+    projectId: string,
+    payload: {
+      source_term: string;
+      target_term: string;
+      target_status?: "preferred" | "admitted" | "forbidden";
+      domain?: string;
+      definition?: string;
+      part_of_speech?: string;
+      note?: string;
+      termbase_id?: string | null;
+    }
+  ) =>
+    requestJson<{
+      concept_id: string;
+      termbase_id: string;
+      termbase_name: string;
+      source_term: string;
+      target_term: string;
+      target_status: string;
+    }>(`/api/v1/projects/${projectId}/quick-term`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
   archiveProject: (projectId: string) =>
     requestJson<ProjectSummary>(`/api/v1/projects/${projectId}/archive`, { method: "POST" }),
 
@@ -656,6 +720,44 @@ export const api = {
       warning_count: number;
     }>(`/api/v1/documents/${documentId}/qa/run`, { method: "POST" }),
 
+  analyzeDocumentLeverage: (documentId: string) =>
+    requestJson<DocumentLeverageAnalysis>(`/api/v1/documents/${documentId}/analysis`),
+
+  pretranslateDocument: (
+    documentId: string,
+    payload: {
+      min_score?: number;
+      confirm_exact?: boolean;
+      overwrite_drafts?: boolean;
+      propagate_repetitions?: boolean;
+    }
+  ) =>
+    requestJson<PretranslateDocumentResponse>(
+      `/api/v1/documents/${documentId}/pretranslate`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  findAndReplaceDocument: (
+    documentId: string,
+    payload: {
+      find_text: string;
+      replace_text?: string;
+      search_in?: "source" | "target";
+      match_case?: boolean;
+      whole_word?: boolean;
+      segment_ids?: string[];
+      preview_only?: boolean;
+      keep_confirmed?: boolean;
+    }
+  ) =>
+    requestJson<DocumentFindReplaceResponse>(`/api/v1/documents/${documentId}/replace`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
   exportDocx: (documentId: string, requireAllConfirmed = false, notes = "") =>
     requestJson<ExportDocxResponse>(`/api/v1/documents/${documentId}/export`, {
       method: "POST",
@@ -686,6 +788,9 @@ export const api = {
       status?: string;
       story?: string;
       qa?: string;
+      origin?: string;
+      repetitions_only?: boolean;
+      has_comments?: boolean;
       offset?: number;
       limit?: number;
     } = {}
@@ -695,6 +800,9 @@ export const api = {
     if (params.status && params.status !== "all") qs.set("status", params.status);
     if (params.story && params.story !== "all") qs.set("story", params.story);
     if (params.qa && params.qa !== "all") qs.set("qa", params.qa);
+    if (params.origin && params.origin !== "all") qs.set("origin", params.origin);
+    if (params.repetitions_only) qs.set("repetitions_only", "true");
+    if (params.has_comments) qs.set("has_comments", "true");
     qs.set("offset", String(params.offset ?? 0));
     qs.set("limit", String(params.limit ?? 1000));
     const raw = await requestJson<Record<string, unknown>>(
@@ -749,44 +857,94 @@ export const api = {
       `/api/v1/segments/${segmentId}/assistance`
     );
     const rawTm = (raw.tm_matches as Array<Record<string, unknown>>) || [];
-    const rawTerms = (raw.term_hits as Array<Record<string, unknown>>) || [];
+    const rawTerms =
+      ((raw.term_hits || raw.recognized_terms) as Array<Record<string, unknown>>) || [];
     const rawRevs = (raw.revisions as Array<Record<string, unknown>>) || [];
     return {
       segment_id: String(raw.segment_id || segmentId),
-      tm_matches: rawTm.map(
-        (m): TmMatchDto => ({
+      tm_matches: rawTm.map((m): TmMatchDto => {
+        const bandRaw = String(m.match_band || m.match_type || "fuzzy");
+        const resolvedTier: TmMatchDto["match_Tier"] =
+          bandRaw === "context_101" || bandRaw === "context"
+            ? "context_101"
+            : bandRaw === "exact_100" || bandRaw === "exact"
+              ? "exact_100"
+              : bandRaw === "exact_tag_mismatch"
+                ? "exact_tag_mismatch"
+                : "fuzzy";
+        return {
           entry_id: String(m.entry_id || ""),
           tm_id: String(m.tm_id || ""),
+          tm_name: m.tm_name ? String(m.tm_name) : undefined,
+          is_writable_tm:
+            typeof m.is_writable_tm === "boolean" ? m.is_writable_tm : undefined,
+          penalty_applied: Number(m.penalty_applied || 0),
           source_text: String(m.source_text || ""),
           target_text: String(m.target_text || ""),
           source_plain: String(m.source_plain || ""),
           target_plain: String(m.target_plain || ""),
           score: Number(m.score || 0),
-          match_Tier:
-            m.match_type === "context"
-              ? "context_101"
-              : m.match_type === "exact"
-                ? "exact_100"
-                : "fuzzy",
+          match_band: resolvedTier,
+          match_Tier: resolvedTier,
           origin: String(m.origin || "human"),
           usage_count: Number(m.usage_count || 1),
           updated_at: String(m.updated_at || ""),
-        })
-      ),
-      term_hits: rawTerms.map(
-        (h): TermHitDto => ({
+          explanations: ((m.explanations as string[]) || []).map(String),
+          diff_tokens: ((m.diff_tokens as Array<Record<string, unknown>>) || []).map(
+            (dt): TmDiffToken => ({
+              op: (dt.op as TmDiffToken["op"]) || "equal",
+              text: String(dt.text || ""),
+            })
+          ),
+        };
+      }),
+      term_hits: rawTerms.map((h): TermHitDto => {
+        const explicitTargets = (h.target_terms as Array<Record<string, unknown>>) || null;
+        const fallbackTargets: TermHitDto["target_terms"] = [
+          ...(((h.preferred_targets as string[]) || []).map((t) => ({
+            term_text: String(t),
+            status: "preferred" as const,
+            part_of_speech: "",
+            note: "",
+          }))),
+          ...(((h.admitted_targets as string[]) || []).map((t) => ({
+            term_text: String(t),
+            status: "admitted" as const,
+            part_of_speech: "",
+            note: "",
+          }))),
+          ...(((h.forbidden_targets as string[]) || []).map((t) => ({
+            term_text: String(t),
+            status: "forbidden" as const,
+            part_of_speech: "",
+            note: "",
+          }))),
+        ];
+        return {
           concept_id: String(h.concept_id || ""),
+          termbase_id: h.termbase_id ? String(h.termbase_id) : undefined,
+          termbase_name: h.termbase_name ? String(h.termbase_name) : undefined,
           domain: String(h.domain || ""),
           definition: String(h.definition || ""),
           source_term: String(h.source_term || ""),
+          matched_text: h.matched_text ? String(h.matched_text) : String(h.source_term || ""),
+          spans: Array.isArray(h.spans)
+            ? (h.spans as Array<[number, number]>).map(
+                (pair) => [Number(pair[0]), Number(pair[1])] as [number, number]
+              )
+            : [],
           source_status: String(h.source_status || "preferred"),
-          target_terms: ((h.target_terms as Array<Record<string, unknown>>) || []).map((tt) => ({
-            term_text: String(tt.term_text || ""),
-            status: (tt.status as "preferred" | "admitted" | "forbidden") || "preferred",
-            note: String(tt.note || ""),
-          })),
-        })
-      ),
+          target_terms: explicitTargets
+            ? explicitTargets.map((tt) => ({
+                term_text: String(tt.term_text || ""),
+                status:
+                  (tt.status as "preferred" | "admitted" | "forbidden") || "preferred",
+                part_of_speech: tt.part_of_speech ? String(tt.part_of_speech) : "",
+                note: String(tt.note || ""),
+              }))
+            : fallbackTargets,
+        };
+      }),
       revisions: rawRevs.map((r) => ({
         revision_no: Number(r.revision_no || 0),
         based_on_revision_no: r.based_on_revision_no !== null ? Number(r.based_on_revision_no) : null,
@@ -907,20 +1065,45 @@ export const api = {
   searchConcordance: (
     tmId: string,
     query: string,
-    searchIn: "source" | "target" = "source"
+    searchIn: "source" | "target" | "both" = "source"
   ) =>
     requestJson<{
       items: Array<{
         entry_id: string;
+        tm_id?: string;
+        tm_name?: string;
         source_plain: string;
         target_plain: string;
         source_locale: string;
         target_locale: string;
+        matched_side?: string;
         status: string;
         updated_at: string;
       }>;
     }>(
       `/api/v1/tms/${tmId}/concordance?q=${encodeURIComponent(query)}&side=${searchIn}`
+    ),
+
+  searchProjectConcordance: (
+    projectId: string,
+    query: string,
+    searchIn: "source" | "target" | "both" = "both"
+  ) =>
+    requestJson<{
+      items: Array<{
+        entry_id: string;
+        tm_id?: string;
+        tm_name?: string;
+        source_plain: string;
+        target_plain: string;
+        source_locale: string;
+        target_locale: string;
+        matched_side?: string;
+        status: string;
+        updated_at: string;
+      }>;
+    }>(
+      `/api/v1/projects/${projectId}/concordance?q=${encodeURIComponent(query)}&side=${searchIn}`
     ),
 
   importTmx: async (

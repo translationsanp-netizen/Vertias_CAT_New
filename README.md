@@ -75,3 +75,4 @@ npm run dev --prefix frontend
 - [`docs/operations-and-recovery.md`](docs/operations-and-recovery.md) — Deployment profiles, online backup & verified disaster recovery
 - [`docs/deploy-render.md`](docs/deploy-render.md) — Turnkey Render (`onrender.com`) Docker & Blueprint deployment guide
 - [`docs/tmu-integration.md`](docs/tmu-integration.md) — Phase 2 gated TMU integration specification
+- [`docs/release2-enterprise-cat-increment1.md`](docs/release2-enterprise-cat-increment1.md) — Release 2 Increment 1 research mapping, multi-TM/TB cascade, QA profiles, and editor workflow specification

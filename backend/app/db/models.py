@@ -172,6 +172,51 @@ class Project(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
+class ProjectTmBinding(Base):
+    """Ordered Multi-TM cascade binding for a project (Primary writable + Reference TMs with penalties)."""
+
+    __tablename__ = "project_tm_bindings"
+    __table_args__ = (
+        CheckConstraint("priority >= 1", name="ck_proj_tm_binding_priority_pos"),
+        CheckConstraint("penalty >= 0 AND penalty <= 30", name="ck_proj_tm_binding_penalty_range"),
+        UniqueConstraint("project_id", "tm_id", name="uq_proj_tm_binding"),
+        Index("ix_proj_tm_bindings_project_prio", "project_id", "priority"),
+    )
+
+    id: Mapped[str] = mapped_column(String(48), primary_key=True, default=new_uuid)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    tm_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("translation_memories.id", ondelete="CASCADE"), nullable=False
+    )
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    is_writable: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    penalty: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class ProjectTermbaseBinding(Base):
+    """Ordered Multi-Termbase cascade binding for a project."""
+
+    __tablename__ = "project_termbase_bindings"
+    __table_args__ = (
+        CheckConstraint("priority >= 1", name="ck_proj_tb_binding_priority_pos"),
+        UniqueConstraint("project_id", "termbase_id", name="uq_proj_tb_binding"),
+        Index("ix_proj_tb_bindings_project_prio", "project_id", "priority"),
+    )
+
+    id: Mapped[str] = mapped_column(String(48), primary_key=True, default=new_uuid)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    termbase_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("termbases.id", ondelete="CASCADE"), nullable=False
+    )
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
 class Artifact(Base):
     __tablename__ = "artifacts"
     __table_args__ = (

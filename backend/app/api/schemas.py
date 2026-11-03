@@ -156,3 +156,49 @@ class AdminUpdateUserRequest(BaseModel):
     job_title: str | None = Field(default=None, max_length=128)
     is_active: bool | None = None
     reset_password: str | None = Field(default=None, min_length=8, max_length=255)
+
+
+class TmBindingItemInput(BaseModel):
+    tm_id: str = Field(min_length=1, max_length=64)
+    priority: int = Field(default=1, ge=1, le=50)
+    is_writable: bool = False
+    penalty: int = Field(default=0, ge=0, le=30)
+
+
+class TermbaseBindingItemInput(BaseModel):
+    termbase_id: str = Field(min_length=1, max_length=64)
+    priority: int = Field(default=1, ge=1, le=50)
+
+
+class UpdateProjectResourcesRequest(BaseModel):
+    tm_bindings: list[TmBindingItemInput] | None = None
+    termbase_bindings: list[TermbaseBindingItemInput] | None = None
+
+
+class PretranslateDocumentRequest(BaseModel):
+    min_score: int = Field(default=100, ge=50, le=101)
+    confirm_exact: bool = False
+    overwrite_drafts: bool = False
+    propagate_repetitions: bool = True
+
+
+class DocumentFindReplaceRequest(BaseModel):
+    find_text: str = Field(min_length=1, max_length=500)
+    replace_text: str = Field(default="", max_length=500)
+    search_in: str = Field(default="target", max_length=16)
+    match_case: bool = False
+    whole_word: bool = False
+    segment_ids: list[str] | None = None
+    preview_only: bool = False
+    keep_confirmed: bool = False
+
+
+class QuickAddProjectTermRequest(BaseModel):
+    source_term: str = Field(min_length=1, max_length=512)
+    target_term: str = Field(min_length=1, max_length=512)
+    target_status: str = Field(default="preferred", max_length=32)
+    domain: str = Field(default="", max_length=128)
+    definition: str = Field(default="", max_length=1000)
+    part_of_speech: str = Field(default="", max_length=64)
+    note: str = Field(default="", max_length=500)
+    termbase_id: str | None = None

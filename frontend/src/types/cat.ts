@@ -196,8 +196,51 @@ export interface AuditEventItem {
   created_at: string | null;
 }
 
+export type QaRuleSeveritySetting = "error" | "warning" | "off";
+
+export interface QaProfileSettings {
+  preset?: "standard" | "strict" | "rapid" | "custom" | string;
+  numbers_severity?: QaRuleSeveritySetting;
+  forbidden_terms_severity?: QaRuleSeveritySetting;
+  preferred_terms_severity?: QaRuleSeveritySetting;
+  urls_emails_severity?: QaRuleSeveritySetting;
+  repeated_words_severity?: QaRuleSeveritySetting;
+  brackets_severity?: QaRuleSeveritySetting;
+  whitespace_severity?: QaRuleSeveritySetting;
+  punctuation_severity?: QaRuleSeveritySetting;
+  unchanged_source_severity?: QaRuleSeveritySetting;
+  inconsistency_severity?: QaRuleSeveritySetting;
+  length_expansion_severity?: QaRuleSeveritySetting;
+  max_length_expansion_pct?: number;
+}
+
+export interface ProjectTmBindingDto {
+  tm_id: string;
+  name: string;
+  source_locale: string;
+  target_locale: string;
+  priority: number;
+  is_writable: boolean;
+  tm_allows_writes?: boolean;
+  penalty: number;
+  entry_count: number;
+}
+
+export interface ProjectTermbaseBindingDto {
+  termbase_id: string;
+  name: string;
+  priority: number;
+  concept_count: number;
+}
+
+export interface ProjectResourceBindings {
+  tm_bindings: ProjectTmBindingDto[];
+  termbase_bindings: ProjectTermbaseBindingDto[];
+}
+
 export interface ProjectDetail extends ProjectSummary {
-  qa_settings: Record<string, unknown>;
+  qa_settings: QaProfileSettings & Record<string, unknown>;
+  resource_bindings?: ProjectResourceBindings;
   tm_entry_count: number;
   termbase_concept_count: number;
   documents: DocumentSummary[];
@@ -243,7 +286,9 @@ export interface SegmentDto {
   has_blocking_qa: boolean;
   qa_warning_count: number;
   is_repetition: boolean;
+  repetition_count?: number;
   open_comments_count: number;
+  last_origin?: string;
   inline_tags: InlineTagDto[];
   qa_findings: QaFindingDto[];
   lease_holder_id: string | null;
@@ -260,31 +305,120 @@ export interface SegmentQueryResponse {
   items: SegmentDto[];
 }
 
+export interface TmDiffToken {
+  op: "equal" | "delete" | "insert";
+  text: string;
+}
+
 export interface TmMatchDto {
   entry_id: string;
   tm_id: string;
+  tm_name?: string;
+  is_writable_tm?: boolean;
+  penalty_applied?: number;
   source_text: string;
   target_text: string;
   source_plain: string;
   target_plain: string;
   score: number;
-  match_Tier: "context_101" | "exact_100" | "fuzzy";
+  match_band?: "context_101" | "exact_100" | "exact_tag_mismatch" | "fuzzy";
+  match_Tier: "context_101" | "exact_100" | "exact_tag_mismatch" | "fuzzy";
   origin: string;
   usage_count: number;
   updated_at: string;
+  explanations?: string[];
+  diff_tokens?: TmDiffToken[];
 }
 
 export interface TermHitDto {
   concept_id: string;
+  termbase_id?: string;
+  termbase_name?: string;
   domain: string;
   definition: string;
   source_term: string;
+  matched_text?: string;
+  spans?: Array<[number, number]>;
   source_status: string;
   target_terms: Array<{
     term_text: string;
     status: "preferred" | "admitted" | "forbidden";
+    part_of_speech?: string;
     note: string;
   }>;
+}
+
+export interface DocumentLeverageBand {
+  band: string;
+  label: string;
+  weight: number;
+  segments: number;
+  words: number;
+  pct_words: number;
+}
+
+export interface DocumentLeverageAnalysis {
+  document_id: string;
+  source_file_version_id: string;
+  filename: string;
+  source_locale: string;
+  target_locale: string;
+  total_segments: number;
+  total_words: number;
+  confirmed_segments: number;
+  confirmed_words: number;
+  leveraged_words: number;
+  tm_leverage_pct: number;
+  weighted_effort_words: number;
+  tm_bindings_used: Array<{
+    tm_id: string;
+    name: string;
+    priority: number;
+    penalty: number;
+    is_writable: boolean;
+  }>;
+  bands: DocumentLeverageBand[];
+}
+
+export interface PretranslateDocumentResponse {
+  document_id: string;
+  min_score: number;
+  segments_examined: number;
+  segments_pretranslated: number;
+  confirmed_count: number;
+  draft_count: number;
+  skipped_locked_or_confirmed: number;
+}
+
+export interface DocumentFindReplaceItem {
+  segment_id: string;
+  ordinal: number;
+  match_count: number;
+  status: string;
+  skipped_locked?: boolean;
+  preview_before: string;
+  preview_after: string;
+}
+
+export interface DocumentFindReplaceResponse {
+  document_id: string;
+  preview_only: boolean;
+  search_in: "source" | "target";
+  matches_found: number;
+  replacements_made: number;
+  affected_segments_count: number;
+  skipped_locked_count: number;
+  items: DocumentFindReplaceItem[];
+}
+
+export interface ConcurrencyConflictState {
+  segment_id: string;
+  based_on_revision_no: number;
+  current_revision_no: number;
+  base_target_text: string;
+  current_target_text: string;
+  current_status: string;
+  attempted_target_text: string;
 }
 
 export interface SegmentRevisionDto {
@@ -638,6 +772,7 @@ export interface ApiDiagnosticErrorPayload {
   message: string;
   recovery_hint?: string | null;
   details?: Record<string, unknown>;
+  diagnostics?: Record<string, unknown>;
 }
 
 export class ApiClientError extends Error {
@@ -654,6 +789,6 @@ export class ApiClientError extends Error {
     this.errorCode = payload.error_code || `HTTP_${status}`;
     this.stage = payload.stage || "request";
     this.recoveryHint = payload.recovery_hint || null;
-    this.details = payload.details || {};
+    this.details = payload.details || payload.diagnostics || {};
   }
 }
