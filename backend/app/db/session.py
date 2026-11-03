@@ -97,6 +97,14 @@ def ensure_search_indexes(engine: Engine) -> None:
                     "ON tm_entries USING gin (source_norm gin_trgm_ops)"
                 )
             )
+        for ddl in (
+            "CREATE INDEX IF NOT EXISTS ix_qa_findings_segment_rev ON qa_findings (segment_id, revision_no)",
+            "CREATE INDEX IF NOT EXISTS ix_segments_doc_source_hash ON segments (document_id, source_hash)",
+            "CREATE INDEX IF NOT EXISTS ix_segments_node_id ON segments (node_id)",
+            "CREATE INDEX IF NOT EXISTS ix_sfv_org_state_updated ON source_file_versions (organisation_id, state, updated_at)",
+            "CREATE INDEX IF NOT EXISTS ix_audit_org_created ON audit_events (organisation_id, created_at)",
+        ):
+            conn.execute(text(ddl))
 
 
 def seed_default_identities(session: Session, settings: Settings) -> None:
