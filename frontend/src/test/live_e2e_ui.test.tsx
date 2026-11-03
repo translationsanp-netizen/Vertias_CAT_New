@@ -6,6 +6,7 @@ import { App } from "../App";
 
 const liveOrigin = process.env.TMU_CAT_LIVE_API_ORIGIN;
 const e2eTranslatorEmail = process.env.TMU_CAT_E2E_TRANSLATOR_EMAIL || "";
+const e2eReviewerEmail = process.env.TMU_CAT_E2E_REVIEWER_EMAIL || "reviewer@tmu.local";
 const e2eAdminEmail = process.env.TMU_CAT_E2E_ADMIN_EMAIL || "";
 const e2ePassword = process.env.TMU_CAT_E2E_PASSWORD || "";
 const originalFetch = globalThis.fetch;
@@ -101,10 +102,10 @@ describe.runIf(Boolean(liveOrigin && e2ePassword))(
         window.history.replaceState(null, "", "/dashboard");
         render(<App />);
 
-        const openEditorBtn = await screen.findByRole("button", {
+        const openEditorBtns = await screen.findAllByRole("button", {
           name: /Open in CAT Editor/i,
         });
-        await user.click(openEditorBtn);
+        await user.click(openEditorBtns[0]);
         await waitFor(() => {
           expect(screen.getByText(/موافقتنامه خدمات ترجمه فرامرزی/)).toBeInTheDocument();
         });
@@ -163,6 +164,229 @@ describe.runIf(Boolean(liveOrigin && e2ePassword))(
         await screen.findByText(/Verified Artifacts/i);
       },
       45000
+    );
+
+    it(
+      "executes full Increment 2 Translator -> Reviewer Workspace, AST Tracked Changes, Revision Compare/Restore, Threaded @Mention Comments + Reopen, Governance Blocking & Approval Sign-Off, and DOCX Export against live FastAPI",
+      async () => {
+        window.history.replaceState(null, "", "/login");
+        const user = userEvent.setup();
+        const { unmount } = render(<App />);
+
+        // 1. Translator signs in, creates project & sample DOCX, translates 2 segments (including inline tags), and submits for review
+        await screen.findByTestId("login-page");
+        await user.type(screen.getByLabelText(/Email Address/i), e2eTranslatorEmail);
+        await user.type(screen.getByLabelText(/^Password$/i), e2ePassword);
+        await user.click(screen.getByTestId("login-submit-btn"));
+        await waitFor(() => {
+          expect(screen.getByTestId("active-user-profile-btn")).toHaveTextContent(
+            /Mariam Karimi/i
+          );
+        });
+
+        await user.type(
+          screen.getByLabelText(/Project Name/i),
+          "Live Increment 2 Review Governance Dari"
+        );
+        await user.click(screen.getByRole("button", { name: /Create Project/i }));
+        await user.click(
+          await screen.findByRole("button", { name: /Generate Rich Sample DOCX/i })
+        );
+
+        const seg1Input = (await screen.findByLabelText(
+          /Target segment 1/i
+        )) as HTMLTextAreaElement;
+        await user.type(seg1Input, "موافقتنامه خدمات ترجمه فرامرزی اولیه");
+        await user.click(screen.getByRole("button", { name: /Confirm & Next/i }));
+
+        const seg2Input = (await screen.findByLabelText(
+          /Target segment 2/i
+        )) as HTMLTextAreaElement;
+        await user.click(screen.getByRole("button", { name: /Insert Missing Tags/i }));
+        await user.type(seg2Input, " تائید اولیه");
+        await user.click(screen.getByRole("button", { name: /Confirm & Next/i }));
+        await screen.findByLabelText(/Target segment 3/i);
+
+        // Submit document to 'in_review'
+        await user.click(await screen.findByTestId("submit-for-review-btn"));
+        await waitFor(() => {
+          expect(screen.queryByTestId("submit-for-review-btn")).not.toBeInTheDocument();
+        });
+
+        // Sign out Translator -> Sign in Reviewer (Dr. Farhad Rahimi)
+        await user.click(screen.getByTestId("logout-btn"));
+        await screen.findByTestId("login-page");
+
+        await user.type(screen.getByLabelText(/Email Address/i), e2eReviewerEmail);
+        await user.type(screen.getByLabelText(/^Password$/i), e2ePassword);
+        await user.click(screen.getByTestId("login-submit-btn"));
+        await waitFor(() => {
+          expect(screen.getByTestId("active-user-profile-btn")).toHaveTextContent(
+            /Dr\. Farhad Rahimi/i
+          );
+        });
+
+        // 2. Open Dedicated Reviewer Workspace (/reviews) & launch CAT Editor in Review mode
+        await user.click(screen.getAllByRole("button", { name: /^Reviews$/i })[0]);
+        await screen.findByTestId("reviewer-workspace-view");
+        const matchingRows = await screen.findAllByText(
+          /Live Increment 2 Review Governance Dari/i
+        );
+        expect(matchingRows.length).toBeGreaterThan(0);
+
+        const reviewBtn = (
+          await screen.findAllByRole("button", { name: /Review in Editor/i })
+        )[0];
+        await user.click(reviewBtn);
+
+        // 3. Reviewer proposes a persistent AST Tracked Change on Segment 1
+        const revSeg1 = (await screen.findByLabelText(
+          /Target segment 1/i
+        )) as HTMLTextAreaElement;
+        await user.clear(revSeg1);
+        await user.type(revSeg1, "موافقتنامه خدمات ترجمه فرامرزی بازبینی‌شده");
+        await user.click(screen.getByRole("button", { name: /Save Tracked Edit/i }));
+
+        // Persistent tracked-change strip & redline preview appear from live DB
+        await screen.findByTestId("active-segment-tracked-changes");
+        expect(screen.getByTestId("active-segment-redline-preview")).toBeInTheDocument();
+
+        // 4. Governance Gate Check: Attempting to Approve while tracked changes are pending is blocked (422)
+        await user.click(screen.getByTestId("open-review-governance-btn"));
+        await screen.findByTestId("review-governance-modal");
+        await user.click(screen.getByTestId("submit-review-decision-btn"));
+        const govErr = await screen.findByTestId("review-governance-error");
+        expect(govErr).toHaveTextContent(/pending/i);
+        await user.click(screen.getByRole("button", { name: /^Cancel$/i }));
+
+        // 5. Accept all proposed tracked changes on Segment 1
+        await user.click(screen.getByTestId("accept-all-tc-btn"));
+        await waitFor(() => {
+          expect(screen.queryByTestId("accept-all-tc-btn")).not.toBeInTheDocument();
+        });
+
+        // 6. Threaded Comments, @Mention Notification, Reply, Resolve & Reopen
+        await user.click(screen.getByRole("tab", { name: /Comments/i }));
+        const commentBox = await screen.findByPlaceholderText(
+          /Write comment or reviewer instruction/i
+        );
+        const mentionMariamBtn = screen
+          .queryAllByRole("button")
+          .find((b) => b.textContent?.includes("@Mariam Karimi"));
+        if (mentionMariamBtn) {
+          await user.click(mentionMariamBtn);
+        }
+        await user.type(commentBox, "Terminology harmonized with legal glossary.");
+        await user.click(screen.getByRole("button", { name: /Post Comment/i }));
+        const replyBtn = await screen.findByRole("button", { name: /^Reply$/i });
+
+        await user.click(replyBtn);
+        await user.type(
+          screen.getByLabelText(/Reply to comment/i),
+          "Confirmed clause phrasing."
+        );
+        await user.click(screen.getByRole("button", { name: /^Send$/i }));
+        await waitFor(() => {
+          expect(screen.queryByLabelText(/Reply to comment/i)).not.toBeInTheDocument();
+        });
+        await screen.findByText(/Confirmed clause phrasing\./i);
+
+        await user.click(await screen.findByRole("button", { name: /^Resolve$/i }));
+        const reopenBtn = await screen.findByRole("button", { name: /^Reopen$/i });
+        await user.click(reopenBtn);
+        await screen.findByText(/Reopened ×1/i);
+        await user.click(await screen.findByRole("button", { name: /^Resolve$/i }));
+        await screen.findByRole("button", { name: /^Reopen$/i });
+
+        // 7. Advanced Revision History: Live AST Compare & Non-Destructive Audited Restore
+        await user.click(screen.getByRole("tab", { name: /History/i }));
+        const compareBtn = await screen.findByTestId("compare-revisions-btn");
+        await user.click(compareBtn);
+        await screen.findByTestId("revision-compare-result");
+
+        await user.click(screen.getByTestId("restore-revision-btn-1"));
+        const restoreBanner = await screen.findByTestId("history-feedback-banner");
+        expect(restoreBanner).toHaveTextContent(/Restored r1 as new audited revision r/i);
+
+        // 8. Return for Revision -> Re-submit -> Final Approval Sign-Off (promoting confirmed -> reviewed)
+        await user.click(screen.getByTestId("open-review-governance-btn"));
+        await screen.findByTestId("review-governance-modal");
+        await user.selectOptions(
+          screen.getByLabelText(/Review governance decision/i),
+          "changes_requested"
+        );
+        await user.type(
+          screen.getByLabelText(/Review decision reason/i),
+          "Verify restored revision #1 wording before final sign-off."
+        );
+        await user.click(screen.getByTestId("submit-review-decision-btn"));
+        await waitFor(() => {
+          expect(screen.queryByTestId("review-governance-modal")).not.toBeInTheDocument();
+        });
+
+        // Document is back in_translation -> Submit for Review -> Approve Document
+        await user.click(await screen.findByTestId("submit-for-review-btn"));
+        await waitFor(() => {
+          expect(screen.queryByTestId("submit-for-review-btn")).not.toBeInTheDocument();
+        });
+
+        await user.click(screen.getByTestId("open-review-governance-btn"));
+        await screen.findByTestId("review-governance-modal");
+        await user.selectOptions(
+          screen.getByLabelText(/Review governance decision/i),
+          "approved"
+        );
+        await user.type(
+          screen.getByLabelText(/Review decision reason/i),
+          "Approved for release after full linguistic and tag verification."
+        );
+        await user.click(screen.getByTestId("submit-review-decision-btn"));
+        await waitFor(() => {
+          expect(screen.queryByTestId("review-governance-modal")).not.toBeInTheDocument();
+        });
+
+        // Verify Document Ledger in History records both audited governance decisions & promoted revisions
+        await user.click(screen.getByTestId("history-subtab-doc"));
+        const approvedEntries = await screen.findAllByText(
+          /Approved for release after full linguistic/i
+        );
+        expect(approvedEntries.length).toBeGreaterThanOrEqual(1);
+
+        // 9. Export & download reconstructed OOXML .docx after review & approval
+        await user.click(screen.getByRole("tab", { name: /QA & Export/i }));
+        await user.click(await screen.findByTestId("export-docx-btn"));
+
+        const dlBtn = await screen.findByTestId("download-docx-link");
+        let exportedBlob: Blob | null = null;
+        const createUrlSpy = vi
+          .spyOn(URL, "createObjectURL")
+          .mockImplementation((obj: Blob | MediaSource) => {
+            exportedBlob = obj as Blob;
+            return "blob:http://localhost/live-inc2-export-docx";
+          });
+        const revokeUrlSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+        const anchorClickSpy = vi
+          .spyOn(HTMLAnchorElement.prototype, "click")
+          .mockImplementation(() => {});
+
+        try {
+          await user.click(dlBtn);
+          await waitFor(() => {
+            expect(exportedBlob).not.toBeNull();
+          });
+        } finally {
+          createUrlSpy.mockRestore();
+          revokeUrlSpy.mockRestore();
+          anchorClickSpy.mockRestore();
+        }
+
+        const zipHeader = new Uint8Array(await new Response(exportedBlob!).arrayBuffer());
+        expect([zipHeader[0], zipHeader[1], zipHeader[2], zipHeader[3]]).toEqual([
+          0x50, 0x4b, 0x03, 0x04,
+        ]);
+        unmount();
+      },
+      60000
     );
   }
 );

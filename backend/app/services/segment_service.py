@@ -30,6 +30,7 @@ from app.db.models import (
     Segment,
     SegmentComment,
     SegmentRevision,
+    SegmentTrackedChange,
     SourceFileVersion,
     User,
     ensure_utc,
@@ -51,6 +52,10 @@ from app.domain.tags import (
     parse_tagged_text_to_ast,
     render_plain_text,
     validate_target_tags,
+)
+from app.domain.tracked_changes import (
+    compute_ast_tracked_changes,
+    remap_pending_changes_across_edit,
 )
 from app.qa.engine import evaluate_document_inconsistencies, evaluate_segment_qa
 from app.security.auth import ActorContext
@@ -83,6 +88,39 @@ def _inline_tags_to_specs(tags: list[InlineTag]) -> list[TagSpec]:
     ]
 
 
+def serialize_tracked_change_row(
+    tc: SegmentTrackedChange,
+    users_by_id: dict[str, str],
+) -> dict[str, Any]:
+    return {
+        "id": tc.id,
+        "segment_id": tc.segment_id,
+        "document_id": tc.document_id,
+        "base_revision_no": tc.base_revision_no,
+        "created_revision_no": tc.created_revision_no,
+        "resolved_revision_no": tc.resolved_revision_no,
+        "change_order": tc.change_order,
+        "change_type": tc.change_type,
+        "before_text": tc.before_text,
+        "after_text": tc.after_text,
+        "before_plain": tc.before_plain,
+        "after_plain": tc.after_plain,
+        "context_before": tc.context_before,
+        "context_after": tc.context_after,
+        "current_token_start": tc.current_token_start,
+        "current_token_end": tc.current_token_end,
+        "contains_tags": tc.contains_tags,
+        "status": tc.status,
+        "author_id": tc.author_id,
+        "author_name": users_by_id.get(tc.author_id or "", "System"),
+        "created_at": tc.created_at.isoformat() if tc.created_at else None,
+        "resolved_by_id": tc.resolved_by_id,
+        "resolved_by_name": users_by_id.get(tc.resolved_by_id or "") if tc.resolved_by_id else None,
+        "resolved_at": tc.resolved_at.isoformat() if tc.resolved_at else None,
+        "resolution_note": tc.resolution_note or "",
+    }
+
+
 def serialize_segment_dto(
     seg: Segment,
     breadcrumb: str = "",
@@ -92,6 +130,7 @@ def serialize_segment_dto(
     repetition_count: int = 1,
     open_comments_count: int = 0,
     last_origin: str = "",
+    tracked_changes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     now = utcnow()
     lease_exp = ensure_utc(seg.lease_expires_at)
@@ -111,6 +150,8 @@ def serialize_segment_dto(
         for f in seg.qa_findings
         if f.revision_no == seg.current_revision_no
     ]
+    tc_list = tracked_changes if tracked_changes is not None else []
+    pending_tc_count = sum(1 for tc in tc_list if tc.get("status") == "pending")
     return {
         "id": seg.id,
         "document_id": seg.document_id,
@@ -133,6 +174,9 @@ def serialize_segment_dto(
         "is_repetition": is_repetition,
         "repetition_count": max(1, repetition_count),
         "open_comments_count": open_comments_count,
+        "pending_tracked_changes_count": pending_tc_count,
+        "tracked_changes_count": len(tc_list),
+        "tracked_changes": tc_list,
         "last_origin": last_origin,
         "source_hash": seg.source_hash,
         "context_hash": seg.context_hash,
@@ -171,6 +215,8 @@ def query_document_segments(
     origin_filter: str | None = None,
     repetitions_only: bool = False,
     has_comments: bool = False,
+    has_tracked_changes: bool = False,
+    tracked_change_status: str | None = None,
     offset: int = 0,
     limit: int = 500,
 ) -> dict[str, Any]:
@@ -183,7 +229,7 @@ def query_document_segments(
     status_counts = {str(st): int(cnt) for st, cnt in status_counts_raw}
     total_in_document = sum(status_counts.values())
 
-    # 2. Document repetition counts & open comment counts (2 grouped queries)
+    # 2. Document repetition counts, open comment counts & tracked change counts
     rep_counts = {
         str(sh): int(cnt)
         for sh, cnt in session.execute(
@@ -201,6 +247,43 @@ def query_document_segments(
             .group_by(SegmentComment.segment_id)
         ).all()
     }
+    doc_tc_rows = session.scalars(
+        select(SegmentTrackedChange)
+        .where(SegmentTrackedChange.document_id == document_id)
+        .order_by(
+            SegmentTrackedChange.created_revision_no.asc(),
+            SegmentTrackedChange.change_order.asc(),
+        )
+    ).all()
+    tc_user_ids = {
+        uid
+        for tc in doc_tc_rows
+        for uid in (tc.author_id, tc.resolved_by_id)
+        if uid
+    }
+    tc_users_by_id = (
+        {
+            str(uid): str(disp)
+            for uid, disp in session.execute(
+                select(User.id, User.display_name).where(User.id.in_(tc_user_ids))
+            ).all()
+        }
+        if tc_user_ids
+        else {}
+    )
+    tcs_by_seg_id: dict[str, list[dict[str, Any]]] = {}
+    pending_tc_seg_ids: set[str] = set()
+    any_tc_seg_ids: set[str] = set()
+    status_tc_seg_ids: dict[str, set[str]] = {"pending": set(), "accepted": set(), "rejected": set()}
+    for tc in doc_tc_rows:
+        any_tc_seg_ids.add(tc.segment_id)
+        if tc.status in status_tc_seg_ids:
+            status_tc_seg_ids[tc.status].add(tc.segment_id)
+        if tc.status == "pending":
+            pending_tc_seg_ids.add(tc.segment_id)
+        tcs_by_seg_id.setdefault(tc.segment_id, []).append(
+            serialize_tracked_change_row(tc, tc_users_by_id)
+        )
 
     stmt = (
         select(Segment, DocumentNode.breadcrumb, DocumentNode.story_kind)
@@ -239,6 +322,25 @@ def query_document_segments(
     if has_comments:
         if commented_ids := list(comment_counts.keys()):
             stmt = stmt.where(Segment.id.in_(commented_ids))
+        else:
+            stmt = stmt.where(text("1 = 0"))
+
+    effective_tc_filter = (tracked_change_status or "").strip().lower()
+    if effective_tc_filter in {"pending", "accepted", "rejected"}:
+        matching_tc_ids = list(status_tc_seg_ids[effective_tc_filter])
+        if matching_tc_ids:
+            stmt = stmt.where(Segment.id.in_(matching_tc_ids))
+        else:
+            stmt = stmt.where(text("1 = 0"))
+    elif effective_tc_filter == "any":
+        if any_tc_seg_ids:
+            stmt = stmt.where(Segment.id.in_(list(any_tc_seg_ids)))
+        else:
+            stmt = stmt.where(text("1 = 0"))
+    elif has_tracked_changes:
+        target_ids = list(pending_tc_seg_ids or any_tc_seg_ids)
+        if target_ids:
+            stmt = stmt.where(Segment.id.in_(target_ids))
         else:
             stmt = stmt.where(text("1 = 0"))
 
@@ -283,6 +385,7 @@ def query_document_segments(
             repetition_count=rep_counts.get(seg.source_hash, 1),
             open_comments_count=comment_counts.get(seg.id, 0),
             last_origin=origins_by_seg_id.get(seg.id, ""),
+            tracked_changes=tcs_by_seg_id.get(seg.id, []),
         )
         for seg, crumb, skind in rows
     ]
@@ -292,6 +395,8 @@ def query_document_segments(
         "total_matching": total_matching,
         "matched_count": total_matching,
         "status_counts": status_counts,
+        "pending_tracked_changes_total": sum(1 for tc in doc_tc_rows if tc.status == "pending"),
+        "tracked_changes_total": len(doc_tc_rows),
         "offset": offset,
         "limit": limit,
         "items": items,
@@ -335,7 +440,10 @@ def get_segment_assistance(
     seg = session.scalar(
         select(Segment)
         .where(Segment.id == segment_id, Segment.organisation_id == actor.organisation_id)
-        .options(selectinload(Segment.revisions))
+        .options(
+            selectinload(Segment.revisions),
+            selectinload(Segment.tracked_changes),
+        )
     )
     if seg is None:
         raise CatDomainError(
@@ -388,12 +496,23 @@ def get_segment_assistance(
         target_locale=project.target_locale,
     )
 
-    author_ids = {r.author_id for r in seg.revisions if r.author_id}
+    author_ids = {r.author_id for r in seg.revisions if r.author_id} | {
+        uid
+        for tc in seg.tracked_changes
+        for uid in (tc.author_id, tc.resolved_by_id)
+        if uid
+    }
     authors_by_id = (
         {u.id: u.display_name for u in session.scalars(select(User).where(User.id.in_(author_ids))).all()}
         if author_ids
         else {}
     )
+
+    tcs_by_created_rev: dict[int, int] = {}
+    for tc in seg.tracked_changes:
+        tcs_by_created_rev[tc.created_revision_no] = (
+            tcs_by_created_rev.get(tc.created_revision_no, 0) + 1
+        )
 
     revisions = [
         {
@@ -406,9 +525,18 @@ def get_segment_assistance(
             "author_id": r.author_id,
             "author_name": authors_by_id.get(r.author_id or "", "System"),
             "comment": r.comment,
+            "tracked_changes_count": tcs_by_created_rev.get(r.revision_no, 0),
             "created_at": r.created_at.isoformat() if r.created_at else None,
         }
         for r in sorted(seg.revisions, key=lambda x: x.revision_no, reverse=True)
+    ]
+
+    tracked_changes_serialized = [
+        serialize_tracked_change_row(tc, authors_by_id)
+        for tc in sorted(
+            seg.tracked_changes,
+            key=lambda x: (x.created_revision_no, x.change_order),
+        )
     ]
 
     rich_term_hits = [
@@ -449,6 +577,7 @@ def get_segment_assistance(
             for th in term_hits
         ],
         "revisions": revisions,
+        "tracked_changes": tracked_changes_serialized,
     }
 
 
@@ -463,6 +592,7 @@ def save_segment_target(
     origin: str = "human",
     comment: str = "",
     propagate_repetitions: bool = False,
+    track_changes: bool = False,
     actor: ActorContext,
     settings: Settings,
 ) -> dict[str, Any]:
@@ -472,6 +602,13 @@ def save_segment_target(
             DiagnosticErrorCode.TAG_SYNTAX_INVALID,
             f"Unsupported segment status '{requested_status}'.",
             stage=ProcessingStage.PERSIST_MODEL,
+        )
+    if track_changes and actor.role not in {"reviewer", "pm", "admin"}:
+        raise CatDomainError(
+            DiagnosticErrorCode.AUTHORIZATION_DENIED,
+            f"Role '{actor.role}' cannot record reviewer tracked changes. Reviewer, PM, or Admin role required.",
+            stage=ProcessingStage.PERSIST_MODEL,
+            http_status=403,
         )
     if requested_status in {"reviewed", "locked"} and actor.role not in {"reviewer", "pm", "admin"}:
         raise CatDomainError(
@@ -501,6 +638,7 @@ def save_segment_target(
             selectinload(Segment.inline_tags),
             selectinload(Segment.qa_findings),
             selectinload(Segment.revisions),
+            selectinload(Segment.tracked_changes),
         )
     )
     if session.get_bind().dialect.name == "postgresql":
@@ -629,6 +767,19 @@ def save_segment_target(
             },
         )
 
+    old_target_text = seg.current_target_text
+    computed_tcs = []
+    if track_changes and not same_target:
+        try:
+            computed_tcs = compute_ast_tracked_changes(
+                old_target_text,
+                target_text,
+                tag_lookup=tag_lookup,
+            )
+        except CatDomainError:
+            session.rollback()
+            raise
+
     new_rev_no = seg.current_revision_no + 1
     target_plain = render_plain_text(target_text, tag_lookup) if target_text.strip() else ""
     effective_status = (
@@ -636,10 +787,83 @@ def save_segment_target(
         if not target_text.strip() and requested_status == "untranslated"
         else (requested_status if target_text.strip() else "draft")
     )
+    if track_changes and computed_tcs and effective_status == "reviewed":
+        # Keep segment in confirmed/translated state until pending tracked changes are accepted
+        effective_status = "confirmed" if not blocking_unoverridden else "translated"
 
     effective_origin = origin if origin in {"human", "tm", "mt", "import", "leverage", "review_edit"} else "human"
-    if actor.role == "reviewer" and effective_origin == "human":
+    if track_changes or (actor.role == "reviewer" and effective_origin == "human"):
         effective_origin = "review_edit"
+
+    now_ts = utcnow()
+    existing_pending_tcs = [tc for tc in seg.tracked_changes if tc.status == "pending"]
+    if existing_pending_tcs and not same_target:
+        try:
+            remapped_spans, superseded_ids = remap_pending_changes_across_edit(
+                old_target_text,
+                target_text,
+                [(tc.id, tc.current_token_start, tc.current_token_end) for tc in existing_pending_tcs],
+            )
+        except CatDomainError:
+            remapped_spans = {}
+            superseded_ids = {tc.id for tc in existing_pending_tcs}
+
+        for tc in existing_pending_tcs:
+            if tc.id in remapped_spans:
+                tc.current_token_start, tc.current_token_end = remapped_spans[tc.id]
+            elif tc.id in superseded_ids:
+                tc.status = "accepted" if track_changes else "rejected"
+                tc.resolved_revision_no = new_rev_no
+                tc.resolved_by_id = actor.user_id
+                tc.resolved_at = now_ts
+                tc.resolution_note = f"Superseded by revision r{new_rev_no}"
+
+    if track_changes and computed_tcs:
+        existing_max_order = max((tc.change_order for tc in seg.tracked_changes), default=-1)
+        for offset_idx, ctc in enumerate(computed_tcs):
+            session.add(
+                SegmentTrackedChange(
+                    organisation_id=seg.organisation_id,
+                    project_id=seg.project_id,
+                    document_id=seg.document_id,
+                    segment_id=seg.id,
+                    base_revision_no=based_on_revision_no,
+                    created_revision_no=new_rev_no,
+                    change_order=existing_max_order + 1 + offset_idx,
+                    change_type=ctc.change_type,
+                    before_text=ctc.before_text,
+                    after_text=ctc.after_text,
+                    before_plain=ctc.before_plain,
+                    after_plain=ctc.after_plain,
+                    context_before=ctc.context_before,
+                    context_after=ctc.context_after,
+                    current_token_start=ctc.current_token_start,
+                    current_token_end=ctc.current_token_end,
+                    contains_tags=ctc.contains_tags,
+                    status="pending",
+                    author_id=actor.user_id,
+                    created_at=now_ts,
+                )
+            )
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=project.id,
+            actor_id=actor.user_id,
+            action="tracked_change.created",
+            entity_type="segment",
+            entity_id=seg.id,
+            summary=(
+                f"Reviewer '{actor.display_name}' recorded {len(computed_tcs)} tracked change(s) "
+                f"on segment #{seg.ordinal} (r{based_on_revision_no} → r{new_rev_no})."
+            ),
+            metadata={
+                "ordinal": seg.ordinal,
+                "base_revision_no": based_on_revision_no,
+                "created_revision_no": new_rev_no,
+                "changes_count": len(computed_tcs),
+            },
+        )
 
     rev = SegmentRevision(
         segment_id=seg.id,
@@ -746,10 +970,12 @@ def save_segment_target(
         if peer.id == seg.id:
             has_blocking = peer.has_blocking_qa
 
-    # Auto-write to all writable bound TMs upon confirmation with zero blocking errors
+    has_pending_tcs = bool(computed_tcs) or any(tc.status == "pending" for tc in existing_pending_tcs)
+
+    # Auto-write to all writable bound TMs upon confirmation with zero blocking errors and zero pending tracked changes
     tm_updated = False
     propagated_ids: list[str] = []
-    if is_confirming and not has_blocking:
+    if is_confirming and not has_blocking and not has_pending_tcs:
         tm_cascade = get_project_tm_cascade(session, project)
         for binding in tm_cascade:
             if binding.is_writable:
@@ -814,6 +1040,34 @@ def save_segment_target(
 
     session.commit()
     session.refresh(seg)
+    refreshed_tcs = session.scalars(
+        select(SegmentTrackedChange)
+        .where(SegmentTrackedChange.segment_id == seg.id)
+        .order_by(
+            SegmentTrackedChange.created_revision_no.asc(),
+            SegmentTrackedChange.change_order.asc(),
+        )
+    ).all()
+    tc_uids = {uid for tc in refreshed_tcs for uid in (tc.author_id, tc.resolved_by_id) if uid}
+    tc_users = (
+        {
+            str(uid): str(disp)
+            for uid, disp in session.execute(
+                select(User.id, User.display_name).where(User.id.in_(tc_uids))
+            ).all()
+        }
+        if tc_uids
+        else {}
+    )
+    open_cmt_cnt = int(
+        session.scalar(
+            select(func.count(SegmentComment.id)).where(
+                SegmentComment.segment_id == seg.id,
+                SegmentComment.resolved.is_(False),
+            )
+        )
+        or 0
+    )
     return {
         "idempotent_replay": False,
         "tm_updated": tm_updated,
@@ -823,7 +1077,9 @@ def save_segment_target(
             node.story_kind,
             is_repetition=len(same_hash_segs) > 1,
             repetition_count=len(same_hash_segs),
+            open_comments_count=open_cmt_cnt,
             last_origin=effective_origin,
+            tracked_changes=[serialize_tracked_change_row(tc, tc_users) for tc in refreshed_tcs],
         ),
         "propagated_segment_ids": propagated_ids,
     }

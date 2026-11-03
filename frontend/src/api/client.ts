@@ -8,6 +8,9 @@ import {
   DocumentFindReplaceResponse,
   DocumentLeverageAnalysis,
   DocumentQaSummary,
+  DocumentReviewDecisionDto,
+  DocumentRevisionCompareDto,
+  DocumentRevisionTimelineItem,
   DocumentSummary,
   ExportDeliveryItem,
   ExportDocxResponse,
@@ -23,11 +26,14 @@ import {
   QaOverviewResponse,
   QaProfileSettings,
   ReportsSummaryResponse,
+  ReviewerQueueSummaryResponse,
   SaveSegmentResponse,
   SegmentAssistanceResponse,
   SegmentCommentItem,
   SegmentDto,
   SegmentQueryResponse,
+  SegmentRevisionCompareDto,
+  SegmentRevisionDto,
   TermConceptItem,
   TermHitDto,
   TermbaseResource,
@@ -35,6 +41,7 @@ import {
   TmEntryItem,
   TmMatchDto,
   TmResource,
+  TrackedChangeDto,
   UserProfile,
   VerifiedDocumentPreview,
 } from "../types/cat";
@@ -420,10 +427,63 @@ function mapQaFinding(raw: Record<string, unknown>): QaFindingDto {
   };
 }
 
+function mapTrackedChangeDto(raw: Record<string, unknown>): TrackedChangeDto {
+  const resolvedRev = raw.resolved_revision_no ?? raw.decided_revision_no;
+  return {
+    id: String(raw.id || ""),
+    segment_id: String(raw.segment_id || ""),
+    document_id: String(raw.document_id || ""),
+    ordinal_in_batch: Number(raw.change_order ?? raw.ordinal_in_batch ?? 0),
+    change_type: (raw.change_type as TrackedChangeDto["change_type"]) || "replace",
+    before_fragment: String(raw.before_text ?? raw.before_fragment ?? ""),
+    after_fragment: String(raw.after_text ?? raw.after_fragment ?? ""),
+    before_plain: String(raw.before_plain ?? ""),
+    after_plain: String(raw.after_plain ?? ""),
+    token_start: Number(raw.current_token_start ?? raw.token_start ?? 0),
+    token_end: Number(raw.current_token_end ?? raw.token_end ?? 0),
+    status: (raw.status as TrackedChangeDto["status"]) || "pending",
+    based_on_revision_no: Number(raw.base_revision_no ?? raw.based_on_revision_no ?? 0),
+    proposed_revision_no: Number(raw.created_revision_no ?? raw.proposed_revision_no ?? 0),
+    decided_revision_no:
+      resolvedRev !== null && resolvedRev !== undefined ? Number(resolvedRev) : null,
+    author_id: raw.author_id ? String(raw.author_id) : null,
+    author_name: raw.author_name ? String(raw.author_name) : "System",
+    author_role: raw.author_role ? String(raw.author_role) : null,
+    decided_by_id: raw.resolved_by_id
+      ? String(raw.resolved_by_id)
+      : raw.decided_by_id
+        ? String(raw.decided_by_id)
+        : null,
+    decided_by_name: raw.resolved_by_name
+      ? String(raw.resolved_by_name)
+      : raw.decided_by_name
+        ? String(raw.decided_by_name)
+        : null,
+    decision_note: String(raw.resolution_note ?? raw.decision_note ?? ""),
+    created_at: raw.created_at ? String(raw.created_at) : null,
+    decided_at: raw.resolved_at
+      ? String(raw.resolved_at)
+      : raw.decided_at
+        ? String(raw.decided_at)
+        : null,
+  };
+}
+
+function mapRevisionDiffHunk(raw: Record<string, unknown>) {
+  return {
+    op: (raw.op as "equal" | "insert" | "delete" | "replace") || "equal",
+    before_fragment: String(raw.before_text ?? raw.before_fragment ?? ""),
+    after_fragment: String(raw.after_text ?? raw.after_fragment ?? ""),
+    before_plain: String(raw.before_plain ?? ""),
+    after_plain: String(raw.after_plain ?? ""),
+  };
+}
+
 function mapSegmentDto(raw: Record<string, unknown>): SegmentDto {
   const lease = (raw.lease as Record<string, unknown> | null) || null;
   const rawTags = (raw.inline_tags as Array<Record<string, unknown>>) || [];
   const rawFindings = (raw.qa_findings as Array<Record<string, unknown>>) || [];
+  const rawTrackedChanges = (raw.tracked_changes as Array<Record<string, unknown>>) || [];
   return {
     id: String(raw.id),
     document_id: String(raw.document_id),
@@ -444,6 +504,10 @@ function mapSegmentDto(raw: Record<string, unknown>): SegmentDto {
     is_repetition: Boolean(raw.is_repetition),
     repetition_count: Number(raw.repetition_count || (raw.is_repetition ? 2 : 1)),
     open_comments_count: Number(raw.open_comments_count || 0),
+    pending_tracked_changes_count: Number(raw.pending_tracked_changes_count || 0),
+    accepted_tracked_changes_count: Number(raw.accepted_tracked_changes_count || 0),
+    rejected_tracked_changes_count: Number(raw.rejected_tracked_changes_count || 0),
+    tracked_changes: rawTrackedChanges.map(mapTrackedChangeDto),
     last_origin: raw.last_origin ? String(raw.last_origin) : "",
     inline_tags: rawTags.map(mapInlineTag),
     qa_findings: rawFindings.map(mapQaFinding),
@@ -791,6 +855,8 @@ export const api = {
       origin?: string;
       repetitions_only?: boolean;
       has_comments?: boolean;
+      has_tracked_changes?: boolean;
+      tracked_change_status?: string;
       offset?: number;
       limit?: number;
     } = {}
@@ -803,6 +869,10 @@ export const api = {
     if (params.origin && params.origin !== "all") qs.set("origin", params.origin);
     if (params.repetitions_only) qs.set("repetitions_only", "true");
     if (params.has_comments) qs.set("has_comments", "true");
+    if (params.has_tracked_changes) qs.set("has_tracked_changes", "true");
+    if (params.tracked_change_status && params.tracked_change_status !== "all") {
+      qs.set("tracked_change_status", params.tracked_change_status);
+    }
     qs.set("offset", String(params.offset ?? 0));
     qs.set("limit", String(params.limit ?? 1000));
     const raw = await requestJson<Record<string, unknown>>(
@@ -829,6 +899,7 @@ export const api = {
       origin?: string;
       comment?: string;
       propagate_repetitions?: boolean;
+      track_changes?: boolean;
     }
   ): Promise<SaveSegmentResponse> => {
     const raw = await requestJson<Record<string, unknown>>(
@@ -957,36 +1028,353 @@ export const api = {
         comment: String(r.comment || ""),
         created_at: r.created_at ? String(r.created_at) : null,
       })),
+      tracked_changes: ((raw.tracked_changes as Array<Record<string, unknown>>) || []).map(
+        mapTrackedChangeDto
+      ),
     };
   },
 
-  listSegmentComments: (segmentId: string) =>
-    requestJson<{ items: SegmentCommentItem[] }>(`/api/v1/segments/${segmentId}/comments`),
+  /* Release 2 Increment 2: Reviewer Queue, Tracked Changes, Revisions & Governance */
+  getReviewerQueue: async (
+    scope = "awaiting_review",
+    search = ""
+  ): Promise<ReviewerQueueSummaryResponse> => {
+    const qs = new URLSearchParams();
+    qs.set("scope", scope);
+    if (search.trim()) qs.set("search", search.trim());
+    const raw = await requestJson<Record<string, unknown>>(
+      `/api/v1/reviews/queue?${qs.toString()}`
+    );
+    const kpis = (raw.kpis || raw.summary || {}) as Record<string, unknown>;
+    return {
+      summary: {
+        assigned_to_me_in_review: Number(
+          kpis.assigned_to_me_in_review ?? kpis.assigned_awaiting_review ?? 0
+        ),
+        awaiting_review_total: Number(
+          kpis.awaiting_review_total ?? kpis.in_review_queue ?? 0
+        ),
+        documents_with_pending_changes: Number(
+          kpis.documents_with_pending_changes ?? kpis.pending_tracked_changes ?? 0
+        ),
+        documents_with_blocking_qa: Number(
+          kpis.documents_with_blocking_qa ??
+            kpis.documents_with_issues_or_comments ??
+            0
+        ),
+        recently_reviewed: Number(
+          kpis.recently_reviewed ?? kpis.approved_documents ?? 0
+        ),
+      },
+      scope: String(raw.scope || scope),
+      items: (raw.items as DocumentSummary[]) || [],
+    };
+  },
+
+  listDocumentTrackedChanges: async (documentId: string, status = "all") => {
+    const qs = new URLSearchParams();
+    if (status && status !== "all") qs.set("status", status);
+    const raw = await requestJson<Record<string, unknown>>(
+      `/api/v1/documents/${documentId}/tracked-changes?${qs.toString()}`
+    );
+    const items = ((raw.items as Array<Record<string, unknown>>) || []).map(
+      mapTrackedChangeDto
+    );
+    return {
+      document_id: String(raw.document_id || documentId),
+      pending_count: Number(raw.pending_count || 0),
+      accepted_count: Number(raw.accepted_count || 0),
+      rejected_count: Number(raw.rejected_count || 0),
+      items,
+    };
+  },
+
+  listSegmentTrackedChanges: async (segmentId: string) => {
+    const raw = await requestJson<Record<string, unknown>>(
+      `/api/v1/segments/${segmentId}/tracked-changes`
+    );
+    return {
+      segment_id: String(raw.segment_id || segmentId),
+      current_revision_no: Number(raw.current_revision_no || 0),
+      pending_count: Number(raw.pending_count || 0),
+      accepted_count: Number(raw.accepted_count || 0),
+      rejected_count: Number(raw.rejected_count || 0),
+      items: ((raw.items as Array<Record<string, unknown>>) || []).map(
+        mapTrackedChangeDto
+      ),
+    };
+  },
+
+  proposeSegmentTrackedChanges: async (
+    segmentId: string,
+    payload: {
+      target_text: string;
+      based_on_revision_no: number;
+      idempotency_key: string;
+      comment?: string;
+    }
+  ) => {
+    const raw = await requestJson<Record<string, unknown>>(
+      `/api/v1/segments/${segmentId}/tracked-changes`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+    return {
+      segment: mapSegmentDto(raw.segment as Record<string, unknown>),
+      tracked_changes: ((raw.tracked_changes as Array<Record<string, unknown>>) || []).map(
+        mapTrackedChangeDto
+      ),
+      pending_count: Number(raw.pending_count || 0),
+      idempotent_replay: Boolean(raw.idempotent_replay),
+    };
+  },
+
+  decideTrackedChange: async (
+    changeId: string,
+    payload: {
+      decision: "accept" | "reject";
+      note?: string;
+      based_on_revision_no?: number | null;
+    }
+  ) => {
+    const raw = await requestJson<Record<string, unknown>>(
+      `/api/v1/tracked-changes/${changeId}/decision`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+    return {
+      segment: mapSegmentDto(raw.segment as Record<string, unknown>),
+      change: mapTrackedChangeDto(raw.change as Record<string, unknown>),
+      pending_count: Number(raw.pending_count || 0),
+      tm_updated: Boolean(raw.tm_updated),
+    };
+  },
+
+  decideAllSegmentTrackedChanges: async (
+    segmentId: string,
+    payload: {
+      decision: "accept" | "reject";
+      note?: string;
+      based_on_revision_no?: number | null;
+    }
+  ) => {
+    const raw = await requestJson<Record<string, unknown>>(
+      `/api/v1/segments/${segmentId}/tracked-changes/decision-all`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+    return {
+      segment: mapSegmentDto(raw.segment as Record<string, unknown>),
+      decided_count: Number(raw.decided_count || 0),
+      decision: String(raw.decision || payload.decision),
+      pending_count: Number(raw.pending_count || 0),
+      tm_updated: Boolean(raw.tm_updated),
+    };
+  },
+
+  listSegmentRevisions: (segmentId: string) =>
+    requestJson<{
+      segment_id: string;
+      current_revision_no: number;
+      items: SegmentRevisionDto[];
+    }>(`/api/v1/segments/${segmentId}/revisions`),
+
+  compareSegmentRevisions: async (
+    segmentId: string,
+    fromRev: number,
+    toRev: number
+  ): Promise<SegmentRevisionCompareDto> => {
+    const raw = await requestJson<Record<string, unknown>>(
+      `/api/v1/segments/${segmentId}/revisions/compare?from_rev=${fromRev}&to_rev=${toRev}`
+    );
+    const rawSpans = ((raw.spans || raw.diff_hunks) as Array<Record<string, unknown>>) || [];
+    return {
+      segment_id: String(raw.segment_id || segmentId),
+      ordinal: Number(raw.ordinal || 0),
+      source_text: String(raw.source_text || ""),
+      source_plain: String(raw.source_plain || ""),
+      from_revision: raw.from_revision as SegmentRevisionDto,
+      to_revision: raw.to_revision as SegmentRevisionDto,
+      identical: Boolean(raw.identical),
+      diff_hunks: rawSpans.map(mapRevisionDiffHunk),
+    };
+  },
+
+  restoreSegmentRevision: async (
+    segmentId: string,
+    revisionNo: number,
+    payload: {
+      based_on_revision_no: number;
+      reason?: string;
+      status?: string;
+    }
+  ) => {
+    const raw = await requestJson<Record<string, unknown>>(
+      `/api/v1/segments/${segmentId}/revisions/${revisionNo}/restore`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+    const seg = mapSegmentDto(raw.segment as Record<string, unknown>);
+    return {
+      segment: seg,
+      restored_from_revision_no: Number(raw.restored_from_revision_no || revisionNo),
+      new_revision_no: Number(raw.new_revision_no || seg.current_revision_no || 0),
+      tm_updated: Boolean(raw.tm_updated),
+    };
+  },
+
+  listDocumentRevisions: (documentId: string, limit = 100) =>
+    requestJson<{
+      document_id: string;
+      total_revisions: number;
+      items: DocumentRevisionTimelineItem[];
+      review_decisions: DocumentReviewDecisionDto[];
+    }>(`/api/v1/documents/${documentId}/revisions?limit=${limit}`),
+
+  compareDocumentRevisions: async (
+    documentId: string,
+    beforeTimestamp = "",
+    afterTimestamp?: string
+  ): Promise<DocumentRevisionCompareDto> => {
+    const qs = new URLSearchParams();
+    if (beforeTimestamp) qs.set("before", beforeTimestamp);
+    if (afterTimestamp) qs.set("after", afterTimestamp);
+    const qsStr = qs.toString();
+    const raw = await requestJson<Record<string, unknown>>(
+      `/api/v1/documents/${documentId}/revisions/compare${qsStr ? `?${qsStr}` : ""}`
+    );
+    const rawItems = (raw.items as Array<Record<string, unknown>>) || [];
+    return {
+      document_id: String(raw.document_id || documentId),
+      before_timestamp: String(raw.before_timestamp || beforeTimestamp),
+      after_timestamp: String(raw.after_timestamp || afterTimestamp || ""),
+      changed_segments_count: Number(raw.changed_segments_count || rawItems.length),
+      items: rawItems.map((it) => ({
+        segment_id: String(it.segment_id || ""),
+        ordinal: Number(it.ordinal || 0),
+        source_plain: String(it.source_plain || ""),
+        before_revision_no: Number(it.before_revision_no ?? it.from_revision_no ?? 0),
+        after_revision_no: Number(it.after_revision_no ?? it.to_revision_no ?? 0),
+        before_text: String(it.before_text ?? ""),
+        after_text: String(it.after_text ?? ""),
+        before_status: String(it.before_status ?? ""),
+        after_status: String(it.after_status ?? ""),
+        after_author_name: String(it.after_author_name ?? it.to_author_name ?? "System"),
+        diff_hunks: (((it.spans || it.diff_hunks) as Array<Record<string, unknown>>) || []).map(
+          mapRevisionDiffHunk
+        ),
+      })),
+    };
+  },
+
+  listDocumentReviewDecisions: (documentId: string) =>
+    requestJson<{ document_id: string; items: DocumentReviewDecisionDto[] }>(
+      `/api/v1/documents/${documentId}/review-decisions`
+    ),
+
+  submitDocumentReviewDecision: async (
+    documentId: string,
+    payload: {
+      decision: "approved" | "rejected" | "changes_requested" | "returned_for_revision";
+      reason?: string;
+      mark_confirmed_as_reviewed?: boolean;
+    }
+  ) => {
+    const raw = await requestJson<Record<string, unknown>>(
+      `/api/v1/documents/${documentId}/review-decision`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+    const dec = (raw.decision_record || raw.decision || {}) as DocumentReviewDecisionDto;
+    return {
+      document: raw.document as DocumentSummary,
+      decision_record: dec,
+    };
+  },
+
+  listDocumentComments: async (documentId: string, status = "all") => {
+    const qs = new URLSearchParams();
+    if (status === "open" || status === "unresolved") qs.set("unresolved_only", "true");
+    const qsStr = qs.toString();
+    const raw = await requestJson<Record<string, unknown>>(
+      `/api/v1/documents/${documentId}/comments${qsStr ? `?${qsStr}` : ""}`
+    );
+    const items = (
+      Array.isArray(raw.threads)
+        ? raw.threads
+        : Array.isArray(raw.items)
+          ? raw.items
+          : []
+    ) as SegmentCommentItem[];
+    return {
+      document_id: String(raw.document_id ?? documentId),
+      unresolved_count: Number(raw.unresolved_count ?? raw.open_count ?? 0),
+      total_count: Number(raw.total_count ?? items.length),
+      items,
+    };
+  },
+
+  listSegmentComments: async (segmentId: string) => {
+    const raw = await requestJson<Record<string, unknown>>(
+      `/api/v1/segments/${segmentId}/comments`
+    );
+    const items = (
+      Array.isArray(raw.threads)
+        ? raw.threads
+        : Array.isArray(raw.items)
+          ? raw.items
+          : []
+    ) as SegmentCommentItem[];
+    return {
+      items,
+      flat_count: Number(
+        raw.flat_count ?? (Array.isArray(raw.items) ? raw.items.length : items.length)
+      ),
+    };
+  },
 
   addSegmentComment: (
     segmentId: string,
     comment_kind: SegmentCommentItem["comment_kind"],
-    body: string
+    body: string,
+    options?: {
+      parent_comment_id?: string | null;
+      mentioned_user_ids?: string[];
+    }
   ) =>
-    requestJson<{
-      id: string;
-      segment_id: string;
-      segment_status: string;
-      current_revision_no: number;
-      comment_kind: string;
-      body: string;
-      author_name: string;
-      resolved: boolean;
-      created_at: string;
-    }>(`/api/v1/segments/${segmentId}/comments`, {
+    requestJson<
+      SegmentCommentItem & {
+        segment_status: string;
+        current_revision_no: number;
+      }
+    >(`/api/v1/segments/${segmentId}/comments`, {
       method: "POST",
-      body: JSON.stringify({ comment_kind, body }),
+      body: JSON.stringify({
+        comment_kind,
+        body,
+        parent_comment_id: options?.parent_comment_id ?? null,
+        mentioned_user_ids: options?.mentioned_user_ids ?? [],
+      }),
     }),
 
-  resolveSegmentComment: (commentId: string, resolved: boolean) =>
-    requestJson<{ id: string; resolved: boolean }>(`/api/v1/comments/${commentId}`, {
+  resolveSegmentComment: (
+    commentId: string,
+    resolved: boolean,
+    reopen_reason = ""
+  ) =>
+    requestJson<SegmentCommentItem>(`/api/v1/comments/${commentId}`, {
       method: "PATCH",
-      body: JSON.stringify({ resolved }),
+      body: JSON.stringify({ resolved, reopen_reason }),
     }),
 
   reviewSegmentAction: (
