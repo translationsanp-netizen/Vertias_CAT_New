@@ -78,8 +78,10 @@ from app.security.auth import (
 from app.services.audit_service import record_audit_event
 from app.services.document_service import (
     get_document_details,
+    get_documents_details_batch,
     rerun_document_qa,
     resolve_document_and_version,
+    serialize_project_summaries_batch,
 )
 from app.storage.artifacts import ArtifactStore
 
@@ -279,7 +281,7 @@ def build_enterprise_router(
             .where(Project.organisation_id == actor.organisation_id)
             .order_by(Project.updated_at.desc())
         ).all()
-        project_summaries = [serialize_project_summary(session, p) for p in projects]
+        project_summaries = serialize_project_summaries_batch(session, projects)
         active_projects = [ps for ps in project_summaries if ps["status"] != "archived"]
 
         ready_sfvs = session.scalars(
@@ -292,22 +294,30 @@ def build_enterprise_router(
         ).all()
 
         projects_by_id = {p.id: p for p in projects}
-        active_sfvs = [
+        candidate_sfvs = [
             sfv for sfv in ready_sfvs
             if sfv.project_id in projects_by_id and projects_by_id[sfv.project_id].status != "archived"
         ]
 
+        docs_for_candidates = (
+            {
+                d.source_file_version_id: d
+                for d in session.scalars(
+                    select(DocumentModel).where(
+                        DocumentModel.source_file_version_id.in_([s.id for s in candidate_sfvs])
+                    )
+                ).all()
+            }
+            if candidate_sfvs
+            else {}
+        )
+        active_sfvs = [sfv for sfv in candidate_sfvs if sfv.id in docs_for_candidates]
+
         my_assigned_count = 0
         pending_reviews_count = 0
         overdue_count = 0
-        recent_documents: list[dict[str, Any]] = []
 
         for sfv in active_sfvs:
-            doc = session.scalar(
-                select(DocumentModel).where(DocumentModel.source_file_version_id == sfv.id)
-            )
-            if doc is None:
-                continue
             is_mine = (
                 sfv.assigned_translator_id == actor.user_id
                 or sfv.assigned_reviewer_id == actor.user_id
@@ -320,8 +330,18 @@ def build_enterprise_router(
             if due_dt and due_dt < now and sfv.workflow_status not in {"approved", "delivered"}:
                 overdue_count += 1
 
-            if len(recent_documents) < 8:
-                details = get_document_details(session, doc.id, actor)
+        top_sfvs = active_sfvs[:8]
+        top_docs_map = {sfv.id: docs_for_candidates[sfv.id] for sfv in top_sfvs}
+        top_details_by_sfv = get_documents_details_batch(
+            session,
+            top_sfvs,
+            actor,
+            docs_by_sfv_id=top_docs_map,
+        )
+        recent_documents: list[dict[str, Any]] = []
+        for sfv in top_sfvs:
+            details = top_details_by_sfv.get(sfv.id)
+            if details is not None:
                 details["project_name"] = projects_by_id[sfv.project_id].name
                 recent_documents.append(details)
 
@@ -402,7 +422,7 @@ def build_enterprise_router(
             .order_by(SourceFileVersion.updated_at.desc())
         ).all()
 
-        items: list[dict[str, Any]] = []
+        matched_sfvs: list[tuple[SourceFileVersion, Project, bool, bool]] = []
         q = (search or "").strip().lower()
         for sfv in sfvs:
             proj = projects.get(sfv.project_id)
@@ -424,10 +444,19 @@ def build_enterprise_router(
             if q and q not in sfv.logical_filename.lower() and q not in proj.name.lower():
                 continue
 
-            doc = session.scalar(select(DocumentModel).where(DocumentModel.source_file_version_id == sfv.id))
-            if doc is None:
+            matched_sfvs.append((sfv, proj, is_mine_trans, is_mine_rev))
+
+        details_by_sfv = get_documents_details_batch(
+            session,
+            [sfv for sfv, _, _, _ in matched_sfvs],
+            actor,
+        )
+
+        items: list[dict[str, Any]] = []
+        for sfv, proj, is_mine_trans, is_mine_rev in matched_sfvs:
+            detail = details_by_sfv.get(sfv.id)
+            if detail is None:
                 continue
-            detail = get_document_details(session, doc.id, actor)
             due_dt = ensure_utc(sfv.due_at)
             detail["project_name"] = proj.name
             detail["client_name"] = proj.client_name
@@ -1666,7 +1695,8 @@ def build_enterprise_router(
             .where(Project.organisation_id == actor.organisation_id)
             .order_by(Project.updated_at.desc())
         ).all()
-        project_rows = [serialize_project_summary(session, p) for p in projects if p.status != "archived"]
+        active_projects = [p for p in projects if p.status != "archived"]
+        project_rows = serialize_project_summaries_batch(session, active_projects)
 
         users = session.scalars(
             select(User).where(User.organisation_id == actor.organisation_id).order_by(User.display_name.asc())
@@ -1677,6 +1707,23 @@ def build_enterprise_router(
                 SourceFileVersion.state == "ready",
             )
         ).all()
+
+        words_by_sfv_id = (
+            {
+                sfv_id: int(words or 0)
+                for sfv_id, words in session.execute(
+                    select(
+                        DocumentModel.source_file_version_id,
+                        func.coalesce(func.sum(Segment.word_count), 0),
+                    )
+                    .join(Segment, Segment.document_id == DocumentModel.id)
+                    .where(DocumentModel.source_file_version_id.in_([s.id for s in sfvs]))
+                    .group_by(DocumentModel.source_file_version_id)
+                ).all()
+            }
+            if sfvs
+            else {}
+        )
 
         workload_by_user: dict[str, dict[str, Any]] = {
             u.id: {
@@ -1692,15 +1739,7 @@ def build_enterprise_router(
             for u in users
         }
         for sfv in sfvs:
-            doc = session.scalar(select(DocumentModel).where(DocumentModel.source_file_version_id == sfv.id))
-            words = 0
-            if doc:
-                words = int(
-                    session.scalar(
-                        select(func.coalesce(func.sum(Segment.word_count), 0)).where(Segment.document_id == doc.id)
-                    )
-                    or 0
-                )
+            words = words_by_sfv_id.get(sfv.id, 0)
             if sfv.assigned_translator_id in workload_by_user:
                 workload_by_user[sfv.assigned_translator_id]["assigned_translation_docs"] += 1
                 workload_by_user[sfv.assigned_translator_id]["assigned_words"] += words
@@ -1867,16 +1906,46 @@ def build_enterprise_router(
         require_roles(actor, {"admin"}, "inspect system infrastructure diagnostics")
         dialect = session.get_bind().dialect.name
         serverless = is_serverless_environment()
-        artifacts = session.scalars(
-            select(Artifact).where(Artifact.organisation_id == actor.organisation_id)
+        total_registered = int(
+            session.scalar(
+                select(func.count(Artifact.id)).where(
+                    Artifact.organisation_id == actor.organisation_id
+                )
+            )
+            or 0
+        )
+        sample_artifacts = session.scalars(
+            select(Artifact)
+            .where(Artifact.organisation_id == actor.organisation_id)
+            .order_by(Artifact.created_at.desc())
+            .limit(50)
         ).all()
+
         verified_ok = 0
+        remote_head_ok = 0
+        sampled_count = 0
+        remote_heads_used = 0
+        max_remote_heads = 5
         missing_or_corrupt: list[dict[str, str]] = []
-        for art in artifacts[:200]:
+
+        for art in sample_artifacts:
+            allow_head = artifact_store.backend_kind == "r2" and remote_heads_used < max_remote_heads
             try:
-                _ = artifact_store.resolve_verified_path(art)
-                verified_ok += 1
+                outcome = artifact_store.verify_diagnostic_sample(
+                    art,
+                    allow_remote_head=allow_head,
+                )
+                if outcome == "verified_sha256":
+                    verified_ok += 1
+                    sampled_count += 1
+                elif outcome == "verified_remote_head":
+                    remote_head_ok += 1
+                    remote_heads_used += 1
+                    sampled_count += 1
             except CatDomainError as exc:
+                if allow_head and artifact_store.backend_kind == "r2":
+                    remote_heads_used += 1
+                sampled_count += 1
                 missing_or_corrupt.append(
                     {"artifact_id": art.id, "kind": art.kind, "error_code": str(exc.code)}
                 )
@@ -1912,8 +1981,15 @@ def build_enterprise_router(
             "serverless_ephemeral": serverless,
             "persist_artifacts_in_db": settings.persist_artifacts_in_db,
             "artifact_integrity": {
-                "total_registered": len(artifacts),
+                "total_registered": total_registered,
+                "sampled_count": sampled_count,
                 "verified_sha256_ok": verified_ok,
+                "remote_head_ok": remote_head_ok,
+                "verification_mode": (
+                    "r2_cache_sha256_plus_head_sample"
+                    if artifact_store.backend_kind == "r2"
+                    else "local_sha256_sample"
+                ),
                 "issues": missing_or_corrupt,
             },
             "job_states": {k: int(v) for k, v in job_counts.items()},

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import uuid
-from typing import Any
+from typing import Any, BinaryIO
 
-from sqlalchemy import func, select
+from sqlalchemy import case, delete, func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import Settings
@@ -24,6 +25,7 @@ from app.db.models import (
     SegmentRevision,
     SourceFileVersion,
     User,
+    ensure_utc,
     utcnow,
 )
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
@@ -35,7 +37,7 @@ from app.interchange.xliff import export_document_xliff12
 from app.qa.engine import evaluate_document_inconsistencies, evaluate_segment_qa
 from app.security.auth import ActorContext
 from app.services.audit_service import record_audit_event
-from app.services.term_service import recognize_terms_for_segment
+from app.services.term_service import build_termbase_matcher
 from app.storage.artifacts import ArtifactStore, sanitize_display_filename
 
 DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -77,7 +79,7 @@ def ingest_docx_into_project(
     session: Session,
     *,
     project_id: str,
-    file_bytes: bytes,
+    file_bytes: bytes | BinaryIO,
     filename: str,
     extraction_options: dict[str, Any] | None = None,
     idempotency_key: str | None = None,
@@ -211,21 +213,29 @@ def ingest_docx_into_project(
             latest_ready_prior.state = "superseded"
 
         carried_over_count = 0
+        now_ts = utcnow()
+        node_rows: list[DocumentNode] = []
+        seg_rows: list[Segment] = []
+        tag_rows: list[InlineTag] = []
+        rev_rows: list[SegmentRevision] = []
+
         for nd_data in parsed.nodes:
-            node_row = DocumentNode(
-                document_id=doc_model.id,
-                parent_id=None,
-                node_type=nd_data.node_type,
-                story_kind=nd_data.story_kind,
-                part_name=nd_data.part_name,
-                structural_path=nd_data.structural_path,
-                breadcrumb=nd_data.breadcrumb,
-                locator_json=nd_data.locator_json,
-                order_index=nd_data.order_index,
-                translatable=nd_data.translatable,
+            node_id = str(uuid.uuid4())
+            node_rows.append(
+                DocumentNode(
+                    id=node_id,
+                    document_id=doc_model.id,
+                    parent_id=None,
+                    node_type=nd_data.node_type,
+                    story_kind=nd_data.story_kind,
+                    part_name=nd_data.part_name,
+                    structural_path=nd_data.structural_path,
+                    breadcrumb=nd_data.breadcrumb,
+                    locator_json=nd_data.locator_json,
+                    order_index=nd_data.order_index,
+                    translatable=nd_data.translatable,
+                )
             )
-            session.add(node_row)
-            session.flush()
 
             for seg_data in nd_data.segments:
                 matched_prior = (
@@ -245,36 +255,40 @@ def ingest_docx_into_project(
                     init_status = matched_prior.status
                     carried_over_count += 1
 
-                seg_row = Segment(
-                    organisation_id=actor.organisation_id,
-                    project_id=project.id,
-                    document_id=doc_model.id,
-                    node_id=node_row.id,
-                    natural_key=seg_data.natural_key,
-                    ordinal=seg_data.ordinal,
-                    ordinal_in_node=seg_data.ordinal_in_node,
-                    source_text=seg_data.source_text,
-                    source_plain=seg_data.source_plain,
-                    source_norm=seg_data.source_norm,
-                    source_hash=seg_data.source_hash,
-                    context_hash=seg_data.context_hash,
-                    tag_signature=seg_data.tag_signature,
-                    word_count=seg_data.word_count,
-                    char_count=seg_data.char_count,
-                    status=init_status,
-                    current_revision_no=init_rev,
-                    current_target_text=init_target,
-                    current_target_plain=init_plain,
-                    has_blocking_qa=False,
-                    qa_warning_count=0,
+                seg_id = str(uuid.uuid4())
+                seg_rows.append(
+                    Segment(
+                        id=seg_id,
+                        organisation_id=actor.organisation_id,
+                        project_id=project.id,
+                        document_id=doc_model.id,
+                        node_id=node_id,
+                        natural_key=seg_data.natural_key,
+                        ordinal=seg_data.ordinal,
+                        ordinal_in_node=seg_data.ordinal_in_node,
+                        source_text=seg_data.source_text,
+                        source_plain=seg_data.source_plain,
+                        source_norm=seg_data.source_norm,
+                        source_hash=seg_data.source_hash,
+                        context_hash=seg_data.context_hash,
+                        tag_signature=seg_data.tag_signature,
+                        word_count=seg_data.word_count,
+                        char_count=seg_data.char_count,
+                        status=init_status,
+                        current_revision_no=init_rev,
+                        current_target_text=init_target,
+                        current_target_plain=init_plain,
+                        has_blocking_qa=False,
+                        qa_warning_count=0,
+                        updated_at=now_ts,
+                    )
                 )
-                session.add(seg_row)
-                session.flush()
 
                 for seq_no, tspec in enumerate(seg_data.tags, 1):
-                    session.add(
+                    tag_rows.append(
                         InlineTag(
-                            segment_id=seg_row.id,
+                            id=str(uuid.uuid4()),
+                            segment_id=seg_id,
                             sequence_no=seq_no,
                             tag_code=tspec.tag_code,
                             kind=tspec.kind,
@@ -286,9 +300,10 @@ def ingest_docx_into_project(
                     )
 
                 if init_rev == 1:
-                    session.add(
+                    rev_rows.append(
                         SegmentRevision(
-                            segment_id=seg_row.id,
+                            id=str(uuid.uuid4()),
+                            segment_id=seg_id,
                             revision_no=1,
                             based_on_revision_no=0,
                             target_text=init_target,
@@ -297,10 +312,24 @@ def ingest_docx_into_project(
                             status=init_status,
                             origin="leverage",
                             author_id=actor.user_id,
-                            idempotency_key=f"leverage:{sfv.id}:{seg_row.id}",
+                            idempotency_key=f"leverage:{sfv.id}:{seg_id}",
                             comment=f"Carried over from v{next_version_no - 1}",
+                            created_at=now_ts,
                         )
                     )
+
+        for start_i in range(0, len(node_rows), 250):
+            session.add_all(node_rows[start_i : start_i + 250])
+            session.flush()
+        for start_i in range(0, len(seg_rows), 250):
+            session.add_all(seg_rows[start_i : start_i + 250])
+            session.flush()
+        for start_i in range(0, len(tag_rows), 500):
+            session.add_all(tag_rows[start_i : start_i + 500])
+            session.flush()
+        for start_i in range(0, len(rev_rows), 250):
+            session.add_all(rev_rows[start_i : start_i + 250])
+            session.flush()
 
         job = ProcessingJob(
             organisation_id=actor.organisation_id,
@@ -388,116 +417,386 @@ def ingest_docx_into_project(
         raise
 
 
-def get_document_details(session: Session, document_id: str, actor: ActorContext) -> dict[str, Any]:
-    doc, sfv = resolve_document_and_version(session, document_id, actor)
-    src_art = session.get(Artifact, sfv.source_artifact_id)
+def serialize_project_summaries_batch(
+    session: Session,
+    projects: Sequence[Project],
+) -> list[dict[str, Any]]:
+    """Serialize project summaries in O(1) batched SQL queries without N+1 per-project joins."""
+    if not projects:
+        return []
 
-    status_rows = session.execute(
-        select(Segment.status, func.count(Segment.id), func.coalesce(func.sum(Segment.word_count), 0))
-        .where(Segment.document_id == doc.id)
-        .group_by(Segment.status)
+    project_ids = [p.id for p in projects]
+
+    sfv_counts_rows = session.execute(
+        select(
+            SourceFileVersion.project_id,
+            SourceFileVersion.state,
+            func.count(SourceFileVersion.id),
+        )
+        .where(
+            SourceFileVersion.project_id.in_(project_ids),
+            SourceFileVersion.state.in_(["ready", "superseded"]),
+        )
+        .group_by(SourceFileVersion.project_id, SourceFileVersion.state)
     ).all()
-    by_status = {st: {"segments": int(cnt), "words": int(words)} for st, cnt, words in status_rows}
-    total_segs = sum(v["segments"] for v in by_status.values())
-    total_words = sum(v["words"] for v in by_status.values())
-    completed_segs = sum(
-        by_status.get(s, {"segments": 0})["segments"]
-        for s in ("confirmed", "reviewed", "locked")
-    )
-    completed_words = sum(
-        by_status.get(s, {"words": 0})["words"]
-        for s in ("confirmed", "reviewed", "locked")
-    )
-    reviewed_segs = sum(
-        by_status.get(s, {"segments": 0})["segments"]
-        for s in ("reviewed", "locked")
-    )
-    translated_or_better = sum(
-        by_status.get(s, {"segments": 0})["segments"]
-        for s in ("translated", "confirmed", "reviewed", "locked")
-    )
+    ready_docs_by_proj: dict[str, int] = {}
+    superseded_by_proj: dict[str, int] = {}
+    for pid, st, cnt in sfv_counts_rows:
+        if st == "ready":
+            ready_docs_by_proj[pid] = int(cnt)
+        elif st == "superseded":
+            superseded_by_proj[pid] = int(cnt)
 
-    blocking_count = session.scalar(
-        select(func.count(Segment.id)).where(
-            Segment.document_id == doc.id,
-            Segment.has_blocking_qa.is_(True),
+    failed_jobs_by_proj = {
+        pid: int(cnt)
+        for pid, cnt in session.execute(
+            select(ProcessingJob.project_id, func.count(ProcessingJob.id))
+            .where(
+                ProcessingJob.project_id.in_(project_ids),
+                ProcessingJob.state.in_(["failed_retryable", "failed_final"]),
+            )
+            .group_by(ProcessingJob.project_id)
+        ).all()
+        if pid is not None
+    }
+
+    seg_agg_rows = session.execute(
+        select(
+            SourceFileVersion.project_id,
+            Segment.status,
+            func.count(Segment.id),
+            func.coalesce(func.sum(Segment.word_count), 0),
         )
-    ) or 0
-    warning_segs = session.scalar(
-        select(func.count(Segment.id)).where(
-            Segment.document_id == doc.id,
-            Segment.qa_warning_count > 0,
+        .join(DocumentModel, DocumentModel.id == Segment.document_id)
+        .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
+        .where(
+            SourceFileVersion.project_id.in_(project_ids),
+            SourceFileVersion.state == "ready",
         )
-    ) or 0
-    open_comments = session.scalar(
-        select(func.count(SegmentComment.id)).where(
-            SegmentComment.document_id == doc.id,
-            SegmentComment.resolved.is_(False),
+        .group_by(SourceFileVersion.project_id, Segment.status)
+    ).all()
+
+    total_segs_by_proj: dict[str, int] = {}
+    confirmed_segs_by_proj: dict[str, int] = {}
+    reviewed_segs_by_proj: dict[str, int] = {}
+    total_words_by_proj: dict[str, int] = {}
+    confirmed_words_by_proj: dict[str, int] = {}
+
+    for pid, st, cnt, words in seg_agg_rows:
+        c = int(cnt)
+        w = int(words)
+        total_segs_by_proj[pid] = total_segs_by_proj.get(pid, 0) + c
+        total_words_by_proj[pid] = total_words_by_proj.get(pid, 0) + w
+        if st in {"confirmed", "reviewed", "locked"}:
+            confirmed_segs_by_proj[pid] = confirmed_segs_by_proj.get(pid, 0) + c
+            confirmed_words_by_proj[pid] = confirmed_words_by_proj.get(pid, 0) + w
+        if st in {"reviewed", "locked"}:
+            reviewed_segs_by_proj[pid] = reviewed_segs_by_proj.get(pid, 0) + c
+
+    qa_agg_rows = session.execute(
+        select(
+            SourceFileVersion.project_id,
+            QaFinding.severity,
+            func.count(QaFinding.id),
         )
-    ) or 0
-    deliveries_count = session.scalar(
-        select(func.count(ExportDelivery.id)).where(ExportDelivery.document_id == doc.id)
-    ) or 0
+        .join(Segment, Segment.id == QaFinding.segment_id)
+        .join(DocumentModel, DocumentModel.id == Segment.document_id)
+        .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
+        .where(
+            SourceFileVersion.project_id.in_(project_ids),
+            SourceFileVersion.state == "ready",
+            QaFinding.revision_no == Segment.current_revision_no,
+            QaFinding.overridden.is_(False),
+            QaFinding.severity.in_(["error", "warning"]),
+        )
+        .group_by(SourceFileVersion.project_id, QaFinding.severity)
+    ).all()
 
-    translator_user = session.get(User, sfv.assigned_translator_id) if sfv.assigned_translator_id else None
-    reviewer_user = session.get(User, sfv.assigned_reviewer_id) if sfv.assigned_reviewer_id else None
+    qa_errors_by_proj: dict[str, int] = {}
+    qa_warnings_by_proj: dict[str, int] = {}
+    for pid, sev, cnt in qa_agg_rows:
+        if sev == "error":
+            qa_errors_by_proj[pid] = int(cnt)
+        elif sev == "warning":
+            qa_warnings_by_proj[pid] = int(cnt)
 
-    completion_pct = round((100.0 * completed_segs / total_segs), 1) if total_segs else 0.0
+    user_ids = {
+        uid
+        for p in projects
+        for uid in (p.project_manager_id, p.default_translator_id, p.default_reviewer_id)
+        if uid
+    }
+    users_by_id = (
+        {
+            uid: disp
+            for uid, disp in session.execute(
+                select(User.id, User.display_name).where(User.id.in_(user_ids))
+            ).all()
+        }
+        if user_ids
+        else {}
+    )
 
-    return {
-        "id": doc.id,
-        "project_id": sfv.project_id,
-        "source_file_version_id": sfv.id,
-        "source_artifact_id": sfv.source_artifact_id,
-        "source_sha256": src_art.sha256 if src_art else "",
-        "size_bytes": int(src_art.size_bytes) if src_art else 0,
-        "filename": sfv.logical_filename,
-        "version_number": sfv.version_number,
-        "state": sfv.state,
-        "version_state": sfv.state,
-        "workflow_status": sfv.workflow_status,
-        "assigned_translator_id": sfv.assigned_translator_id,
-        "assigned_translator_name": translator_user.display_name if translator_user else None,
-        "assigned_reviewer_id": sfv.assigned_reviewer_id,
-        "assigned_reviewer_name": reviewer_user.display_name if reviewer_user else None,
-        "due_at": sfv.due_at.isoformat() if sfv.due_at else None,
-        "format": doc.format,
-        "filter_id": sfv.filter_id,
-        "filter_version": sfv.filter_version,
-        "parser_version": sfv.filter_version,
-        "segmentation_profile_version": sfv.segmentation_profile_version,
-        "segmentation_version": sfv.segmentation_profile_version,
-        "source_locale": sfv.source_locale,
-        "target_locale": sfv.target_locale,
-        "source_rtl": is_rtl_locale(sfv.source_locale),
-        "target_rtl": is_rtl_locale(sfv.target_locale),
-        "total_segments": total_segs,
-        "total_words": total_words,
-        "confirmed_words": completed_words,
-        "status_counts": by_status,
-        "blocking_qa_segments": int(blocking_count),
-        "open_qa_errors": int(blocking_count),
-        "open_qa_warnings": int(warning_segs),
-        "completion_pct": completion_pct,
-        "part_inventory": doc.part_inventory_json or [],
-        "warnings": doc.warnings_json or [],
-        "open_comments_count": int(open_comments),
-        "deliveries_count": int(deliveries_count),
-        "progress": {
+    now = utcnow()
+    out: list[dict[str, Any]] = []
+    for p in projects:
+        active_cnt = ready_docs_by_proj.get(p.id, 0)
+        sup_cnt = superseded_by_proj.get(p.id, 0)
+        tot_segs = total_segs_by_proj.get(p.id, 0)
+        conf_segs = confirmed_segs_by_proj.get(p.id, 0)
+        rev_segs = reviewed_segs_by_proj.get(p.id, 0)
+        tot_words = total_words_by_proj.get(p.id, 0)
+        conf_words = confirmed_words_by_proj.get(p.id, 0)
+        due_dt = ensure_utc(p.due_at)
+        is_overdue = bool(due_dt and due_dt < now and p.status not in {"completed", "archived"})
+
+        out.append(
+            {
+                "id": p.id,
+                "name": p.name,
+                "description": p.description,
+                "client_name": p.client_name,
+                "domain": p.domain,
+                "source_locale": p.source_locale,
+                "target_locale": p.target_locale,
+                "source_rtl": is_rtl_locale(p.source_locale),
+                "target_rtl": is_rtl_locale(p.target_locale),
+                "status": p.status,
+                "segmentation_profile_version": p.segmentation_profile_version,
+                "primary_tm_id": p.primary_tm_id,
+                "primary_termbase_id": p.primary_termbase_id,
+                "project_manager_id": p.project_manager_id,
+                "project_manager_name": users_by_id.get(p.project_manager_id or ""),
+                "default_translator_id": p.default_translator_id,
+                "default_translator_name": users_by_id.get(p.default_translator_id or ""),
+                "default_reviewer_id": p.default_reviewer_id,
+                "default_reviewer_name": users_by_id.get(p.default_reviewer_id or ""),
+                "due_at": p.due_at.isoformat() if p.due_at else None,
+                "archived_at": p.archived_at.isoformat() if p.archived_at else None,
+                "is_overdue": is_overdue,
+                "active_documents_count": active_cnt,
+                "superseded_versions_count": sup_cnt,
+                "total_versions_count": active_cnt + sup_cnt,
+                "failed_jobs_count": failed_jobs_by_proj.get(p.id, 0),
+                "total_segments": tot_segs,
+                "confirmed_segments": conf_segs,
+                "reviewed_segments": rev_segs,
+                "total_words": tot_words,
+                "confirmed_words": conf_words,
+                "qa_open_errors": qa_errors_by_proj.get(p.id, 0),
+                "qa_open_warnings": qa_warnings_by_proj.get(p.id, 0),
+                "completion_pct": round(100.0 * conf_segs / tot_segs, 1) if tot_segs else 0.0,
+                "created_at": p.created_at.isoformat() if p.created_at else None,
+                "updated_at": p.updated_at.isoformat() if p.updated_at else None,
+            }
+        )
+    return out
+
+
+def serialize_project_summary(session: Session, project: Project) -> dict[str, Any]:
+    return serialize_project_summaries_batch(session, [project])[0]
+
+
+def get_documents_details_batch(
+    session: Session,
+    sfvs: Sequence[SourceFileVersion],
+    actor: ActorContext,
+    *,
+    docs_by_sfv_id: dict[str, DocumentModel] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Serialize document details for multiple SourceFileVersions in O(1) batched SQL queries."""
+    valid_sfvs = [sfv for sfv in sfvs if sfv.organisation_id == actor.organisation_id]
+    if not valid_sfvs:
+        return {}
+
+    sfv_ids = [sfv.id for sfv in valid_sfvs]
+    if docs_by_sfv_id is None:
+        docs = session.scalars(
+            select(DocumentModel).where(DocumentModel.source_file_version_id.in_(sfv_ids))
+        ).all()
+        resolved_docs_by_sfv = {d.source_file_version_id: d for d in docs}
+    else:
+        resolved_docs_by_sfv = docs_by_sfv_id
+
+    if not resolved_docs_by_sfv:
+        return {}
+
+    doc_ids = [d.id for d in resolved_docs_by_sfv.values()]
+    art_ids = {sfv.source_artifact_id for sfv in valid_sfvs if sfv.id in resolved_docs_by_sfv}
+    arts_by_id = (
+        {
+            aid: (sha, int(sz))
+            for aid, sha, sz in session.execute(
+                select(Artifact.id, Artifact.sha256, Artifact.size_bytes).where(Artifact.id.in_(art_ids))
+            ).all()
+        }
+        if art_ids
+        else {}
+    )
+
+    by_status_per_doc: dict[str, dict[str, dict[str, int]]] = {}
+    for did, st, cnt, words in session.execute(
+        select(
+            Segment.document_id,
+            Segment.status,
+            func.count(Segment.id),
+            func.coalesce(func.sum(Segment.word_count), 0),
+        )
+        .where(Segment.document_id.in_(doc_ids))
+        .group_by(Segment.document_id, Segment.status)
+    ).all():
+        by_status_per_doc.setdefault(did, {})[st] = {"segments": int(cnt), "words": int(words)}
+
+    qa_flags_by_doc = {
+        did: (int(blocking or 0), int(warnings or 0))
+        for did, blocking, warnings in session.execute(
+            select(
+                Segment.document_id,
+                func.coalesce(func.sum(case((Segment.has_blocking_qa.is_(True), 1), else_=0)), 0),
+                func.coalesce(func.sum(case((Segment.qa_warning_count > 0, 1), else_=0)), 0),
+            )
+            .where(Segment.document_id.in_(doc_ids))
+            .group_by(Segment.document_id)
+        ).all()
+    }
+
+    open_comments_by_doc = {
+        did: int(cnt)
+        for did, cnt in session.execute(
+            select(SegmentComment.document_id, func.count(SegmentComment.id))
+            .where(
+                SegmentComment.document_id.in_(doc_ids),
+                SegmentComment.resolved.is_(False),
+            )
+            .group_by(SegmentComment.document_id)
+        ).all()
+    }
+
+    deliveries_by_doc = {
+        did: int(cnt)
+        for did, cnt in session.execute(
+            select(ExportDelivery.document_id, func.count(ExportDelivery.id))
+            .where(ExportDelivery.document_id.in_(doc_ids))
+            .group_by(ExportDelivery.document_id)
+        ).all()
+    }
+
+    user_ids = {
+        uid
+        for sfv in valid_sfvs
+        for uid in (sfv.assigned_translator_id, sfv.assigned_reviewer_id)
+        if uid
+    }
+    users_by_id = (
+        {
+            uid: disp
+            for uid, disp in session.execute(
+                select(User.id, User.display_name).where(User.id.in_(user_ids))
+            ).all()
+        }
+        if user_ids
+        else {}
+    )
+
+    details_by_sfv_id: dict[str, dict[str, Any]] = {}
+    for sfv in valid_sfvs:
+        doc = resolved_docs_by_sfv.get(sfv.id)
+        if doc is None:
+            continue
+
+        by_status = by_status_per_doc.get(doc.id, {})
+        total_segs = sum(v["segments"] for v in by_status.values())
+        total_words = sum(v["words"] for v in by_status.values())
+        completed_segs = sum(
+            by_status.get(s, {"segments": 0})["segments"]
+            for s in ("confirmed", "reviewed", "locked")
+        )
+        completed_words = sum(
+            by_status.get(s, {"words": 0})["words"]
+            for s in ("confirmed", "reviewed", "locked")
+        )
+        reviewed_segs = sum(
+            by_status.get(s, {"segments": 0})["segments"]
+            for s in ("reviewed", "locked")
+        )
+        translated_or_better = sum(
+            by_status.get(s, {"segments": 0})["segments"]
+            for s in ("translated", "confirmed", "reviewed", "locked")
+        )
+
+        blocking_count, warning_segs = qa_flags_by_doc.get(doc.id, (0, 0))
+        open_comments = open_comments_by_doc.get(doc.id, 0)
+        deliveries_count = deliveries_by_doc.get(doc.id, 0)
+        src_sha, src_size = arts_by_id.get(sfv.source_artifact_id, ("", 0))
+        completion_pct = round((100.0 * completed_segs / total_segs), 1) if total_segs else 0.0
+
+        details_by_sfv_id[sfv.id] = {
+            "id": doc.id,
+            "project_id": sfv.project_id,
+            "source_file_version_id": sfv.id,
+            "source_artifact_id": sfv.source_artifact_id,
+            "source_sha256": src_sha,
+            "size_bytes": src_size,
+            "filename": sfv.logical_filename,
+            "version_number": sfv.version_number,
+            "state": sfv.state,
+            "version_state": sfv.state,
+            "workflow_status": sfv.workflow_status,
+            "assigned_translator_id": sfv.assigned_translator_id,
+            "assigned_translator_name": users_by_id.get(sfv.assigned_translator_id or ""),
+            "assigned_reviewer_id": sfv.assigned_reviewer_id,
+            "assigned_reviewer_name": users_by_id.get(sfv.assigned_reviewer_id or ""),
+            "due_at": sfv.due_at.isoformat() if sfv.due_at else None,
+            "format": doc.format,
+            "filter_id": sfv.filter_id,
+            "filter_version": sfv.filter_version,
+            "parser_version": sfv.filter_version,
+            "segmentation_profile_version": sfv.segmentation_profile_version,
+            "segmentation_version": sfv.segmentation_profile_version,
+            "source_locale": sfv.source_locale,
+            "target_locale": sfv.target_locale,
+            "source_rtl": is_rtl_locale(sfv.source_locale),
+            "target_rtl": is_rtl_locale(sfv.target_locale),
             "total_segments": total_segs,
             "total_words": total_words,
-            "confirmed_segments": completed_segs,
             "confirmed_words": completed_words,
-            "reviewed_segments": reviewed_segs,
-            "translated_or_confirmed_segments": translated_or_better,
+            "status_counts": by_status,
+            "blocking_qa_segments": blocking_count,
+            "open_qa_errors": blocking_count,
+            "open_qa_warnings": warning_segs,
             "completion_pct": completion_pct,
-            "by_status": by_status,
-            "segments_with_blocking_qa": int(blocking_count),
-            "segments_with_warnings": int(warning_segs),
-        },
-        "created_at": doc.created_at.isoformat() if doc.created_at else None,
-        "updated_at": sfv.updated_at.isoformat() if sfv.updated_at else (doc.created_at.isoformat() if doc.created_at else None),
-    }
+            "part_inventory": doc.part_inventory_json or [],
+            "warnings": doc.warnings_json or [],
+            "open_comments_count": open_comments,
+            "deliveries_count": deliveries_count,
+            "progress": {
+                "total_segments": total_segs,
+                "total_words": total_words,
+                "confirmed_segments": completed_segs,
+                "confirmed_words": completed_words,
+                "reviewed_segments": reviewed_segs,
+                "translated_or_confirmed_segments": translated_or_better,
+                "completion_pct": completion_pct,
+                "by_status": by_status,
+                "segments_with_blocking_qa": blocking_count,
+                "segments_with_warnings": warning_segs,
+            },
+            "created_at": doc.created_at.isoformat() if doc.created_at else None,
+            "updated_at": sfv.updated_at.isoformat()
+            if sfv.updated_at
+            else (doc.created_at.isoformat() if doc.created_at else None),
+        }
+    return details_by_sfv_id
+
+
+def get_document_details(session: Session, document_id: str, actor: ActorContext) -> dict[str, Any]:
+    doc, sfv = resolve_document_and_version(session, document_id, actor)
+    return get_documents_details_batch(
+        session,
+        [sfv],
+        actor,
+        docs_by_sfv_id={sfv.id: doc},
+    )[sfv.id]
 
 
 def override_qa_finding(
@@ -830,23 +1129,59 @@ def rerun_document_qa(
     segments = session.scalars(
         select(Segment)
         .where(Segment.document_id == doc.id)
-        .options(selectinload(Segment.inline_tags), selectinload(Segment.qa_findings))
+        .options(selectinload(Segment.inline_tags))
         .order_by(Segment.ordinal.asc())
     ).all()
+    segments_by_id = {s.id: s for s in segments}
 
-    for seg in segments:
-        if seg.current_revision_no == 0 and not seg.current_target_text.strip():
-            continue
-        existing_overrides = {
-            f.rule_id: (f.overridden, f.override_reason, f.overridden_by, f.overridden_at)
-            for f in seg.qa_findings
-            if f.revision_no == seg.current_revision_no and f.overridden
-        }
-        for old_f in list(seg.qa_findings):
-            if old_f.revision_no == seg.current_revision_no and old_f.scope == "segment":
-                session.delete(old_f)
-        session.flush()
+    term_matcher = build_termbase_matcher(
+        session,
+        termbase_id=project.primary_termbase_id,
+        source_locale=sfv.source_locale,
+        target_locale=sfv.target_locale,
+    )
 
+    existing_doc_findings = session.scalars(
+        select(QaFinding).where(QaFinding.document_id == doc.id)
+    ).all()
+
+    evaluated_segments = [
+        seg
+        for seg in segments
+        if not (seg.current_revision_no == 0 and not seg.current_target_text.strip())
+    ]
+    evaluated_seg_ids = {s.id for s in evaluated_segments}
+
+    overrides_by_seg_id: dict[str, dict[str, tuple[bool, str | None, str | None, Any]]] = {}
+    delete_finding_ids: list[str] = []
+
+    for f in existing_doc_findings:
+        if f.scope == "document":
+            delete_finding_ids.append(f.id)
+        elif f.scope == "segment" and f.segment_id in evaluated_seg_ids:
+            seg_ref = segments_by_id[f.segment_id]
+            if f.revision_no == seg_ref.current_revision_no:
+                if f.overridden:
+                    overrides_by_seg_id.setdefault(f.segment_id, {})[f.rule_id] = (
+                        f.overridden,
+                        f.override_reason,
+                        f.overridden_by,
+                        f.overridden_at,
+                    )
+                delete_finding_ids.append(f.id)
+
+    for idx in range(0, len(delete_finding_ids), 500):
+        chunk = delete_finding_ids[idx : idx + 500]
+        session.execute(
+            delete(QaFinding).where(QaFinding.id.in_(chunk)),
+            execution_options={"synchronize_session": False},
+        )
+
+    now_ts = utcnow()
+    new_qa_rows: list[QaFinding] = []
+
+    for seg in evaluated_segments:
+        existing_overrides = overrides_by_seg_id.get(seg.id, {})
         tag_specs = [
             TagSpec(
                 tag_code=t.tag_code,
@@ -858,13 +1193,7 @@ def rerun_document_qa(
             )
             for t in sorted(seg.inline_tags, key=lambda x: x.sequence_no)
         ]
-        terms = recognize_terms_for_segment(
-            session,
-            termbase_id=project.primary_termbase_id,
-            source_plain=seg.source_plain,
-            source_locale=sfv.source_locale,
-            target_locale=sfv.target_locale,
-        )
+        terms = term_matcher.recognize(seg.source_plain)
         issues = evaluate_segment_qa(
             source_text=seg.source_text,
             source_plain=seg.source_plain,
@@ -875,10 +1204,11 @@ def rerun_document_qa(
             recognized_terms=terms,
             require_non_empty=seg.status in {"confirmed", "reviewed", "locked"},
         )
-        new_rows: list[QaFinding] = []
+        seg_new_rows: list[QaFinding] = []
         for iss in issues:
             ovr = existing_overrides.get(iss.rule_id)
             row = QaFinding(
+                id=str(uuid.uuid4()),
                 document_id=doc.id,
                 segment_id=seg.id,
                 revision_no=seg.current_revision_no,
@@ -892,29 +1222,25 @@ def rerun_document_qa(
                 overridden_at=ovr[3] if (ovr and iss.can_override) else None,
                 message=iss.message,
                 details_json=iss.details,
+                created_at=now_ts,
             )
-            session.add(row)
-            new_rows.append(row)
-        session.flush()
-        seg.has_blocking_qa = any(r.severity == "error" and not r.overridden for r in new_rows)
-        seg.qa_warning_count = sum(1 for r in new_rows if r.severity == "warning" and not r.overridden)
+            seg_new_rows.append(row)
+        new_qa_rows.extend(seg_new_rows)
+        seg.has_blocking_qa = any(r.severity == "error" and not r.overridden for r in seg_new_rows)
+        seg.qa_warning_count = sum(1 for r in seg_new_rows if r.severity == "warning" and not r.overridden)
 
-    # Also evaluate document-wide translation consistency
+    # Also evaluate document-wide translation consistency in O(N)
     pairs = [
         (s.id, s.ordinal, s.source_hash, s.current_target_plain.strip())
         for s in segments
     ]
     inconsistencies = evaluate_document_inconsistencies(pairs)
-    for old_doc_f in session.scalars(
-        select(QaFinding).where(QaFinding.document_id == doc.id, QaFinding.scope == "document")
-    ).all():
-        session.delete(old_doc_f)
-    session.flush()
     for seg_id, iss in inconsistencies.items():
-        seg_obj = next((s for s in segments if s.id == seg_id), None)
+        seg_obj = segments_by_id.get(seg_id)
         if seg_obj is not None:
-            session.add(
+            new_qa_rows.append(
                 QaFinding(
+                    id=str(uuid.uuid4()),
                     document_id=doc.id,
                     segment_id=seg_obj.id,
                     revision_no=seg_obj.current_revision_no,
@@ -925,9 +1251,14 @@ def rerun_document_qa(
                     overridden=False,
                     message=iss.message,
                     details_json=iss.details,
+                    created_at=now_ts,
                 )
             )
             seg_obj.qa_warning_count += 1
+
+    for start_i in range(0, len(new_qa_rows), 500):
+        session.add_all(new_qa_rows[start_i : start_i + 500])
+        session.flush()
 
     record_audit_event(
         session,
@@ -942,6 +1273,7 @@ def rerun_document_qa(
     blocking_segs = sum(1 for s in segments if s.has_blocking_qa)
     total_warnings = sum(s.qa_warning_count for s in segments)
     session.commit()
+    session.expire_all()
     return {
         "status": "completed",
         "document_id": doc.id,

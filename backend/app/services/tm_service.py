@@ -304,13 +304,14 @@ def lookup_tm_matches(
             ).fetchall()
             candidate_ids = [r[0] for r in rows if r[0] not in seen_ids]
     elif dialect_name == "postgresql" and len(s_norm) >= 3:
+        session.execute(text("SET LOCAL pg_trgm.similarity_threshold = 0.18"))
         rows = session.execute(
             text(
                 """
                 SELECT id FROM tm_entries
                 WHERE tm_id = :tmid
                   AND status != 'deprecated'
-                  AND similarity(source_norm, :q) >= 0.18
+                  AND source_norm % :q
                 ORDER BY similarity(source_norm, :q) DESC
                 LIMIT 100
                 """

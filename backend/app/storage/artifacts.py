@@ -18,9 +18,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import threading
 from typing import TYPE_CHECKING, BinaryIO, Protocol
 
 from sqlalchemy.orm import Session
@@ -75,6 +77,8 @@ class ArtifactStore(Protocol):
     def read_verified_bytes(self, artifact: Artifact) -> bytes: ...
 
     def is_artifact_present(self, artifact: Artifact) -> bool: ...
+
+    def verify_diagnostic_sample(self, artifact: Artifact, *, allow_remote_head: bool = True) -> str: ...
 
 
 def _stage_to_quarantine(
@@ -272,6 +276,11 @@ class LocalImmutableArtifactStore:
         path = self.resolve_verified_path(artifact)
         return path.read_bytes()
 
+    def verify_diagnostic_sample(self, artifact: Artifact, *, allow_remote_head: bool = True) -> str:
+        _ = allow_remote_head
+        self.resolve_verified_path(artifact)
+        return "verified_sha256"
+
 
 def _hmac_sha256(key: bytes, msg: str) -> bytes:
     return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
@@ -313,6 +322,7 @@ class R2ImmutableArtifactStore:
         region: str = "auto",
         key_prefix: str = "tmu-cat/",
         timeout_seconds: float = 30.0,
+        cache_max_bytes: int = 128 * 1024 * 1024,
     ) -> None:
         self.root_dir = root_dir
         self.quarantine_dir = root_dir / "_quarantine"
@@ -327,9 +337,71 @@ class R2ImmutableArtifactStore:
         if self.key_prefix and not self.key_prefix.endswith("/"):
             self.key_prefix += "/"
         self.timeout_seconds = timeout_seconds
+        self.cache_max_bytes = max(0, int(cache_max_bytes))
+        self._cache_lock = threading.Lock()
+        self._cache_lru: OrderedDict[Path, int] = OrderedDict()
 
         self.quarantine_dir.mkdir(parents=True, exist_ok=True)
         self.objects_dir.mkdir(parents=True, exist_ok=True)
+        self._rebuild_cache_index()
+
+    def _rebuild_cache_index(self) -> None:
+        with self._cache_lock:
+            self._cache_lru.clear()
+            if not self.objects_dir.exists():
+                return
+            entries: list[tuple[int, str, Path, int]] = []
+            for p in self.objects_dir.rglob("*"):
+                if p.is_file():
+                    try:
+                        st = p.stat()
+                        entries.append((st.st_mtime_ns, str(p), p, st.st_size))
+                    except OSError:
+                        continue
+            entries.sort(key=lambda item: (item[0], item[1]))
+            for _, _, p, sz in entries:
+                self._cache_lru[p] = sz
+
+    def cached_bytes(self) -> int:
+        """Return total bytes currently stored in the local R2 read-through cache."""
+        with self._cache_lock:
+            stale = [p for p in self._cache_lru if not p.is_file()]
+            for p in stale:
+                self._cache_lru.pop(p, None)
+            return sum(self._cache_lru.values())
+
+    def _touch_and_evict_cache(self, active_path: Path, size_bytes: int) -> None:
+        with self._cache_lock:
+            # Prune any externally removed cache files first
+            stale = [p for p in self._cache_lru if p != active_path and not p.is_file()]
+            for p in stale:
+                self._cache_lru.pop(p, None)
+
+            if active_path.is_file():
+                self._cache_lru.pop(active_path, None)
+                self._cache_lru[active_path] = max(0, int(size_bytes))
+                try:
+                    os.utime(active_path, None)
+                except OSError:
+                    pass
+
+            total = sum(self._cache_lru.values())
+            if total <= self.cache_max_bytes:
+                return
+
+            for cand_path in list(self._cache_lru.keys()):
+                if total <= self.cache_max_bytes:
+                    break
+                if cand_path == active_path:
+                    continue
+                cand_sz = self._cache_lru.pop(cand_path, 0)
+                total -= cand_sz
+                try:
+                    if cand_path.exists():
+                        cand_path.chmod(0o644)
+                        cand_path.unlink(missing_ok=True)
+                except OSError:
+                    cand_path.unlink(missing_ok=True)
 
     def _remote_key(self, object_key: str) -> str:
         clean = object_key.lstrip("/")
@@ -342,7 +414,8 @@ class R2ImmutableArtifactStore:
         method: str,
         object_key: str,
         *,
-        payload: bytes | None = None,
+        payload: bytes | BinaryIO | None = None,
+        content_length: int | None = None,
         payload_sha256: str | None = None,
         content_type: str | None = None,
     ) -> urllib.request.Request:
@@ -366,9 +439,12 @@ class R2ImmutableArtifactStore:
         now = datetime.now(timezone.utc)
         amz_date = now.strftime("%Y%m%dT%H%M%SZ")
         date_stamp = now.strftime("%Y%m%d")
-        content_hash = payload_sha256 or (
-            hashlib.sha256(payload).hexdigest() if payload is not None else _UNSIGNED_PAYLOAD
-        )
+        if payload_sha256:
+            content_hash = payload_sha256
+        elif isinstance(payload, (bytes, bytearray)):
+            content_hash = hashlib.sha256(payload).hexdigest()
+        else:
+            content_hash = _UNSIGNED_PAYLOAD
 
         headers_to_sign: dict[str, str] = {
             "host": parsed_ep.netloc,
@@ -417,7 +493,9 @@ class R2ImmutableArtifactStore:
         }
         if content_type:
             req_headers["Content-Type"] = content_type
-        if payload is not None:
+        if content_length is not None:
+            req_headers["Content-Length"] = str(content_length)
+        elif isinstance(payload, (bytes, bytearray)):
             req_headers["Content-Length"] = str(len(payload))
 
         return urllib.request.Request(url=url, data=payload, headers=req_headers, method=method.upper())
@@ -440,23 +518,24 @@ class R2ImmutableArtifactStore:
         artifact_id = str(uuid.uuid4())
         object_key = f"{organisation_id}/{kind}/{staged.sha256[:2]}/{artifact_id}_{staged.sha256[:16]}{ext}"
 
-        body_bytes = staged.temp_path.read_bytes()
-        req = self._build_signed_request(
-            "PUT",
-            object_key,
-            payload=body_bytes,
-            payload_sha256=staged.sha256,
-            content_type=media_type,
-        )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
-                if resp.status not in (200, 201, 204):
-                    raise CatDomainError(
-                        DiagnosticErrorCode.INTERNAL_UNEXPECTED,
-                        f"Cloudflare R2 PUT returned unexpected status {resp.status}.",
-                        stage=ProcessingStage.QUARANTINE_HASH,
-                        http_status=502,
-                    )
+            with staged.temp_path.open("rb") as body_stream:
+                req = self._build_signed_request(
+                    "PUT",
+                    object_key,
+                    payload=body_stream,
+                    content_length=staged.size_bytes,
+                    payload_sha256=staged.sha256,
+                    content_type=media_type,
+                )
+                with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                    if resp.status not in (200, 201, 204):
+                        raise CatDomainError(
+                            DiagnosticErrorCode.INTERNAL_UNEXPECTED,
+                            f"Cloudflare R2 PUT returned unexpected status {resp.status}.",
+                            stage=ProcessingStage.QUARANTINE_HASH,
+                            http_status=502,
+                        )
         except urllib.error.HTTPError as exc:
             s3_code = _extract_s3_error_code(exc)
             detail_suffix = f" ({s3_code})" if s3_code else ""
@@ -477,13 +556,17 @@ class R2ImmutableArtifactStore:
                 recovery_hint="Verify TMU_CAT_R2_ENDPOINT_URL network reachability.",
             ) from exc
 
-        cache_path = self.objects_dir / object_key
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(staged.temp_path, cache_path)
-        try:
-            os.chmod(cache_path, 0o444)
-        except OSError:
-            pass
+        if self.cache_max_bytes > 0 and staged.size_bytes <= self.cache_max_bytes:
+            cache_path = self.objects_dir / object_key
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(staged.temp_path, cache_path)
+            try:
+                os.chmod(cache_path, 0o444)
+            except OSError:
+                pass
+            self._touch_and_evict_cache(cache_path, staged.size_bytes)
+        else:
+            staged.temp_path.unlink(missing_ok=True)
 
         artifact = Artifact(
             id=artifact_id,
@@ -518,17 +601,90 @@ class R2ImmutableArtifactStore:
         except Exception:
             return False
 
+    def verify_diagnostic_sample(self, artifact: Artifact, *, allow_remote_head: bool = True) -> str:
+        """Verify locally cached copy by SHA-256 or spot-check remote R2 object via HEAD without GET downloads."""
+        cache_path = self.objects_dir / artifact.object_key
+        if cache_path.is_file():
+            _verify_file_sha256(cache_path, artifact)
+            return "verified_sha256"
+        if not allow_remote_head:
+            return "skipped_uncached"
+
+        empty_sha = hashlib.sha256(b"").hexdigest()
+        req = self._build_signed_request("HEAD", artifact.object_key, payload_sha256=empty_sha)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                if not (200 <= resp.status < 300):
+                    raise CatDomainError(
+                        DiagnosticErrorCode.INTERNAL_UNEXPECTED,
+                        f"Cloudflare R2 HEAD returned unexpected status {resp.status} for '{artifact.id}'.",
+                        stage=ProcessingStage.QUARANTINE_HASH,
+                        http_status=502,
+                    )
+                cl_raw = resp.headers.get("Content-Length")
+                if cl_raw is not None:
+                    try:
+                        remote_size = int(cl_raw)
+                    except ValueError:
+                        remote_size = int(artifact.size_bytes)
+                    if remote_size != int(artifact.size_bytes):
+                        raise CatDomainError(
+                            DiagnosticErrorCode.ARTIFACT_HASH_MISMATCH,
+                            f"Cloudflare R2 object size mismatch for artifact '{artifact.id}'.",
+                            stage=ProcessingStage.QUARANTINE_HASH,
+                            http_status=500,
+                            diagnostics={
+                                "artifact_id": artifact.id,
+                                "expected_size_bytes": int(artifact.size_bytes),
+                                "actual_size_bytes": remote_size,
+                            },
+                        )
+                return "verified_remote_head"
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                if artifact.inline_blob is not None:
+                    return "verified_remote_head"
+                raise CatDomainError(
+                    DiagnosticErrorCode.ARTIFACT_MISSING,
+                    f"Registered artifact '{artifact.id}' ({artifact.kind}) is missing from Cloudflare R2 bucket '{self.bucket_name}'.",
+                    stage=ProcessingStage.QUARANTINE_HASH,
+                    http_status=500,
+                    diagnostics={"artifact_id": artifact.id, "kind": artifact.kind, "object_key": artifact.object_key},
+                ) from exc
+            s3_code = _extract_s3_error_code(exc)
+            detail_suffix = f" ({s3_code})" if s3_code else ""
+            raise CatDomainError(
+                DiagnosticErrorCode.INTERNAL_UNEXPECTED,
+                f"Cloudflare R2 HEAD failed with HTTP {exc.code}{detail_suffix} for artifact '{artifact.id}'.",
+                stage=ProcessingStage.QUARANTINE_HASH,
+                http_status=502,
+                diagnostics={"http_status": exc.code, "s3_error_code": s3_code, "artifact_id": artifact.id},
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise CatDomainError(
+                DiagnosticErrorCode.INTERNAL_UNEXPECTED,
+                f"Failed reaching Cloudflare R2 while checking artifact '{artifact.id}': {exc.reason}",
+                stage=ProcessingStage.QUARANTINE_HASH,
+                http_status=502,
+            ) from exc
+
     def resolve_verified_path(self, artifact: Artifact) -> Path:
         """Return verified local cache path, fetching & SHA-256-verifying from Cloudflare R2 on cache miss."""
         cache_path = self.objects_dir / artifact.object_key
         if cache_path.is_file():
             _verify_file_sha256(cache_path, artifact)
+            try:
+                sz = cache_path.stat().st_size
+            except OSError:
+                sz = int(artifact.size_bytes)
+            self._touch_and_evict_cache(cache_path, sz)
             return cache_path
 
         empty_sha = hashlib.sha256(b"").hexdigest()
         req = self._build_signed_request("GET", artifact.object_key, payload_sha256=empty_sha)
         fetch_tmp = self.quarantine_dir / f"r2_fetch_{uuid.uuid4().hex}.tmp"
         hasher = hashlib.sha256()
+        fetched_size = 0
 
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp, fetch_tmp.open("wb") as out:
@@ -538,6 +694,7 @@ class R2ImmutableArtifactStore:
                         break
                     out.write(chunk)
                     hasher.update(chunk)
+                    fetched_size += len(chunk)
         except urllib.error.HTTPError as exc:
             fetch_tmp.unlink(missing_ok=True)
             if exc.code == 404:
@@ -545,6 +702,7 @@ class R2ImmutableArtifactStore:
                     cache_path.parent.mkdir(parents=True, exist_ok=True)
                     cache_path.write_bytes(artifact.inline_blob)
                     _verify_file_sha256(cache_path, artifact)
+                    self._touch_and_evict_cache(cache_path, len(artifact.inline_blob))
                     return cache_path
                 raise CatDomainError(
                     DiagnosticErrorCode.ARTIFACT_MISSING,
@@ -590,15 +748,17 @@ class R2ImmutableArtifactStore:
 
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            if not cache_path.exists():
-                os.replace(fetch_tmp, cache_path)
-                try:
-                    os.chmod(cache_path, 0o444)
-                except OSError:
-                    pass
+            with self._cache_lock:
+                if not cache_path.exists():
+                    os.replace(fetch_tmp, cache_path)
+                    try:
+                        os.chmod(cache_path, 0o444)
+                    except OSError:
+                        pass
         finally:
             fetch_tmp.unlink(missing_ok=True)
 
+        self._touch_and_evict_cache(cache_path, fetched_size)
         return cache_path
 
     def read_verified_bytes(self, artifact: Artifact) -> bytes:
@@ -620,6 +780,7 @@ def create_artifact_store(settings: Settings) -> LocalImmutableArtifactStore | R
             region=settings.r2_region,
             key_prefix=settings.r2_key_prefix,
             timeout_seconds=settings.r2_http_timeout_seconds,
+            cache_max_bytes=settings.r2_cache_max_bytes,
         )
     return LocalImmutableArtifactStore(
         root_dir=settings.storage_root,

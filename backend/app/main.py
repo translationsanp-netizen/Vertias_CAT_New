@@ -35,6 +35,7 @@ from app.db.models import (
     QaFinding,
     Segment,
     SourceFileVersion,
+    TermConcept,
     Termbase,
     TmEntry,
     TranslationMemory,
@@ -43,7 +44,7 @@ from app.db.models import (
     utcnow,
 )
 from app.db.session import DatabaseManager
-from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode
+from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.domain.identifiers import canonicalize_bcp47, is_rtl_locale
 from app.filters.docx.sample_generator import generate_tmu_sample_docx_bytes
 from app.interchange.tbx import (
@@ -59,8 +60,11 @@ from app.services.document_service import (
     export_document_docx,
     export_document_xliff_package,
     get_document_details,
+    get_documents_details_batch,
     ingest_docx_into_project,
     override_qa_finding,
+    serialize_project_summaries_batch,
+    serialize_project_summary,
 )
 from app.services.preview_service import build_verified_document_preview
 from app.services.segment_service import (
@@ -218,144 +222,27 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     # ── Projects (DEF-002 Single Authoritative Source of Truth) ──────────────
 
     def _serialize_project_summary(session: Session, p: Project) -> dict[str, Any]:
-        active_sfvs = session.scalars(
-            select(SourceFileVersion)
-            .where(SourceFileVersion.project_id == p.id, SourceFileVersion.state == "ready")
-            .order_by(SourceFileVersion.created_at.desc())
-        ).all()
-        superseded_count = session.scalar(
-            select(func.count(SourceFileVersion.id)).where(
-                SourceFileVersion.project_id == p.id,
-                SourceFileVersion.state == "superseded",
-            )
-        ) or 0
-        failed_jobs_count = session.scalar(
-            select(func.count(ProcessingJob.id)).where(
-                ProcessingJob.project_id == p.id,
-                ProcessingJob.state.in_(["failed_retryable", "failed_final"]),
-            )
-        ) or 0
+        return serialize_project_summary(session, p)
 
-        total_segs = session.scalar(
-            select(func.count(Segment.id))
-            .join(DocumentModel, DocumentModel.id == Segment.document_id)
-            .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
-            .where(SourceFileVersion.project_id == p.id, SourceFileVersion.state == "ready")
-        ) or 0
-        confirmed_segs = session.scalar(
-            select(func.count(Segment.id))
-            .join(DocumentModel, DocumentModel.id == Segment.document_id)
-            .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
-            .where(
-                SourceFileVersion.project_id == p.id,
-                SourceFileVersion.state == "ready",
-                Segment.status.in_(["confirmed", "reviewed", "locked"]),
+    def _read_bounded_upload_bytes(upload: UploadFile, max_bytes: int) -> bytes:
+        raw = upload.file.read(max_bytes + 1)
+        if len(raw) == 0:
+            raise CatDomainError(
+                DiagnosticErrorCode.UPLOAD_EMPTY_FILE,
+                "Uploaded file is empty (0 bytes).",
+                stage=ProcessingStage.UPLOAD_STREAM,
+                recovery_hint="Select a non-empty supported file and upload again.",
             )
-        ) or 0
-        reviewed_segs = session.scalar(
-            select(func.count(Segment.id))
-            .join(DocumentModel, DocumentModel.id == Segment.document_id)
-            .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
-            .where(
-                SourceFileVersion.project_id == p.id,
-                SourceFileVersion.state == "ready",
-                Segment.status.in_(["reviewed", "locked"]),
+        if len(raw) > max_bytes:
+            raise CatDomainError(
+                DiagnosticErrorCode.UPLOAD_TOO_LARGE,
+                f"Uploaded stream exceeds configured limit ({max_bytes} bytes).",
+                stage=ProcessingStage.UPLOAD_STREAM,
+                http_status=413,
+                recovery_hint="Split the file or adjust TMU_CAT_MAX_UPLOAD_BYTES.",
+                diagnostics={"max_upload_bytes": max_bytes},
             )
-        ) or 0
-        total_words = session.scalar(
-            select(func.coalesce(func.sum(Segment.word_count), 0))
-            .join(DocumentModel, DocumentModel.id == Segment.document_id)
-            .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
-            .where(SourceFileVersion.project_id == p.id, SourceFileVersion.state == "ready")
-        ) or 0
-        confirmed_words = session.scalar(
-            select(func.coalesce(func.sum(Segment.word_count), 0))
-            .join(DocumentModel, DocumentModel.id == Segment.document_id)
-            .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
-            .where(
-                SourceFileVersion.project_id == p.id,
-                SourceFileVersion.state == "ready",
-                Segment.status.in_(["confirmed", "reviewed", "locked"]),
-            )
-        ) or 0
-        qa_open_errors = session.scalar(
-            select(func.count(QaFinding.id))
-            .join(Segment, Segment.id == QaFinding.segment_id)
-            .join(DocumentModel, DocumentModel.id == Segment.document_id)
-            .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
-            .where(
-                SourceFileVersion.project_id == p.id,
-                SourceFileVersion.state == "ready",
-                QaFinding.revision_no == Segment.current_revision_no,
-                QaFinding.overridden.is_(False),
-                QaFinding.severity == "error",
-            )
-        ) or 0
-        qa_open_warnings = session.scalar(
-            select(func.count(QaFinding.id))
-            .join(Segment, Segment.id == QaFinding.segment_id)
-            .join(DocumentModel, DocumentModel.id == Segment.document_id)
-            .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
-            .where(
-                SourceFileVersion.project_id == p.id,
-                SourceFileVersion.state == "ready",
-                QaFinding.revision_no == Segment.current_revision_no,
-                QaFinding.overridden.is_(False),
-                QaFinding.severity == "warning",
-            )
-        ) or 0
-
-        user_ids = {
-            uid
-            for uid in [p.project_manager_id, p.default_translator_id, p.default_reviewer_id]
-            if uid
-        }
-        users_by_id = (
-            {u.id: u.display_name for u in session.scalars(select(User).where(User.id.in_(user_ids))).all()}
-            if user_ids
-            else {}
-        )
-        due_dt = ensure_utc(p.due_at)
-        is_overdue = bool(due_dt and due_dt < utcnow() and p.status not in {"completed", "archived"})
-
-        return {
-            "id": p.id,
-            "name": p.name,
-            "description": p.description,
-            "client_name": p.client_name,
-            "domain": p.domain,
-            "source_locale": p.source_locale,
-            "target_locale": p.target_locale,
-            "source_rtl": is_rtl_locale(p.source_locale),
-            "target_rtl": is_rtl_locale(p.target_locale),
-            "status": p.status,
-            "segmentation_profile_version": p.segmentation_profile_version,
-            "primary_tm_id": p.primary_tm_id,
-            "primary_termbase_id": p.primary_termbase_id,
-            "project_manager_id": p.project_manager_id,
-            "project_manager_name": users_by_id.get(p.project_manager_id or ""),
-            "default_translator_id": p.default_translator_id,
-            "default_translator_name": users_by_id.get(p.default_translator_id or ""),
-            "default_reviewer_id": p.default_reviewer_id,
-            "default_reviewer_name": users_by_id.get(p.default_reviewer_id or ""),
-            "due_at": p.due_at.isoformat() if p.due_at else None,
-            "archived_at": p.archived_at.isoformat() if p.archived_at else None,
-            "is_overdue": is_overdue,
-            "active_documents_count": len(active_sfvs),
-            "superseded_versions_count": int(superseded_count),
-            "total_versions_count": len(active_sfvs) + int(superseded_count),
-            "failed_jobs_count": int(failed_jobs_count),
-            "total_segments": int(total_segs),
-            "confirmed_segments": int(confirmed_segs),
-            "reviewed_segments": int(reviewed_segs),
-            "total_words": int(total_words),
-            "confirmed_words": int(confirmed_words),
-            "qa_open_errors": int(qa_open_errors),
-            "qa_open_warnings": int(qa_open_warnings),
-            "completion_pct": round(100.0 * confirmed_segs / total_segs, 1) if total_segs else 0.0,
-            "created_at": p.created_at.isoformat() if p.created_at else None,
-            "updated_at": p.updated_at.isoformat() if p.updated_at else None,
-        }
+        return raw
 
     @app.get("/api/v1/projects")
     def list_projects(
@@ -384,7 +271,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             )
 
         projects = session.scalars(stmt.order_by(Project.updated_at.desc())).all()
-        summaries = [_serialize_project_summary(session, p) for p in projects]
+        summaries = serialize_project_summaries_batch(session, projects)
 
         if sort_by == "name_asc":
             summaries.sort(key=lambda x: x["name"].lower())
@@ -489,14 +376,12 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         # DEF-002 Fix: `documents` strictly contains active ('ready') document versions so
         # len(documents) ALWAYS matches `active_documents_count` 1:1. Superseded historical
         # versions are returned explicitly in `version_history`.
+        details_by_sfv = get_documents_details_batch(session, sfvs, actor)
         documents: list[dict[str, Any]] = []
         version_history: list[dict[str, Any]] = []
         for sfv in sfvs:
-            doc = session.scalar(
-                select(DocumentModel).where(DocumentModel.source_file_version_id == sfv.id)
-            )
-            if doc is not None:
-                detail = get_document_details(session, doc.id, actor)
+            detail = details_by_sfv.get(sfv.id)
+            if detail is not None:
                 if sfv.state == "ready":
                     documents.append(detail)
                 else:
@@ -522,7 +407,18 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                 select(func.count(TmEntry.id)).where(TmEntry.tm_id == proj.primary_tm_id)
             ) or 0
 
-        tb_concepts_count = len(list_termbase_concepts(session, proj.primary_termbase_id)) if proj.primary_termbase_id else 0
+        tb_concepts_count = (
+            int(
+                session.scalar(
+                    select(func.count(TermConcept.id)).where(
+                        TermConcept.termbase_id == proj.primary_termbase_id
+                    )
+                )
+                or 0
+            )
+            if proj.primary_termbase_id
+            else 0
+        )
 
         return {
             **_serialize_project_summary(session, proj),
@@ -563,7 +459,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     # ── Document Upload, Sample Generator, Segments, Preview, Export ─────────
 
     @app.post("/api/v1/projects/{project_id}/documents", status_code=201)
-    async def upload_project_document(
+    def upload_project_document(
         project_id: str,
         file: UploadFile = File(...),
         translate_headers_footers: bool = Form(default=True),
@@ -573,11 +469,10 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        raw = await file.read(settings.max_upload_bytes + 1)
         return ingest_docx_into_project(
             session,
             project_id=project_id,
-            file_bytes=raw,
+            file_bytes=file.file,
             filename=file.filename or "document.docx",
             extraction_options={
                 "translate_headers_footers": translate_headers_footers,
@@ -870,10 +765,20 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             .where(TranslationMemory.organisation_id == actor.organisation_id)
             .order_by(TranslationMemory.created_at.desc())
         ).all()
-        items = []
-        for tm in tms:
-            cnt = session.scalar(select(func.count(TmEntry.id)).where(TmEntry.tm_id == tm.id)) or 0
-            items.append(
+        counts_by_tm = (
+            {
+                tmid: int(cnt)
+                for tmid, cnt in session.execute(
+                    select(TmEntry.tm_id, func.count(TmEntry.id))
+                    .where(TmEntry.tm_id.in_([tm.id for tm in tms]))
+                    .group_by(TmEntry.tm_id)
+                ).all()
+            }
+            if tms
+            else {}
+        )
+        return {
+            "items": [
                 {
                     "id": tm.id,
                     "name": tm.name,
@@ -881,10 +786,11 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                     "source_locale": tm.source_locale,
                     "target_locale": tm.target_locale,
                     "is_writable": tm.is_writable,
-                    "entry_count": int(cnt),
+                    "entry_count": counts_by_tm.get(tm.id, 0),
                 }
-            )
-        return {"items": items}
+                for tm in tms
+            ]
+        }
 
     @app.post("/api/v1/tms", status_code=201)
     def create_tm(
@@ -929,7 +835,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         return {"tm_id": tm.id, "query": q, "items": hits}
 
     @app.post("/api/v1/tms/{tm_id}/import-tmx")
-    async def import_tmx_endpoint(
+    def import_tmx_endpoint(
         tm_id: str,
         file: UploadFile = File(...),
         conflict_policy: str = Form(default="keep_existing"),
@@ -943,7 +849,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                 f"Translation Memory '{tm_id}' not found.",
                 http_status=404,
             )
-        raw = await file.read(settings.max_upload_bytes + 1)
+        raw = _read_bounded_upload_bytes(file, settings.max_upload_bytes)
         report = import_tmx_bytes(
             session,
             tm=tm,
@@ -997,13 +903,25 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             .where(Termbase.organisation_id == actor.organisation_id)
             .order_by(Termbase.created_at.desc())
         ).all()
+        counts_by_tb = (
+            {
+                tbid: int(cnt)
+                for tbid, cnt in session.execute(
+                    select(TermConcept.termbase_id, func.count(TermConcept.id))
+                    .where(TermConcept.termbase_id.in_([tb.id for tb in tbs]))
+                    .group_by(TermConcept.termbase_id)
+                ).all()
+            }
+            if tbs
+            else {}
+        )
         return {
             "items": [
                 {
                     "id": tb.id,
                     "name": tb.name,
                     "description": tb.description,
-                    "concept_count": len(list_termbase_concepts(session, tb.id)),
+                    "concept_count": counts_by_tb.get(tb.id, 0),
                 }
                 for tb in tbs
             ]
@@ -1074,7 +992,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         return {"concept_id": concept.id, "items": list_termbase_concepts(session, tb.id)}
 
     @app.post("/api/v1/termbases/{tb_id}/import")
-    async def import_termbase_file(
+    def import_termbase_file(
         tb_id: str,
         file: UploadFile = File(...),
         source_locale: str = Form(default="en-US"),
@@ -1089,7 +1007,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                 f"Termbase '{tb_id}' not found.",
                 http_status=404,
             )
-        raw = await file.read(settings.max_upload_bytes + 1)
+        raw = _read_bounded_upload_bytes(file, settings.max_upload_bytes)
         fname = (file.filename or "").lower()
         if fname.endswith(".csv"):
             report = import_csv_glossary(

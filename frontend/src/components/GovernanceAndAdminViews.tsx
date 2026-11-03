@@ -811,10 +811,15 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
             <div className="kpi-card">
               <div className="kpi-label">Verified Artifacts</div>
               <div className="kpi-value">
-                {diagnostics.artifact_integrity.verified_sha256_ok} /{" "}
-                {diagnostics.artifact_integrity.total_registered}
+                {diagnostics.artifact_integrity.verified_sha256_ok +
+                  (diagnostics.artifact_integrity.remote_head_ok ?? 0)}{" "}
+                / {diagnostics.artifact_integrity.total_registered}
               </div>
-              <div className="kpi-meta">SHA-256 content-addressed check</div>
+              <div className="kpi-meta">
+                {diagnostics.storage_backend === "r2"
+                  ? `${diagnostics.artifact_integrity.verified_sha256_ok} cached SHA-256 + ${diagnostics.artifact_integrity.remote_head_ok ?? 0} R2 HEAD spot-checks`
+                  : "SHA-256 content-addressed sample"}
+              </div>
             </div>
             <div className="kpi-card">
               <div className="kpi-label">Max Upload Guard</div>

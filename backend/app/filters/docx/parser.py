@@ -918,7 +918,8 @@ def parse_docx_package(
             seen_warn_keys.add(wkey)
             dedup_warnings.append(w_item)
 
-    all_segments = [seg for nd in nodes for seg in nd.segments]
+    segment_with_node = [(nd, seg) for nd in nodes for seg in nd.segments]
+    all_segments = [seg for _, seg in segment_with_node]
     if not all_segments:
         raise CatDomainError(
             DiagnosticErrorCode.DOCX_NO_TRANSLATABLE_CONTENT,
@@ -928,11 +929,9 @@ def parse_docx_package(
         )
 
     # Compute 101% context_hash using previous & next normalized segments + structural_path
-    for i, seg in enumerate(all_segments):
+    for i, (parent_node, seg) in enumerate(segment_with_node):
         prev_norm = all_segments[i - 1].source_norm if i > 0 else None
         next_norm = all_segments[i + 1].source_norm if i + 1 < len(all_segments) else None
-        # Find parent node structural path
-        parent_node = next(nd for nd in nodes if any(s is seg for s in nd.segments))
         seg.context_hash = compute_context_hash(
             seg.source_norm,
             prev_norm,

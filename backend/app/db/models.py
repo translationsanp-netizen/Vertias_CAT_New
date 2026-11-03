@@ -215,6 +215,7 @@ class SourceFileVersion(Base):
         ),
         UniqueConstraint("project_id", "version_number", "logical_filename", name="uq_sfv_project_file_version"),
         Index("ix_sfv_project_state", "project_id", "state"),
+        Index("ix_sfv_org_state_updated", "organisation_id", "state", "updated_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
@@ -302,6 +303,8 @@ class Segment(Base):
         UniqueConstraint("document_id", "natural_key", name="uq_segments_doc_natural_key"),
         UniqueConstraint("document_id", "ordinal", name="uq_segments_doc_ordinal"),
         Index("ix_segments_doc_status", "document_id", "status"),
+        Index("ix_segments_doc_source_hash", "document_id", "source_hash"),
+        Index("ix_segments_node_id", "node_id"),
         Index("ix_segments_project_hash", "project_id", "source_hash"),
     )
 
@@ -417,6 +420,7 @@ class QaFinding(Base):
         CheckConstraint("severity IN ('error','warning','info')", name="ck_qa_severity"),
         CheckConstraint("scope IN ('segment','document','export')", name="ck_qa_scope"),
         Index("ix_qa_doc_severity", "document_id", "severity", "overridden"),
+        Index("ix_qa_findings_segment_rev", "segment_id", "revision_no"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
@@ -564,7 +568,10 @@ class ProcessingJob(Base):
 
 class AuditEvent(Base):
     __tablename__ = "audit_events"
-    __table_args__ = (Index("ix_audit_project_created", "project_id", "created_at"),)
+    __table_args__ = (
+        Index("ix_audit_project_created", "project_id", "created_at"),
+        Index("ix_audit_org_created", "organisation_id", "created_at"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     organisation_id: Mapped[str] = mapped_column(

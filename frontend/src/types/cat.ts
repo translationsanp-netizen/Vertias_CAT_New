@@ -585,7 +585,10 @@ export interface AdminDiagnosticsResponse {
   persist_artifacts_in_db: boolean;
   artifact_integrity: {
     total_registered: number;
+    sampled_count?: number;
     verified_sha256_ok: number;
+    remote_head_ok?: number;
+    verification_mode?: string;
     issues: Array<{ artifact_id: string; kind: string; error_code: string }>;
   };
   job_states: Record<string, number>;

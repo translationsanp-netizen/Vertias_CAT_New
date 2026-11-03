@@ -87,6 +87,7 @@ class Settings(BaseSettings):
     r2_region: str = "auto"
     r2_key_prefix: str = "tmu-cat/"
     r2_http_timeout_seconds: float = 30.0
+    r2_cache_max_bytes: int = 128 * 1024 * 1024  # 128 MiB bounded local read-through cache
 
     # PostgreSQL / Hyperdrive connection pool settings
     db_pool_size: int = 5
