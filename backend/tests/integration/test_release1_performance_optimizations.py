@@ -64,7 +64,10 @@ class LocalMockR2Server:
     """In-memory/local HTTP server implementing S3 SigV4 PUT/GET/HEAD semantics for tests."""
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self.objects: dict[str, bytes] = {}
+        self.head_status_overrides: dict[str, int] = {}
+        self.head_length_overrides: dict[str, int] = {}
         self.counts = {"PUT": 0, "GET": 0, "HEAD": 0}
         self.put_headers: list[dict[str, str]] = []
         parent = self
@@ -77,13 +80,14 @@ class LocalMockR2Server:
                 return urllib.parse.unquote(self.path.lstrip("/"))
 
             def do_PUT(self) -> None:
-                parent.counts["PUT"] += 1
                 hdrs = {k.lower(): v for k, v in self.headers.items()}
-                parent.put_headers.append(hdrs)
                 length = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(length)
                 expected_sha = self.headers.get("x-amz-content-sha256", "")
                 actual_sha = hashlib.sha256(body).hexdigest()
+                with parent._lock:
+                    parent.counts["PUT"] += 1
+                    parent.put_headers.append(hdrs)
                 if not self.headers.get("Authorization", "").startswith("AWS4-HMAC-SHA256 "):
                     self.send_response(403)
                     self.end_headers()
@@ -92,25 +96,37 @@ class LocalMockR2Server:
                     self.send_response(400)
                     self.end_headers()
                     return
-                parent.objects[self._key()] = body
+                with parent._lock:
+                    parent.objects[self._key()] = body
                 self.send_response(200)
                 self.send_header("ETag", f'"{actual_sha}"')
                 self.end_headers()
 
             def do_HEAD(self) -> None:
-                parent.counts["HEAD"] += 1
-                payload = parent.objects.get(self._key())
+                key = self._key()
+                with parent._lock:
+                    parent.counts["HEAD"] += 1
+                    override_code = parent.head_status_overrides.get(key)
+                    override_len = parent.head_length_overrides.get(key)
+                    payload = parent.objects.get(key)
+                if override_code is not None:
+                    self.send_response(override_code)
+                    self.end_headers()
+                    return
                 if payload is None:
                     self.send_response(404)
                     self.end_headers()
                     return
                 self.send_response(200)
-                self.send_header("Content-Length", str(len(payload)))
+                reported_len = override_len if override_len is not None else len(payload)
+                self.send_header("Content-Length", str(reported_len))
                 self.end_headers()
 
             def do_GET(self) -> None:
-                parent.counts["GET"] += 1
-                payload = parent.objects.get(self._key())
+                key = self._key()
+                with parent._lock:
+                    parent.counts["GET"] += 1
+                    payload = parent.objects.get(key)
                 if payload is None:
                     self.send_response(404)
                     self.end_headers()
@@ -906,5 +922,366 @@ def test_admin_diagnostics_r2_cold_and_warm_cache_no_get_storm(tmp_path: Path) -
             assert r2.counts["GET"] - gets_before_2 == 0
             assert body2["status"] == "attention_required"
             assert any(i["artifact_id"] == newest.id and i["error_code"] == "ARTIFACT_MISSING" for i in body2["artifact_integrity"]["issues"])
+    finally:
+        r2.close()
+
+
+def test_admin_diagnostics_mixed_cached_corrupt_missing_remote_errors_and_single_counting(
+    tmp_path: Path,
+) -> None:
+    """Prove exact HTTP method counts, single-counting invariants, SHA-256 cache checks, and R2 error reporting."""
+    r2 = LocalMockR2Server()
+    try:
+        settings = Settings(
+            database_url=f"sqlite:///{(tmp_path / 'diag_mixed.db').as_posix()}",
+            storage_backend="r2",
+            storage_root=tmp_path / "r2_diag_mixed",
+            r2_endpoint_url=r2.endpoint_url,
+            r2_bucket_name="tmu-diag-mixed",
+            r2_access_key_id="AKIA_DIAG",
+            r2_secret_access_key="SECRET_DIAG",
+            require_authenticated_session=True,
+            allow_dev_actor_header=False,
+        )
+        app = create_app(settings)
+        dbm = app.state.db_manager
+        dbm.initialize_for_runtime()
+        store = app.state.artifact_store
+        assert isinstance(store, R2ImmutableArtifactStore)
+
+        # Create 14 artifacts ordered oldest -> newest (diagnostics samples newest -> oldest):
+        # Newest 5 (idx 13..9) stay cached locally:
+        #   - idx 13, 12: intact cached -> verified_sha256_ok (2)
+        #   - idx 11, 10, 9: corrupted local cache bytes (same length, bad SHA-256) -> issues ARTIFACT_HASH_MISMATCH (3)
+        #     CRITICAL REGRESSION: these 3 local cache failures MUST NOT consume `remote_heads_used`!
+        # Next 9 (idx 8..0) are evicted from local cache:
+        #   - idx 8, 7: intact remote R2 -> HEAD 200 -> remote_head_ok (2)
+        #   - idx 6: missing from R2 -> HEAD 404 -> issues ARTIFACT_MISSING (1)
+        #   - idx 5: size mismatch in R2 -> HEAD 200 wrong Content-Length -> issues ARTIFACT_HASH_MISMATCH (1)
+        #   - idx 4: remote 503 error -> HEAD 503 -> issues INTERNAL_UNEXPECTED (1)
+        #   - idx 3..0: uncached beyond max_remote_heads=5 -> skipped_uncached (not double-counted, 0 extra HEADs)
+        arts = []
+        with next(dbm.get_session()) as session:
+            for idx in range(14):
+                raw = f"diag-item-{idx:02d}-".encode("utf-8") * 200
+                staged = store.stage_bytes(raw, f"item_{idx:02d}.bin")
+                art = store.promote_staged_blob(
+                    session,
+                    staged,
+                    organisation_id=settings.default_org_id,
+                    project_id=None,
+                    kind="source",
+                    media_type="application/octet-stream",
+                )
+                arts.append((art, raw))
+            session.commit()
+
+        # Corrupt local cached copies for idx 11, 10, 9 (same byte length, altered content -> SHA-256 mismatch)
+        for bad_idx in (11, 10, 9):
+            cpath = store.objects_dir / arts[bad_idx][0].object_key
+            cpath.chmod(0o644)
+            orig = arts[bad_idx][1]
+            cpath.write_bytes(b"X" + orig[1:])
+
+        # Remove local cache copies for idx 8..0 so they are uncached
+        for uncached_idx in range(0, 9):
+            cpath = store.objects_dir / arts[uncached_idx][0].object_key
+            if cpath.exists():
+                cpath.chmod(0o644)
+                cpath.unlink()
+
+        # Configure R2 faults on idx 6 (missing 404), idx 5 (size mismatch), idx 4 (HTTP 503)
+        rkey_6 = f"tmu-diag-mixed/{store._remote_key(arts[6][0].object_key)}"
+        rkey_5 = f"tmu-diag-mixed/{store._remote_key(arts[5][0].object_key)}"
+        rkey_4 = f"tmu-diag-mixed/{store._remote_key(arts[4][0].object_key)}"
+        r2.objects.pop(rkey_6, None)
+        r2.head_length_overrides[rkey_5] = len(arts[5][1]) + 77
+        r2.head_status_overrides[rkey_4] = 503
+
+        with TestClient(app) as client:
+            login = client.post(
+                "/api/v1/auth/login",
+                json={"email": "admin@tmu.local", "password": settings.default_demo_password},
+            )
+            assert login.status_code == 200
+            hdrs = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+            gets_before = r2.counts["GET"]
+            heads_before = r2.counts["HEAD"]
+            executed_sql: list[str] = []
+
+            def _sql_spy(_conn: Any, _cur: Any, stmt: str, *_rest: Any) -> None:
+                executed_sql.append(stmt)
+
+            event.listen(dbm.engine, "before_cursor_execute", _sql_spy)
+            try:
+                resp = client.get("/api/v1/admin/diagnostics", headers=hdrs)
+            finally:
+                event.remove(dbm.engine, "before_cursor_execute", _sql_spy)
+
+            assert resp.status_code == 200
+            body = resp.json()
+            integ = body["artifact_integrity"]
+
+            # (1) Zero R2 GET requests
+            assert r2.counts["GET"] - gets_before == 0
+            # (2) Exactly 5 R2 HEAD requests (not starved by the 3 corrupted cached files, and capped at 5!)
+            assert r2.counts["HEAD"] - heads_before == 5
+            # No deferred inline_blob SELECT queries triggered
+            assert not any("inline_blob" in s for s in executed_sql)
+
+            # (3) Cached SHA-256 + (4) Exact single-increment counter invariants
+            assert integ["total_registered"] == 14
+            assert integ["verified_sha256_ok"] == 2
+            assert integ["remote_head_ok"] == 2
+            assert len(integ["issues"]) == 6
+            assert integ["sampled_count"] == 10  # 5 cached + 5 remote HEADs; 4 skipped uncached not counted
+            assert (
+                integ["sampled_count"]
+                == integ["verified_sha256_ok"] + integ["remote_head_ok"] + len(integ["issues"])
+            )
+
+            # (5) Exact per-artifact error codes without duplicates
+            issue_by_id = {item["artifact_id"]: item["error_code"] for item in integ["issues"]}
+            assert len(issue_by_id) == len(integ["issues"])
+            assert issue_by_id[arts[11][0].id] == "ARTIFACT_HASH_MISMATCH"
+            assert issue_by_id[arts[10][0].id] == "ARTIFACT_HASH_MISMATCH"
+            assert issue_by_id[arts[9][0].id] == "ARTIFACT_HASH_MISMATCH"
+            assert issue_by_id[arts[6][0].id] == "ARTIFACT_MISSING"
+            assert issue_by_id[arts[5][0].id] == "ARTIFACT_HASH_MISMATCH"
+            assert issue_by_id[arts[4][0].id] == "INTERNAL_UNEXPECTED"
+    finally:
+        r2.close()
+
+
+def test_admin_diagnostics_local_storage_sha256_corrupt_and_missing(tmp_path: Path) -> None:
+    """Prove local storage diagnostics verify SHA-256, detect missing/corrupted files, and count once."""
+    settings = Settings(
+        database_url=f"sqlite:///{(tmp_path / 'diag_local.db').as_posix()}",
+        storage_backend="local",
+        storage_root=tmp_path / "local_diag_store",
+        persist_artifacts_in_db=False,
+        require_authenticated_session=True,
+        allow_dev_actor_header=False,
+    )
+    app = create_app(settings)
+    dbm = app.state.db_manager
+    dbm.initialize_for_runtime()
+    store = app.state.artifact_store
+
+    arts = []
+    with next(dbm.get_session()) as session:
+        for idx in range(4):
+            raw = f"local-artifact-{idx}-".encode("utf-8") * 120
+            staged = store.stage_bytes(raw, f"local_{idx}.bin")
+            art = store.promote_staged_blob(
+                session,
+                staged,
+                organisation_id=settings.default_org_id,
+                project_id=None,
+                kind="source",
+                media_type="application/octet-stream",
+            )
+            arts.append((art, raw))
+        session.commit()
+
+    # Keep arts[0] and arts[1] intact; corrupt arts[2]; delete arts[3]
+    corrupt_path = store.objects_dir / arts[2][0].object_key
+    corrupt_path.chmod(0o644)
+    corrupt_path.write_bytes(b"Z" + arts[2][1][1:])
+
+    missing_path = store.objects_dir / arts[3][0].object_key
+    missing_path.chmod(0o644)
+    missing_path.unlink()
+
+    with TestClient(app) as client:
+        login = client.post(
+            "/api/v1/auth/login",
+            json={"email": "admin@tmu.local", "password": settings.default_demo_password},
+        )
+        assert login.status_code == 200
+        hdrs = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+        resp = client.get("/api/v1/admin/diagnostics", headers=hdrs)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "attention_required"
+        integ = body["artifact_integrity"]
+        assert integ["verification_mode"] == "local_sha256_sample"
+        assert integ["total_registered"] == 4
+        assert integ["sampled_count"] == 4
+        assert integ["verified_sha256_ok"] == 2
+        assert integ["remote_head_ok"] == 0
+        issue_map = {i["artifact_id"]: i["error_code"] for i in integ["issues"]}
+        assert issue_map == {
+            arts[2][0].id: "ARTIFACT_HASH_MISMATCH",
+            arts[3][0].id: "ARTIFACT_MISSING",
+        }
+
+
+def test_concurrent_r2_readers_under_aggressive_cache_eviction_and_qa_doc_override(
+    tmp_path: Path,
+) -> None:
+    """Prove concurrent artifact downloads/pins never race with LRU eviction and doc-scope QA overrides persist."""
+    r2 = LocalMockR2Server()
+    try:
+        settings = Settings(
+            database_url=f"sqlite:///{(tmp_path / 'conc_r2.db').as_posix()}",
+            storage_backend="r2",
+            storage_root=tmp_path / "r2_conc_store",
+            r2_endpoint_url=r2.endpoint_url,
+            r2_bucket_name="tmu-conc",
+            r2_access_key_id="AKIA_CONC",
+            r2_secret_access_key="SECRET_CONC",
+            r2_cache_max_bytes=55_000,  # Holds at most 2 x 25 KB files while 6 files are read concurrently
+            require_authenticated_session=True,
+            allow_dev_actor_header=False,
+        )
+        app = create_app(settings)
+        dbm = app.state.db_manager
+        dbm.initialize_for_runtime()
+        store = app.state.artifact_store
+        assert isinstance(store, R2ImmutableArtifactStore)
+
+        artifacts = []
+        with next(dbm.get_session()) as session:
+            for idx in range(6):
+                payload = (f"concurrent-blob-{idx:02d}-".encode("utf-8") * 1500)[:25_000]
+                staged = store.stage_bytes(payload, f"conc_{idx}.bin")
+                art = store.promote_staged_blob(
+                    session,
+                    staged,
+                    organisation_id=settings.default_org_id,
+                    project_id=None,
+                    kind="source",
+                    media_type="application/octet-stream",
+                )
+                artifacts.append((art, payload))
+            session.commit()
+
+        errors: list[Exception] = []
+        barrier = threading.Barrier(12)
+
+        def _reader_worker(worker_id: int) -> None:
+            try:
+                barrier.wait(timeout=10.0)
+                for round_no in range(4):
+                    art, expected = artifacts[(worker_id + round_no) % len(artifacts)]
+                    with store.pinned_verified_path(art) as vpath:
+                        data = vpath.read_bytes()
+                        assert data == expected
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_reader_worker, args=(i,)) for i in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30.0)
+
+        assert errors == []
+        assert store.cached_bytes() <= 55_000
+
+        # Also verify HTTP /api/v1/artifacts/{id}/download releases BackgroundTask pin and preserves bytes
+        with TestClient(app) as client:
+            login = client.post(
+                "/api/v1/auth/login",
+                json={"email": "admin@tmu.local", "password": settings.default_demo_password},
+            )
+            hdrs = {"Authorization": f"Bearer {login.json()['access_token']}"}
+            for art, expected in artifacts:
+                dl = client.get(f"/api/v1/artifacts/{art.id}/download", headers=hdrs)
+                assert dl.status_code == 200
+                assert dl.content == expected
+            assert store.cached_bytes() <= 55_000
+
+            # Verify document-scope QA inconsistency override persists across rerun_document_qa
+            proj = client.post(
+                "/api/v1/projects",
+                headers=hdrs,
+                json={"name": "Doc Override Persistence", "source_locale": "en-US", "target_locale": "fa-AF"},
+            ).json()
+            doc_buf = io.BytesIO()
+            d = PythonDocxDocument()
+            d.add_paragraph("Repeated clause requiring identical translation.")
+            d.add_paragraph("Repeated clause requiring identical translation.")
+            d.save(doc_buf)
+            up = client.post(
+                f"/api/v1/projects/{proj['id']}/documents",
+                headers=hdrs,
+                files={
+                    "file": (
+                        "repeat.docx",
+                        doc_buf.getvalue(),
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    )
+                },
+            )
+            assert up.status_code == 201
+            doc_id = up.json()["id"]
+            segs = client.get(f"/api/v1/documents/{doc_id}/segments", headers=hdrs).json()["items"]
+            assert len(segs) == 2
+
+            r_put0 = client.put(
+                f"/api/v1/segments/{segs[0]['id']}/target",
+                headers=hdrs,
+                json={
+                    "target_text": "ترجمه اول.",
+                    "status": "draft",
+                    "based_on_revision_no": 0,
+                    "idempotency_key": "ovr-seg-0",
+                    "propagate_repetitions": False,
+                },
+            )
+            assert r_put0.status_code == 200
+            r_put1 = client.put(
+                f"/api/v1/segments/{segs[1]['id']}/target",
+                headers=hdrs,
+                json={
+                    "target_text": "ترجمه دوم.",
+                    "status": "draft",
+                    "based_on_revision_no": 0,
+                    "idempotency_key": "ovr-seg-1",
+                    "propagate_repetitions": False,
+                },
+            )
+            assert r_put1.status_code == 200
+
+            actor = ActorContext(
+                user_id=settings.default_admin_id,
+                organisation_id=settings.default_org_id,
+                email="admin@tmu.local",
+                display_name="Admin",
+                role="admin",
+            )
+            with next(dbm.get_session()) as session:
+                qa1 = rerun_document_qa(session, document_id=doc_id, actor=actor)
+                assert qa1["warning_count"] >= 2
+                doc_finding = session.scalar(
+                    select(QaFinding).where(
+                        QaFinding.document_id == doc_id,
+                        QaFinding.segment_id == segs[0]["id"],
+                        QaFinding.rule_id == "consistency.inconsistent_target",
+                    )
+                )
+                assert doc_finding is not None
+                override_qa_finding(
+                    session,
+                    finding_id=doc_finding.id,
+                    reason="Contextually distinct legal clause heading",
+                    actor=actor,
+                )
+                qa2 = rerun_document_qa(session, document_id=doc_id, actor=actor)
+                assert qa2["warning_count"] == qa1["warning_count"] - 1
+                persisted = session.scalar(
+                    select(QaFinding).where(
+                        QaFinding.document_id == doc_id,
+                        QaFinding.segment_id == segs[0]["id"],
+                        QaFinding.rule_id == "consistency.inconsistent_target",
+                    )
+                )
+                assert persisted is not None
+                assert persisted.overridden is True
+                assert persisted.override_reason == "Contextually distinct legal clause heading"
     finally:
         r2.close()

@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
+from starlette.background import BackgroundTask
 
 from app.api.enterprise_routes import build_enterprise_router, parse_iso_datetime
 from app.api.schemas import (
@@ -688,12 +689,17 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                 f"Artifact '{artifact_id}' not found.",
                 http_status=404,
             )
-        verified_path = artifact_store.resolve_verified_path(art)
-        return FileResponse(
-            path=verified_path,
-            media_type=art.media_type,
-            filename=art.original_filename,
-        )
+        verified_path = artifact_store.acquire_verified_path(art)
+        try:
+            return FileResponse(
+                path=verified_path,
+                media_type=art.media_type,
+                filename=art.original_filename,
+                background=BackgroundTask(artifact_store.release_verified_path, verified_path),
+            )
+        except Exception:
+            artifact_store.release_verified_path(verified_path)
+            raise
 
     # ── Segment Editing, Assistance, Leases & QA Overrides ───────────────────
 

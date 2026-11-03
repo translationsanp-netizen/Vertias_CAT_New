@@ -303,8 +303,14 @@ def build_enterprise_router(
             {
                 d.source_file_version_id: d
                 for d in session.scalars(
-                    select(DocumentModel).where(
-                        DocumentModel.source_file_version_id.in_([s.id for s in candidate_sfvs])
+                    select(DocumentModel)
+                    .join(
+                        SourceFileVersion,
+                        SourceFileVersion.id == DocumentModel.source_file_version_id,
+                    )
+                    .where(
+                        SourceFileVersion.organisation_id == actor.organisation_id,
+                        SourceFileVersion.state == "ready",
                     )
                 ).all()
             }
@@ -364,7 +370,7 @@ def build_enterprise_router(
             "kpis": {
                 "active_projects_count": len(active_projects),
                 "archived_projects_count": len(project_summaries) - len(active_projects),
-                "active_documents_count": len(active_sfvs),
+                "active_documents_count": len(candidate_sfvs),
                 "my_assigned_documents_count": my_assigned_count,
                 "pending_reviews_count": pending_reviews_count,
                 "overdue_documents_count": overdue_count,
@@ -1717,7 +1723,14 @@ def build_enterprise_router(
                         func.coalesce(func.sum(Segment.word_count), 0),
                     )
                     .join(Segment, Segment.document_id == DocumentModel.id)
-                    .where(DocumentModel.source_file_version_id.in_([s.id for s in sfvs]))
+                    .join(
+                        SourceFileVersion,
+                        SourceFileVersion.id == DocumentModel.source_file_version_id,
+                    )
+                    .where(
+                        SourceFileVersion.organisation_id == actor.organisation_id,
+                        SourceFileVersion.state == "ready",
+                    )
                     .group_by(DocumentModel.source_file_version_id)
                 ).all()
             }
@@ -1930,24 +1943,28 @@ def build_enterprise_router(
 
         for art in sample_artifacts:
             allow_head = artifact_store.backend_kind == "r2" and remote_heads_used < max_remote_heads
-            try:
-                outcome = artifact_store.verify_diagnostic_sample(
-                    art,
-                    allow_remote_head=allow_head,
-                )
-                if outcome == "verified_sha256":
-                    verified_ok += 1
-                    sampled_count += 1
-                elif outcome == "verified_remote_head":
-                    remote_head_ok += 1
-                    remote_heads_used += 1
-                    sampled_count += 1
-            except CatDomainError as exc:
-                if allow_head and artifact_store.backend_kind == "r2":
-                    remote_heads_used += 1
-                sampled_count += 1
+            sample_res = artifact_store.verify_diagnostic_sample(
+                art,
+                allow_remote_head=allow_head,
+            )
+            if sample_res.remote_head_attempted:
+                remote_heads_used += 1
+            if sample_res.outcome == "skipped_uncached":
+                continue
+
+            sampled_count += 1
+            if sample_res.outcome == "verified_sha256":
+                verified_ok += 1
+            elif sample_res.outcome == "verified_remote_head":
+                remote_head_ok += 1
+            else:
                 missing_or_corrupt.append(
-                    {"artifact_id": art.id, "kind": art.kind, "error_code": str(exc.code)}
+                    {
+                        "artifact_id": art.id,
+                        "kind": art.kind,
+                        "error_code": sample_res.error_code
+                        or str(DiagnosticErrorCode.INTERNAL_UNEXPECTED),
+                    }
                 )
 
         job_counts = dict(

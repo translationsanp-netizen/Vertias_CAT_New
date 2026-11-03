@@ -19,6 +19,8 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,6 +54,15 @@ class StagedBlob:
     original_filename: str
 
 
+@dataclass(frozen=True)
+class DiagnosticSampleResult:
+    """Outcome of a read-only diagnostic check on a single registered artifact."""
+
+    outcome: str  # "verified_sha256" | "verified_remote_head" | "skipped_uncached" | "issue"
+    remote_head_attempted: bool = False
+    error_code: str | None = None
+
+
 class ArtifactStore(Protocol):
     backend_kind: str
     root_dir: Path
@@ -74,11 +85,22 @@ class ArtifactStore(Protocol):
 
     def resolve_verified_path(self, artifact: Artifact) -> Path: ...
 
+    def acquire_verified_path(self, artifact: Artifact) -> Path: ...
+
+    def release_verified_path(self, path: Path) -> None: ...
+
+    def pinned_verified_path(self, artifact: Artifact) -> Iterator[Path]: ...
+
     def read_verified_bytes(self, artifact: Artifact) -> bytes: ...
 
     def is_artifact_present(self, artifact: Artifact) -> bool: ...
 
-    def verify_diagnostic_sample(self, artifact: Artifact, *, allow_remote_head: bool = True) -> str: ...
+    def verify_diagnostic_sample(
+        self,
+        artifact: Artifact,
+        *,
+        allow_remote_head: bool = True,
+    ) -> DiagnosticSampleResult: ...
 
 
 def _stage_to_quarantine(
@@ -241,7 +263,9 @@ class LocalImmutableArtifactStore:
             staged.temp_path.unlink(missing_ok=True)
 
     def is_artifact_present(self, artifact: Artifact) -> bool:
-        return (self.objects_dir / artifact.object_key).is_file() or artifact.inline_blob is not None
+        if (self.objects_dir / artifact.object_key).is_file():
+            return True
+        return bool(self.persist_blobs_in_db and artifact.inline_blob is not None)
 
     def resolve_verified_path(self, artifact: Artifact) -> Path:
         """Verify physical existence and SHA-256 checksum before returning path."""
@@ -272,14 +296,64 @@ class LocalImmutableArtifactStore:
         _verify_file_sha256(path, artifact)
         return path
 
-    def read_verified_bytes(self, artifact: Artifact) -> bytes:
-        path = self.resolve_verified_path(artifact)
-        return path.read_bytes()
+    def acquire_verified_path(self, artifact: Artifact) -> Path:
+        return self.resolve_verified_path(artifact)
 
-    def verify_diagnostic_sample(self, artifact: Artifact, *, allow_remote_head: bool = True) -> str:
+    def release_verified_path(self, path: Path) -> None:
+        _ = path
+
+    @contextmanager
+    def pinned_verified_path(self, artifact: Artifact) -> Iterator[Path]:
+        path = self.acquire_verified_path(artifact)
+        try:
+            yield path
+        finally:
+            self.release_verified_path(path)
+
+    def read_verified_bytes(self, artifact: Artifact) -> bytes:
+        with self.pinned_verified_path(artifact) as path:
+            return path.read_bytes()
+
+    def verify_diagnostic_sample(
+        self,
+        artifact: Artifact,
+        *,
+        allow_remote_head: bool = True,
+    ) -> DiagnosticSampleResult:
         _ = allow_remote_head
-        self.resolve_verified_path(artifact)
-        return "verified_sha256"
+        path = self.objects_dir / artifact.object_key
+        if path.is_file():
+            try:
+                _verify_file_sha256(path, artifact)
+            except CatDomainError as exc:
+                return DiagnosticSampleResult(
+                    outcome="issue",
+                    remote_head_attempted=False,
+                    error_code=str(exc.code),
+                )
+            except OSError:
+                return DiagnosticSampleResult(
+                    outcome="issue",
+                    remote_head_attempted=False,
+                    error_code=str(DiagnosticErrorCode.ARTIFACT_MISSING),
+                )
+            return DiagnosticSampleResult(outcome="verified_sha256", remote_head_attempted=False)
+
+        if self.persist_blobs_in_db and artifact.inline_blob is not None:
+            actual_sha = hashlib.sha256(artifact.inline_blob).hexdigest()
+            if actual_sha != artifact.sha256:
+                return DiagnosticSampleResult(
+                    outcome="issue",
+                    remote_head_attempted=False,
+                    error_code=str(DiagnosticErrorCode.ARTIFACT_HASH_MISMATCH),
+                )
+            return DiagnosticSampleResult(outcome="verified_sha256", remote_head_attempted=False)
+
+        return DiagnosticSampleResult(
+            outcome="issue",
+            remote_head_attempted=False,
+            error_code=str(DiagnosticErrorCode.ARTIFACT_MISSING),
+        )
 
 
 def _hmac_sha256(key: bytes, msg: str) -> bytes:
@@ -340,10 +414,48 @@ class R2ImmutableArtifactStore:
         self.cache_max_bytes = max(0, int(cache_max_bytes))
         self._cache_lock = threading.Lock()
         self._cache_lru: OrderedDict[Path, int] = OrderedDict()
+        self._pinned_counts: dict[Path, int] = {}
 
         self.quarantine_dir.mkdir(parents=True, exist_ok=True)
         self.objects_dir.mkdir(parents=True, exist_ok=True)
         self._rebuild_cache_index()
+
+    def _pin_unlocked(self, path: Path) -> None:
+        self._pinned_counts[path] = self._pinned_counts.get(path, 0) + 1
+
+    def _unpin_unlocked(self, path: Path) -> None:
+        cnt = self._pinned_counts.get(path, 0)
+        if cnt <= 1:
+            self._pinned_counts.pop(path, None)
+        else:
+            self._pinned_counts[path] = cnt - 1
+
+    def _evict_unlocked(self, *, protect_path: Path | None = None) -> None:
+        stale = [
+            p
+            for p in self._cache_lru
+            if p != protect_path and self._pinned_counts.get(p, 0) == 0 and not p.is_file()
+        ]
+        for p in stale:
+            self._cache_lru.pop(p, None)
+
+        total = sum(self._cache_lru.values())
+        if total <= self.cache_max_bytes:
+            return
+
+        for cand_path in list(self._cache_lru.keys()):
+            if total <= self.cache_max_bytes:
+                break
+            if cand_path == protect_path or self._pinned_counts.get(cand_path, 0) > 0:
+                continue
+            cand_sz = self._cache_lru.pop(cand_path, 0)
+            total -= cand_sz
+            try:
+                if cand_path.exists():
+                    cand_path.chmod(0o644)
+                    cand_path.unlink(missing_ok=True)
+            except OSError:
+                cand_path.unlink(missing_ok=True)
 
     def _rebuild_cache_index(self) -> None:
         with self._cache_lock:
@@ -365,18 +477,13 @@ class R2ImmutableArtifactStore:
     def cached_bytes(self) -> int:
         """Return total bytes currently stored in the local R2 read-through cache."""
         with self._cache_lock:
-            stale = [p for p in self._cache_lru if not p.is_file()]
+            stale = [p for p in self._cache_lru if self._pinned_counts.get(p, 0) == 0 and not p.is_file()]
             for p in stale:
                 self._cache_lru.pop(p, None)
             return sum(self._cache_lru.values())
 
     def _touch_and_evict_cache(self, active_path: Path, size_bytes: int) -> None:
         with self._cache_lock:
-            # Prune any externally removed cache files first
-            stale = [p for p in self._cache_lru if p != active_path and not p.is_file()]
-            for p in stale:
-                self._cache_lru.pop(p, None)
-
             if active_path.is_file():
                 self._cache_lru.pop(active_path, None)
                 self._cache_lru[active_path] = max(0, int(size_bytes))
@@ -384,24 +491,7 @@ class R2ImmutableArtifactStore:
                     os.utime(active_path, None)
                 except OSError:
                     pass
-
-            total = sum(self._cache_lru.values())
-            if total <= self.cache_max_bytes:
-                return
-
-            for cand_path in list(self._cache_lru.keys()):
-                if total <= self.cache_max_bytes:
-                    break
-                if cand_path == active_path:
-                    continue
-                cand_sz = self._cache_lru.pop(cand_path, 0)
-                total -= cand_sz
-                try:
-                    if cand_path.exists():
-                        cand_path.chmod(0o644)
-                        cand_path.unlink(missing_ok=True)
-                except OSError:
-                    cand_path.unlink(missing_ok=True)
+            self._evict_unlocked(protect_path=active_path)
 
     def _remote_key(self, object_key: str) -> str:
         clean = object_key.lstrip("/")
@@ -591,7 +681,7 @@ class R2ImmutableArtifactStore:
 
     def is_artifact_present(self, artifact: Artifact) -> bool:
         cache_path = self.objects_dir / artifact.object_key
-        if cache_path.is_file() or artifact.inline_blob is not None:
+        if cache_path.is_file():
             return True
         empty_sha = hashlib.sha256(b"").hexdigest()
         req = self._build_signed_request("HEAD", artifact.object_key, payload_sha256=empty_sha)
@@ -601,25 +691,54 @@ class R2ImmutableArtifactStore:
         except Exception:
             return False
 
-    def verify_diagnostic_sample(self, artifact: Artifact, *, allow_remote_head: bool = True) -> str:
+    def verify_diagnostic_sample(
+        self,
+        artifact: Artifact,
+        *,
+        allow_remote_head: bool = True,
+    ) -> DiagnosticSampleResult:
         """Verify locally cached copy by SHA-256 or spot-check remote R2 object via HEAD without GET downloads."""
         cache_path = self.objects_dir / artifact.object_key
-        if cache_path.is_file():
-            _verify_file_sha256(cache_path, artifact)
-            return "verified_sha256"
+        pinned_local = False
+        with self._cache_lock:
+            if cache_path.is_file():
+                self._pin_unlocked(cache_path)
+                pinned_local = True
+
+        if pinned_local:
+            try:
+                _verify_file_sha256(cache_path, artifact)
+                return DiagnosticSampleResult(
+                    outcome="verified_sha256",
+                    remote_head_attempted=False,
+                )
+            except CatDomainError as exc:
+                return DiagnosticSampleResult(
+                    outcome="issue",
+                    remote_head_attempted=False,
+                    error_code=str(exc.code),
+                )
+            except FileNotFoundError:
+                # Cache file vanished externally before open; treat as uncached below
+                pass
+            finally:
+                self.release_verified_path(cache_path)
+
         if not allow_remote_head:
-            return "skipped_uncached"
+            return DiagnosticSampleResult(
+                outcome="skipped_uncached",
+                remote_head_attempted=False,
+            )
 
         empty_sha = hashlib.sha256(b"").hexdigest()
         req = self._build_signed_request("HEAD", artifact.object_key, payload_sha256=empty_sha)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
                 if not (200 <= resp.status < 300):
-                    raise CatDomainError(
-                        DiagnosticErrorCode.INTERNAL_UNEXPECTED,
-                        f"Cloudflare R2 HEAD returned unexpected status {resp.status} for '{artifact.id}'.",
-                        stage=ProcessingStage.QUARANTINE_HASH,
-                        http_status=502,
+                    return DiagnosticSampleResult(
+                        outcome="issue",
+                        remote_head_attempted=True,
+                        error_code=str(DiagnosticErrorCode.INTERNAL_UNEXPECTED),
                     )
                 cl_raw = resp.headers.get("Content-Length")
                 if cl_raw is not None:
@@ -628,57 +747,70 @@ class R2ImmutableArtifactStore:
                     except ValueError:
                         remote_size = int(artifact.size_bytes)
                     if remote_size != int(artifact.size_bytes):
-                        raise CatDomainError(
-                            DiagnosticErrorCode.ARTIFACT_HASH_MISMATCH,
-                            f"Cloudflare R2 object size mismatch for artifact '{artifact.id}'.",
-                            stage=ProcessingStage.QUARANTINE_HASH,
-                            http_status=500,
-                            diagnostics={
-                                "artifact_id": artifact.id,
-                                "expected_size_bytes": int(artifact.size_bytes),
-                                "actual_size_bytes": remote_size,
-                            },
+                        return DiagnosticSampleResult(
+                            outcome="issue",
+                            remote_head_attempted=True,
+                            error_code=str(DiagnosticErrorCode.ARTIFACT_HASH_MISMATCH),
                         )
-                return "verified_remote_head"
+                return DiagnosticSampleResult(
+                    outcome="verified_remote_head",
+                    remote_head_attempted=True,
+                )
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
-                if artifact.inline_blob is not None:
-                    return "verified_remote_head"
-                raise CatDomainError(
-                    DiagnosticErrorCode.ARTIFACT_MISSING,
-                    f"Registered artifact '{artifact.id}' ({artifact.kind}) is missing from Cloudflare R2 bucket '{self.bucket_name}'.",
-                    stage=ProcessingStage.QUARANTINE_HASH,
-                    http_status=500,
-                    diagnostics={"artifact_id": artifact.id, "kind": artifact.kind, "object_key": artifact.object_key},
-                ) from exc
-            s3_code = _extract_s3_error_code(exc)
-            detail_suffix = f" ({s3_code})" if s3_code else ""
-            raise CatDomainError(
-                DiagnosticErrorCode.INTERNAL_UNEXPECTED,
-                f"Cloudflare R2 HEAD failed with HTTP {exc.code}{detail_suffix} for artifact '{artifact.id}'.",
-                stage=ProcessingStage.QUARANTINE_HASH,
-                http_status=502,
-                diagnostics={"http_status": exc.code, "s3_error_code": s3_code, "artifact_id": artifact.id},
-            ) from exc
-        except urllib.error.URLError as exc:
-            raise CatDomainError(
-                DiagnosticErrorCode.INTERNAL_UNEXPECTED,
-                f"Failed reaching Cloudflare R2 while checking artifact '{artifact.id}': {exc.reason}",
-                stage=ProcessingStage.QUARANTINE_HASH,
-                http_status=502,
-            ) from exc
+                return DiagnosticSampleResult(
+                    outcome="issue",
+                    remote_head_attempted=True,
+                    error_code=str(DiagnosticErrorCode.ARTIFACT_MISSING),
+                )
+            return DiagnosticSampleResult(
+                outcome="issue",
+                remote_head_attempted=True,
+                error_code=str(DiagnosticErrorCode.INTERNAL_UNEXPECTED),
+            )
+        except urllib.error.URLError:
+            return DiagnosticSampleResult(
+                outcome="issue",
+                remote_head_attempted=True,
+                error_code=str(DiagnosticErrorCode.INTERNAL_UNEXPECTED),
+            )
 
-    def resolve_verified_path(self, artifact: Artifact) -> Path:
-        """Return verified local cache path, fetching & SHA-256-verifying from Cloudflare R2 on cache miss."""
+    def release_verified_path(self, path: Path) -> None:
+        with self._cache_lock:
+            self._unpin_unlocked(path)
+            self._evict_unlocked()
+
+    @contextmanager
+    def pinned_verified_path(self, artifact: Artifact) -> Iterator[Path]:
+        path = self.acquire_verified_path(artifact)
+        try:
+            yield path
+        finally:
+            self.release_verified_path(path)
+
+    def acquire_verified_path(self, artifact: Artifact) -> Path:
+        """Return verified local cache path pinned against eviction until `release_verified_path` is called."""
         cache_path = self.objects_dir / artifact.object_key
-        if cache_path.is_file():
-            _verify_file_sha256(cache_path, artifact)
+        pinned_existing = False
+        with self._cache_lock:
+            if cache_path.is_file():
+                self._pin_unlocked(cache_path)
+                pinned_existing = True
+
+        if pinned_existing:
             try:
-                sz = cache_path.stat().st_size
-            except OSError:
-                sz = int(artifact.size_bytes)
-            self._touch_and_evict_cache(cache_path, sz)
-            return cache_path
+                _verify_file_sha256(cache_path, artifact)
+                try:
+                    sz = cache_path.stat().st_size
+                except OSError:
+                    sz = int(artifact.size_bytes)
+                self._touch_and_evict_cache(cache_path, sz)
+                return cache_path
+            except FileNotFoundError:
+                self.release_verified_path(cache_path)
+            except Exception:
+                self.release_verified_path(cache_path)
+                raise
 
         empty_sha = hashlib.sha256(b"").hexdigest()
         req = self._build_signed_request("GET", artifact.object_key, payload_sha256=empty_sha)
@@ -698,12 +830,6 @@ class R2ImmutableArtifactStore:
         except urllib.error.HTTPError as exc:
             fetch_tmp.unlink(missing_ok=True)
             if exc.code == 404:
-                if artifact.inline_blob is not None:
-                    cache_path.parent.mkdir(parents=True, exist_ok=True)
-                    cache_path.write_bytes(artifact.inline_blob)
-                    _verify_file_sha256(cache_path, artifact)
-                    self._touch_and_evict_cache(cache_path, len(artifact.inline_blob))
-                    return cache_path
                 raise CatDomainError(
                     DiagnosticErrorCode.ARTIFACT_MISSING,
                     f"Registered artifact '{artifact.id}' ({artifact.kind}) is missing from Cloudflare R2 bucket '{self.bucket_name}'.",
@@ -747,23 +873,48 @@ class R2ImmutableArtifactStore:
             )
 
         cache_path.parent.mkdir(parents=True, exist_ok=True)
+        existed_before_replace = False
         try:
             with self._cache_lock:
-                if not cache_path.exists():
+                if cache_path.is_file():
+                    existed_before_replace = True
+                else:
                     os.replace(fetch_tmp, cache_path)
                     try:
                         os.chmod(cache_path, 0o444)
                     except OSError:
                         pass
+                self._cache_lru.pop(cache_path, None)
+                self._cache_lru[cache_path] = max(0, int(fetched_size))
+                try:
+                    os.utime(cache_path, None)
+                except OSError:
+                    pass
+                self._pin_unlocked(cache_path)
+                self._evict_unlocked(protect_path=cache_path)
         finally:
             fetch_tmp.unlink(missing_ok=True)
 
-        self._touch_and_evict_cache(cache_path, fetched_size)
+        if existed_before_replace:
+            try:
+                _verify_file_sha256(cache_path, artifact)
+            except Exception:
+                self.release_verified_path(cache_path)
+                raise
+
         return cache_path
 
+    def resolve_verified_path(self, artifact: Artifact) -> Path:
+        """Return verified local cache path, fetching & SHA-256-verifying from Cloudflare R2 on cache miss."""
+        path = self.acquire_verified_path(artifact)
+        with self._cache_lock:
+            self._unpin_unlocked(path)
+            self._evict_unlocked(protect_path=path)
+        return path
+
     def read_verified_bytes(self, artifact: Artifact) -> bytes:
-        path = self.resolve_verified_path(artifact)
-        return path.read_bytes()
+        with self.pinned_verified_path(artifact) as path:
+            return path.read_bytes()
 
 
 def create_artifact_store(settings: Settings) -> LocalImmutableArtifactStore | R2ImmutableArtifactStore:

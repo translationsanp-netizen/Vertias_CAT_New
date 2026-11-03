@@ -74,7 +74,8 @@ def build_verified_document_preview(
         )
 
     # Verify physical blob existence (rehydrating from inline_blob if serverless cold start) + SHA-256 checksum
-    verified_path = store.resolve_verified_path(artifact)
+    with store.pinned_verified_path(artifact) as verified_path:
+        verified_size_bytes = int(verified_path.stat().st_size)
 
     nodes = session.scalars(
         select(DocumentNode)
@@ -190,7 +191,7 @@ def build_verified_document_preview(
             "artifact_id": artifact.id,
             "original_filename": artifact.original_filename,
             "sha256": artifact.sha256,
-            "size_bytes": int(verified_path.stat().st_size),
+            "size_bytes": verified_size_bytes,
             "media_type": artifact.media_type,
             "part_inventory": doc.part_inventory_json or [],
         },
