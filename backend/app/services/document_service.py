@@ -99,6 +99,7 @@ def ingest_docx_into_project(
             f"Project '{project_id}' not found.",
             http_status=404,
         )
+    project_id_val = project.id
 
     idem = idempotency_key or f"ingest:{uuid.uuid4().hex}"
     existing_job = session.scalar(
@@ -391,7 +392,7 @@ def ingest_docx_into_project(
         # Record clean failed diagnostic job so failures are observable and never corrupt project state
         failed_job = ProcessingJob(
             organisation_id=actor.organisation_id,
-            project_id=project.id,
+            project_id=project_id_val,
             source_file_version_id=None,
             job_type="ingest",
             state="failed_retryable" if exc.retryable else "failed_final",
@@ -943,9 +944,6 @@ def export_document_docx(
                 diagnostics={"unconfirmed_ordinals": unconfirmed[:30]},
             )
 
-    # Verify immutable source artifact SHA-256 on disk before reading
-    verified_src_path = store.resolve_verified_path(source_artifact)
-
     segs_by_node: dict[str, list[Segment]] = {}
     for s in segments:
         segs_by_node.setdefault(s.node_id, []).append(s)
@@ -964,12 +962,14 @@ def export_document_docx(
         for nd in nodes
     ]
 
-    summary = reconstruct_docx_package(
-        verified_src_path,
-        export_inputs,
-        target_locale=sfv.target_locale,
-        settings=settings,
-    )
+    # Verify and pin immutable source artifact SHA-256 on disk across full package reconstruction
+    with store.pinned_verified_path(source_artifact) as verified_src_path:
+        summary = reconstruct_docx_package(
+            verified_src_path,
+            export_inputs,
+            target_locale=sfv.target_locale,
+            settings=settings,
+        )
 
     stem = sfv.logical_filename.rsplit(".", 1)[0]
     export_filename = f"{stem}_{sfv.target_locale}.docx"
@@ -1157,6 +1157,15 @@ def rerun_document_qa(
 
     for f in existing_doc_findings:
         if f.scope == "document":
+            if f.segment_id in segments_by_id:
+                seg_ref = segments_by_id[f.segment_id]
+                if f.revision_no == seg_ref.current_revision_no and f.overridden:
+                    overrides_by_seg_id.setdefault(f.segment_id, {})[f.rule_id] = (
+                        f.overridden,
+                        f.override_reason,
+                        f.overridden_by,
+                        f.overridden_at,
+                    )
             delete_finding_ids.append(f.id)
         elif f.scope == "segment" and f.segment_id in evaluated_seg_ids:
             seg_ref = segments_by_id[f.segment_id]
@@ -1176,6 +1185,11 @@ def rerun_document_qa(
             delete(QaFinding).where(QaFinding.id.in_(chunk)),
             execution_options={"synchronize_session": False},
         )
+
+    for seg in segments:
+        if seg.id not in evaluated_seg_ids:
+            seg.has_blocking_qa = False
+            seg.qa_warning_count = 0
 
     now_ts = utcnow()
     new_qa_rows: list[QaFinding] = []
@@ -1238,6 +1252,8 @@ def rerun_document_qa(
     for seg_id, iss in inconsistencies.items():
         seg_obj = segments_by_id.get(seg_id)
         if seg_obj is not None:
+            doc_ovr = overrides_by_seg_id.get(seg_obj.id, {}).get(iss.rule_id)
+            is_ovr = bool(doc_ovr and iss.can_override and doc_ovr[0])
             new_qa_rows.append(
                 QaFinding(
                     id=str(uuid.uuid4()),
@@ -1248,13 +1264,17 @@ def rerun_document_qa(
                     severity=iss.severity,
                     scope=iss.scope,
                     can_override=iss.can_override,
-                    overridden=False,
+                    overridden=is_ovr,
+                    override_reason=doc_ovr[1] if (doc_ovr and iss.can_override) else None,
+                    overridden_by=doc_ovr[2] if (doc_ovr and iss.can_override) else None,
+                    overridden_at=doc_ovr[3] if (doc_ovr and iss.can_override) else None,
                     message=iss.message,
                     details_json=iss.details,
                     created_at=now_ts,
                 )
             )
-            seg_obj.qa_warning_count += 1
+            if not is_ovr:
+                seg_obj.qa_warning_count += 1
 
     for start_i in range(0, len(new_qa_rows), 500):
         session.add_all(new_qa_rows[start_i : start_i + 500])

@@ -41,6 +41,9 @@ _INDEX_DDL: tuple[tuple[str, str], ...] = (
 
 
 def upgrade() -> None:
+    bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        op.execute("ALTER TABLE alembic_version ALTER COLUMN version_num TYPE VARCHAR(128)")
     for _, create_sql in _INDEX_DDL:
         op.execute(create_sql)
 
