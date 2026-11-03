@@ -156,6 +156,10 @@ export interface DocumentSummary {
   open_qa_errors: number;
   open_qa_warnings: number;
   open_comments_count: number;
+  pending_tracked_changes_count?: number;
+  accepted_tracked_changes_count?: number;
+  rejected_tracked_changes_count?: number;
+  latest_review_decision?: DocumentReviewDecisionDto | null;
   completion_pct: number;
   part_inventory: Array<{
     part_name: string;
@@ -268,6 +272,115 @@ export interface QaFindingDto {
   overridden_reason: string | null;
 }
 
+export interface TrackedChangeDto {
+  id: string;
+  segment_id: string;
+  document_id: string;
+  ordinal_in_batch: number;
+  change_type: "insert" | "delete" | "replace";
+  before_fragment: string;
+  after_fragment: string;
+  before_plain: string;
+  after_plain: string;
+  token_start: number;
+  token_end: number;
+  status: "pending" | "accepted" | "rejected";
+  based_on_revision_no: number;
+  proposed_revision_no: number;
+  decided_revision_no: number | null;
+  author_id: string | null;
+  author_name: string;
+  author_role: string | null;
+  decided_by_id: string | null;
+  decided_by_name: string | null;
+  decision_note: string;
+  created_at: string | null;
+  decided_at: string | null;
+}
+
+export interface DocumentReviewDecisionDto {
+  id: string;
+  document_id?: string;
+  source_file_version_id?: string;
+  decision: "approved" | "rejected" | "changes_requested" | "returned_for_revision";
+  reviewer_id: string | null;
+  reviewer_name: string;
+  reviewer_role?: string | null;
+  reason: string;
+  blocking_qa_count: number;
+  overridden_qa_count: number;
+  pending_tracked_changes_count: number;
+  unresolved_comments_count?: number;
+  created_at: string | null;
+}
+
+export interface RevisionDiffHunkDto {
+  op: "equal" | "insert" | "delete" | "replace";
+  before_fragment: string;
+  after_fragment: string;
+  before_plain: string;
+  after_plain: string;
+}
+
+export interface SegmentRevisionCompareDto {
+  segment_id: string;
+  ordinal: number;
+  source_text: string;
+  source_plain: string;
+  from_revision: SegmentRevisionDto;
+  to_revision: SegmentRevisionDto;
+  identical: boolean;
+  diff_hunks: RevisionDiffHunkDto[];
+}
+
+export interface DocumentRevisionTimelineItem {
+  id: string;
+  segment_id: string;
+  segment_ordinal: number;
+  revision_no: number;
+  based_on_revision_no: number | null;
+  target_text: string;
+  target_plain: string;
+  status: string;
+  origin: string;
+  author_id: string | null;
+  author_name: string;
+  comment: string;
+  created_at: string | null;
+}
+
+export interface DocumentRevisionCompareDto {
+  document_id: string;
+  before_timestamp: string;
+  after_timestamp: string;
+  changed_segments_count: number;
+  items: Array<{
+    segment_id: string;
+    ordinal: number;
+    source_plain: string;
+    before_revision_no: number;
+    after_revision_no: number;
+    before_text: string;
+    after_text: string;
+    before_status: string;
+    after_status: string;
+    after_author_name: string;
+    diff_hunks: RevisionDiffHunkDto[];
+  }>;
+}
+
+export interface ReviewerQueueSummaryResponse {
+  summary: {
+    assigned_to_me_in_review: number;
+    awaiting_review_total: number;
+    documents_with_pending_changes: number;
+    documents_with_blocking_qa: number;
+    recently_reviewed: number;
+  };
+  scope: string;
+  items: DocumentSummary[];
+}
+
 export interface SegmentDto {
   id: string;
   document_id: string;
@@ -288,6 +401,10 @@ export interface SegmentDto {
   is_repetition: boolean;
   repetition_count?: number;
   open_comments_count: number;
+  pending_tracked_changes_count?: number;
+  accepted_tracked_changes_count?: number;
+  rejected_tracked_changes_count?: number;
+  tracked_changes?: TrackedChangeDto[];
   last_origin?: string;
   inline_tags: InlineTagDto[];
   qa_findings: QaFindingDto[];
@@ -439,21 +556,29 @@ export interface SegmentAssistanceResponse {
   tm_matches: TmMatchDto[];
   term_hits: TermHitDto[];
   revisions: SegmentRevisionDto[];
+  tracked_changes?: TrackedChangeDto[];
 }
 
 export interface SegmentCommentItem {
   id: string;
   segment_id: string;
+  segment_ordinal?: number | null;
   document_id: string;
+  parent_comment_id?: string | null;
   author_id: string | null;
   author_name: string;
   author_role?: string | null;
   comment_kind: "comment" | "issue" | "review_feedback" | "return_for_correction";
   body: string;
+  mentioned_user_ids?: string[];
   resolved: boolean;
   resolved_by_name?: string | null;
   resolved_at?: string | null;
+  reopened_count?: number;
+  reopened_by_name?: string | null;
+  reopened_at?: string | null;
   created_at: string | null;
+  replies?: SegmentCommentItem[];
 }
 
 export interface SaveSegmentResponse {

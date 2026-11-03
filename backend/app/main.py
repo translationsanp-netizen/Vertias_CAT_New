@@ -543,6 +543,8 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         origin: str | None = Query(default=None),
         repetitions_only: bool = Query(default=False),
         has_comments: bool = Query(default=False),
+        has_tracked_changes: bool = Query(default=False),
+        tracked_change_status: str | None = Query(default=None),
         offset: int = Query(default=0, ge=0),
         limit: int = Query(default=500, ge=1, le=2000),
         session: Session = Depends(get_db),
@@ -559,6 +561,8 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             origin_filter=origin,
             repetitions_only=repetitions_only,
             has_comments=has_comments,
+            has_tracked_changes=has_tracked_changes,
+            tracked_change_status=tracked_change_status,
             offset=offset,
             limit=limit,
         )
@@ -793,6 +797,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             origin=payload.origin,
             comment=payload.comment,
             propagate_repetitions=payload.propagate_repetitions,
+            track_changes=payload.track_changes,
             actor=actor,
             settings=settings,
         )

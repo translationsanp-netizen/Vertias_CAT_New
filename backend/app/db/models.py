@@ -398,6 +398,12 @@ class Segment(Base):
     qa_findings: Mapped[list["QaFinding"]] = relationship(
         "QaFinding", back_populates="segment", cascade="all, delete-orphan"
     )
+    tracked_changes: Mapped[list["SegmentTrackedChange"]] = relationship(
+        "SegmentTrackedChange",
+        back_populates="segment",
+        cascade="all, delete-orphan",
+        order_by="SegmentTrackedChange.created_revision_no, SegmentTrackedChange.change_order",
+    )
 
 
 class InlineTag(Base):
@@ -645,6 +651,7 @@ class SegmentComment(Base):
         ),
         Index("ix_seg_comments_doc", "document_id", "resolved"),
         Index("ix_seg_comments_seg", "segment_id", "created_at"),
+        Index("ix_seg_comments_parent", "parent_comment_id"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
@@ -660,16 +667,24 @@ class SegmentComment(Base):
     segment_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("segments.id", ondelete="CASCADE"), nullable=False
     )
+    parent_comment_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("segment_comments.id", ondelete="CASCADE"), nullable=True
+    )
     author_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     comment_kind: Mapped[str] = mapped_column(String(32), nullable=False, default="comment")
     body: Mapped[str] = mapped_column(Text, nullable=False)
+    mentioned_user_ids_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     resolved: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     resolved_by: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reopened_by: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    reopened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
@@ -729,4 +744,103 @@ class Notification(Base):
     body: Mapped[str] = mapped_column(Text, nullable=False, default="")
     link_path: Mapped[str] = mapped_column(String(512), nullable=False, default="/dashboard")
     is_read: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class SegmentTrackedChange(Base):
+    __tablename__ = "segment_tracked_changes"
+    __table_args__ = (
+        CheckConstraint(
+            "change_type IN ('insert','delete','replace')",
+            name="ck_seg_tc_type",
+        ),
+        CheckConstraint(
+            "status IN ('pending','accepted','rejected')",
+            name="ck_seg_tc_status",
+        ),
+        CheckConstraint(
+            "base_revision_no >= 0 AND created_revision_no >= 1",
+            name="ck_seg_tc_rev_nonneg",
+        ),
+        Index("ix_seg_tc_doc_status", "document_id", "status"),
+        Index("ix_seg_tc_seg_status", "segment_id", "status", "change_order"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="RESTRICT"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("document_models.id", ondelete="CASCADE"), nullable=False
+    )
+    segment_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("segments.id", ondelete="CASCADE"), nullable=False
+    )
+    base_revision_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_revision_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    resolved_revision_no: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    change_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    change_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    before_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    after_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    before_plain: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    after_plain: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    context_before: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    context_after: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    current_token_start: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    current_token_end: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    contains_tags: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    author_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    resolved_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolution_note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+
+    segment: Mapped["Segment"] = relationship("Segment", back_populates="tracked_changes")
+
+
+class DocumentReviewDecision(Base):
+    __tablename__ = "document_review_decisions"
+    __table_args__ = (
+        CheckConstraint(
+            "decision IN ('approved','rejected','returned_for_revision')",
+            name="ck_doc_rev_dec_kind",
+        ),
+        Index("ix_doc_rev_dec_doc_created", "document_id", "created_at"),
+        Index("ix_doc_rev_dec_org_created", "organisation_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="RESTRICT"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("document_models.id", ondelete="CASCADE"), nullable=False
+    )
+    source_file_version_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("source_file_versions.id", ondelete="CASCADE"), nullable=False
+    )
+    decision: Mapped[str] = mapped_column(String(32), nullable=False)
+    from_workflow_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    to_workflow_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    reviewer_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    blocking_qa_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    overridden_qa_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    pending_tracked_changes_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_segments: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    reviewed_segments: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)

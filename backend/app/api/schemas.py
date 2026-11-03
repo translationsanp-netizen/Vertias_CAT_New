@@ -73,6 +73,7 @@ class SaveSegmentTargetRequest(BaseModel):
     origin: str = Field(default="human")
     comment: str = Field(default="", max_length=1000)
     propagate_repetitions: bool = False
+    track_changes: bool = False
 
 
 class SegmentReviewActionRequest(BaseModel):
@@ -83,10 +84,38 @@ class SegmentReviewActionRequest(BaseModel):
 class CreateSegmentCommentRequest(BaseModel):
     comment_kind: str = Field(default="comment", max_length=32)
     body: str = Field(min_length=1, max_length=2000)
+    parent_comment_id: str | None = Field(default=None, max_length=64)
+    mentioned_user_ids: list[str] | None = None
 
 
 class ResolveSegmentCommentRequest(BaseModel):
     resolved: bool = True
+    cascade_replies: bool = True
+
+
+class ProposeTrackedChangesRequest(BaseModel):
+    target_text: str = Field(default="")
+    based_on_revision_no: int = Field(ge=0)
+    idempotency_key: str = Field(min_length=1, max_length=128)
+    comment: str = Field(default="", max_length=1000)
+
+
+class TrackedChangeDecisionRequest(BaseModel):
+    decision: str = Field(min_length=4, max_length=16)  # accept | reject
+    based_on_revision_no: int = Field(ge=0)
+    note: str = Field(default="", max_length=1000)
+
+
+class RestoreSegmentRevisionRequest(BaseModel):
+    based_on_revision_no: int = Field(ge=0)
+    reason: str = Field(default="", max_length=1000)
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class DocumentReviewDecisionRequest(BaseModel):
+    decision: str = Field(min_length=4, max_length=32)  # approved | rejected | returned_for_revision
+    reason: str = Field(default="", max_length=2000)
+    mark_confirmed_as_reviewed: bool = False
 
 
 class OverrideQaFindingRequest(BaseModel):

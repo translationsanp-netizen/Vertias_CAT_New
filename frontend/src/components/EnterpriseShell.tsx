@@ -129,6 +129,7 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
       items: [
         { label: "Dashboard", path: "/dashboard", icon: LayoutDashboard },
         { label: "My Work", path: "/my-work", icon: Briefcase },
+        { label: "Reviews", path: "/reviews", icon: CheckCheck },
         { label: "Projects", path: "/projects", icon: FolderKanban },
       ],
     },

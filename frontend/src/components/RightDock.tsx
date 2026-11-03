@@ -1,27 +1,41 @@
 import React, { useEffect, useState } from "react";
 import {
+  AtSign,
+  Check,
   CheckCircle2,
+  CornerDownRight,
   Database,
   Download,
   FileCheck2,
+  GitCompare,
+  GitPullRequest,
   History,
   MessageSquare,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   ShieldAlert,
+  X,
 } from "lucide-react";
 import { api, downloadAuthenticatedFile } from "../api/client";
 import type {
+  ActorSummary,
   DocumentQaSummary,
+  DocumentReviewDecisionDto,
+  DocumentRevisionCompareDto,
+  DocumentRevisionTimelineItem,
   ExportDeliveryItem,
   ExportDocxResponse,
   SegmentAssistanceResponse,
   SegmentCommentItem,
   SegmentDto,
+  SegmentRevisionCompareDto,
+  TrackedChangeDto,
   UserRole,
 } from "../types/cat";
+import { tokenizeTaggedText } from "../utils/tags";
 
 export type DockTab = "matches" | "concordance" | "comments" | "qa_export" | "history";
 
@@ -91,10 +105,32 @@ export const RightDock: React.FC<RightDockProps> = ({
     else setLocalQuickTermOpen(v);
   };
 
-  // Segment comments state
+  // Segment & Document comments + @mentions state
+  const [commentScope, setCommentScope] = useState<"segment" | "document">("segment");
   const [comments, setComments] = useState<SegmentCommentItem[]>([]);
+  const [docComments, setDocComments] = useState<SegmentCommentItem[]>([]);
   const [commentBody, setCommentBody] = useState("");
   const [commentKind, setCommentKind] = useState<SegmentCommentItem["comment_kind"]>("comment");
+  const [mentionedUserIds, setMentionedUserIds] = useState<string[]>([]);
+  const [orgActors, setOrgActors] = useState<ActorSummary[]>([]);
+  const [replyParentId, setReplyParentId] = useState<string | null>(null);
+  const [replyBody, setReplyBody] = useState("");
+  const [reopenReasonById, setReopenReasonById] = useState<Record<string, string>>({});
+
+  // History, Revision Compare/Restore & Tracked Changes state
+  const [historySubTab, setHistorySubTab] = useState<"revisions" | "tracked_changes" | "document">("revisions");
+  const [fromRevNo, setFromRevNo] = useState<number>(1);
+  const [toRevNo, setToRevNo] = useState<number>(1);
+  const [revComparison, setRevComparison] = useState<SegmentRevisionCompareDto | null>(null);
+  const [revCompareBusy, setRevCompareBusy] = useState(false);
+  const [restoreReason, setRestoreReason] = useState("");
+  const [historyFeedback, setHistoryFeedback] = useState<string | null>(null);
+  const [docTrackedChanges, setDocTrackedChanges] = useState<TrackedChangeDto[]>([]);
+  const [tcScope, setTcScope] = useState<"segment" | "document">("segment");
+  const [docRevisions, setDocRevisions] = useState<DocumentRevisionTimelineItem[]>([]);
+  const [docDecisions, setDocDecisions] = useState<DocumentReviewDecisionDto[]>([]);
+  const [docBeforeTs, setDocBeforeTs] = useState<string>("");
+  const [docCompareResult, setDocCompareResult] = useState<DocumentRevisionCompareDto | null>(null);
 
   // Document QA & Export state
   const [qaSummary, setQaSummary] = useState<DocumentQaSummary | null>(null);
@@ -112,10 +148,66 @@ export const RightDock: React.FC<RightDockProps> = ({
 
   const canReview = currentRole === "reviewer" || currentRole === "pm" || currentRole === "admin";
 
+  const refreshComments = async () => {
+    if (commentScope === "document") {
+      const res = await api
+        .listDocumentComments(documentId)
+        .catch(() => ({ items: [] as SegmentCommentItem[] }));
+      setDocComments(res.items || []);
+    } else if (activeSegment) {
+      const res = await api.listSegmentComments(activeSegment.id);
+      setComments(res.items || []);
+    }
+  };
+
   useEffect(() => {
-    if (!activeSegment || activeTab !== "comments") return;
-    void api.listSegmentComments(activeSegment.id).then((r) => setComments(r.items));
-  }, [activeSegment, activeTab]);
+    if (activeTab !== "comments") return;
+    void refreshComments();
+    if (orgActors.length === 0) {
+      void api
+        .listActors()
+        .then((r) => setOrgActors(r.items || []))
+        .catch(() => setOrgActors([]));
+    }
+  }, [activeSegment, activeTab, commentScope, documentId]);
+
+  useEffect(() => {
+    setRevComparison(null);
+    setHistoryFeedback(null);
+  }, [activeSegment?.id]);
+
+  useEffect(() => {
+    if (assistance && assistance.revisions.length > 0) {
+      const sorted = assistance.revisions.map((r) => r.revision_no).sort((a, b) => a - b);
+      setToRevNo(sorted[sorted.length - 1]);
+      setFromRevNo(sorted.length >= 2 ? sorted[sorted.length - 2] : sorted[0]);
+    }
+  }, [activeSegment?.id, assistance?.revisions.length]);
+
+  useEffect(() => {
+    if (activeTab !== "history") return;
+    if (historySubTab === "tracked_changes" && tcScope === "document") {
+      void api
+        .listDocumentTrackedChanges(documentId)
+        .then((r) => setDocTrackedChanges(r.items || []))
+        .catch(() => setDocTrackedChanges([]));
+    } else if (historySubTab === "document") {
+      void api
+        .listDocumentRevisions(documentId, 80)
+        .then((r) => {
+          setDocRevisions(r.items || []);
+          setDocDecisions(r.review_decisions || []);
+          if (!docBeforeTs && r.items && r.items.length >= 2) {
+            const oldest = r.items[r.items.length - 1];
+            if (oldest?.created_at) setDocBeforeTs(oldest.created_at);
+          }
+        })
+        .catch(() => {
+          setDocRevisions([]);
+          setDocDecisions([]);
+        });
+    }
+  }, [activeTab, historySubTab, tcScope, documentId]);
 
   const loadQaAndDeliveries = async () => {
     const [qa, deliv] = await Promise.all([
@@ -199,14 +291,99 @@ export const RightDock: React.FC<RightDockProps> = ({
     );
   };
 
+  const toggleMentionActor = (actor: ActorSummary) => {
+    setMentionedUserIds((prev) => {
+      const exists = prev.includes(actor.id);
+      if (!exists && !commentBody.includes(`@${actor.display_name}`)) {
+        setCommentBody((b) => `${b}${b && !b.endsWith(" ") ? " " : ""}@${actor.display_name} `);
+      }
+      return exists ? prev.filter((id) => id !== actor.id) : [...prev, actor.id];
+    });
+  };
+
   const handleAddComment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeSegment || !commentBody.trim()) return;
-    await api.addSegmentComment(activeSegment.id, commentKind, commentBody.trim());
+    await api.addSegmentComment(activeSegment.id, commentKind, commentBody.trim(), {
+      mentioned_user_ids: mentionedUserIds,
+    });
     setCommentBody("");
-    const updated = await api.listSegmentComments(activeSegment.id);
-    setComments(updated.items);
+    setMentionedUserIds([]);
+    await refreshComments();
     await onDocumentMutated();
+  };
+
+  const handleAddReply = async (parentComment: SegmentCommentItem) => {
+    if (!replyBody.trim()) return;
+    await api.addSegmentComment(parentComment.segment_id, "comment", replyBody.trim(), {
+      parent_comment_id: parentComment.id,
+      mentioned_user_ids: mentionedUserIds,
+    });
+    setReplyBody("");
+    setReplyParentId(null);
+    setMentionedUserIds([]);
+    await refreshComments();
+    await onDocumentMutated();
+  };
+
+  const handleCompareRevisions = async () => {
+    if (!activeSegment) return;
+    setRevCompareBusy(true);
+    setHistoryFeedback(null);
+    try {
+      const res = await api.compareSegmentRevisions(activeSegment.id, fromRevNo, toRevNo);
+      setRevComparison(res);
+    } catch (err) {
+      setHistoryFeedback(err instanceof Error ? err.message : "Revision comparison failed.");
+    } finally {
+      setRevCompareBusy(false);
+    }
+  };
+
+  const handleAuditedRestore = async (revisionNo: number) => {
+    if (!activeSegment) return;
+    setHistoryFeedback(null);
+    try {
+      const res = await api.restoreSegmentRevision(activeSegment.id, revisionNo, {
+        based_on_revision_no: activeSegment.current_revision_no,
+        reason: restoreReason.trim() || `Restored from revision r${revisionNo}`,
+      });
+      setRestoreReason("");
+      setHistoryFeedback(
+        `Restored r${res.restored_from_revision_no} as new audited revision r${res.new_revision_no}.`
+      );
+      onApplyTmTranslation(res.segment.target_text);
+      await onDocumentMutated();
+      if (onRefreshAssistance) await onRefreshAssistance();
+    } catch (err) {
+      setHistoryFeedback(err instanceof Error ? err.message : "Audited restore failed.");
+    }
+  };
+
+  const handleCompareDocSnapshots = async () => {
+    setHistoryFeedback(null);
+    try {
+      const res = await api.compareDocumentRevisions(documentId, docBeforeTs);
+      setDocCompareResult(res);
+    } catch (err) {
+      setHistoryFeedback(err instanceof Error ? err.message : "Document comparison failed.");
+    }
+  };
+
+  const renderFragmentTokens = (tagged: string) => {
+    const tokens = tokenizeTaggedText(tagged, activeSegment?.inline_tags || []);
+    return tokens.map((t, idx) =>
+      t.kind === "tag" ? (
+        <span
+          key={idx}
+          className={`tag-pill ${t.tagType === "placeholder" ? "placeholder" : ""}`}
+        >
+          {t.value}
+        </span>
+      ) : (
+        <React.Fragment key={idx}>{t.value}</React.Fragment>
+      )
+    );
   };
 
   const handleExportDocx = async () => {
@@ -665,94 +842,255 @@ export const RightDock: React.FC<RightDockProps> = ({
           </div>
         )}
 
-        {/* 3. SEGMENT COMMENTS & REVIEWER FEEDBACK */}
+        {/* 3. SEGMENT & DOCUMENT THREADED COMMENTS + @MENTIONS */}
         {activeTab === "comments" && (
           <div className="card">
             <div className="card-header" style={{ padding: "8px 12px" }}>
               <strong style={{ fontSize: 12 }}>
-                Segment {activeSegment ? `#${activeSegment.ordinal}` : ""} Comments
+                {commentScope === "segment"
+                  ? `Segment ${activeSegment ? `#${activeSegment.ordinal}` : ""} Discussion`
+                  : "Document Threads"}
               </strong>
+              <div style={{ display: "inline-flex", gap: 4 }}>
+                <button
+                  type="button"
+                  className={`btn btn-xs ${commentScope === "segment" ? "btn-secondary" : ""}`}
+                  onClick={() => setCommentScope("segment")}
+                >
+                  Segment
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-xs ${commentScope === "document" ? "btn-secondary" : ""}`}
+                  onClick={() => setCommentScope("document")}
+                >
+                  All Doc
+                </button>
+              </div>
             </div>
             <div className="card-body" style={{ padding: 10 }}>
-              {!activeSegment ? (
+              {commentScope === "segment" && !activeSegment ? (
                 <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
                   Select a segment to view or add comments.
                 </div>
               ) : (
                 <>
-                  <form onSubmit={handleAddComment} style={{ marginBottom: 12 }}>
-                    <select
-                      className="select"
-                      style={{ marginBottom: 6 }}
-                      value={commentKind}
-                      onChange={(e) =>
-                        setCommentKind(e.target.value as SegmentCommentItem["comment_kind"])
-                      }
-                    >
-                      <option value="comment">General Note / Query</option>
-                      <option value="issue">Source / Terminology Issue</option>
-                      {canReview && <option value="review_feedback">Reviewer Feedback</option>}
-                      {canReview && (
-                        <option value="return_for_correction">
-                          Return Segment for Correction (Reopens to Draft)
-                        </option>
+                  {commentScope === "segment" && activeSegment && (
+                    <form onSubmit={handleAddComment} style={{ marginBottom: 12 }}>
+                      <select
+                        className="select"
+                        style={{ marginBottom: 6 }}
+                        value={commentKind}
+                        onChange={(e) =>
+                          setCommentKind(e.target.value as SegmentCommentItem["comment_kind"])
+                        }
+                      >
+                        <option value="comment">General Note / Query</option>
+                        <option value="issue">Source / Terminology Issue</option>
+                        {canReview && <option value="review_feedback">Reviewer Feedback</option>}
+                        {canReview && (
+                          <option value="return_for_correction">
+                            Return Segment for Correction (Reopens to Draft)
+                          </option>
+                        )}
+                      </select>
+                      <textarea
+                        className="textarea"
+                        rows={2}
+                        placeholder="Write comment or reviewer instruction… (@mention team members below)"
+                        value={commentBody}
+                        onChange={(e) => setCommentBody(e.target.value)}
+                        required
+                      />
+                      {orgActors.length > 0 && (
+                        <div
+                          style={{
+                            display: "flex",
+                            gap: 4,
+                            flexWrap: "wrap",
+                            marginTop: 5,
+                            alignItems: "center",
+                          }}
+                        >
+                          <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                            <AtSign size={10} /> Notify:
+                          </span>
+                          {orgActors.slice(0, 6).map((act) => {
+                            const selected = mentionedUserIds.includes(act.id);
+                            return (
+                              <button
+                                key={act.id}
+                                type="button"
+                                data-testid={`mention-actor-${act.id}`}
+                                className={`btn btn-xs ${selected ? "btn-secondary" : ""}`}
+                                style={{ height: 20, fontSize: 10, padding: "0 6px" }}
+                                onClick={() => toggleMentionActor(act)}
+                              >
+                                @{act.display_name}
+                              </button>
+                            );
+                          })}
+                        </div>
                       )}
-                    </select>
-                    <textarea
-                      className="textarea"
-                      rows={2}
-                      placeholder="Write comment or reviewer instruction…"
-                      value={commentBody}
-                      onChange={(e) => setCommentBody(e.target.value)}
-                      required
-                    />
-                    <button
-                      type="submit"
-                      className="btn btn-primary btn-xs"
-                      style={{ marginTop: 6 }}
-                    >
-                      <Send size={11} /> Post Comment
-                    </button>
-                  </form>
+                      <button
+                        type="submit"
+                        className="btn btn-primary btn-xs"
+                        style={{ marginTop: 6 }}
+                      >
+                        <Send size={11} /> Post Comment
+                      </button>
+                    </form>
+                  )}
 
-                  {comments.length === 0 ? (
+                  {(commentScope === "segment" ? comments : docComments).length === 0 ? (
                     <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                      No comments on this segment.
+                      No comments {commentScope === "segment" ? "on this segment" : "in this document"}.
                     </div>
                   ) : (
-                    comments.map((c) => (
+                    (commentScope === "segment" ? comments : docComments).map((c) => (
                       <div
                         key={c.id}
+                        data-testid={`comment-thread-${c.id}`}
                         style={{
                           padding: 8,
                           borderRadius: 6,
                           border: "1px solid var(--border)",
-                          marginBottom: 6,
+                          marginBottom: 7,
                           background: c.resolved ? "var(--bg-subtle)" : "#fff",
-                          opacity: c.resolved ? 0.72 : 1,
+                          opacity: c.resolved ? 0.8 : 1,
                         }}
                       >
-                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11 }}>
-                          <strong>
-                            {c.author_name}{" "}
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "flex-start",
+                            gap: 4,
+                            fontSize: 11,
+                          }}
+                        >
+                          <div style={{ display: "flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
+                            {commentScope === "document" && c.segment_ordinal && (
+                              <button
+                                type="button"
+                                className="btn btn-xs"
+                                style={{ height: 19, fontSize: 10, padding: "0 5px" }}
+                                onClick={() => onJumpToSegmentId(c.segment_id)}
+                              >
+                                Seg #{c.segment_ordinal}
+                              </button>
+                            )}
+                            <strong>{c.author_name}</strong>
+                            {c.author_role && (
+                              <span className="badge" style={{ fontSize: 9 }}>
+                                {c.author_role}
+                              </span>
+                            )}
                             <span className="badge" style={{ fontSize: 9.5 }}>
                               {c.comment_kind.replace(/_/g, " ")}
                             </span>
-                          </strong>
-                          <button
-                            type="button"
-                            className="btn btn-xs"
-                            onClick={async () => {
-                              await api.resolveSegmentComment(c.id, !c.resolved);
-                              const refreshed = await api.listSegmentComments(activeSegment.id);
-                              setComments(refreshed.items);
-                              await onDocumentMutated();
-                            }}
-                          >
-                            {c.resolved ? "Reopen" : "Resolve"}
-                          </button>
+                            {((c.reopened_count ?? 0) > 0 || Boolean(c.reopened_at)) && (
+                              <span className="badge badge-warning" style={{ fontSize: 9 }}>
+                                Reopened ×{c.reopened_count || 1}
+                              </span>
+                            )}
+                          </div>
+                          <div style={{ display: "inline-flex", gap: 4 }}>
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              style={{ height: 21, fontSize: 10.5 }}
+                              onClick={() =>
+                                setReplyParentId((cur) => (cur === c.id ? null : c.id))
+                              }
+                            >
+                              <CornerDownRight size={10} /> Reply
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              style={{ height: 21, fontSize: 10.5 }}
+                              onClick={async () => {
+                                await api.resolveSegmentComment(
+                                  c.id,
+                                  !c.resolved,
+                                  c.resolved ? reopenReasonById[c.id] || "Follow-up needed" : ""
+                                );
+                                await refreshComments();
+                                await onDocumentMutated();
+                              }}
+                            >
+                              {c.resolved ? "Reopen" : "Resolve"}
+                            </button>
+                          </div>
                         </div>
                         <div style={{ fontSize: 12, marginTop: 4 }}>{c.body}</div>
+                        <div style={{ fontSize: 10, color: "var(--text-muted)", marginTop: 3 }}>
+                          {c.created_at ? new Date(c.created_at).toLocaleString() : ""}
+                          {c.resolved && c.resolved_by_name
+                            ? ` · Resolved by ${c.resolved_by_name}`
+                            : ""}
+                        </div>
+
+                        {c.resolved && (
+                          <input
+                            className="input"
+                            style={{ height: 22, fontSize: 10.5, marginTop: 4 }}
+                            placeholder="Optional note before reopening…"
+                            value={reopenReasonById[c.id] || ""}
+                            onChange={(e) =>
+                              setReopenReasonById((prev) => ({
+                                ...prev,
+                                [c.id]: e.target.value,
+                              }))
+                            }
+                          />
+                        )}
+
+                        {c.replies && c.replies.length > 0 && (
+                          <div className="comment-thread-replies">
+                            {c.replies.map((rep) => (
+                              <div key={rep.id} style={{ fontSize: 11.5 }}>
+                                <div style={{ display: "flex", justifyContent: "space-between", gap: 4 }}>
+                                  <span>
+                                    <strong>{rep.author_name}</strong>{" "}
+                                    {rep.author_role && (
+                                      <span className="badge" style={{ fontSize: 9 }}>
+                                        {rep.author_role}
+                                      </span>
+                                    )}
+                                  </span>
+                                  <span style={{ fontSize: 10, color: "var(--text-muted)" }}>
+                                    {rep.created_at
+                                      ? new Date(rep.created_at).toLocaleTimeString()
+                                      : ""}
+                                  </span>
+                                </div>
+                                <div style={{ marginTop: 2 }}>{rep.body}</div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {replyParentId === c.id && (
+                          <div style={{ marginTop: 6, display: "flex", gap: 4 }}>
+                            <input
+                              aria-label="Reply to comment"
+                              className="input"
+                              style={{ height: 26, fontSize: 11.5 }}
+                              placeholder="Write threaded reply…"
+                              value={replyBody}
+                              onChange={(e) => setReplyBody(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-xs"
+                              onClick={() => void handleAddReply(c)}
+                            >
+                              Send
+                            </button>
+                          </div>
+                        )}
                       </div>
                     ))
                   )}
@@ -980,48 +1318,494 @@ export const RightDock: React.FC<RightDockProps> = ({
           </>
         )}
 
-        {/* 5. SEGMENT REVISION LINEAGE */}
+        {/* 5. SEGMENT & DOCUMENT REVISION LINEAGE, DIFFS & TRACKED CHANGES */}
         {activeTab === "history" && (
           <div className="card">
-            <div className="card-header" style={{ padding: "8px 12px" }}>
-              <strong style={{ fontSize: 12 }}>Segment Revision History</strong>
+            <div className="card-header" style={{ padding: "8px 12px", flexWrap: "wrap", gap: 6 }}>
+              <strong style={{ fontSize: 12 }}>Revisions & Changes</strong>
+              <div style={{ display: "inline-flex", gap: 4 }}>
+                <button
+                  type="button"
+                  data-testid="history-subtab-revisions"
+                  className={`btn btn-xs ${historySubTab === "revisions" ? "btn-secondary" : ""}`}
+                  onClick={() => setHistorySubTab("revisions")}
+                >
+                  Segment
+                </button>
+                <button
+                  type="button"
+                  data-testid="history-subtab-tc"
+                  className={`btn btn-xs ${historySubTab === "tracked_changes" ? "btn-secondary" : ""}`}
+                  onClick={() => setHistorySubTab("tracked_changes")}
+                >
+                  <GitPullRequest size={10} /> Changes
+                </button>
+                <button
+                  type="button"
+                  data-testid="history-subtab-doc"
+                  className={`btn btn-xs ${historySubTab === "document" ? "btn-secondary" : ""}`}
+                  onClick={() => setHistorySubTab("document")}
+                >
+                  Doc Log
+                </button>
+              </div>
             </div>
             <div className="card-body" style={{ padding: 10 }}>
-              {!assistance || assistance.revisions.length === 0 ? (
-                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                  No saved revisions for this segment yet.
+              {historyFeedback && (
+                <div
+                  data-testid="history-feedback-banner"
+                  style={{
+                    fontSize: 11.5,
+                    padding: "5px 8px",
+                    borderRadius: 5,
+                    background: "var(--blue-100)",
+                    border: "1px solid var(--blue-200)",
+                    marginBottom: 8,
+                  }}
+                >
+                  {historyFeedback}
                 </div>
-              ) : (
-                assistance.revisions.map((r) => (
-                  <div
-                    key={r.revision_no}
-                    style={{
-                      padding: "7px 8px",
-                      border: "1px solid var(--border)",
-                      borderRadius: 6,
-                      marginBottom: 6,
-                      fontSize: 12,
-                    }}
-                  >
-                    <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 3 }}>
-                      <strong>
-                        r{r.revision_no} · {r.status}
-                      </strong>
+              )}
+
+              {historySubTab === "revisions" && (
+                <>
+                  {!assistance || assistance.revisions.length === 0 ? (
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                      No saved revisions for this segment yet.
+                    </div>
+                  ) : (
+                    <>
+                      {/* Compare Any Two Revisions */}
+                      {assistance.revisions.length >= 2 && (
+                        <div
+                          style={{
+                            padding: 8,
+                            borderRadius: 6,
+                            background: "var(--bg-subtle)",
+                            border: "1px solid var(--border)",
+                            marginBottom: 10,
+                          }}
+                        >
+                          <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 5 }}>
+                            <GitCompare size={11} style={{ verticalAlign: "text-bottom", marginRight: 3 }} />
+                            Compare Two Revisions (AST-Safe)
+                          </div>
+                          <div style={{ display: "flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
+                            <select
+                              aria-label="Compare from revision"
+                              className="select"
+                              style={{ width: 84, height: 25, fontSize: 11.5 }}
+                              value={fromRevNo}
+                              onChange={(e) => setFromRevNo(Number(e.target.value))}
+                            >
+                              {assistance.revisions.map((r) => (
+                                <option key={`from-${r.revision_no}`} value={r.revision_no}>
+                                  From r{r.revision_no}
+                                </option>
+                              ))}
+                            </select>
+                            <select
+                              aria-label="Compare to revision"
+                              className="select"
+                              style={{ width: 84, height: 25, fontSize: 11.5 }}
+                              value={toRevNo}
+                              onChange={(e) => setToRevNo(Number(e.target.value))}
+                            >
+                              {assistance.revisions.map((r) => (
+                                <option key={`to-${r.revision_no}`} value={r.revision_no}>
+                                  To r{r.revision_no}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              data-testid="compare-revisions-btn"
+                              className="btn btn-primary btn-xs"
+                              disabled={revCompareBusy}
+                              onClick={() => void handleCompareRevisions()}
+                            >
+                              Compare
+                            </button>
+                          </div>
+
+                          {revComparison && (
+                            <div
+                              data-testid="revision-compare-result"
+                              style={{
+                                marginTop: 7,
+                                padding: "6px 8px",
+                                borderRadius: 4,
+                                background: "var(--bg-surface)",
+                                border: "1px solid var(--border)",
+                                fontSize: 12,
+                              }}
+                            >
+                              <div style={{ fontSize: 10.5, color: "var(--text-secondary)", marginBottom: 4 }}>
+                                r{revComparison.from_revision.revision_no} ({revComparison.from_revision.author_name}) → r
+                                {revComparison.to_revision.revision_no} ({revComparison.to_revision.author_name})
+                              </div>
+                              <div>
+                                {revComparison.diff_hunks.map((h, hIdx) => (
+                                  <React.Fragment key={hIdx}>
+                                    {h.op === "equal" && renderFragmentTokens(h.after_fragment)}
+                                    {(h.op === "delete" || h.op === "replace") && h.before_fragment && (
+                                      <del className="tc-redline-del">
+                                        {renderFragmentTokens(h.before_fragment)}
+                                      </del>
+                                    )}
+                                    {(h.op === "insert" || h.op === "replace") && h.after_fragment && (
+                                      <ins className="tc-redline-ins">
+                                        {renderFragmentTokens(h.after_fragment)}
+                                      </ins>
+                                    )}
+                                  </React.Fragment>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      <input
+                        className="input"
+                        style={{ height: 25, fontSize: 11, marginBottom: 8 }}
+                        placeholder="Optional audit note when restoring an earlier revision…"
+                        value={restoreReason}
+                        onChange={(e) => setRestoreReason(e.target.value)}
+                      />
+
+                      {assistance.revisions.map((r) => (
+                        <div
+                          key={r.revision_no}
+                          style={{
+                            padding: "7px 8px",
+                            border: "1px solid var(--border)",
+                            borderRadius: 6,
+                            marginBottom: 6,
+                            fontSize: 12,
+                          }}
+                        >
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4, marginBottom: 3 }}>
+                            <strong>
+                              r{r.revision_no} · {r.status}
+                            </strong>
+                            <div style={{ display: "inline-flex", gap: 4 }}>
+                              {activeSegment && r.revision_no !== activeSegment.current_revision_no && (
+                                <button
+                                  type="button"
+                                  data-testid={`restore-revision-btn-${r.revision_no}`}
+                                  className="btn btn-secondary btn-xs"
+                                  title="Create a new audited revision restoring this exact version (non-destructive)"
+                                  onClick={() => void handleAuditedRestore(r.revision_no)}
+                                >
+                                  <RotateCcw size={10} /> Restore
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn btn-xs"
+                                title="Copy this revision's text into the active target editor"
+                                onClick={() => onApplyTmTranslation(r.target_text)}
+                              >
+                                Copy
+                              </button>
+                            </div>
+                          </div>
+                          <div>{renderFragmentTokens(r.target_text)}</div>
+                          <div style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 3 }}>
+                            {r.author_name || "System"} · {r.origin}
+                            {r.created_at ? ` · ${new Date(r.created_at).toLocaleString()}` : ""}
+                            {r.comment ? ` — ${r.comment}` : ""}
+                          </div>
+                        </div>
+                      ))}
+                    </>
+                  )}
+                </>
+              )}
+
+              {historySubTab === "tracked_changes" && (
+                <>
+                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
+                    <div style={{ display: "inline-flex", gap: 4 }}>
                       <button
                         type="button"
-                        className="btn btn-xs"
-                        onClick={() => onApplyTmTranslation(r.target_text)}
+                        className={`btn btn-xs ${tcScope === "segment" ? "btn-secondary" : ""}`}
+                        onClick={() => setTcScope("segment")}
                       >
-                        Restore
+                        Active Segment
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn-xs ${tcScope === "document" ? "btn-secondary" : ""}`}
+                        onClick={() => setTcScope("document")}
+                      >
+                        All Document
                       </button>
                     </div>
-                    <div>{r.target_text}</div>
-                    <div style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 3 }}>
-                      {r.author_name || "System"} · {r.origin}
-                      {r.comment ? ` — ${r.comment}` : ""}
-                    </div>
                   </div>
-                ))
+
+                  {(() => {
+                    const list =
+                      tcScope === "segment"
+                        ? assistance?.tracked_changes || activeSegment?.tracked_changes || []
+                        : docTrackedChanges;
+                    if (list.length === 0) {
+                      return (
+                        <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                          No tracked changes recorded {tcScope === "segment" ? "on this segment" : "in this document"}.
+                        </div>
+                      );
+                    }
+                    return list.map((ch) => (
+                      <div
+                        key={ch.id}
+                        className={`cat-tc-item ${ch.status !== "pending" ? "is-decided" : ""}`}
+                        style={{ marginBottom: 6 }}
+                      >
+                        <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+                          <div style={{ display: "flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
+                            {tcScope === "document" && (
+                              <button
+                                type="button"
+                                className="btn btn-xs"
+                                style={{ height: 19, fontSize: 10, padding: "0 5px" }}
+                                onClick={() => onJumpToSegmentId(ch.segment_id)}
+                              >
+                                Jump
+                              </button>
+                            )}
+                            <span
+                              className={`badge ${
+                                ch.status === "pending"
+                                  ? "tc-status-pending"
+                                  : ch.status === "accepted"
+                                    ? "tc-status-accepted"
+                                    : "tc-status-rejected"
+                              }`}
+                              style={{ fontSize: 9.5 }}
+                            >
+                              {ch.status}
+                            </span>
+                            <span style={{ fontSize: 10.5, fontWeight: 600 }}>{ch.change_type}</span>
+                            <span style={{ fontSize: 10, color: "var(--text-secondary)" }}>
+                              {ch.author_name} · r{ch.proposed_revision_no}
+                            </span>
+                          </div>
+                          <div style={{ fontSize: 12 }}>
+                            {ch.before_fragment && (
+                              <del className="tc-redline-del">
+                                {renderFragmentTokens(ch.before_fragment)}
+                              </del>
+                            )}
+                            {ch.after_fragment && (
+                              <ins className="tc-redline-ins">
+                                {renderFragmentTokens(ch.after_fragment)}
+                              </ins>
+                            )}
+                          </div>
+                        </div>
+                        {ch.status === "pending" && canReview && (
+                          <div style={{ display: "inline-flex", gap: 4 }}>
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              onClick={async () => {
+                                await api.decideTrackedChange(ch.id, { decision: "accept" });
+                                await onDocumentMutated();
+                                if (onRefreshAssistance) await onRefreshAssistance();
+                                if (tcScope === "document") {
+                                  const r = await api.listDocumentTrackedChanges(documentId);
+                                  setDocTrackedChanges(r.items);
+                                }
+                              }}
+                            >
+                              <Check size={10} />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              onClick={async () => {
+                                await api.decideTrackedChange(ch.id, { decision: "reject" });
+                                await onDocumentMutated();
+                                if (onRefreshAssistance) await onRefreshAssistance();
+                                if (tcScope === "document") {
+                                  const r = await api.listDocumentTrackedChanges(documentId);
+                                  setDocTrackedChanges(r.items);
+                                }
+                              }}
+                            >
+                              <X size={10} />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ));
+                  })()}
+                </>
+              )}
+
+              {historySubTab === "document" && (
+                <>
+                  {docDecisions.length > 0 && (
+                    <div style={{ marginBottom: 10 }}>
+                      <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
+                        Review Governance Ledger
+                      </div>
+                      {docDecisions.slice(0, 5).map((dec) => (
+                        <div
+                          key={dec.id}
+                          style={{
+                            padding: 6,
+                            border: "1px solid var(--border)",
+                            borderRadius: 5,
+                            marginBottom: 4,
+                            fontSize: 11,
+                          }}
+                        >
+                          <div style={{ display: "flex", justifyContent: "space-between" }}>
+                            <strong>{dec.reviewer_name}</strong>
+                            <span
+                              className={`badge ${
+                                dec.decision === "approved"
+                                  ? "badge-success"
+                                  : dec.decision === "changes_requested"
+                                    ? "badge-warning"
+                                    : "badge-danger"
+                              }`}
+                            >
+                              {dec.decision.replace(/_/g, " ")}
+                            </span>
+                          </div>
+                          {dec.reason && <div style={{ marginTop: 2 }}>{dec.reason}</div>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {docRevisions.length >= 2 && (
+                    <div
+                      style={{
+                        padding: 7,
+                        borderRadius: 5,
+                        background: "var(--bg-subtle)",
+                        border: "1px solid var(--border)",
+                        marginBottom: 8,
+                      }}
+                    >
+                      <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
+                        Compare Document Since Snapshot
+                      </div>
+                      <div style={{ display: "flex", gap: 4 }}>
+                        <select
+                          aria-label="Document baseline revision timestamp"
+                          className="select"
+                          style={{ height: 25, fontSize: 11, flex: 1 }}
+                          value={docBeforeTs}
+                          onChange={(e) => setDocBeforeTs(e.target.value)}
+                        >
+                          {docRevisions
+                            .filter((dr) => dr.created_at)
+                            .slice(0, 25)
+                            .map((dr) => (
+                              <option key={dr.id} value={dr.created_at || ""}>
+                                Seg #{dr.segment_ordinal} r{dr.revision_no} · {dr.author_name}
+                              </option>
+                            ))}
+                        </select>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-xs"
+                          onClick={() => void handleCompareDocSnapshots()}
+                        >
+                          Diff
+                        </button>
+                      </div>
+                      {docCompareResult && (
+                        <div style={{ marginTop: 6, fontSize: 11.5 }}>
+                          <strong>{docCompareResult.changed_segments_count}</strong> segment(s) changed since baseline:
+                          {docCompareResult.items.slice(0, 8).map((it) => (
+                            <div
+                              key={it.segment_id}
+                              style={{
+                                marginTop: 4,
+                                padding: 5,
+                                borderRadius: 4,
+                                background: "var(--bg-surface)",
+                                border: "1px solid var(--border)",
+                              }}
+                            >
+                              <button
+                                type="button"
+                                className="btn btn-xs"
+                                style={{ height: 19, fontSize: 10, marginBottom: 2 }}
+                                onClick={() => onJumpToSegmentId(it.segment_id)}
+                              >
+                                Seg #{it.ordinal} (r{it.before_revision_no} → r{it.after_revision_no})
+                              </button>
+                              <div>
+                                {it.diff_hunks.map((h, idx) => (
+                                  <React.Fragment key={idx}>
+                                    {h.op === "equal" && renderFragmentTokens(h.after_fragment)}
+                                    {(h.op === "delete" || h.op === "replace") && h.before_fragment && (
+                                      <del className="tc-redline-del">
+                                        {renderFragmentTokens(h.before_fragment)}
+                                      </del>
+                                    )}
+                                    {(h.op === "insert" || h.op === "replace") && h.after_fragment && (
+                                      <ins className="tc-redline-ins">
+                                        {renderFragmentTokens(h.after_fragment)}
+                                      </ins>
+                                    )}
+                                  </React.Fragment>
+                                ))}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {docRevisions.length === 0 ? (
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                      No document-wide revisions recorded yet.
+                    </div>
+                  ) : (
+                    docRevisions.slice(0, 30).map((dr) => (
+                      <div
+                        key={dr.id}
+                        style={{
+                          padding: "6px 8px",
+                          border: "1px solid var(--border)",
+                          borderRadius: 5,
+                          marginBottom: 5,
+                          fontSize: 11.5,
+                        }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between" }}>
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            style={{ height: 20, fontSize: 10.5 }}
+                            onClick={() => onJumpToSegmentId(dr.segment_id)}
+                          >
+                            Seg #{dr.segment_ordinal} · r{dr.revision_no}
+                          </button>
+                          <span style={{ fontSize: 10.5, color: "var(--text-secondary)" }}>
+                            {dr.author_name} · {dr.origin}
+                          </span>
+                        </div>
+                        <div style={{ marginTop: 3 }}>{dr.target_plain || "(Empty)"}</div>
+                        {dr.comment && (
+                          <div style={{ fontSize: 10.5, color: "var(--text-muted)", marginTop: 2 }}>
+                            {dr.comment}
+                          </div>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </>
               )}
             </div>
           </div>

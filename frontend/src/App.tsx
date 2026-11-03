@@ -20,6 +20,7 @@ import {
   ProjectDetailView,
   ProjectsListView,
 } from "./components/ProjectsAndWorkspace";
+import { ReviewerWorkspaceView } from "./components/ReviewerWorkspaceView";
 import { matchPath, RouterProvider, useRouter } from "./router";
 
 const ProtectedWorkspaceShell: React.FC = () => {
@@ -95,6 +96,12 @@ const ProtectedWorkspaceShell: React.FC = () => {
   } else if (pathname === "/my-work") {
     breadcrumbs = [{ label: "Workspace", to: "/dashboard" }, { label: "My Work Queue" }];
     content = <MyWorkView />;
+  } else if (pathname === "/reviews") {
+    breadcrumbs = [
+      { label: "Workspace", to: "/dashboard" },
+      { label: "Reviewer Workspace & Governance" },
+    ];
+    content = <ReviewerWorkspaceView currentRole={currentRole} />;
   } else if (pathname === "/resources/tm") {
     breadcrumbs = [
       { label: "Linguistic Assets", to: "/resources/tm" },

@@ -4,7 +4,9 @@ import {
   ArrowLeft,
   BarChart3,
   CheckCircle2,
+  ClipboardCheck,
   Eye,
+  GitPullRequest,
   Keyboard,
   RefreshCw,
   Replace,
@@ -20,6 +22,7 @@ import type {
   ConcurrencyConflictState,
   DocumentFindReplaceResponse,
   DocumentLeverageAnalysis,
+  DocumentReviewDecisionDto,
   DocumentSummary,
   ProjectDetail,
   SegmentAssistanceResponse,
@@ -86,16 +89,26 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
   const [totalInDoc, setTotalInDoc] = useState(0);
   const [matchedCount, setMatchedCount] = useState(0);
 
-  // Filters
+  const canReview = currentRole === "reviewer" || currentRole === "pm" || currentRole === "admin";
+
+  // Filters (with Reviewer Workspace URL query-param preselection)
   const [searchFilter, setSearchFilter] = useState("");
-  const [statusFilter, setStatusFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState(() => searchParams.get("status") || "all");
   const [storyFilter, setStoryFilter] = useState("all");
-  const [qaFilter, setQaFilter] = useState("all");
+  const [qaFilter, setQaFilter] = useState(() => searchParams.get("qa") || "all");
   const [originFilter, setOriginFilter] = useState("all");
+  const [trackedChangeFilter, setTrackedChangeFilter] = useState<string>(
+    () => searchParams.get("tc") || "all"
+  );
   const [repetitionsOnly, setRepetitionsOnly] = useState(false);
-  const [hasCommentsOnly, setHasCommentsOnly] = useState(false);
+  const [hasCommentsOnly, setHasCommentsOnly] = useState(
+    () => searchParams.get("comments") === "1"
+  );
   const [propagateReps, setPropagateReps] = useState(defaultAutoPropagate);
   const [autosaveEnabled, setAutosaveEnabled] = useState(true);
+  const [trackChangesMode, setTrackChangesMode] = useState(
+    () => searchParams.get("review") === "1" && canReview
+  );
 
   // Active segment & editing state
   const [activeSegmentId, setActiveSegmentId] = useState<string | null>(null);
@@ -104,9 +117,26 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [infoBanner, setInfoBanner] = useState<string | null>(null);
   const [assistance, setAssistance] = useState<SegmentAssistanceResponse | null>(null);
-  const [dockTab, setDockTab] = useState<DockTab>("matches");
+  const [dockTab, setDockTab] = useState<DockTab>(() =>
+    searchParams.get("comments") === "1"
+      ? "comments"
+      : searchParams.get("qa")
+        ? "qa_export"
+        : "matches"
+  );
   const [quickTermOpen, setQuickTermOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+
+  // Review Governance & Sign-Off Modal state
+  const [reviewModalOpen, setReviewModalOpen] = useState(false);
+  const [reviewDecisionType, setReviewDecisionType] = useState<
+    "approved" | "changes_requested" | "rejected"
+  >("approved");
+  const [reviewReason, setReviewReason] = useState("");
+  const [markConfirmedReviewed, setMarkConfirmedReviewed] = useState(true);
+  const [reviewSubmitting, setReviewSubmitting] = useState(false);
+  const [reviewModalError, setReviewModalError] = useState<string | null>(null);
+  const [decisionHistory, setDecisionHistory] = useState<DocumentReviewDecisionDto[]>([]);
 
   // Local crash/offline draft recovery & 3-way conflict state
   const [recoveredLocalDraft, setRecoveredLocalDraft] = useState<StoredLocalDraft | null>(null);
@@ -172,6 +202,11 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
           origin: originFilter,
           repetitions_only: repetitionsOnly,
           has_comments: hasCommentsOnly,
+          has_tracked_changes: trackedChangeFilter === "any",
+          tracked_change_status:
+            trackedChangeFilter !== "all" && trackedChangeFilter !== "any"
+              ? trackedChangeFilter
+              : undefined,
           limit: 1500,
         }),
       ]);
@@ -218,6 +253,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
       storyFilter,
       qaFilter,
       originFilter,
+      trackedChangeFilter,
       repetitionsOnly,
       hasCommentsOnly,
       activeSegmentId,
@@ -238,6 +274,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
     storyFilter,
     qaFilter,
     originFilter,
+    trackedChangeFilter,
     repetitionsOnly,
     hasCommentsOnly,
   ]);
@@ -314,14 +351,31 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
       setSaveState("saving");
       setStatusBanner(null);
       try {
-        const res = await api.saveSegmentTarget(activeSegment.id, {
-          target_text: textToSave,
-          status: requestedStatus,
-          based_on_revision_no: baseRevNo,
-          idempotency_key: makeIdempotencyKey(activeSegment.id, baseRevNo),
-          origin: "human",
-          propagate_repetitions: requestedStatus === "confirmed" && propagateReps,
-        });
+        let savedSegment: SegmentDto;
+        let propagatedIds: string[] = [];
+
+        if (trackChangesMode && canReview) {
+          const tcRes = await api.proposeSegmentTrackedChanges(activeSegment.id, {
+            target_text: textToSave,
+            based_on_revision_no: baseRevNo,
+            idempotency_key: makeIdempotencyKey(activeSegment.id, baseRevNo),
+          });
+          savedSegment = tcRes.segment;
+          setInfoBanner(
+            `Recorded ${tcRes.tracked_changes.length} proposed tracked change(s) on Segment #${activeSegment.ordinal}.`
+          );
+        } else {
+          const res = await api.saveSegmentTarget(activeSegment.id, {
+            target_text: textToSave,
+            status: requestedStatus,
+            based_on_revision_no: baseRevNo,
+            idempotency_key: makeIdempotencyKey(activeSegment.id, baseRevNo),
+            origin: "human",
+            propagate_repetitions: requestedStatus === "confirmed" && propagateReps,
+          });
+          savedSegment = res.segment;
+          propagatedIds = res.propagated_segment_ids;
+        }
 
         writeLocalDraft(documentId, activeSegment.id, null);
         setRecoveredLocalDraft(null);
@@ -329,12 +383,12 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
 
         setSegments((prev) =>
           prev.map((s) => {
-            if (s.id === res.segment.id) return res.segment;
-            if (res.propagated_segment_ids.includes(s.id)) {
+            if (s.id === savedSegment.id) return savedSegment;
+            if (propagatedIds.includes(s.id)) {
               return {
                 ...s,
-                target_text: res.segment.target_text,
-                target_plain: res.segment.target_plain,
+                target_text: savedSegment.target_text,
+                target_plain: savedSegment.target_plain,
                 status: "translated",
                 current_revision_no: s.current_revision_no + 1,
                 last_origin: "tm",
@@ -346,7 +400,8 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
 
         const refreshedDoc = await api.getDocument(documentId);
         setDocMeta(refreshedDoc);
-        setSaveState(res.segment.has_blocking_qa ? "qa_blocked" : "saved");
+        setSaveState(savedSegment.has_blocking_qa ? "qa_blocked" : "saved");
+        void refreshActiveAssistance();
 
         if (advanceOnSuccess) {
           const curIdx = segments.findIndex((s) => s.id === activeSegment.id);
@@ -396,6 +451,11 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
               origin: originFilter,
               repetitions_only: repetitionsOnly,
               has_comments: hasCommentsOnly,
+              has_tracked_changes: trackedChangeFilter === "any",
+              tracked_change_status:
+                trackedChangeFilter !== "all" && trackedChangeFilter !== "any"
+                  ? trackedChangeFilter
+                  : undefined,
               limit: 1500,
             });
             setSegments(refreshed.items);
@@ -411,24 +471,29 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
     [
       activeSegment,
       draftText,
+      trackChangesMode,
+      canReview,
       propagateReps,
       documentId,
       segments,
       selectSegment,
+      refreshActiveAssistance,
       searchFilter,
       statusFilter,
       storyFilter,
       qaFilter,
       originFilter,
+      trackedChangeFilter,
       repetitionsOnly,
       hasCommentsOnly,
     ]
   );
 
-  // Debounced Background Draft Autosave (1.8s idle)
+  // Debounced Background Draft Autosave (1.8s idle; paused when Track Changes mode is ON so typing pauses never create partial-word tracked changes)
   useEffect(() => {
     if (
       !autosaveEnabled ||
+      trackChangesMode ||
       !activeSegment ||
       saveState !== "dirty" ||
       conflictState !== null ||
@@ -447,6 +512,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [
     autosaveEnabled,
+    trackChangesMode,
     activeSegment,
     saveState,
     conflictState,
@@ -504,6 +570,98 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
     const nextIssue = ordered.find((s) => s.has_blocking_qa || s.qa_warning_count > 0);
     if (nextIssue) selectSegment(nextIssue);
   }, [segments, activeSegment, selectSegment]);
+
+  const jumpToNextPendingChange = useCallback(() => {
+    if (segments.length === 0) return;
+    const curIdx = activeSegment ? segments.findIndex((s) => s.id === activeSegment.id) : -1;
+    const ordered = [...segments.slice(curIdx + 1), ...segments.slice(0, Math.max(0, curIdx))];
+    const nextPending = ordered.find((s) => (s.pending_tracked_changes_count ?? 0) > 0);
+    if (nextPending) selectSegment(nextPending);
+  }, [segments, activeSegment, selectSegment]);
+
+  const handleDecideTrackedChange = useCallback(
+    async (changeId: string, decision: "accept" | "reject") => {
+      setStatusBanner(null);
+      try {
+        const res = await api.decideTrackedChange(changeId, {
+          decision,
+          based_on_revision_no: activeSegment?.current_revision_no,
+        });
+        setSegments((prev) => prev.map((s) => (s.id === res.segment.id ? res.segment : s)));
+        if (activeSegment && activeSegment.id === res.segment.id) {
+          setDraftText(res.segment.target_text);
+          lastAutosavedAttemptRef.current = res.segment.target_text;
+          setSaveState(res.segment.has_blocking_qa ? "qa_blocked" : "saved");
+        }
+        const refreshedDoc = await api.getDocument(documentId);
+        setDocMeta(refreshedDoc);
+        void refreshActiveAssistance();
+      } catch (err) {
+        setStatusBanner(err instanceof Error ? err.message : "Could not apply tracked-change decision.");
+      }
+    },
+    [activeSegment, documentId, refreshActiveAssistance]
+  );
+
+  const handleDecideAllTrackedChanges = useCallback(
+    async (segId: string, decision: "accept" | "reject") => {
+      setStatusBanner(null);
+      try {
+        const seg = segments.find((s) => s.id === segId);
+        const res = await api.decideAllSegmentTrackedChanges(segId, {
+          decision,
+          based_on_revision_no: seg?.current_revision_no,
+        });
+        setSegments((prev) => prev.map((s) => (s.id === res.segment.id ? res.segment : s)));
+        if (activeSegment && activeSegment.id === res.segment.id) {
+          setDraftText(res.segment.target_text);
+          lastAutosavedAttemptRef.current = res.segment.target_text;
+          setSaveState(res.segment.has_blocking_qa ? "qa_blocked" : "saved");
+        }
+        const refreshedDoc = await api.getDocument(documentId);
+        setDocMeta(refreshedDoc);
+        void refreshActiveAssistance();
+      } catch (err) {
+        setStatusBanner(err instanceof Error ? err.message : "Could not decide all tracked changes.");
+      }
+    },
+    [segments, activeSegment, documentId, refreshActiveAssistance]
+  );
+
+  const openReviewGovernanceModal = async () => {
+    setReviewModalOpen(true);
+    setReviewModalError(null);
+    void api
+      .listDocumentReviewDecisions(documentId)
+      .then((r) => setDecisionHistory(r.items || []))
+      .catch(() => setDecisionHistory([]));
+  };
+
+  const handleSubmitReviewDecision = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setReviewSubmitting(true);
+    setReviewModalError(null);
+    try {
+      const res = await api.submitDocumentReviewDecision(documentId, {
+        decision: reviewDecisionType,
+        reason: reviewReason.trim(),
+        mark_confirmed_as_reviewed: markConfirmedReviewed,
+      });
+      setDocMeta(res.document);
+      setReviewModalOpen(false);
+      setReviewReason("");
+      setInfoBanner(
+        `Review decision '${res.decision_record.decision.replace(/_/g, " ")}' recorded by ${res.decision_record.reviewer_name}.`
+      );
+      await loadWorkspace(true);
+    } catch (err) {
+      setReviewModalError(
+        err instanceof Error ? err.message : "Review governance decision was blocked."
+      );
+    } finally {
+      setReviewSubmitting(false);
+    }
+  };
 
   const openLeverageModal = async () => {
     setLeverageOpen(true);
@@ -770,37 +928,63 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
             <Sparkles size={12} /> TM Pre-Translate
           </button>
 
+          {canReview && (
+            <button
+              type="button"
+              data-testid="toggle-track-changes-btn"
+              className={`btn btn-xs ${trackChangesMode ? "btn-primary" : ""}`}
+              onClick={() => setTrackChangesMode((v) => !v)}
+              title="Toggle persistent AST-safe Track Changes mode during review"
+            >
+              <GitPullRequest size={12} />{" "}
+              {trackChangesMode ? "Track Changes: ON" : "Track Changes"}
+            </button>
+          )}
+
+          {(docMeta?.pending_tracked_changes_count ?? 0) > 0 && (
+            <button
+              type="button"
+              data-testid="next-pending-change-btn"
+              className="btn btn-xs"
+              onClick={jumpToNextPendingChange}
+              title="Jump to next segment with pending tracked changes"
+            >
+              Next Change ({docMeta?.pending_tracked_changes_count})
+            </button>
+          )}
+
           {docMeta && docMeta.workflow_status === "in_translation" && (
             <button
               type="button"
+              data-testid="submit-for-review-btn"
               className="btn btn-xs"
               onClick={async () => {
-                await api.transitionDocumentWorkflow(documentId, "in_review");
-                await loadWorkspace(true);
+                try {
+                  await api.transitionDocumentWorkflow(documentId, "in_review");
+                  await loadWorkspace(true);
+                } catch (err) {
+                  setStatusBanner(
+                    err instanceof Error ? err.message : "Failed to submit document for review."
+                  );
+                }
               }}
             >
               <Send size={11} /> Submit for Review
             </button>
           )}
 
-          {docMeta &&
-            docMeta.workflow_status === "in_review" &&
-            (currentRole === "reviewer" || currentRole === "pm" || currentRole === "admin") && (
-              <button
-                type="button"
-                className="btn btn-secondary btn-xs"
-                onClick={async () => {
-                  try {
-                    await api.transitionDocumentWorkflow(documentId, "approved");
-                    await loadWorkspace(true);
-                  } catch (err) {
-                    setStatusBanner(err instanceof Error ? err.message : "Approval blocked by QA.");
-                  }
-                }}
-              >
-                <CheckCircle2 size={12} /> Approve Document
-              </button>
-            )}
+          {docMeta && canReview && (
+            <button
+              type="button"
+              data-testid="open-review-governance-btn"
+              className="btn btn-secondary btn-xs"
+              onClick={() => void openReviewGovernanceModal()}
+              title="Approve, return for revision, or reject document with governance checks"
+            >
+              <ClipboardCheck size={12} />{" "}
+              {docMeta.workflow_status === "in_review" ? "Review Sign-Off" : "Review Governance"}
+            </button>
+          )}
 
           <button
             type="button"
@@ -891,6 +1075,20 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
             <option value="human">Human</option>
             <option value="leverage">Version Leverage</option>
             <option value="review_edit">Reviewer Edit</option>
+          </select>
+
+          <select
+            aria-label="Tracked changes filter"
+            className="select"
+            style={{ height: 27, width: 142, fontSize: 12 }}
+            value={trackedChangeFilter}
+            onChange={(e) => setTrackedChangeFilter(e.target.value)}
+          >
+            <option value="all">All Changes</option>
+            <option value="any">Has Any Change</option>
+            <option value="pending">Pending Changes</option>
+            <option value="accepted">Accepted Changes</option>
+            <option value="rejected">Rejected Changes</option>
           </select>
 
           <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11.5, color: "var(--text-secondary)" }}>
@@ -1161,6 +1359,8 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
           segments={segments}
           activeSegmentId={activeSegmentId}
           activeTermHits={assistance?.term_hits}
+          activeTrackedChanges={assistance?.tracked_changes}
+          trackChangesMode={trackChangesMode}
           draftText={draftText}
           saveState={saveState}
           sourceLocale={docMeta?.source_locale || "en-US"}
@@ -1183,6 +1383,12 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
               setStatusBanner(err instanceof Error ? err.message : "Review action failed.");
             }
           }}
+          onDecideTrackedChange={(changeId, decision) =>
+            void handleDecideTrackedChange(changeId, decision)
+          }
+          onDecideAllTrackedChanges={(segId, decision) =>
+            void handleDecideAllTrackedChanges(segId, decision)
+          }
           textareaRef={textareaRef}
         />
 
@@ -1435,6 +1641,228 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
                     </div>
                   </div>
                 </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Document Review Governance & Sign-Off Modal */}
+      {reviewModalOpen && docMeta && (
+        <div className="modal-backdrop" onClick={() => setReviewModalOpen(false)}>
+          <div
+            className="modal-dialog"
+            data-testid="review-governance-modal"
+            style={{ maxWidth: 620 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="card-header">
+              <h2 className="card-title">
+                <ClipboardCheck size={15} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
+                Review Governance & Sign-Off — {docMeta.filename}
+              </h2>
+              <button type="button" className="btn btn-xs" onClick={() => setReviewModalOpen(false)}>
+                <X size={14} />
+              </button>
+            </div>
+            <div className="card-body">
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+                  gap: 8,
+                  marginBottom: 14,
+                }}
+              >
+                <div
+                  style={{
+                    padding: 8,
+                    borderRadius: 6,
+                    background:
+                      docMeta.open_qa_errors > 0 ? "var(--danger-bg)" : "var(--success-bg)",
+                    border: `1px solid ${
+                      docMeta.open_qa_errors > 0 ? "var(--danger-border)" : "var(--success-border)"
+                    }`,
+                    fontSize: 12,
+                  }}
+                >
+                  <div style={{ fontSize: 10.5, color: "var(--text-secondary)" }}>
+                    Blocking QA Errors
+                  </div>
+                  <strong>{docMeta.open_qa_errors}</strong>
+                </div>
+                <div
+                  style={{
+                    padding: 8,
+                    borderRadius: 6,
+                    background:
+                      (docMeta.pending_tracked_changes_count ?? 0) > 0
+                        ? "var(--warning-bg)"
+                        : "var(--success-bg)",
+                    border: `1px solid ${
+                      (docMeta.pending_tracked_changes_count ?? 0) > 0
+                        ? "var(--warning-border)"
+                        : "var(--success-border)"
+                    }`,
+                    fontSize: 12,
+                  }}
+                >
+                  <div style={{ fontSize: 10.5, color: "var(--text-secondary)" }}>
+                    Pending Tracked Changes
+                  </div>
+                  <strong>{docMeta.pending_tracked_changes_count ?? 0}</strong>
+                </div>
+                <div
+                  style={{
+                    padding: 8,
+                    borderRadius: 6,
+                    background: "var(--bg-subtle)",
+                    border: "1px solid var(--border)",
+                    fontSize: 12,
+                  }}
+                >
+                  <div style={{ fontSize: 10.5, color: "var(--text-secondary)" }}>
+                    Open Comments
+                  </div>
+                  <strong>{docMeta.open_comments_count}</strong>
+                </div>
+              </div>
+
+              {reviewModalError && (
+                <div className="banner banner-error" data-testid="review-governance-error">
+                  <span>{reviewModalError}</span>
+                </div>
+              )}
+
+              <form onSubmit={handleSubmitReviewDecision}>
+                <div style={{ marginBottom: 10 }}>
+                  <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                    Governance Decision
+                  </label>
+                  <select
+                    aria-label="Review governance decision"
+                    className="select"
+                    value={reviewDecisionType}
+                    onChange={(e) =>
+                      setReviewDecisionType(
+                        e.target.value as "approved" | "changes_requested" | "rejected"
+                      )
+                    }
+                  >
+                    <option value="approved">
+                      Approve Document (Requires 0 blocking QA errors & 0 pending tracked changes)
+                    </option>
+                    <option value="changes_requested">
+                      Return to Translation for Revision (Requires revision reason)
+                    </option>
+                    <option value="rejected">
+                      Reject Translation (Requires rejection reason)
+                    </option>
+                  </select>
+                </div>
+
+                {reviewDecisionType === "approved" && (
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                      fontSize: 12,
+                      marginBottom: 10,
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={markConfirmedReviewed}
+                      onChange={(e) => setMarkConfirmedReviewed(e.target.checked)}
+                    />
+                    Mark all confirmed segments in this document as Reviewed
+                  </label>
+                )}
+
+                <div style={{ marginBottom: 12 }}>
+                  <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                    {reviewDecisionType === "approved"
+                      ? "Reviewer Sign-Off Note (Optional)"
+                      : "Revision / Rejection Instructions (Required)"}
+                  </label>
+                  <textarea
+                    aria-label="Review decision reason"
+                    className="textarea"
+                    rows={3}
+                    placeholder={
+                      reviewDecisionType === "approved"
+                        ? "Optional approval note for audit trail…"
+                        : "Explain what must be corrected by the translator…"
+                    }
+                    value={reviewReason}
+                    onChange={(e) => setReviewReason(e.target.value)}
+                    required={reviewDecisionType !== "approved"}
+                  />
+                </div>
+
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setReviewModalOpen(false)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    data-testid="submit-review-decision-btn"
+                    className="btn btn-primary"
+                    disabled={reviewSubmitting}
+                  >
+                    <CheckCircle2 size={13} />{" "}
+                    {reviewSubmitting ? "Recording…" : "Submit Governance Decision"}
+                  </button>
+                </div>
+              </form>
+
+              {decisionHistory.length > 0 && (
+                <div style={{ marginTop: 14, borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+                  <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 6 }}>
+                    Recorded Review Decisions ({decisionHistory.length})
+                  </div>
+                  {decisionHistory.slice(0, 5).map((d) => (
+                    <div
+                      key={d.id}
+                      style={{
+                        padding: "6px 8px",
+                        borderRadius: 5,
+                        border: "1px solid var(--border)",
+                        background: "var(--bg-subtle)",
+                        marginBottom: 5,
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between" }}>
+                        <strong>
+                          {d.reviewer_name} ({d.reviewer_role || "reviewer"})
+                        </strong>
+                        <span
+                          className={`badge ${
+                            d.decision === "approved"
+                              ? "badge-success"
+                              : d.decision === "changes_requested" ||
+                                  d.decision === "returned_for_revision"
+                                ? "badge-warning"
+                                : "badge-danger"
+                          }`}
+                        >
+                          {d.decision.replace(/_/g, " ")}
+                        </span>
+                      </div>
+                      {d.reason && <div style={{ marginTop: 3 }}>{d.reason}</div>}
+                      <div style={{ fontSize: 10.5, color: "var(--text-muted)", marginTop: 2 }}>
+                        {d.created_at ? new Date(d.created_at).toLocaleString() : ""} · Overridden QA:{" "}
+                        {d.overridden_qa_count} · Open comments: {d.unresolved_comments_count}
+                      </div>
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
           </div>

@@ -441,13 +441,19 @@ def reconstruct_docx_package(
                 )
 
                 # Process deeper DOM nodes (nested textboxes) BEFORE outer ancestor paragraphs!
+                # Resolve live <w:p> pointers up front before any RTL <w:tblPr> insertion can shift
+                # sibling child indices inside tables that originally lacked <w:tblPr>.
                 part_nodes = sorted(
                     nodes_by_part[part_name],
                     key=lambda n: len(n.locator_json.get("dom_index_path", [])),
                     reverse=True,
                 )
+                resolved_part_nodes = [
+                    (nd, _resolve_by_dom_index_path(root, nd.locator_json["dom_index_path"]))
+                    for nd in part_nodes
+                ]
 
-                for nd in part_nodes:
+                for nd, p_el in resolved_part_nodes:
                     ordered_segs = sorted(nd.segments, key=lambda x: x[0])
                     glues: list[str] = nd.locator_json.get("inter_segment_glues") or [""] * len(ordered_segs)
                     para_registry: dict[str, dict[str, Any]] = nd.locator_json.get("paragraph_tag_registry") or {}
@@ -473,7 +479,6 @@ def reconstruct_docx_package(
                             diagnostics={"node_id": nd.node_id, "structural_path": nd.structural_path},
                         )
 
-                    p_el = _resolve_by_dom_index_path(root, nd.locator_json["dom_index_path"])
                     orig_children = list(p_el)
 
                     new_children: list[etree._Element] = []

@@ -1,4 +1,4 @@
-import type { InlineTagDto } from "../types/cat";
+import type { InlineTagDto, TrackedChangeDto } from "../types/cat";
 
 export interface SourceToken {
   kind: "text" | "tag";
@@ -9,6 +9,95 @@ export interface SourceToken {
 }
 
 const TAG_TOKEN_RE = /(<\/g\d+>|<g\d+>|<x\d+\/>|<ph\d+\/>)/g;
+const WORD_OR_SPACE_RE = /\s+|[^\s]+/g;
+
+export interface RedlineSpanRun {
+  kind: "unchanged" | "delete" | "insert";
+  taggedText: string;
+  change?: TrackedChangeDto;
+}
+
+/**
+ * Mirrors backend `tokenize_tagged_text` 1-to-1 so `token_start` / `token_end`
+ * indices on `SegmentTrackedChange` map directly onto canonical AST units.
+ */
+export function tokenizeAstUnits(taggedText: string): string[] {
+  if (!taggedText) return [];
+  const units: string[] = [];
+  const parts = taggedText.split(TAG_TOKEN_RE);
+  for (const part of parts) {
+    if (!part) continue;
+    if (part.startsWith("<") && part.endsWith(">") && /^<\/?(g|x|ph)\d+\/?>$/.test(part)) {
+      units.push(part);
+    } else {
+      const words = part.match(WORD_OR_SPACE_RE) || [];
+      units.push(...words);
+    }
+  }
+  return units;
+}
+
+/**
+ * Interleaves active `pending` tracked changes into `targetText` at their exact
+ * AST token spans while keeping every `<gN>`, `</gN>`, `<xN/>`, `<phN/>` intact.
+ */
+export function buildPendingRedlineRuns(
+  targetText: string,
+  trackedChanges: TrackedChangeDto[] = []
+): RedlineSpanRun[] {
+  const pending = trackedChanges
+    .filter((c) => c.status === "pending")
+    .slice()
+    .sort(
+      (a, b) =>
+        a.token_start - b.token_start ||
+        a.token_end - b.token_end ||
+        a.ordinal_in_batch - b.ordinal_in_batch
+    );
+
+  if (pending.length === 0) {
+    return targetText ? [{ kind: "unchanged", taggedText: targetText }] : [];
+  }
+
+  const units = tokenizeAstUnits(targetText);
+  const runs: RedlineSpanRun[] = [];
+  let cursor = 0;
+
+  for (const ch of pending) {
+    const start = Math.max(cursor, Math.min(ch.token_start, units.length));
+    const end = Math.max(start, Math.min(ch.token_end, units.length));
+    if (start > cursor) {
+      runs.push({
+        kind: "unchanged",
+        taggedText: units.slice(cursor, start).join(""),
+      });
+    }
+    if (ch.before_fragment) {
+      runs.push({
+        kind: "delete",
+        taggedText: ch.before_fragment,
+        change: ch,
+      });
+    }
+    if (ch.after_fragment) {
+      runs.push({
+        kind: "insert",
+        taggedText: ch.after_fragment,
+        change: ch,
+      });
+    }
+    cursor = end;
+  }
+
+  if (cursor < units.length) {
+    runs.push({
+      kind: "unchanged",
+      taggedText: units.slice(cursor).join(""),
+    });
+  }
+
+  return runs;
+}
 
 export function tokenizeTaggedText(
   taggedText: string,

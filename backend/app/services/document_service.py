@@ -14,6 +14,7 @@ from app.db.models import (
     Artifact,
     DocumentModel,
     DocumentNode,
+    DocumentReviewDecision,
     ExportDelivery,
     InlineTag,
     Notification,
@@ -23,6 +24,7 @@ from app.db.models import (
     Segment,
     SegmentComment,
     SegmentRevision,
+    SegmentTrackedChange,
     SourceFileVersion,
     User,
     ensure_utc,
@@ -691,12 +693,37 @@ def get_documents_details_batch(
         ).all()
     }
 
+    tc_counts_by_doc = {
+        did: (int(pending_cnt or 0), int(total_cnt or 0))
+        for did, pending_cnt, total_cnt in session.execute(
+            select(
+                SegmentTrackedChange.document_id,
+                func.coalesce(
+                    func.sum(case((SegmentTrackedChange.status == "pending", 1), else_=0)),
+                    0,
+                ),
+                func.count(SegmentTrackedChange.id),
+            )
+            .where(SegmentTrackedChange.document_id.in_(doc_ids))
+            .group_by(SegmentTrackedChange.document_id)
+        ).all()
+    }
+
+    latest_decision_rows = session.scalars(
+        select(DocumentReviewDecision)
+        .where(DocumentReviewDecision.document_id.in_(doc_ids))
+        .order_by(DocumentReviewDecision.created_at.desc())
+    ).all()
+    latest_decision_by_doc: dict[str, DocumentReviewDecision] = {}
+    for dec_row in latest_decision_rows:
+        latest_decision_by_doc.setdefault(dec_row.document_id, dec_row)
+
     user_ids = {
         uid
         for sfv in valid_sfvs
         for uid in (sfv.assigned_translator_id, sfv.assigned_reviewer_id)
         if uid
-    }
+    } | {dec.reviewer_id for dec in latest_decision_by_doc.values() if dec.reviewer_id}
     users_by_id = (
         {
             uid: disp
@@ -737,8 +764,11 @@ def get_documents_details_batch(
         blocking_count, warning_segs = qa_flags_by_doc.get(doc.id, (0, 0))
         open_comments = open_comments_by_doc.get(doc.id, 0)
         deliveries_count = deliveries_by_doc.get(doc.id, 0)
+        pending_tcs, total_tcs = tc_counts_by_doc.get(doc.id, (0, 0))
+        latest_dec = latest_decision_by_doc.get(doc.id)
         src_sha, src_size = arts_by_id.get(sfv.source_artifact_id, ("", 0))
         completion_pct = round((100.0 * completed_segs / total_segs), 1) if total_segs else 0.0
+        review_progress_pct = round((100.0 * reviewed_segs / total_segs), 1) if total_segs else 0.0
 
         details_by_sfv_id[sfv.id] = {
             "id": doc.id,
@@ -775,6 +805,22 @@ def get_documents_details_batch(
             "open_qa_errors": blocking_count,
             "open_qa_warnings": warning_segs,
             "completion_pct": completion_pct,
+            "review_progress_pct": review_progress_pct,
+            "pending_tracked_changes_count": pending_tcs,
+            "tracked_changes_count": total_tcs,
+            "latest_review_decision": (
+                {
+                    "id": latest_dec.id,
+                    "decision": latest_dec.decision,
+                    "reviewer_id": latest_dec.reviewer_id,
+                    "reviewer_name": users_by_id.get(latest_dec.reviewer_id or "", "System"),
+                    "reason": latest_dec.reason,
+                    "overridden_qa_count": latest_dec.overridden_qa_count,
+                    "created_at": latest_dec.created_at.isoformat() if latest_dec.created_at else None,
+                }
+                if latest_dec is not None
+                else None
+            ),
             "part_inventory": doc.part_inventory_json or [],
             "warnings": doc.warnings_json or [],
             "open_comments_count": open_comments,
@@ -785,11 +831,13 @@ def get_documents_details_batch(
                 "confirmed_segments": completed_segs,
                 "confirmed_words": completed_words,
                 "reviewed_segments": reviewed_segs,
+                "review_progress_pct": review_progress_pct,
                 "translated_or_confirmed_segments": translated_or_better,
                 "completion_pct": completion_pct,
                 "by_status": by_status,
                 "segments_with_blocking_qa": blocking_count,
                 "segments_with_warnings": warning_segs,
+                "pending_tracked_changes": pending_tcs,
             },
             "created_at": doc.created_at.isoformat() if doc.created_at else None,
             "updated_at": sfv.updated_at.isoformat()

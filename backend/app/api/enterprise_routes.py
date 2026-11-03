@@ -25,11 +25,15 @@ from app.api.schemas import (
     AdminUpdateUserRequest,
     CreateConceptRequest,
     CreateSegmentCommentRequest,
+    DocumentReviewDecisionRequest,
     DocumentWorkflowTransitionRequest,
     LoginRequest,
+    ProposeTrackedChangesRequest,
     QuickAddProjectTermRequest,
     ResolveSegmentCommentRequest,
+    RestoreSegmentRevisionRequest,
     SegmentReviewActionRequest,
+    TrackedChangeDecisionRequest,
     UpdateDocumentRequest,
     UpdateProfileRequest,
     UpdateProjectRequest,
@@ -43,6 +47,7 @@ from app.db.models import (
     Artifact,
     AuditEvent,
     DocumentModel,
+    DocumentReviewDecision,
     ExportDelivery,
     Notification,
     ProcessingJob,
@@ -51,6 +56,7 @@ from app.db.models import (
     Segment,
     SegmentComment,
     SegmentRevision,
+    SegmentTrackedChange,
     SourceFileVersion,
     Term,
     TermConcept,
@@ -88,11 +94,34 @@ from app.services.document_service import (
 )
 from app.services.project_resources import (
     get_project_termbase_cascade,
+    get_project_tm_cascade,
     serialize_project_resource_bindings,
     sync_primary_resource_bindings,
     update_project_resource_bindings,
 )
+from app.services.review_service import (
+    compare_document_translation_vs_review,
+    compare_segment_revisions,
+    create_threaded_segment_comment,
+    decide_all_segment_tracked_changes,
+    decide_tracked_change,
+    enforce_separation_of_duties,
+    get_reviewer_workspace_overview,
+    list_document_comments,
+    list_document_review_decisions,
+    list_document_revisions,
+    list_document_tracked_changes,
+    list_segment_revisions,
+    list_segment_tracked_changes,
+    list_threaded_segment_comments,
+    propose_segment_tracked_changes,
+    restore_segment_revision,
+    submit_document_review_decision,
+    toggle_segment_comment_resolution,
+    validate_document_approval_gates,
+)
 from app.services.term_service import add_concept_with_terms
+from app.services.tm_service import upsert_tm_entry_from_confirmed_segment
 from app.storage.artifacts import ArtifactStore
 
 
@@ -1035,6 +1064,8 @@ def build_enterprise_router(
             valid_wf = {"in_translation", "in_review", "qa_check", "approved", "delivered"}
             if payload.workflow_status not in valid_wf:
                 raise CatDomainError(DiagnosticErrorCode.TAG_SYNTAX_INVALID, "Invalid workflow status.")
+            if payload.workflow_status in {"approved", "delivered"}:
+                validate_document_approval_gates(session, doc=doc, sfv=sfv, actor=actor)
             sfv.workflow_status = payload.workflow_status
 
         sfv.updated_at = utcnow()
@@ -1072,26 +1103,41 @@ def build_enterprise_router(
                 http_status=400,
             )
 
+        approval_stats: dict[str, int] | None = None
         if target in {"approved", "delivered"}:
             require_roles(actor, {"reviewer", "pm", "admin"}, f"mark document as '{target}'")
-            blocking = session.scalar(
-                select(func.count(Segment.id)).where(
-                    Segment.document_id == doc.id,
-                    Segment.has_blocking_qa.is_(True),
-                )
-            ) or 0
-            if blocking > 0:
-                raise CatDomainError(
-                    DiagnosticErrorCode.EXPORT_BLOCKED_BY_QA,
-                    f"Cannot mark document '{target}' while {blocking} segment(s) have unresolved blocking QA errors.",
-                    http_status=422,
-                    recovery_hint="Resolve blocking QA errors in the CAT Editor before approving or delivering.",
-                )
+            approval_stats = validate_document_approval_gates(
+                session, doc=doc, sfv=sfv, actor=actor
+            )
+        elif target == "in_translation" and sfv.workflow_status in {"in_review", "qa_check", "approved"}:
+            require_roles(actor, {"reviewer", "pm", "admin"}, "return document to translation")
 
         prev = sfv.workflow_status
+        now_ts = utcnow()
         sfv.workflow_status = target
-        sfv.updated_at = utcnow()
-        proj.updated_at = utcnow()
+        sfv.updated_at = now_ts
+        proj.updated_at = now_ts
+
+        if target == "approved" and approval_stats is not None:
+            session.add(
+                DocumentReviewDecision(
+                    organisation_id=actor.organisation_id,
+                    project_id=proj.id,
+                    document_id=doc.id,
+                    source_file_version_id=sfv.id,
+                    decision="approved",
+                    from_workflow_status=prev,
+                    to_workflow_status=target,
+                    reviewer_id=actor.user_id,
+                    reason=payload.note.strip(),
+                    blocking_qa_count=approval_stats["blocking_qa_count"],
+                    overridden_qa_count=approval_stats["overridden_qa_count"],
+                    pending_tracked_changes_count=approval_stats["pending_tracked_changes_count"],
+                    total_segments=approval_stats["total_segments"],
+                    reviewed_segments=approval_stats["reviewed_segments"],
+                    created_at=now_ts,
+                )
+            )
 
         if target == "in_review" and sfv.assigned_reviewer_id and sfv.assigned_reviewer_id != actor.user_id:
             session.add(
@@ -1115,6 +1161,25 @@ def build_enterprise_router(
                     link_path=f"/projects/{proj.id}/documents/{doc.id}/editor",
                 )
             )
+            if payload.note.strip():
+                total_segs = int(
+                    session.scalar(select(func.count(Segment.id)).where(Segment.document_id == doc.id)) or 0
+                )
+                session.add(
+                    DocumentReviewDecision(
+                        organisation_id=actor.organisation_id,
+                        project_id=proj.id,
+                        document_id=doc.id,
+                        source_file_version_id=sfv.id,
+                        decision="returned_for_revision",
+                        from_workflow_status=prev,
+                        to_workflow_status=target,
+                        reviewer_id=actor.user_id,
+                        reason=payload.note.strip(),
+                        total_segments=total_segs,
+                        created_at=now_ts,
+                    )
+                )
 
         record_audit_event(
             session,
@@ -1209,7 +1274,214 @@ def build_enterprise_router(
             ]
         }
 
-    # ── AREA I: Segment Comments & Reviewer Segment Actions ──────────────────
+    # ── AREA I & RELEASE 2 INCREMENT 2: Review, Tracked Changes, Revisions & Collaboration ─
+
+    @router.get("/api/v1/reviews/queue")
+    def read_reviewer_workspace_queue(
+        scope: str = Query(default="awaiting_review"),
+        search: str | None = Query(default=None),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return get_reviewer_workspace_overview(
+            session,
+            scope=scope,
+            search=search,
+            actor=actor,
+        )
+
+    @router.get("/api/v1/documents/{document_id}/review-decisions")
+    def read_document_review_decisions(
+        document_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return list_document_review_decisions(session, document_id=document_id, actor=actor)
+
+    @router.post("/api/v1/documents/{document_id}/review-decision")
+    def create_document_review_decision(
+        document_id: str,
+        payload: DocumentReviewDecisionRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return submit_document_review_decision(
+            session,
+            document_id=document_id,
+            decision=payload.decision,
+            reason=payload.reason,
+            mark_confirmed_as_reviewed=payload.mark_confirmed_as_reviewed,
+            actor=actor,
+        )
+
+    @router.get("/api/v1/documents/{document_id}/tracked-changes")
+    def read_document_tracked_changes(
+        document_id: str,
+        status: str | None = Query(default=None),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return list_document_tracked_changes(
+            session,
+            document_id=document_id,
+            status_filter=status,
+            actor=actor,
+        )
+
+    @router.get("/api/v1/segments/{segment_id}/tracked-changes")
+    def read_segment_tracked_changes(
+        segment_id: str,
+        status: str | None = Query(default=None),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return list_segment_tracked_changes(
+            session,
+            segment_id=segment_id,
+            status_filter=status,
+            actor=actor,
+        )
+
+    @router.post("/api/v1/segments/{segment_id}/tracked-changes")
+    def create_segment_tracked_changes(
+        segment_id: str,
+        payload: ProposeTrackedChangesRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return propose_segment_tracked_changes(
+            session,
+            segment_id=segment_id,
+            target_text=payload.target_text,
+            based_on_revision_no=payload.based_on_revision_no,
+            idempotency_key=payload.idempotency_key,
+            comment=payload.comment,
+            actor=actor,
+            settings=settings,
+        )
+
+    @router.post("/api/v1/tracked-changes/{change_id}/decision")
+    def resolve_individual_tracked_change(
+        change_id: str,
+        payload: TrackedChangeDecisionRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return decide_tracked_change(
+            session,
+            change_id=change_id,
+            decision=payload.decision,
+            based_on_revision_no=payload.based_on_revision_no,
+            note=payload.note,
+            actor=actor,
+            settings=settings,
+        )
+
+    @router.post("/api/v1/segments/{segment_id}/tracked-changes/decision-all")
+    def resolve_all_tracked_changes_in_segment(
+        segment_id: str,
+        payload: TrackedChangeDecisionRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return decide_all_segment_tracked_changes(
+            session,
+            segment_id=segment_id,
+            decision=payload.decision,
+            based_on_revision_no=payload.based_on_revision_no,
+            note=payload.note,
+            actor=actor,
+            settings=settings,
+        )
+
+    @router.get("/api/v1/segments/{segment_id}/revisions")
+    def read_segment_revision_history(
+        segment_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return list_segment_revisions(session, segment_id=segment_id, actor=actor)
+
+    @router.get("/api/v1/segments/{segment_id}/revisions/compare")
+    def compare_two_segment_revisions(
+        segment_id: str,
+        from_rev: int = Query(..., ge=0),
+        to_rev: int = Query(..., ge=0),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return compare_segment_revisions(
+            session,
+            segment_id=segment_id,
+            from_revision_no=from_rev,
+            to_revision_no=to_rev,
+            actor=actor,
+        )
+
+    @router.post("/api/v1/segments/{segment_id}/revisions/{revision_no}/restore")
+    def restore_prior_segment_revision(
+        segment_id: str,
+        revision_no: int,
+        payload: RestoreSegmentRevisionRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return restore_segment_revision(
+            session,
+            segment_id=segment_id,
+            target_revision_no=revision_no,
+            based_on_revision_no=payload.based_on_revision_no,
+            reason=payload.reason,
+            idempotency_key=payload.idempotency_key,
+            actor=actor,
+            settings=settings,
+        )
+
+    @router.get("/api/v1/documents/{document_id}/revisions")
+    def read_document_revision_history(
+        document_id: str,
+        segment_ordinal: int | None = Query(default=None, ge=1),
+        origin: str | None = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return list_document_revisions(
+            session,
+            document_id=document_id,
+            segment_ordinal=segment_ordinal,
+            origin_filter=origin,
+            limit=limit,
+            offset=offset,
+            actor=actor,
+        )
+
+    @router.get("/api/v1/documents/{document_id}/revisions/compare")
+    def compare_document_revisions_endpoint(
+        document_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return compare_document_translation_vs_review(
+            session,
+            document_id=document_id,
+            actor=actor,
+        )
+
+    @router.get("/api/v1/documents/{document_id}/comments")
+    def read_document_comments(
+        document_id: str,
+        unresolved_only: bool = Query(default=False),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return list_document_comments(
+            session,
+            document_id=document_id,
+            unresolved_only=unresolved_only,
+            actor=actor,
+        )
 
     @router.get("/api/v1/segments/{segment_id}/comments")
     def list_segment_comments(
@@ -1217,34 +1489,11 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        seg = session.get(Segment, segment_id)
-        if seg is None or seg.organisation_id != actor.organisation_id:
-            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Segment not found.", http_status=404)
-        users_by_id = _users_map(session, actor.organisation_id)
-        rows = session.scalars(
-            select(SegmentComment)
-            .where(SegmentComment.segment_id == seg.id)
-            .order_by(SegmentComment.created_at.asc())
-        ).all()
-        return {
-            "items": [
-                {
-                    "id": c.id,
-                    "segment_id": c.segment_id,
-                    "document_id": c.document_id,
-                    "author_id": c.author_id,
-                    "author_name": users_by_id[c.author_id].display_name if c.author_id in users_by_id else "System",
-                    "author_role": users_by_id[c.author_id].role if c.author_id in users_by_id else None,
-                    "comment_kind": c.comment_kind,
-                    "body": c.body,
-                    "resolved": c.resolved,
-                    "resolved_by_name": users_by_id[c.resolved_by].display_name if c.resolved_by in users_by_id else None,
-                    "resolved_at": c.resolved_at.isoformat() if c.resolved_at else None,
-                    "created_at": c.created_at.isoformat() if c.created_at else None,
-                }
-                for c in rows
-            ]
-        }
+        return list_threaded_segment_comments(
+            session,
+            segment_id=segment_id,
+            actor=actor,
+        )
 
     @router.post("/api/v1/segments/{segment_id}/comments", status_code=201)
     def add_segment_comment(
@@ -1253,84 +1502,15 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        seg = session.get(Segment, segment_id)
-        if seg is None or seg.organisation_id != actor.organisation_id:
-            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Segment not found.", http_status=404)
-
-        kind = payload.comment_kind.strip()
-        if kind not in {"comment", "issue", "review_feedback", "return_for_correction"}:
-            raise CatDomainError(DiagnosticErrorCode.TAG_SYNTAX_INVALID, f"Unsupported comment kind '{kind}'.")
-        if kind == "return_for_correction":
-            require_roles(actor, {"reviewer", "pm", "admin"}, "return segment for correction")
-
-        row = SegmentComment(
-            organisation_id=actor.organisation_id,
-            project_id=seg.project_id,
-            document_id=seg.document_id,
-            segment_id=seg.id,
-            author_id=actor.user_id,
-            comment_kind=kind,
-            body=payload.body.strip(),
-            resolved=False,
-        )
-        session.add(row)
-
-        if kind == "return_for_correction":
-            next_rev = seg.current_revision_no + 1
-            seg.current_revision_no = next_rev
-            seg.status = "draft"
-            seg.updated_at = utcnow()
-            session.add(
-                SegmentRevision(
-                    segment_id=seg.id,
-                    revision_no=next_rev,
-                    based_on_revision_no=next_rev - 1,
-                    target_text=seg.current_target_text,
-                    target_plain=seg.current_target_plain,
-                    tag_snapshot_json=extract_tag_tokens_snapshot(seg.current_target_text),
-                    status="draft",
-                    origin="review_edit",
-                    author_id=actor.user_id,
-                    idempotency_key=f"return:{seg.id}:r{next_rev}",
-                    comment=f"Returned for correction: {payload.body.strip()[:200]}",
-                )
-            )
-            doc = session.get(DocumentModel, seg.document_id)
-            sfv = session.get(SourceFileVersion, doc.source_file_version_id) if doc else None
-            if sfv and sfv.assigned_translator_id and sfv.assigned_translator_id != actor.user_id:
-                session.add(
-                    Notification(
-                        organisation_id=actor.organisation_id,
-                        recipient_user_id=sfv.assigned_translator_id,
-                        kind="segment_returned",
-                        title=f"Segment #{seg.ordinal} returned for correction",
-                        body=payload.body.strip()[:240],
-                        link_path=f"/projects/{seg.project_id}/documents/{seg.document_id}/editor",
-                    )
-                )
-
-        record_audit_event(
+        return create_threaded_segment_comment(
             session,
-            organisation_id=actor.organisation_id,
-            project_id=seg.project_id,
-            actor_id=actor.user_id,
-            action=f"segment.comment_{kind}",
-            entity_type="segment",
-            entity_id=seg.id,
-            summary=f"Added {kind.replace('_', ' ')} on segment #{seg.ordinal}.",
+            segment_id=segment_id,
+            body=payload.body,
+            comment_kind=payload.comment_kind,
+            parent_comment_id=payload.parent_comment_id,
+            mentioned_user_ids=payload.mentioned_user_ids,
+            actor=actor,
         )
-        session.commit()
-        return {
-            "id": row.id,
-            "segment_id": seg.id,
-            "segment_status": seg.status,
-            "current_revision_no": seg.current_revision_no,
-            "comment_kind": row.comment_kind,
-            "body": row.body,
-            "author_name": actor.display_name,
-            "resolved": False,
-            "created_at": row.created_at.isoformat(),
-        }
 
     @router.patch("/api/v1/comments/{comment_id}")
     def resolve_or_reopen_comment(
@@ -1339,14 +1519,13 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        row = session.get(SegmentComment, comment_id)
-        if row is None or row.organisation_id != actor.organisation_id:
-            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Comment not found.", http_status=404)
-        row.resolved = payload.resolved
-        row.resolved_by = actor.user_id if payload.resolved else None
-        row.resolved_at = utcnow() if payload.resolved else None
-        session.commit()
-        return {"id": row.id, "resolved": row.resolved}
+        return toggle_segment_comment_resolution(
+            session,
+            comment_id=comment_id,
+            resolved=payload.resolved,
+            cascade_replies=payload.cascade_replies,
+            actor=actor,
+        )
 
     @router.post("/api/v1/segments/{segment_id}/review-action")
     def perform_segment_review_action(
@@ -1377,6 +1556,31 @@ def build_enterprise_router(
                 http_status=422,
             )
 
+        doc = session.get(DocumentModel, seg.document_id)
+        sfv = session.get(SourceFileVersion, doc.source_file_version_id) if doc else None
+
+        if action in {"approve", "lock"}:
+            if doc is not None and sfv is not None and action == "approve":
+                enforce_separation_of_duties(
+                    session, doc=doc, sfv=sfv, actor=actor, segment=seg
+                )
+            pending_tc_cnt = int(
+                session.scalar(
+                    select(func.count(SegmentTrackedChange.id)).where(
+                        SegmentTrackedChange.segment_id == seg.id,
+                        SegmentTrackedChange.status == "pending",
+                    )
+                )
+                or 0
+            )
+            if pending_tc_cnt > 0:
+                raise CatDomainError(
+                    DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,
+                    f"Cannot {action} segment #{seg.ordinal} while {pending_tc_cnt} tracked change(s) remain pending.",
+                    http_status=422,
+                    recovery_hint="Accept or reject pending tracked changes on this segment first.",
+                )
+
         next_status = status_map[action]
         next_rev = seg.current_revision_no + 1
         seg.current_revision_no = next_rev
@@ -1398,6 +1602,25 @@ def build_enterprise_router(
                 comment=payload.note.strip() or f"Reviewer action: {action}",
             )
         )
+        if action in {"approve", "lock"} and not seg.has_blocking_qa:
+            proj = session.get(Project, seg.project_id)
+            if proj is not None:
+                for binding in get_project_tm_cascade(session, proj):
+                    if binding.is_writable:
+                        upsert_tm_entry_from_confirmed_segment(
+                            session,
+                            tm=binding.tm,
+                            source_locale=proj.source_locale,
+                            target_locale=proj.target_locale,
+                            source_text=seg.source_text,
+                            target_text=seg.current_target_text,
+                            source_plain=seg.source_plain,
+                            target_plain=seg.current_target_plain,
+                            context_hash=seg.context_hash,
+                            origin="review_edit",
+                            provenance={"project_id": proj.id, "segment_id": seg.id, "revision_no": next_rev},
+                        )
+
         record_audit_event(
             session,
             organisation_id=actor.organisation_id,

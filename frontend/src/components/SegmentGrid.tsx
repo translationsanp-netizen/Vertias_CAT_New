@@ -1,20 +1,26 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertTriangle,
   Check,
   CheckCheck,
   Copy,
+  GitPullRequest,
   Lock,
   MessageSquare,
   Repeat,
   Save,
   Tag,
   Unlock,
+  X,
   XCircle,
 } from "lucide-react";
-import type { SegmentDto, TermHitDto, UserRole } from "../types/cat";
-import { findMissingCanonicalTags, tokenizeTaggedText } from "../utils/tags";
+import type { SegmentDto, TermHitDto, TrackedChangeDto, UserRole } from "../types/cat";
+import {
+  buildPendingRedlineRuns,
+  findMissingCanonicalTags,
+  tokenizeTaggedText,
+} from "../utils/tags";
 
 export type ActiveSaveState =
   | "saved"
@@ -28,6 +34,8 @@ interface SegmentGridProps {
   segments: SegmentDto[];
   activeSegmentId: string | null;
   activeTermHits?: TermHitDto[];
+  activeTrackedChanges?: TrackedChangeDto[];
+  trackChangesMode?: boolean;
   draftText: string;
   saveState: ActiveSaveState;
   sourceLocale: string;
@@ -46,6 +54,8 @@ interface SegmentGridProps {
     segId: string,
     action: "approve" | "lock" | "unlock" | "return_for_correction"
   ) => void;
+  onDecideTrackedChange?: (changeId: string, decision: "accept" | "reject") => void;
+  onDecideAllTrackedChanges?: (segId: string, decision: "accept" | "reject") => void;
   textareaRef: React.MutableRefObject<HTMLTextAreaElement | null>;
 }
 
@@ -70,6 +80,8 @@ export const SegmentGrid: React.FC<SegmentGridProps> = ({
   segments,
   activeSegmentId,
   activeTermHits,
+  activeTrackedChanges,
+  trackChangesMode = false,
   draftText,
   saveState,
   sourceLocale,
@@ -85,9 +97,12 @@ export const SegmentGrid: React.FC<SegmentGridProps> = ({
   onCopySourceToTarget,
   onInsertMissingTags,
   onReviewerAction,
+  onDecideTrackedChange,
+  onDecideAllTrackedChanges,
   textareaRef,
 }) => {
   const scrollParentRef = useRef<HTMLDivElement | null>(null);
+  const [showDecidedChanges, setShowDecidedChanges] = useState(false);
 
   const rowVirtualizer = useVirtualizer({
     count: segments.length,
@@ -229,6 +244,45 @@ export const SegmentGrid: React.FC<SegmentGridProps> = ({
     });
   };
 
+  const renderTargetRedline = (
+    seg: SegmentDto,
+    targetText: string,
+    changes: TrackedChangeDto[]
+  ) => {
+    const runs = buildPendingRedlineRuns(targetText, changes);
+    return runs.map((run, idx) => {
+      if (run.kind === "delete") {
+        return (
+          <del
+            key={`${seg.id}-rd-del-${idx}`}
+            className="tc-redline-del"
+            data-testid={`redline-del-${run.change?.id || idx}`}
+            title={`Proposed deletion by ${run.change?.author_name || "Reviewer"}`}
+          >
+            {renderTaggedInline(seg, run.taggedText, false)}
+          </del>
+        );
+      }
+      if (run.kind === "insert") {
+        return (
+          <ins
+            key={`${seg.id}-rd-ins-${idx}`}
+            className="tc-redline-ins"
+            data-testid={`redline-ins-${run.change?.id || idx}`}
+            title={`Proposed insertion by ${run.change?.author_name || "Reviewer"}`}
+          >
+            {renderTaggedInline(seg, run.taggedText, false)}
+          </ins>
+        );
+      }
+      return (
+        <React.Fragment key={`${seg.id}-rd-eq-${idx}`}>
+          {renderTaggedInline(seg, run.taggedText, false)}
+        </React.Fragment>
+      );
+    });
+  };
+
   const renderRowContent = (seg: SegmentDto) => {
     const isActive = seg.id === activeSegmentId;
     const isLockedForTranslator = seg.status === "locked" && currentRole === "translator";
@@ -237,6 +291,14 @@ export const SegmentGrid: React.FC<SegmentGridProps> = ({
       ? findMissingCanonicalTags(seg.inline_tags, draftText)
       : [];
     const openFindings = seg.qa_findings.filter((f) => f.status === "open");
+    const segChanges =
+      isActive && activeTrackedChanges && activeTrackedChanges.length > 0
+        ? activeTrackedChanges
+        : seg.tracked_changes || [];
+    const pendingChanges = segChanges.filter((c) => c.status === "pending");
+    const decidedChanges = segChanges.filter((c) => c.status !== "pending");
+    const pendingCount =
+      pendingChanges.length || Number(seg.pending_tracked_changes_count || 0);
 
     return (
       <>
@@ -258,6 +320,16 @@ export const SegmentGrid: React.FC<SegmentGridProps> = ({
                 {(seg.repetition_count ?? 1) > 1 && (
                   <span style={{ fontSize: 9.5 }}>×{seg.repetition_count}</span>
                 )}
+              </span>
+            )}
+            {pendingCount > 0 && (
+              <span
+                title={`${pendingCount} pending tracked change(s)`}
+                style={{ display: "inline-flex", alignItems: "center", gap: 1, color: "var(--blue-600)" }}
+                data-testid={`seg-pending-tc-badge-${seg.ordinal}`}
+              >
+                <GitPullRequest size={11} />
+                <span style={{ fontSize: 10 }}>{pendingCount}</span>
               </span>
             )}
             {seg.open_comments_count > 0 && (
@@ -343,6 +415,161 @@ export const SegmentGrid: React.FC<SegmentGridProps> = ({
                 </div>
               )}
 
+              {/* Persistent Tracked Changes Strip (Pending + Optional Accepted/Rejected Audit) */}
+              {segChanges.length > 0 && (
+                <div
+                  className="cat-tc-strip"
+                  data-testid="active-segment-tracked-changes"
+                  dir="ltr"
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 6,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <strong style={{ color: "var(--navy-900)" }}>
+                        <GitPullRequest size={11} style={{ verticalAlign: "text-bottom", marginRight: 3 }} />
+                        Tracked Changes
+                      </strong>
+                      {pendingChanges.length > 0 && (
+                        <span className="badge tc-status-pending" style={{ fontSize: 10 }}>
+                          {pendingChanges.length} pending
+                        </span>
+                      )}
+                      {decidedChanges.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          style={{ height: 20, fontSize: 10, padding: "0 6px" }}
+                          onClick={() => setShowDecidedChanges((v) => !v)}
+                        >
+                          {showDecidedChanges
+                            ? `Hide Decided (${decidedChanges.length})`
+                            : `Show Accepted/Rejected (${decidedChanges.length})`}
+                        </button>
+                      )}
+                    </div>
+
+                    {canReview && pendingChanges.length > 0 && onDecideAllTrackedChanges && (
+                      <div style={{ display: "inline-flex", gap: 4 }}>
+                        <button
+                          type="button"
+                          data-testid="accept-all-tc-btn"
+                          className="btn btn-primary btn-xs"
+                          style={{ height: 22, fontSize: 10.5 }}
+                          onClick={() => onDecideAllTrackedChanges(seg.id, "accept")}
+                          title="Accept all pending tracked changes in this segment"
+                        >
+                          <Check size={11} /> Accept All
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="reject-all-tc-btn"
+                          className="btn btn-xs"
+                          style={{ height: 22, fontSize: 10.5 }}
+                          onClick={() => onDecideAllTrackedChanges(seg.id, "reject")}
+                          title="Reject all pending tracked changes in this segment"
+                        >
+                          <X size={11} /> Reject All
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {pendingChanges.length > 0 && seg.target_text.trim() !== "" && (
+                    <div
+                      dir={targetRtl ? "rtl" : "ltr"}
+                      data-testid="active-segment-redline-preview"
+                      style={{
+                        padding: "4px 7px",
+                        borderRadius: 4,
+                        background: "var(--bg-surface)",
+                        border: "1px dashed var(--border-strong)",
+                        fontSize: 12,
+                      }}
+                    >
+                      {renderTargetRedline(seg, seg.target_text, pendingChanges)}
+                    </div>
+                  )}
+
+                  {(showDecidedChanges ? segChanges : pendingChanges).map((ch) => (
+                    <div
+                      key={ch.id}
+                      data-testid={`tracked-change-item-${ch.id}`}
+                      className={`cat-tc-item ${ch.status !== "pending" ? "is-decided" : ""}`}
+                    >
+                      <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                          <span
+                            className={`badge ${
+                              ch.status === "pending"
+                                ? "tc-status-pending"
+                                : ch.status === "accepted"
+                                  ? "tc-status-accepted"
+                                  : "tc-status-rejected"
+                            }`}
+                            style={{ fontSize: 9.5 }}
+                          >
+                            {ch.status}
+                          </span>
+                          <span style={{ fontSize: 10.5, fontWeight: 600 }}>
+                            {ch.change_type}
+                          </span>
+                          <span style={{ fontSize: 10.5, color: "var(--text-secondary)" }}>
+                            by {ch.author_name} · r{ch.proposed_revision_no}
+                            {ch.decided_by_name
+                              ? ` · ${ch.status} by ${ch.decided_by_name}`
+                              : ""}
+                          </span>
+                        </div>
+                        <div dir={targetRtl ? "rtl" : "ltr"} style={{ fontSize: 12 }}>
+                          {ch.before_fragment && (
+                            <del className="tc-redline-del">
+                              {renderTaggedInline(seg, ch.before_fragment, false)}
+                            </del>
+                          )}
+                          {ch.after_fragment && (
+                            <ins className="tc-redline-ins">
+                              {renderTaggedInline(seg, ch.after_fragment, false)}
+                            </ins>
+                          )}
+                        </div>
+                      </div>
+
+                      {ch.status === "pending" && canReview && onDecideTrackedChange && (
+                        <div style={{ display: "inline-flex", gap: 4, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            data-testid={`accept-tc-${ch.id}`}
+                            className="btn btn-xs"
+                            style={{ height: 22, fontSize: 10.5 }}
+                            onClick={() => onDecideTrackedChange(ch.id, "accept")}
+                            title="Accept this tracked change"
+                          >
+                            <Check size={11} /> Accept
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`reject-tc-${ch.id}`}
+                            className="btn btn-xs"
+                            style={{ height: 22, fontSize: 10.5 }}
+                            onClick={() => onDecideTrackedChange(ch.id, "reject")}
+                            title="Reject this tracked change and revert its span"
+                          >
+                            <X size={11} /> Reject
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {/* Inline QA Findings Banner */}
               {openFindings.length > 0 && (
                 <div
@@ -380,18 +607,35 @@ export const SegmentGrid: React.FC<SegmentGridProps> = ({
                     className="btn btn-primary btn-xs"
                     disabled={saveState === "saving" || isLockedForTranslator}
                     onClick={onConfirmAndNext}
-                    title="Confirm translation, update TM & advance (Ctrl+Enter)"
+                    title={
+                      trackChangesMode && canReview
+                        ? "Record proposed edit as a persistent tracked change & advance (Ctrl+Enter)"
+                        : "Confirm translation, update TM & advance (Ctrl+Enter)"
+                    }
                   >
-                    <Check size={12} /> Confirm & Next
+                    {trackChangesMode && canReview ? (
+                      <>
+                        <GitPullRequest size={12} /> Propose Change & Next
+                      </>
+                    ) : (
+                      <>
+                        <Check size={12} /> Confirm & Next
+                      </>
+                    )}
                   </button>
                   <button
                     type="button"
                     className="btn btn-xs"
                     disabled={saveState === "saving" || isLockedForTranslator}
                     onClick={onSaveDraft}
-                    title="Save as unconfirmed draft (Ctrl+S)"
+                    title={
+                      trackChangesMode && canReview
+                        ? "Record proposed edit as a persistent tracked change (Ctrl+S)"
+                        : "Save as unconfirmed draft (Ctrl+S)"
+                    }
                   >
-                    <Save size={12} /> Save Draft
+                    <Save size={12} />{" "}
+                    {trackChangesMode && canReview ? "Save Tracked Edit" : "Save Draft"}
                   </button>
                   <button
                     type="button"
@@ -448,7 +692,11 @@ export const SegmentGrid: React.FC<SegmentGridProps> = ({
               </div>
             </>
           ) : currentTarget.trim() ? (
-            <div>{renderTaggedInline(seg, currentTarget, false)}</div>
+            <div>
+              {pendingChanges.length > 0
+                ? renderTargetRedline(seg, currentTarget, pendingChanges)
+                : renderTaggedInline(seg, currentTarget, false)}
+            </div>
           ) : (
             <span style={{ color: "var(--text-muted)", fontStyle: "italic", fontSize: 12.5 }}>
               Untranslated
@@ -461,6 +709,11 @@ export const SegmentGrid: React.FC<SegmentGridProps> = ({
           <span className={statusPillClass(seg.status, seg.has_blocking_qa)}>
             {seg.status}
           </span>
+          {pendingCount > 0 && (
+            <span className="badge tc-status-pending" style={{ fontSize: 10 }}>
+              {pendingCount} chg
+            </span>
+          )}
           {seg.has_blocking_qa && (
             <span className="badge badge-danger" style={{ fontSize: 10 }}>
               QA Error
