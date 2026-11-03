@@ -44,12 +44,34 @@ export interface ActorSummary {
 
 export interface AuthMeResponse {
   user: UserProfile;
-  auth_method: "session" | "dev_header" | "dev_default";
+  auth_method: "session" | "dev_header" | "default_standalone";
   unread_notifications_count: number;
   security_mode: {
     require_authenticated_session: boolean;
     dev_quick_switch_enabled: boolean;
   };
+}
+
+export interface LoginResponse {
+  access_token: string;
+  token_type: "bearer" | string;
+  expires_at: string;
+  user: UserProfile;
+}
+
+export function formatUserRoleLabel(role: UserRole | string): string {
+  switch (role) {
+    case "admin":
+      return "Administrator";
+    case "pm":
+      return "Project Manager";
+    case "reviewer":
+      return "Reviewer / QA";
+    case "translator":
+      return "Translator";
+    default:
+      return role;
+  }
 }
 
 export interface NotificationItem {

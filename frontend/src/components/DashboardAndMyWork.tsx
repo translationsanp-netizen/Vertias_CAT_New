@@ -11,10 +11,13 @@ import {
   Languages,
   Plus,
   Search,
+  ShieldAlert,
+  ShieldCheck,
 } from "lucide-react";
 import { api } from "../api/client";
 import { useRouter } from "../router";
-import type { DashboardData, DocumentSummary } from "../types/cat";
+import { formatUserRoleLabel } from "../types/cat";
+import type { DashboardData, DocumentSummary, UserProfile } from "../types/cat";
 
 export function formatWorkflowLabel(wf: string): string {
   switch (wf) {
@@ -39,7 +42,9 @@ export function workflowBadgeClass(wf: string): string {
   return "badge badge-blue";
 }
 
-export const DashboardView: React.FC = () => {
+export const DashboardView: React.FC<{ currentUser?: UserProfile | null }> = ({
+  currentUser = null,
+}) => {
   const { navigate } = useRouter();
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -97,10 +102,30 @@ export const DashboardView: React.FC = () => {
         <div>
           <h1 className="page-title">Localization Operations Dashboard</h1>
           <p className="page-subtitle">
-            Authoritative real-time translation progress, review queues, QA gates, and active deliverables.
+            {currentUser ? (
+              <>
+                Signed in as <strong>{currentUser.display_name}</strong> (
+                <span data-testid="dashboard-role-label">
+                  {formatUserRoleLabel(currentUser.role)}
+                </span>
+                ) — authoritative translation progress, review queues, QA gates, and deliverables.
+              </>
+            ) : (
+              "Authoritative real-time translation progress, review queues, QA gates, and active deliverables."
+            )}
           </p>
         </div>
-        <div style={{ display: "flex", gap: 8 }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          {(currentUser?.role === "admin" || currentUser?.role === "pm") && (
+            <button type="button" className="btn" onClick={() => navigate("/admin")}>
+              <ShieldCheck size={14} /> Administration
+            </button>
+          )}
+          {currentUser?.role === "reviewer" && (
+            <button type="button" className="btn" onClick={() => navigate("/qa")}>
+              <ShieldAlert size={14} /> QA Center
+            </button>
+          )}
           <button type="button" className="btn" onClick={() => navigate("/my-work")}>
             <Briefcase size={14} /> My Work Queue
           </button>

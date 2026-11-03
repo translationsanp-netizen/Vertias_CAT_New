@@ -45,7 +45,7 @@ export const TmManagementView: React.FC<{ currentRole: UserRole }> = ({
   // Manual Entry form
   const [entrySrc, setEntrySrc] = useState("");
   const [entryTgt, setEntryTgt] = useState("");
-  const [conflictPolicy, setConflictPolicy] = useState("keep_newest");
+  const [conflictPolicy, setConflictPolicy] = useState("keep_existing");
   const tmxInputRef = useRef<HTMLInputElement | null>(null);
 
   const canDeleteResource = currentRole === "admin" || currentRole === "pm";
@@ -223,9 +223,9 @@ export const TmManagementView: React.FC<{ currentRole: UserRole }> = ({
                     value={conflictPolicy}
                     onChange={(e) => setConflictPolicy(e.target.value)}
                   >
-                    <option value="keep_newest">TMX: Keep Newest</option>
-                    <option value="skip">TMX: Skip Existing</option>
-                    <option value="keep_both">TMX: Keep Variants</option>
+                    <option value="keep_existing">TMX: Keep Existing</option>
+                    <option value="overwrite_with_imported">TMX: Overwrite Existing</option>
+                    <option value="keep_both_unapproved">TMX: Keep Variants</option>
                   </select>
                   <button
                     type="button"
@@ -591,12 +591,19 @@ export const TermbaseManagementView: React.FC<{ currentRole: UserRole }> = ({
                     onChange={async (e) => {
                       const f = e.target.files?.[0];
                       if (!f) return;
-                      const r = await api.importGlossary(activeTb.id, f, srcLocale, tgtLocale);
-                      setMessage(
-                        `Imported ${r.concepts_imported} concepts (${r.terms_imported} terms).`
-                      );
-                      await loadTbs();
-                      await loadConcepts();
+                      try {
+                        const r = await api.importGlossary(activeTb.id, f, srcLocale, tgtLocale);
+                        setError(null);
+                        setMessage(
+                          `Imported ${r.concepts_imported} concepts (${r.terms_imported} terms).`
+                        );
+                        await loadTbs();
+                        await loadConcepts();
+                      } catch (err) {
+                        setError(
+                          err instanceof Error ? err.message : "Glossary import failed."
+                        );
+                      }
                       e.target.value = "";
                     }}
                   />

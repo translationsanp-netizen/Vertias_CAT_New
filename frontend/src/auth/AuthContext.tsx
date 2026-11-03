@@ -1,0 +1,322 @@
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  api,
+  AUTH_SESSION_EXPIRED_EVENT,
+  clearStoredSession,
+  consumeExpiredSessionDetection,
+  getStoredSessionExpiresAt,
+  getStoredSessionToken,
+  SESSION_STORAGE_KEY,
+} from "../api/client";
+import { useRouter } from "../router";
+import { ApiClientError } from "../types/cat";
+import type { ActorSummary, AuthMeResponse, UserRole } from "../types/cat";
+
+export type AuthStatus = "checking" | "authenticated" | "unauthenticated";
+
+export interface AuthContextValue {
+  status: AuthStatus;
+  auth: AuthMeResponse | null;
+  actors: ActorSummary[];
+  sessionNotice: string | null;
+  connectionError: string | null;
+  intendedPath: string | null;
+  setIntendedPath: (path: string | null) => void;
+  clearSessionNotice: () => void;
+  signIn: (email: string, password: string) => Promise<AuthMeResponse>;
+  signOut: () => Promise<void>;
+  refreshIdentity: () => Promise<void>;
+}
+
+const AuthContext = createContext<AuthContextValue | null>(null);
+
+export function getDefaultRouteForRole(_role: UserRole): string {
+  return "/dashboard";
+}
+
+export function canRoleAccessPath(pathname: string, role: UserRole): boolean {
+  if (pathname === "/admin" || pathname.startsWith("/admin/")) {
+    return role === "admin" || role === "pm";
+  }
+  return true;
+}
+
+export function resolvePostLoginDestination(
+  intendedPath: string | null,
+  role: UserRole
+): string {
+  const fallback = getDefaultRouteForRole(role);
+  if (!intendedPath) return fallback;
+  const trimmed = intendedPath.trim();
+  if (
+    !trimmed.startsWith("/") ||
+    trimmed.startsWith("//") ||
+    trimmed === "/login" ||
+    trimmed.startsWith("/login?")
+  ) {
+    return fallback;
+  }
+  const pathOnly = trimmed.split("?")[0] || "/dashboard";
+  if (!canRoleAccessPath(pathOnly, role)) {
+    return fallback;
+  }
+  return trimmed;
+}
+
+export function formatSafeAuthError(err: unknown): string {
+  if (err instanceof ApiClientError) {
+    if (err.status === 401) {
+      return "Invalid email address or password. Please verify your credentials and try again.";
+    }
+    if (err.status === 403) {
+      return "This user account has been deactivated by an administrator.";
+    }
+    if (err.status === 400 || err.status === 422) {
+      return "Please enter a valid workspace email address and password.";
+    }
+    return "Unable to reach the authentication service. Please try again in a moment.";
+  }
+  return "Unable to complete sign-in right now. Please check your connection and try again.";
+}
+
+export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { pathname, search, navigate } = useRouter();
+  const [status, setStatus] = useState<AuthStatus>("checking");
+  const [auth, setAuth] = useState<AuthMeResponse | null>(null);
+  const [actors, setActors] = useState<ActorSummary[]>([]);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [intendedPath, setIntendedPath] = useState<string | null>(null);
+
+  const locationRef = useRef({ pathname, search });
+  locationRef.current = { pathname, search };
+
+  const loadAuthenticatedIdentity = useCallback(async (): Promise<AuthMeResponse> => {
+    const me = await api.getAuthMe();
+    if (!me?.user?.id || me.auth_method !== "session") {
+      throw new ApiClientError(401, {}, "Valid authenticated session required.");
+    }
+    const actorRes = await api
+      .listActors()
+      .catch(() => ({ dev_quick_switch_enabled: false, items: [] as ActorSummary[] }));
+    setAuth(me);
+    setActors(actorRes.items);
+    setConnectionError(null);
+    setStatus("authenticated");
+    return me;
+  }, []);
+
+  const refreshIdentity = useCallback(async (): Promise<void> => {
+    const token = getStoredSessionToken();
+    if (!token) {
+      const wasLocallyExpired = consumeExpiredSessionDetection();
+      setAuth(null);
+      setActors([]);
+      setConnectionError(null);
+      if (wasLocallyExpired) {
+        setSessionNotice("Your session has expired. Please sign in again.");
+      }
+      setStatus("unauthenticated");
+      return;
+    }
+
+    setStatus((prev) => (prev === "authenticated" ? prev : "checking"));
+    try {
+      await loadAuthenticatedIdentity();
+    } catch (err) {
+      if (err instanceof ApiClientError && (err.status === 401 || err.status === 403)) {
+        clearStoredSession();
+        setAuth(null);
+        setActors([]);
+        setConnectionError(null);
+        setSessionNotice(
+          err.status === 403
+            ? "Your account has been deactivated by an administrator."
+            : "Your session has expired or is no longer valid. Please sign in again."
+        );
+        setStatus("unauthenticated");
+      } else {
+        setAuth(null);
+        setActors([]);
+        setConnectionError(
+          "Unable to verify your workspace session with the TMU CAT Studio service. Please retry or sign in again."
+        );
+        setStatus("checking");
+      }
+    }
+  }, [loadAuthenticatedIdentity]);
+
+  useEffect(() => {
+    void refreshIdentity();
+  }, [refreshIdentity]);
+
+  useEffect(() => {
+    const onSessionExpired = () => {
+      const currentFull = `${locationRef.current.pathname}${locationRef.current.search}`;
+      if (
+        locationRef.current.pathname !== "/login" &&
+        !locationRef.current.pathname.startsWith("/login/")
+      ) {
+        setIntendedPath(currentFull);
+      }
+      clearStoredSession();
+      setAuth(null);
+      setActors([]);
+      setConnectionError(null);
+      setSessionNotice(
+        "Your session has expired or authentication is required. Please sign in again."
+      );
+      setStatus("unauthenticated");
+      navigate("/login", { replace: true });
+    };
+
+    const onStorageChange = (event: StorageEvent) => {
+      if (event.key === SESSION_STORAGE_KEY || event.key === null) {
+        const currentToken = getStoredSessionToken();
+        if (!currentToken) {
+          clearStoredSession();
+          setAuth(null);
+          setActors([]);
+          setConnectionError(null);
+          setStatus("unauthenticated");
+          navigate("/login", { replace: true });
+        } else {
+          void refreshIdentity();
+        }
+      }
+    };
+
+    window.addEventListener(AUTH_SESSION_EXPIRED_EVENT, onSessionExpired);
+    window.addEventListener("storage", onStorageChange);
+    return () => {
+      window.removeEventListener(AUTH_SESSION_EXPIRED_EVENT, onSessionExpired);
+      window.removeEventListener("storage", onStorageChange);
+    };
+  }, [navigate, refreshIdentity]);
+
+  // Proactive client-side expiration watcher (clamped to 32-bit timer max 2_147_483_647 ms)
+  useEffect(() => {
+    if (status !== "authenticated") return;
+    const expiresAt = getStoredSessionExpiresAt();
+    if (!expiresAt) return;
+    const expiresMs = Date.parse(expiresAt);
+    if (Number.isNaN(expiresMs)) return;
+
+    const MAX_TIMEOUT_MS = 2_147_483_647;
+    let timerId: number | undefined;
+
+    const scheduleCheck = () => {
+      const remaining = expiresMs - Date.now();
+      if (remaining <= 0) {
+        const currentFull = `${locationRef.current.pathname}${locationRef.current.search}`;
+        if (
+          locationRef.current.pathname !== "/login" &&
+          !locationRef.current.pathname.startsWith("/login/")
+        ) {
+          setIntendedPath(currentFull);
+        }
+        clearStoredSession();
+        setAuth(null);
+        setActors([]);
+        setConnectionError(null);
+        setSessionNotice("Your session has expired. Please sign in again.");
+        setStatus("unauthenticated");
+        navigate("/login", { replace: true });
+        return;
+      }
+      timerId = window.setTimeout(scheduleCheck, Math.min(remaining, MAX_TIMEOUT_MS));
+    };
+
+    scheduleCheck();
+    return () => {
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [status, auth, navigate]);
+
+  const signIn = useCallback(
+    async (email: string, password: string): Promise<AuthMeResponse> => {
+      try {
+        await api.login(email, password);
+        const me = await loadAuthenticatedIdentity();
+        setSessionNotice(null);
+        const target = resolvePostLoginDestination(intendedPath, me.user.role);
+        setIntendedPath(null);
+        navigate(target, { replace: true });
+        return me;
+      } catch (err) {
+        clearStoredSession();
+        setAuth(null);
+        setActors([]);
+        setStatus("unauthenticated");
+        throw new Error(formatSafeAuthError(err));
+      }
+    },
+    [intendedPath, loadAuthenticatedIdentity, navigate]
+  );
+
+  const signOut = useCallback(async (): Promise<void> => {
+    try {
+      await api.logout();
+    } finally {
+      setAuth(null);
+      setActors([]);
+      setIntendedPath(null);
+      setSessionNotice(null);
+      setConnectionError(null);
+      setStatus("unauthenticated");
+      navigate("/login", { replace: true });
+    }
+  }, [navigate]);
+
+  const clearSessionNotice = useCallback(() => {
+    setSessionNotice(null);
+  }, []);
+
+  const value = useMemo<AuthContextValue>(
+    () => ({
+      status,
+      auth,
+      actors,
+      sessionNotice,
+      connectionError,
+      intendedPath,
+      setIntendedPath,
+      clearSessionNotice,
+      signIn,
+      signOut,
+      refreshIdentity,
+    }),
+    [
+      status,
+      auth,
+      actors,
+      sessionNotice,
+      connectionError,
+      intendedPath,
+      clearSessionNotice,
+      signIn,
+      signOut,
+      refreshIdentity,
+    ]
+  );
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+};
+
+export function useAuth(): AuthContextValue {
+  const ctx = useContext(AuthContext);
+  if (!ctx) {
+    throw new Error("useAuth must be used within an AuthProvider.");
+  }
+  return ctx;
+}

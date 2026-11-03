@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { KeyRound, LogIn } from "lucide-react";
-import { api, AUTH_SESSION_EXPIRED_EVENT } from "./api/client";
+import React from "react";
+import { AuthProvider, useAuth } from "./auth/AuthContext";
+import { RequireAuth } from "./auth/RequireAuth";
 import { CatEditorView } from "./components/CatEditorView";
 import { DashboardView, MyWorkView } from "./components/DashboardAndMyWork";
 import { DocumentPreviewView } from "./components/DocumentPreviewView";
@@ -15,134 +15,23 @@ import {
   TermbaseManagementView,
   TmManagementView,
 } from "./components/LinguisticResourcesViews";
+import { LoginPage } from "./components/LoginPage";
 import {
   ProjectDetailView,
   ProjectsListView,
 } from "./components/ProjectsAndWorkspace";
 import { matchPath, RouterProvider, useRouter } from "./router";
-import { ApiClientError } from "./types/cat";
-import type { ActorSummary, AuthMeResponse } from "./types/cat";
 
-const AppRoutes: React.FC = () => {
+const ProtectedWorkspaceShell: React.FC = () => {
   const { pathname } = useRouter();
-  const [auth, setAuth] = useState<AuthMeResponse | null>(null);
-  const [actors, setActors] = useState<ActorSummary[]>([]);
-  const [requiresLogin, setRequiresLogin] = useState(false);
-  const [bootError, setBootError] = useState<string | null>(null);
+  const { auth, actors, refreshIdentity, signOut } = useAuth();
 
-  // Fullscreen login form state when backend enforces authenticated session
-  const [email, setEmail] = useState("translator@tmu.local");
-  const [password, setPassword] = useState("TmuCat!2026");
-  const [loginErr, setLoginErr] = useState<string | null>(null);
-
-  const refreshIdentity = useCallback(async () => {
-    try {
-      const [me, actorRes] = await Promise.all([
-        api.getAuthMe(),
-        api.listActors().catch(() => ({ dev_quick_switch_enabled: false, items: [] })),
-      ]);
-      setAuth(me);
-      setActors(actorRes.items);
-      setRequiresLogin(false);
-      setBootError(null);
-    } catch (err) {
-      if (err instanceof ApiClientError && err.status === 401) {
-        setRequiresLogin(true);
-        setAuth(null);
-      } else {
-        setBootError(
-          err instanceof Error ? err.message : "Could not reach TMU CAT Studio API."
-        );
-      }
-    }
-  }, []);
-
-  useEffect(() => {
-    void refreshIdentity();
-  }, [refreshIdentity]);
-
-  useEffect(() => {
-    const onSessionExpired = () => {
-      setRequiresLogin(true);
-      setAuth(null);
-      setLoginErr((prev) => prev || "Session expired or authentication required. Please sign in again.");
-    };
-    window.addEventListener(AUTH_SESSION_EXPIRED_EVENT, onSessionExpired);
-    return () => {
-      window.removeEventListener(AUTH_SESSION_EXPIRED_EVENT, onSessionExpired);
-    };
-  }, []);
-
-  if (requiresLogin) {
-    return (
-      <div
-        style={{
-          minHeight: "100vh",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          background: "var(--navy-900)",
-          padding: 20,
-        }}
-      >
-        <div className="card" style={{ width: "100%", maxWidth: 420 }}>
-          <div className="card-header">
-            <h1 className="card-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <KeyRound size={16} /> TMU CAT Studio Sign In
-            </h1>
-          </div>
-          <form
-            className="card-body"
-            onSubmit={async (e) => {
-              e.preventDefault();
-              setLoginErr(null);
-              try {
-                await api.login(email, password);
-                await refreshIdentity();
-              } catch (err) {
-                setLoginErr(err instanceof Error ? err.message : "Sign-in failed.");
-              }
-            }}
-          >
-            {loginErr && <div className="banner banner-error">{loginErr}</div>}
-            <div style={{ marginBottom: 12 }}>
-              <label className="field-label" htmlFor="gate-email">
-                Email Address
-              </label>
-              <input
-                id="gate-email"
-                type="email"
-                className="input"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                required
-              />
-            </div>
-            <div style={{ marginBottom: 14 }}>
-              <label className="field-label" htmlFor="gate-password">
-                Password
-              </label>
-              <input
-                id="gate-password"
-                type="password"
-                className="input"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                required
-              />
-            </div>
-            <button type="submit" className="btn btn-primary" style={{ width: "100%" }}>
-              <LogIn size={14} /> Sign In to Workspace
-            </button>
-          </form>
-        </div>
-      </div>
-    );
+  if (!auth) {
+    return null;
   }
 
-  const currentRole = auth?.user.role || "translator";
+  const currentRole = auth.user.role;
 
-  // Match active route
   const editorMatch = matchPath(
     "/projects/:projectId/documents/:documentId/editor",
     pathname
@@ -172,7 +61,7 @@ const AppRoutes: React.FC = () => {
         documentId={editorMatch.documentId}
         currentRole={currentRole}
         defaultAutoPropagate={
-          auth?.user.editor_preferences?.auto_propagate_repetitions ?? true
+          auth.user.editor_preferences?.auto_propagate_repetitions ?? true
         }
       />
     );
@@ -227,39 +116,53 @@ const AppRoutes: React.FC = () => {
   } else if (pathname === "/settings") {
     breadcrumbs = [{ label: "Governance", to: "/settings" }, { label: "Settings" }];
     content = <SettingsView auth={auth} onProfileSaved={refreshIdentity} />;
-  } else if (pathname === "/admin") {
+  } else if (pathname === "/admin" || pathname.startsWith("/admin/")) {
     breadcrumbs = [
       { label: "Governance", to: "/admin" },
       { label: "Enterprise Administration" },
     ];
-    content = <AdminView currentRole={currentRole} />;
+    content = (
+      <RequireAuth allowedRoles={["admin", "pm"]}>
+        <AdminView currentRole={currentRole} />
+      </RequireAuth>
+    );
   } else {
     breadcrumbs = [{ label: "Workspace" }, { label: "Operational Dashboard" }];
-    content = <DashboardView />;
+    content = <DashboardView currentUser={auth.user} />;
   }
 
   return (
     <EnterpriseShell
       auth={auth}
-      actors={actors}
-      onAuthChanged={refreshIdentity}
+      onSignOut={signOut}
       breadcrumbs={breadcrumbs}
       noScrollViewport={noScrollViewport}
     >
-      {bootError && (
-        <div className="page-container" style={{ paddingBottom: 0 }}>
-          <div className="banner banner-error">{bootError}</div>
-        </div>
-      )}
       {content}
     </EnterpriseShell>
+  );
+};
+
+const AppRoutes: React.FC = () => {
+  const { pathname } = useRouter();
+
+  if (pathname === "/login" || pathname.startsWith("/login/")) {
+    return <LoginPage />;
+  }
+
+  return (
+    <RequireAuth>
+      <ProtectedWorkspaceShell />
+    </RequireAuth>
   );
 };
 
 export function App() {
   return (
     <RouterProvider>
-      <AppRoutes />
+      <AuthProvider>
+        <AppRoutes />
+      </AuthProvider>
     </RouterProvider>
   );
 }

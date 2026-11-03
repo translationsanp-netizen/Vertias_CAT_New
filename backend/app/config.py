@@ -130,7 +130,7 @@ class Settings(BaseSettings):
         raw = self.cors_origins.strip()
         if not raw or raw == "*":
             return ["*"]
-        return [item.strip() for item in raw.split(",") if item.strip()]
+        return [item.strip().rstrip("/") for item in raw.split(",") if item.strip().rstrip("/")]
 
     def validate_deployment_security(self) -> None:
         """Fail fast if staging/production boots with insecure dev defaults or incomplete R2 config."""
