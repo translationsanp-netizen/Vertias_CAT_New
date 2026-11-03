@@ -9,9 +9,7 @@ import {
   ChevronRight,
   Database,
   FolderKanban,
-  KeyRound,
   LayoutDashboard,
-  LogIn,
   LogOut,
   Search,
   Settings,
@@ -20,24 +18,18 @@ import {
   UserCheck,
   X,
 } from "lucide-react";
-import {
-  api,
-  getDevActorHeader,
-  getStoredSessionToken,
-  setDevActorHeader,
-} from "../api/client";
+import { api } from "../api/client";
 import { useRouter } from "../router";
+import { formatUserRoleLabel } from "../types/cat";
 import type {
-  ActorSummary,
   AuthMeResponse,
   GlobalSearchResults,
   NotificationItem,
 } from "../types/cat";
 
 interface EnterpriseShellProps {
-  auth: AuthMeResponse | null;
-  actors: ActorSummary[];
-  onAuthChanged: () => Promise<void>;
+  auth: AuthMeResponse;
+  onSignOut: () => Promise<void>;
   breadcrumbs: Array<{ label: string; to?: string }>;
   noScrollViewport?: boolean;
   children: React.ReactNode;
@@ -45,14 +37,14 @@ interface EnterpriseShellProps {
 
 export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
   auth,
-  actors,
-  onAuthChanged,
+  onSignOut,
   breadcrumbs,
   noScrollViewport = false,
   children,
 }) => {
   const { pathname, navigate } = useRouter();
   const [collapsed, setCollapsed] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
 
   // Global search
   const [searchQuery, setSearchQuery] = useState("");
@@ -63,18 +55,11 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
   // Notifications
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
-  const [unreadCount, setUnreadCount] = useState(0);
-
-  // Auth modal
-  const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [loginEmail, setLoginEmail] = useState("translator@tmu.local");
-  const [loginPassword, setLoginPassword] = useState("TmuCat!2026");
-  const [loginError, setLoginError] = useState<string | null>(null);
-  const [signingIn, setSigningIn] = useState(false);
+  const [unreadCount, setUnreadCount] = useState(auth.unread_notifications_count ?? 0);
 
   useEffect(() => {
-    setUnreadCount(auth?.unread_notifications_count ?? 0);
-  }, [auth?.unread_notifications_count]);
+    setUnreadCount(auth.unread_notifications_count ?? 0);
+  }, [auth.unread_notifications_count]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -125,37 +110,18 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
     setUnreadCount(0);
   };
 
-  const handleSignIn = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSigningIn(true);
-    setLoginError(null);
+  const handleLogoutClick = async () => {
+    if (signingOut) return;
+    setSigningOut(true);
     try {
-      await api.login(loginEmail, loginPassword);
-      setAuthModalOpen(false);
-      await onAuthChanged();
-    } catch (err) {
-      setLoginError(err instanceof Error ? err.message : "Authentication failed.");
+      await onSignOut();
     } finally {
-      setSigningIn(false);
+      setSigningOut(false);
     }
   };
 
-  const handleSignOut = async () => {
-    await api.logout();
-    await onAuthChanged();
-  };
-
-  const handleDevSwitch = async (actorId: string) => {
-    if (getStoredSessionToken()) {
-      await api.logout();
-    }
-    setDevActorHeader(actorId);
-    await onAuthChanged();
-  };
-
-  const role = auth?.user.role || "translator";
+  const role = auth.user.role;
   const canAccessAdmin = role === "admin" || role === "pm";
-  const devQuickSwitch = Boolean(auth?.security_mode.dev_quick_switch_enabled);
 
   const navGroups = [
     {
@@ -196,7 +162,10 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
   return (
     <div className="enterprise-shell">
       {/* Primary Deep-Navy Enterprise Navigation */}
-      <aside className={`enterprise-sidebar ${collapsed ? "collapsed" : ""}`} aria-label="Primary Navigation">
+      <aside
+        className={`enterprise-sidebar ${collapsed ? "collapsed" : ""}`}
+        aria-label="Primary Navigation"
+      >
         <div className="sidebar-brand">
           <div
             className="brand-identity"
@@ -255,7 +224,14 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
 
         {!collapsed && (
           <div className="sidebar-footer">
-            <div style={{ fontSize: 11, color: "#8fa2c4", display: "flex", justifyContent: "space-between" }}>
+            <div
+              style={{
+                fontSize: 11,
+                color: "#8fa2c4",
+                display: "flex",
+                justifyContent: "space-between",
+              }}
+            >
               <span>Standalone Workspace</span>
               <span>OOXML · XLIFF · TMX</span>
             </div>
@@ -265,14 +241,19 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
 
       {/* Main Content Column */}
       <div className="enterprise-main-col">
-        {/* Clean Enterprise Topbar — Zero DB/Infrastructure Leakage (DEF-003 Fixed) */}
+        {/* Clean Enterprise Topbar — Zero DB/Infrastructure Leakage */}
         <header className="enterprise-topbar">
           <div className="topbar-breadcrumbs" aria-label="Breadcrumb">
             {breadcrumbs.map((crumb, idx) => {
               const isLast = idx === breadcrumbs.length - 1;
               return (
                 <React.Fragment key={`${crumb.label}-${idx}`}>
-                  {idx > 0 && <ChevronRight size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />}
+                  {idx > 0 && (
+                    <ChevronRight
+                      size={13}
+                      style={{ color: "var(--text-muted)", flexShrink: 0 }}
+                    />
+                  )}
                   {crumb.to && !isLast ? (
                     <button
                       type="button"
@@ -304,12 +285,27 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
                 onFocus={() => searchResults && setSearchOpen(true)}
               />
               {searchOpen && searchResults && (
-                <div className="popover-dropdown" role="region" aria-label="Search results">
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "4px 6px" }}>
+                <div
+                  className="popover-dropdown"
+                  role="region"
+                  aria-label="Search results"
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      padding: "4px 6px",
+                    }}
+                  >
                     <strong style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
                       Results for “{searchResults.query}”
                     </strong>
-                    <button type="button" className="btn btn-xs" onClick={() => setSearchOpen(false)}>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => setSearchOpen(false)}
+                    >
                       <X size={12} />
                     </button>
                   </div>
@@ -319,7 +315,13 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
                     searchResults.segments.length === 0 &&
                     searchResults.tm_entries.length === 0 &&
                     searchResults.terms.length === 0 && (
-                      <div style={{ padding: 12, color: "var(--text-secondary)", fontSize: 12.5 }}>
+                      <div
+                        style={{
+                          padding: 12,
+                          color: "var(--text-secondary)",
+                          fontSize: 12.5,
+                        }}
+                      >
                         No matching projects, documents, segments, or resources found.
                       </div>
                     )}
@@ -329,7 +331,11 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
                       key={p.id}
                       type="button"
                       className="btn"
-                      style={{ width: "100%", justifyContent: "space-between", marginBottom: 4 }}
+                      style={{
+                        width: "100%",
+                        justifyContent: "space-between",
+                        marginBottom: 4,
+                      }}
                       onClick={() => {
                         setSearchOpen(false);
                         navigate(`/projects/${p.id}`);
@@ -345,10 +351,16 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
                       key={d.document_id}
                       type="button"
                       className="btn"
-                      style={{ width: "100%", justifyContent: "space-between", marginBottom: 4 }}
+                      style={{
+                        width: "100%",
+                        justifyContent: "space-between",
+                        marginBottom: 4,
+                      }}
                       onClick={() => {
                         setSearchOpen(false);
-                        navigate(`/projects/${d.project_id}/documents/${d.document_id}/editor`);
+                        navigate(
+                          `/projects/${d.project_id}/documents/${d.document_id}/editor`
+                        );
                       }}
                     >
                       <span>
@@ -390,7 +402,11 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
                       key={tm.id}
                       type="button"
                       className="btn"
-                      style={{ width: "100%", justifyContent: "space-between", marginBottom: 4 }}
+                      style={{
+                        width: "100%",
+                        justifyContent: "space-between",
+                        marginBottom: 4,
+                      }}
                       onClick={() => {
                         setSearchOpen(false);
                         navigate(`/resources/tm?tmId=${tm.tm_id}`);
@@ -408,7 +424,11 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
                       key={t.id}
                       type="button"
                       className="btn"
-                      style={{ width: "100%", justifyContent: "space-between", marginBottom: 4 }}
+                      style={{
+                        width: "100%",
+                        justifyContent: "space-between",
+                        marginBottom: 4,
+                      }}
                       onClick={() => {
                         setSearchOpen(false);
                         navigate(`/resources/termbases?tbId=${t.termbase_id}`);
@@ -460,16 +480,34 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
 
               {notifOpen && (
                 <div className="popover-dropdown" style={{ width: 350 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "4px 6px 8px", borderBottom: "1px solid var(--border)" }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      padding: "4px 6px 8px",
+                      borderBottom: "1px solid var(--border)",
+                    }}
+                  >
                     <strong style={{ fontSize: 12.5 }}>Notifications</strong>
                     {unreadCount > 0 && (
-                      <button type="button" className="btn btn-xs" onClick={handleMarkAllRead}>
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={handleMarkAllRead}
+                      >
                         <CheckCheck size={12} /> Mark all read
                       </button>
                     )}
                   </div>
                   {notifications.length === 0 ? (
-                    <div style={{ padding: 14, color: "var(--text-secondary)", fontSize: 12.5 }}>
+                    <div
+                      style={{
+                        padding: 14,
+                        color: "var(--text-secondary)",
+                        fontSize: 12.5,
+                      }}
+                    >
                       No notifications yet.
                     </div>
                   ) : (
@@ -492,7 +530,13 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
                         }}
                       >
                         <div style={{ fontWeight: 600, fontSize: 12 }}>{n.title}</div>
-                        <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 2 }}>
+                        <div
+                          style={{
+                            fontSize: 11.5,
+                            color: "var(--text-secondary)",
+                            marginTop: 2,
+                          }}
+                        >
                           {n.body}
                         </div>
                       </div>
@@ -502,56 +546,34 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
               )}
             </div>
 
-            {/* Isolated Dev Sandbox Role Switcher (ONLY rendered when backend permits non-prod dev mode) */}
-            {devQuickSwitch && actors.length > 0 && auth?.auth_method !== "session" && (
-              <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                <span className="badge badge-warning" title="Standalone development role switcher (disabled in production)">
-                  Dev Mode
+            {/* Authenticated User Identity & Explicit Logout Control */}
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <button
+                type="button"
+                className="btn"
+                data-testid="active-user-profile-btn"
+                onClick={() => navigate("/settings")}
+                title="Account Profile & Preferences"
+              >
+                <UserCheck size={14} style={{ color: "var(--cyan-600)" }} />
+                <span style={{ fontWeight: 600 }}>{auth.user.display_name}</span>
+                <span className="badge badge-blue">
+                  {formatUserRoleLabel(auth.user.role)}
                 </span>
-                <select
-                  aria-label="Development role switcher"
-                  className="select"
-                  style={{ width: 175, height: 30, fontSize: 12 }}
-                  value={getDevActorHeader() || auth?.user.id || ""}
-                  onChange={(e) => handleDevSwitch(e.target.value)}
-                >
-                  {actors.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.display_name} ({a.role.toUpperCase()})
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-
-            {/* Authenticated User Identity & Session Control */}
-            {auth && (
-              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setAuthModalOpen(true)}
-                  title="Account & Session Authentication"
-                >
-                  <UserCheck size={14} style={{ color: "var(--blue-600)" }} />
-                  <span style={{ fontWeight: 600 }}>{auth.user.display_name}</span>
-                  <span className="badge badge-blue" style={{ textTransform: "uppercase" }}>
-                    {auth.user.role}
-                  </span>
-                </button>
-                {auth.auth_method === "session" && (
-                  <button
-                    type="button"
-                    className="btn btn-icon"
-                    title="Sign out of session"
-                    aria-label="Sign out"
-                    onClick={handleSignOut}
-                  >
-                    <LogOut size={14} />
-                  </button>
-                )}
-              </div>
-            )}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                data-testid="logout-btn"
+                title="Sign out of TMU CAT Studio"
+                aria-label="Sign out"
+                onClick={handleLogoutClick}
+                disabled={signingOut}
+              >
+                <LogOut size={14} />
+                <span>{signingOut ? "Signing out…" : "Sign Out"}</span>
+              </button>
+            </div>
           </div>
         </header>
 
@@ -559,88 +581,6 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
           {children}
         </main>
       </div>
-
-      {/* Enterprise Session Authentication Modal */}
-      {authModalOpen && (
-        <div className="modal-backdrop" onClick={() => setAuthModalOpen(false)}>
-          <div className="modal-dialog" style={{ maxWidth: 440 }} onClick={(e) => e.stopPropagation()}>
-            <div className="card-header">
-              <h2 className="card-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <KeyRound size={16} /> Sign In with Enterprise Session
-              </h2>
-              <button type="button" className="btn btn-xs" onClick={() => setAuthModalOpen(false)}>
-                <X size={14} />
-              </button>
-            </div>
-            <form className="card-body" onSubmit={handleSignIn}>
-              {loginError && <div className="banner banner-error">{loginError}</div>}
-              <div style={{ marginBottom: 12 }}>
-                <label className="field-label" htmlFor="login-email">
-                  Workspace Email
-                </label>
-                <input
-                  id="login-email"
-                  type="email"
-                  className="input"
-                  value={loginEmail}
-                  onChange={(e) => setLoginEmail(e.target.value)}
-                  required
-                />
-              </div>
-              <div style={{ marginBottom: 14 }}>
-                <label className="field-label" htmlFor="login-password">
-                  Password
-                </label>
-                <input
-                  id="login-password"
-                  type="password"
-                  className="input"
-                  value={loginPassword}
-                  onChange={(e) => setLoginPassword(e.target.value)}
-                  required
-                />
-              </div>
-
-              {devQuickSwitch && (
-                <div style={{ marginBottom: 14, padding: 10, background: "var(--bg-subtle)", borderRadius: 6, border: "1px solid var(--border)" }}>
-                  <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)", marginBottom: 6 }}>
-                    Quick-fill seeded workspace accounts (Demo password: <code>TmuCat!2026</code>):
-                  </div>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                    {[
-                      { label: "Translator", email: "translator@tmu.local" },
-                      { label: "Reviewer", email: "reviewer@tmu.local" },
-                      { label: "Project Manager", email: "pm@tmu.local" },
-                      { label: "Administrator", email: "admin@tmu.local" },
-                    ].map((acct) => (
-                      <button
-                        key={acct.email}
-                        type="button"
-                        className="btn btn-xs"
-                        onClick={() => {
-                          setLoginEmail(acct.email);
-                          setLoginPassword("TmuCat!2026");
-                        }}
-                      >
-                        {acct.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                <button type="button" className="btn" onClick={() => setAuthModalOpen(false)}>
-                  Cancel
-                </button>
-                <button type="submit" className="btn btn-primary" disabled={signingIn}>
-                  <LogIn size={14} /> {signingIn ? "Signing in…" : "Sign In"}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

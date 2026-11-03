@@ -11,9 +11,9 @@ from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.config import Settings, get_settings
+from app.config import DEFAULT_DEV_DEMO_PASSWORD, Settings, get_settings
 from app.db.models import Base, Organisation, User
-from app.security.auth import hash_password
+from app.security.auth import hash_password, verify_password
 
 
 def normalize_database_url(database_url: str) -> str:
@@ -141,6 +141,7 @@ def seed_default_identities(session: Session, settings: Settings) -> None:
             "Lead Linguistic Reviewer",
         ),
     ]
+    rotate_default_pw = settings.default_demo_password != DEFAULT_DEV_DEMO_PASSWORD
     shared_pw_hash: str | None = None
     for uid, email, display_name, role, job_title in default_users:
         existing = session.get(User, uid)
@@ -159,7 +160,10 @@ def seed_default_identities(session: Session, settings: Settings) -> None:
                     password_hash=shared_pw_hash,
                 )
             )
-        elif existing.password_hash is None:
+        elif existing.password_hash is None or (
+            rotate_default_pw
+            and verify_password(DEFAULT_DEV_DEMO_PASSWORD, existing.password_hash)
+        ):
             if shared_pw_hash is None:
                 shared_pw_hash = hash_password(settings.default_demo_password)
             existing.password_hash = shared_pw_hash

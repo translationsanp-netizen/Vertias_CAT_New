@@ -209,14 +209,21 @@ def build_enterprise_router(
                 Notification.is_read.is_(False),
             )
         ) or 0
-        is_prod = settings.environment.lower().startswith(("prod", "vercel-production"))
+        env_norm = settings.environment.strip().lower()
+        is_hardened = env_norm in {"staging", "production"} or env_norm.startswith(
+            ("prod", "vercel-production")
+        )
         return {
             "user": _serialize_user(user),
             "auth_method": actor.auth_method,
             "unread_notifications_count": int(unread_notifications),
             "security_mode": {
                 "require_authenticated_session": settings.require_authenticated_session,
-                "dev_quick_switch_enabled": bool(settings.allow_dev_actor_header and not is_prod),
+                "dev_quick_switch_enabled": bool(
+                    settings.allow_dev_actor_header
+                    and not settings.require_authenticated_session
+                    and not is_hardened
+                ),
             },
         }
 

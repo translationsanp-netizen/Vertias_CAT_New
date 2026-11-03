@@ -11,6 +11,7 @@ import {
   ExportDocxResponse,
   GlobalSearchResults,
   InlineTagDto,
+  LoginResponse,
   NotificationItem,
   ProjectDetail,
   ProjectSummary,
@@ -32,11 +33,20 @@ import {
   VerifiedDocumentPreview,
 } from "../types/cat";
 
-const CONFIGURED_API_BASE = (
-  (import.meta.env?.VITE_API_BASE_URL as string | undefined) || ""
-).replace(/\/+$/, "");
+export function normalizeApiBaseUrl(raw: string | undefined): string {
+  if (!raw) return "";
+  return raw
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/\/api\/v1$/i, "");
+}
+
+const CONFIGURED_API_BASE = normalizeApiBaseUrl(
+  import.meta.env?.VITE_API_BASE_URL as string | undefined
+);
 
 const SESSION_TOKEN_KEY = "tmu_cat_session_token";
+const SESSION_EXPIRES_AT_KEY = "tmu_cat_session_expires_at";
 const DEV_ACTOR_KEY = "tmu_cat_dev_actor_id";
 
 export function resolveApiUrl(path: string): string {
@@ -44,51 +54,116 @@ export function resolveApiUrl(path: string): string {
   return CONFIGURED_API_BASE ? `${CONFIGURED_API_BASE}${path}` : path;
 }
 
-let sessionToken: string | null = (() => {
+function readStorageWithAvailability(key: string): {
+  available: boolean;
+  value: string | null;
+} {
   try {
-    return window.localStorage.getItem(SESSION_TOKEN_KEY);
+    if (typeof window === "undefined" || !window.localStorage) {
+      return { available: false, value: null };
+    }
+    return { available: true, value: window.localStorage.getItem(key) };
   } catch {
-    return null;
+    return { available: false, value: null };
   }
-})();
-
-let devActorId: string | null = (() => {
-  try {
-    return window.localStorage.getItem(DEV_ACTOR_KEY);
-  } catch {
-    return null;
-  }
-})();
-
-export function getStoredSessionToken(): string | null {
-  return sessionToken;
 }
 
-export function setStoredSessionToken(token: string | null): void {
-  sessionToken = token;
+function writeStorageItem(key: string, value: string | null): void {
   try {
-    if (token) window.localStorage.setItem(SESSION_TOKEN_KEY, token);
-    else window.localStorage.removeItem(SESSION_TOKEN_KEY);
+    if (typeof window === "undefined" || !window.localStorage) return;
+    if (value) {
+      window.localStorage.setItem(key, value);
+    } else {
+      window.localStorage.removeItem(key);
+    }
   } catch {
     // ignore storage errors in restricted environments
   }
 }
 
-export function setDevActorHeader(actorId: string | null): void {
-  devActorId = actorId;
-  try {
-    if (actorId) window.localStorage.setItem(DEV_ACTOR_KEY, actorId);
-    else window.localStorage.removeItem(DEV_ACTOR_KEY);
-  } catch {
-    // ignore
+let memorySessionToken: string | null = readStorageWithAvailability(SESSION_TOKEN_KEY).value;
+let memorySessionExpiresAt: string | null =
+  readStorageWithAvailability(SESSION_EXPIRES_AT_KEY).value;
+let expiredSessionDetected = false;
+
+export function clearStoredSession(): void {
+  memorySessionToken = null;
+  memorySessionExpiresAt = null;
+  writeStorageItem(SESSION_TOKEN_KEY, null);
+  writeStorageItem(SESSION_EXPIRES_AT_KEY, null);
+  writeStorageItem(DEV_ACTOR_KEY, null);
+}
+
+export function getStoredSessionExpiresAt(): string | null {
+  const fromStorage = readStorageWithAvailability(SESSION_EXPIRES_AT_KEY);
+  if (fromStorage.available) {
+    memorySessionExpiresAt = fromStorage.value;
+    return fromStorage.value;
   }
+  return memorySessionExpiresAt;
+}
+
+export function isTimestampExpired(isoTimestamp: string | null): boolean {
+  if (!isoTimestamp) return false;
+  const parsed = Date.parse(isoTimestamp);
+  if (Number.isNaN(parsed)) return false;
+  return parsed <= Date.now();
+}
+
+export function getStoredSessionToken(): string | null {
+  const fromStorage = readStorageWithAvailability(SESSION_TOKEN_KEY);
+  const current = fromStorage.available ? fromStorage.value : memorySessionToken;
+  if (!current) {
+    memorySessionToken = null;
+    memorySessionExpiresAt = null;
+    return null;
+  }
+  const expiresAt = getStoredSessionExpiresAt();
+  if (isTimestampExpired(expiresAt)) {
+    expiredSessionDetected = true;
+    clearStoredSession();
+    return null;
+  }
+  memorySessionToken = current;
+  return current;
+}
+
+export function consumeExpiredSessionDetection(): boolean {
+  const wasExpired = expiredSessionDetected;
+  expiredSessionDetected = false;
+  return wasExpired;
+}
+
+export function setStoredSessionToken(
+  token: string | null,
+  expiresAt?: string | null
+): void {
+  if (!token) {
+    clearStoredSession();
+    return;
+  }
+  expiredSessionDetected = false;
+  memorySessionToken = token;
+  memorySessionExpiresAt = expiresAt ?? null;
+  writeStorageItem(SESSION_TOKEN_KEY, token);
+  writeStorageItem(SESSION_EXPIRES_AT_KEY, expiresAt ?? null);
+  writeStorageItem(DEV_ACTOR_KEY, null);
+}
+
+/**
+ * Retained strictly as a cleared no-op for test teardown compatibility.
+ * Browser clients never attach development actor spoofing headers.
+ */
+export function setDevActorHeader(_actorId: string | null): void {
+  writeStorageItem(DEV_ACTOR_KEY, null);
 }
 
 export function getDevActorHeader(): string | null {
-  return devActorId;
+  return null;
 }
 
 export const AUTH_SESSION_EXPIRED_EVENT = "tmu-cat:session-expired";
+export const SESSION_STORAGE_KEY = SESSION_TOKEN_KEY;
 
 export interface AuthenticatedDownloadOptions {
   fallbackFilename: string;
@@ -103,12 +178,11 @@ export interface AuthenticatedDownloadResult {
   blob: Blob;
 }
 
-function buildAuthHeaders(extra?: HeadersInit): Headers {
+export function buildAuthHeaders(extra?: HeadersInit): Headers {
   const headers = new Headers(extra || {});
-  if (sessionToken) {
-    headers.set("Authorization", `Bearer ${sessionToken}`);
-  } else if (devActorId) {
-    headers.set("X-TMU-Actor-Id", devActorId);
+  const activeToken = getStoredSessionToken();
+  if (activeToken) {
+    headers.set("Authorization", `Bearer ${activeToken}`);
   }
   return headers;
 }
@@ -117,11 +191,11 @@ function handleUnauthorizedResponse(path: string): void {
   if (path === "/api/v1/auth/login") {
     return;
   }
-  if (sessionToken) {
-    setStoredSessionToken(null);
-  }
+  clearStoredSession();
   if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
-    window.dispatchEvent(new CustomEvent(AUTH_SESSION_EXPIRED_EVENT));
+    window.dispatchEvent(
+      new CustomEvent(AUTH_SESSION_EXPIRED_EVENT, { detail: { path } })
+    );
   }
 }
 
@@ -276,16 +350,26 @@ export async function downloadAuthenticatedFile(
   };
 }
 
-async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const headers = buildAuthHeaders(init.headers);
-  if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
+interface RequestJsonOptions extends RequestInit {
+  skipAuthExpiredEvent?: boolean;
+}
+
+async function requestJson<T>(path: string, init: RequestJsonOptions = {}): Promise<T> {
+  const { skipAuthExpiredEvent = false, ...fetchInit } = init;
+  const headers = buildAuthHeaders(fetchInit.headers);
+  const isFormData =
+    typeof FormData !== "undefined" && fetchInit.body instanceof FormData;
+  if (isFormData) {
+    // Never set a manual Content-Type on FormData uploads so fetch generates the exact multipart boundary
+    headers.delete("Content-Type");
+  } else if (fetchInit.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
 
-  const res = await fetch(resolveApiUrl(path), { ...init, headers });
+  const res = await fetch(resolveApiUrl(path), { ...fetchInit, headers });
   if (!res.ok) {
     const errBody = await parseErrorPayload(res);
-    if (res.status === 401) {
+    if (res.status === 401 && !skipAuthExpiredEvent) {
       handleUnauthorizedResponse(path);
     }
     throw new ApiClientError(res.status, errBody, `Request failed with HTTP ${res.status}`);
@@ -363,25 +447,29 @@ function mapSegmentDto(raw: Record<string, unknown>): SegmentDto {
 
 export const api = {
   /* Auth & Session */
-  login: async (email: string, password: string) => {
-    const res = await requestJson<{
-      access_token: string;
-      expires_at: string;
-      user: UserProfile;
-    }>("/api/v1/auth/login", {
+  login: async (email: string, password: string): Promise<LoginResponse> => {
+    const res = await requestJson<LoginResponse>("/api/v1/auth/login", {
       method: "POST",
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({ email: email.trim(), password }),
+      skipAuthExpiredEvent: true,
     });
-    setStoredSessionToken(res.access_token);
-    setDevActorHeader(null);
+    setStoredSessionToken(res.access_token, res.expires_at);
     return res;
   },
 
-  logout: async () => {
+  logout: async (): Promise<void> => {
     try {
-      await requestJson<{ status: string }>("/api/v1/auth/logout", { method: "POST" });
+      if (getStoredSessionToken()) {
+        await requestJson<{ status: string; session_revoked?: boolean }>(
+          "/api/v1/auth/logout",
+          {
+            method: "POST",
+            skipAuthExpiredEvent: true,
+          }
+        );
+      }
     } finally {
-      setStoredSessionToken(null);
+      clearStoredSession();
     }
   },
 
@@ -835,16 +923,33 @@ export const api = {
       `/api/v1/tms/${tmId}/concordance?q=${encodeURIComponent(query)}&side=${searchIn}`
     ),
 
-  importTmx: (tmId: string, file: File, conflictPolicy = "keep_newest") => {
+  importTmx: async (
+    tmId: string,
+    file: File,
+    conflictPolicy = "keep_existing"
+  ) => {
+    const policyMap: Record<string, string> = {
+      keep_newest: "overwrite_with_imported",
+      overwrite: "overwrite_with_imported",
+      skip: "keep_existing",
+      keep_both: "keep_both_unapproved",
+    };
+    const normalizedPolicy = policyMap[conflictPolicy] || conflictPolicy;
     const fd = new FormData();
     fd.append("file", file);
-    fd.append("conflict_policy", conflictPolicy);
-    return requestJson<{
-      entries_imported: number;
-      entries_updated: number;
-      duplicates_skipped: number;
-      conflicts_detected: number;
-    }>(`/api/v1/tms/${tmId}/import-tmx`, { method: "POST", body: fd });
+    fd.append("conflict_policy", normalizedPolicy);
+    const raw = await requestJson<Record<string, unknown>>(
+      `/api/v1/tms/${tmId}/import-tmx`,
+      { method: "POST", body: fd }
+    );
+    return {
+      entries_imported: Number(raw.inserted ?? raw.entries_imported ?? 0),
+      entries_updated: Number(raw.updated ?? raw.entries_updated ?? 0),
+      duplicates_skipped: Number(
+        raw.exact_duplicates_skipped ?? raw.duplicates_skipped ?? 0
+      ),
+      conflicts_detected: Number(raw.conflicts_detected ?? 0),
+    };
   },
 
   listTermbases: () => requestJson<{ items: TermbaseResource[] }>("/api/v1/termbases"),

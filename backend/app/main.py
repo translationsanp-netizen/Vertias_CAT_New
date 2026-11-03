@@ -104,6 +104,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["Content-Disposition"],
     )
 
     expected_origin_token = settings.origin_shared_token.strip()
@@ -182,15 +183,25 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/api/v1/actors")
-    def list_workspace_actors(session: Session = Depends(get_db)) -> dict[str, Any]:
+    def list_workspace_actors(
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
         users = session.scalars(
             select(User)
-            .where(User.organisation_id == settings.default_org_id, User.is_active.is_(True))
+            .where(User.organisation_id == actor.organisation_id, User.is_active.is_(True))
             .order_by(User.created_at.asc())
         ).all()
-        is_prod = settings.environment.lower().startswith(("prod", "vercel-production"))
+        env_norm = settings.environment.strip().lower()
+        is_hardened = env_norm in {"staging", "production"} or env_norm.startswith(
+            ("prod", "vercel-production")
+        )
         return {
-            "dev_quick_switch_enabled": bool(settings.allow_dev_actor_header and not is_prod),
+            "dev_quick_switch_enabled": bool(
+                settings.allow_dev_actor_header
+                and not settings.require_authenticated_session
+                and not is_hardened
+            ),
             "items": [
                 {
                     "id": u.id,

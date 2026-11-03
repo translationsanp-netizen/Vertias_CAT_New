@@ -539,7 +539,7 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
   const [uEmail, setUEmail] = useState("");
   const [uName, setUName] = useState("");
   const [uRole, setURole] = useState("translator");
-  const [uPassword, setUPassword] = useState("TmuCat!2026");
+  const [uPassword, setUPassword] = useState("");
 
   const isAdmin = currentRole === "admin";
 
@@ -721,6 +721,7 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
                     });
                     setUEmail("");
                     setUName("");
+                    setUPassword("");
                     await load();
                   } catch (err) {
                     setError(err instanceof Error ? err.message : "User creation failed.");
@@ -764,6 +765,9 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
                   <input
                     type="password"
                     className="input"
+                    placeholder="Minimum 8 characters"
+                    minLength={8}
+                    autoComplete="new-password"
                     value={uPassword}
                     onChange={(e) => setUPassword(e.target.value)}
                     required
