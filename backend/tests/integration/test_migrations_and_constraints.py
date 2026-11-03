@@ -62,6 +62,8 @@ def test_alembic_upgrade_downgrade_and_fresh_reupgrade(tmp_path: Path) -> None:
         "processing_jobs",
         "audit_events",
         "tm_entries_fts",
+        "project_tm_bindings",
+        "project_termbase_bindings",
     }
     assert expected_tables.issubset(tables)
 

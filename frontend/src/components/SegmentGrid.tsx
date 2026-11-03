@@ -13,7 +13,7 @@ import {
   Unlock,
   XCircle,
 } from "lucide-react";
-import type { SegmentDto, UserRole } from "../types/cat";
+import type { SegmentDto, TermHitDto, UserRole } from "../types/cat";
 import { findMissingCanonicalTags, tokenizeTaggedText } from "../utils/tags";
 
 export type ActiveSaveState =
@@ -27,6 +27,7 @@ export type ActiveSaveState =
 interface SegmentGridProps {
   segments: SegmentDto[];
   activeSegmentId: string | null;
+  activeTermHits?: TermHitDto[];
   draftText: string;
   saveState: ActiveSaveState;
   sourceLocale: string;
@@ -68,6 +69,7 @@ function statusPillClass(status: SegmentDto["status"], hasBlockingQa: boolean): 
 export const SegmentGrid: React.FC<SegmentGridProps> = ({
   segments,
   activeSegmentId,
+  activeTermHits,
   draftText,
   saveState,
   sourceLocale,
@@ -112,10 +114,87 @@ export const SegmentGrid: React.FC<SegmentGridProps> = ({
   const useFallbackUnvirtualized = virtualItems.length === 0 && segments.length > 0;
   const canReview = currentRole === "reviewer" || currentRole === "pm" || currentRole === "admin";
 
+  const renderTextWithTermHighlights = (
+    segId: string,
+    textChunk: string,
+    chunkIdx: number,
+    highlightTerms: boolean
+  ) => {
+    if (!highlightTerms || !activeTermHits || activeTermHits.length === 0 || !textChunk) {
+      return <React.Fragment key={`${segId}-txt-${chunkIdx}`}>{textChunk}</React.Fragment>;
+    }
+
+    const candidates = activeTermHits
+      .map((hit) => ({
+        needle: (hit.matched_text || hit.source_term || "").trim(),
+        hit,
+      }))
+      .filter((c) => c.needle.length > 0)
+      .sort((a, b) => b.needle.length - a.needle.length);
+
+    if (candidates.length === 0) {
+      return <React.Fragment key={`${segId}-txt-${chunkIdx}`}>{textChunk}</React.Fragment>;
+    }
+
+    const escaped = candidates.map((c) =>
+      c.needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    );
+    const re = new RegExp(`(${escaped.join("|")})`, "gi");
+    const parts = textChunk.split(re);
+    if (parts.length <= 1) {
+      return <React.Fragment key={`${segId}-txt-${chunkIdx}`}>{textChunk}</React.Fragment>;
+    }
+
+    return (
+      <React.Fragment key={`${segId}-txt-${chunkIdx}`}>
+        {parts.map((part, pIdx) => {
+          if (!part) return null;
+          const matchedEntry = candidates.find(
+            (c) => c.needle.toLowerCase() === part.toLowerCase()
+          );
+          if (!matchedEntry) {
+            return <React.Fragment key={`${segId}-txt-${chunkIdx}-${pIdx}`}>{part}</React.Fragment>;
+          }
+          const { hit } = matchedEntry;
+          const preferred = hit.target_terms.find((t) => t.status === "preferred");
+          const admitted = hit.target_terms.find((t) => t.status === "admitted");
+          const forbidden = hit.target_terms.filter((t) => t.status === "forbidden");
+          const insertTarget = preferred?.term_text || admitted?.term_text || "";
+          const tipLines: string[] = [];
+          if (preferred) tipLines.push(`Preferred: ${preferred.term_text}`);
+          if (admitted && !preferred) tipLines.push(`Admitted: ${admitted.term_text}`);
+          if (forbidden.length > 0) {
+            tipLines.push(`Forbidden: ${forbidden.map((f) => f.term_text).join(", ")}`);
+          }
+          if (hit.definition) tipLines.push(hit.definition);
+          if (insertTarget) tipLines.push("Click to insert target term");
+
+          return (
+            <span
+              key={`${segId}-term-${chunkIdx}-${pIdx}`}
+              data-testid={`source-term-highlight-${hit.concept_id}`}
+              className={`source-term-highlight ${forbidden.length > 0 && !preferred ? "has-forbidden" : ""}`}
+              title={tipLines.join(" · ") || hit.source_term}
+              onClick={(e) => {
+                if (insertTarget) {
+                  e.stopPropagation();
+                  onInsertAtCursor(insertTarget);
+                }
+              }}
+            >
+              {part}
+            </span>
+          );
+        })}
+      </React.Fragment>
+    );
+  };
+
   const renderTaggedInline = (
     seg: SegmentDto,
     tagged: string,
-    clickableToInsert: boolean
+    clickableToInsert: boolean,
+    highlightSourceTerms = false
   ) => {
     const tokens = tokenizeTaggedText(tagged, seg.inline_tags);
     return tokens.map((tok, i) => {
@@ -141,7 +220,12 @@ export const SegmentGrid: React.FC<SegmentGridProps> = ({
           </span>
         );
       }
-      return <React.Fragment key={`${seg.id}-txt-${i}`}>{tok.value}</React.Fragment>;
+      return renderTextWithTermHighlights(
+        seg.id,
+        tok.value,
+        i,
+        highlightSourceTerms && clickableToInsert
+      );
     });
   };
 
@@ -166,8 +250,14 @@ export const SegmentGrid: React.FC<SegmentGridProps> = ({
               </span>
             )}
             {seg.is_repetition && (
-              <span title="Repeated source segment in document">
-                <Repeat size={11} style={{ color: "var(--blue-600)" }} />
+              <span
+                title={`Repeated source segment (${seg.repetition_count || 2} occurrences in document)`}
+                style={{ display: "inline-flex", alignItems: "center", gap: 1, color: "var(--blue-600)" }}
+              >
+                <Repeat size={11} />
+                {(seg.repetition_count ?? 1) > 1 && (
+                  <span style={{ fontSize: 9.5 }}>×{seg.repetition_count}</span>
+                )}
               </span>
             )}
             {seg.open_comments_count > 0 && (
@@ -184,7 +274,14 @@ export const SegmentGrid: React.FC<SegmentGridProps> = ({
 
         {/* Col 2: Source Segment Cell */}
         <div className="cat-cell-source" dir={sourceRtl ? "rtl" : "ltr"}>
-          <div>{renderTaggedInline(seg, seg.source_text, isActive && !isLockedForTranslator)}</div>
+          <div>
+            {renderTaggedInline(
+              seg,
+              seg.source_text,
+              isActive && !isLockedForTranslator,
+              isActive
+            )}
+          </div>
           {(isActive || seg.story_type !== "body") && (
             <div
               dir="ltr"
@@ -374,7 +471,16 @@ export const SegmentGrid: React.FC<SegmentGridProps> = ({
               {seg.qa_warning_count} warn
             </span>
           )}
-          <span style={{ fontSize: 10, color: "var(--text-muted)" }}>r{seg.current_revision_no}</span>
+          <span style={{ fontSize: 10, color: "var(--text-muted)" }}>
+            r{seg.current_revision_no}
+            {seg.last_origin === "tm"
+              ? " · TM"
+              : seg.last_origin === "leverage"
+                ? " · LEV"
+                : seg.last_origin === "review_edit"
+                  ? " · REV"
+                  : ""}
+          </span>
         </div>
       </>
     );

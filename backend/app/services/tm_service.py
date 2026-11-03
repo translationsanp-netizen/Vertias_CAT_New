@@ -1,19 +1,23 @@
-"""Translation Memory retrieval, reranking, concordance, and governance service.
+"""Translation Memory retrieval, multi-TM cascade reranking, source diffing, concordance, and governance.
 
-Implements Report §1.5, §14.1–14.5, and §29.7–29.8:
+Implements Report §1.5, §7, §14.1–14.5, §17.1, and §29.7–29.8:
 - 101% Context match (source_hash + context_hash + tag_signature)
 - 100% Exact match (source_hash + tag_signature)
 - 99% Exact-with-tag-mismatch warning (source_hash matches, tag_signature differs)
-- Indexed FTS5 trigram candidate recall + token-Levenshtein / RapidFuzz reranking
-  with explicit number-mismatch (-12%) and tag-mismatch (-5%) penalties and
-  translator-visible explanation badges.
+- Multi-TM cascade retrieval with configurable reference TM penalties (0..30%)
+- Indexed FTS5 trigram / pg_trgm candidate recall + token-Levenshtein / RapidFuzz reranking
+  with explicit number-mismatch (-12%) and tag-mismatch (-5%) penalties, explanation badges,
+  and word-level source diff tokens
+- Side-aware (`source` | `target` | `both`) concordance search across single or multiple TMs
 """
 
 from __future__ import annotations
 
-import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
+import difflib
+import re
+from typing import TYPE_CHECKING, Any
 
 from rapidfuzz import fuzz
 from rapidfuzz.distance import Levenshtein
@@ -27,10 +31,14 @@ from app.domain.identifiers import (
     locales_compatible,
     normalize_for_matching,
 )
-from app.domain.tags import compute_tag_signature, render_plain_text
+from app.domain.tags import compute_tag_signature
 from app.qa.engine import extract_canonical_numbers
 
+if TYPE_CHECKING:
+    from app.services.project_resources import ResolvedTmBinding
+
 _TOKEN_SPLIT_RE = re.compile(r"[\w\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff]+", re.UNICODE)
+_DIFF_TOKEN_RE = re.compile(r"\s+|[\w\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff]+|[^\w\s]", re.UNICODE)
 
 
 @dataclass(frozen=True)
@@ -46,10 +54,48 @@ class TmMatchHit:
     origin: str
     status: str
     explanations: list[str] = field(default_factory=list)
+    tm_name: str = ""
+    penalty_applied: int = 0
+    is_writable_tm: bool = True
+    usage_count: int = 1
+    updated_at: str | None = None
+    diff_tokens: list[dict[str, str]] = field(default_factory=list)
 
 
 def _tokenize_norm(norm_text: str) -> list[str]:
     return _TOKEN_SPLIT_RE.findall(norm_text)
+
+
+def compute_source_diff_tokens(active_source_plain: str, tm_source_plain: str) -> list[dict[str, str]]:
+    """Compute word/punctuation-level diff from TM source (`delete`) to active segment source (`insert`)."""
+    if active_source_plain == tm_source_plain:
+        return [{"op": "equal", "text": tm_source_plain}] if tm_source_plain else []
+
+    tm_toks = _DIFF_TOKEN_RE.findall(tm_source_plain)
+    act_toks = _DIFF_TOKEN_RE.findall(active_source_plain)
+    matcher = difflib.SequenceMatcher(a=tm_toks, b=act_toks, autojunk=False)
+    spans: list[dict[str, str]] = []
+
+    def _append(op: str, chunk: str) -> None:
+        if not chunk:
+            return
+        if spans and spans[-1]["op"] == op:
+            spans[-1]["text"] += chunk
+        else:
+            spans.append({"op": op, "text": chunk})
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            _append("equal", "".join(tm_toks[i1:i2]))
+        elif tag == "delete":
+            _append("delete", "".join(tm_toks[i1:i2]))
+        elif tag == "insert":
+            _append("insert", "".join(act_toks[j1:j2]))
+        elif tag == "replace":
+            _append("delete", "".join(tm_toks[i1:i2]))
+            _append("insert", "".join(act_toks[j1:j2]))
+
+    return spans
 
 
 def compute_calibrated_similarity(
@@ -192,6 +238,46 @@ def upsert_tm_entry_from_confirmed_segment(
     return entry
 
 
+def _apply_binding_metadata(
+    hit: TmMatchHit,
+    *,
+    active_source_plain: str,
+    tm_name: str,
+    penalty: int,
+    is_writable_tm: bool,
+    min_score: int,
+) -> TmMatchHit | None:
+    pen = max(0, min(30, int(penalty)))
+    eff_score = max(0, hit.score - pen)
+    if eff_score < min_score:
+        return None
+    eff_band = hit.match_band
+    expl = list(hit.explanations)
+    if pen > 0:
+        expl.append(f"Reference TM penalty (-{pen}%)")
+        if eff_score < 100 and eff_band in {"context_101", "exact_100"}:
+            eff_band = "fuzzy"
+    return TmMatchHit(
+        entry_id=hit.entry_id,
+        tm_id=hit.tm_id,
+        score=eff_score,
+        match_band=eff_band,
+        source_text=hit.source_text,
+        target_text=hit.target_text,
+        source_plain=hit.source_plain,
+        target_plain=hit.target_plain,
+        origin=hit.origin,
+        status=hit.status,
+        explanations=expl,
+        tm_name=tm_name,
+        penalty_applied=pen,
+        is_writable_tm=is_writable_tm,
+        usage_count=hit.usage_count,
+        updated_at=hit.updated_at,
+        diff_tokens=compute_source_diff_tokens(active_source_plain, hit.source_plain),
+    )
+
+
 def lookup_tm_matches(
     session: Session,
     *,
@@ -203,15 +289,19 @@ def lookup_tm_matches(
     context_hash: str | None = None,
     min_score: int = 50,
     max_results: int = 5,
+    tm_name: str = "",
+    penalty: int = 0,
+    is_writable_tm: bool = True,
 ) -> list[TmMatchHit]:
-    """Retrieve and rank exact, context, and fuzzy TM candidates."""
+    """Retrieve and rank exact, context, and fuzzy TM candidates from a single TM."""
     s_norm = normalize_for_matching(source_plain, source_locale)
     if not s_norm:
         return []
     s_hash = compute_source_hash(s_norm)
     q_tag_sig = compute_tag_signature(source_text)
+    raw_min = max(0, min_score)
 
-    hits: list[TmMatchHit] = []
+    raw_hits: list[TmMatchHit] = []
     seen_ids: set[str] = set()
 
     # Stage 1: Exact & Context hash lookup
@@ -230,9 +320,10 @@ def lookup_tm_matches(
         ):
             continue
         seen_ids.add(entry.id)
+        updated_iso = entry.updated_at.isoformat() if entry.updated_at else None
         if entry.tag_signature == q_tag_sig:
             if context_hash and entry.context_hash == context_hash:
-                hits.append(
+                raw_hits.append(
                     TmMatchHit(
                         entry_id=entry.id,
                         tm_id=entry.tm_id,
@@ -245,10 +336,12 @@ def lookup_tm_matches(
                         origin=entry.origin,
                         status=entry.status,
                         explanations=["101% Context & inline tag match"],
+                        usage_count=entry.usage_count,
+                        updated_at=updated_iso,
                     )
                 )
             else:
-                hits.append(
+                raw_hits.append(
                     TmMatchHit(
                         entry_id=entry.id,
                         tm_id=entry.tm_id,
@@ -261,10 +354,12 @@ def lookup_tm_matches(
                         origin=entry.origin,
                         status=entry.status,
                         explanations=["100% Exact text & inline tag match"],
+                        usage_count=entry.usage_count,
+                        updated_at=updated_iso,
                     )
                 )
         else:
-            hits.append(
+            raw_hits.append(
                 TmMatchHit(
                     entry_id=entry.id,
                     tm_id=entry.tm_id,
@@ -277,6 +372,8 @@ def lookup_tm_matches(
                     origin=entry.origin,
                     status=entry.status,
                     explanations=["Exact words match, inline formatting/tags differ (-1%)"],
+                    usage_count=entry.usage_count,
+                    updated_at=updated_iso,
                 )
             )
 
@@ -284,7 +381,6 @@ def lookup_tm_matches(
     candidate_ids: list[str] = []
     dialect_name = session.get_bind().dialect.name
     if dialect_name == "sqlite" and len(s_norm) >= 3:
-        # Build FTS5 OR expression from informative tokens (>= 3 chars) or sliding 3-grams
         words_3plus = [w for w in _tokenize_norm(s_norm) if len(w) >= 3][:10]
         if not words_3plus:
             compact = s_norm.replace(" ", "")
@@ -331,7 +427,6 @@ def lookup_tm_matches(
             ).all()
         )
 
-    # Supplement with bounded scan when TM is compact (<250 entries) to guarantee 100% recall on short strings
     if len(fuzzy_pool) < 40:
         extra = session.scalars(
             select(TmEntry)
@@ -359,8 +454,8 @@ def lookup_tm_matches(
             cand_tag_sig=cand.tag_signature,
             cand_status=cand.status,
         )
-        if score >= min_score:
-            hits.append(
+        if score >= raw_min:
+            raw_hits.append(
                 TmMatchHit(
                     entry_id=cand.id,
                     tm_id=cand.tm_id,
@@ -373,11 +468,87 @@ def lookup_tm_matches(
                     origin=cand.origin,
                     status=cand.status,
                     explanations=expl,
+                    usage_count=cand.usage_count,
+                    updated_at=cand.updated_at.isoformat() if cand.updated_at else None,
                 )
             )
 
-    hits.sort(key=lambda h: (h.score, h.status == "approved"), reverse=True)
-    return hits[:max_results]
+    final_hits: list[TmMatchHit] = []
+    resolved_name = tm_name
+    if not resolved_name:
+        tm_obj = session.get(TranslationMemory, tm_id)
+        if tm_obj is not None:
+            resolved_name = tm_obj.name
+            is_writable_tm = bool(tm_obj.is_writable)
+
+    for rh in raw_hits:
+        enriched = _apply_binding_metadata(
+            rh,
+            active_source_plain=source_plain,
+            tm_name=resolved_name,
+            penalty=penalty,
+            is_writable_tm=is_writable_tm,
+            min_score=min_score,
+        )
+        if enriched is not None:
+            final_hits.append(enriched)
+
+    final_hits.sort(key=lambda h: (h.score, h.status == "approved", h.usage_count), reverse=True)
+    return final_hits[:max_results]
+
+
+def lookup_tm_matches_cascade(
+    session: Session,
+    *,
+    bindings: Sequence["ResolvedTmBinding"],
+    source_locale: str,
+    target_locale: str,
+    source_text: str,
+    source_plain: str,
+    context_hash: str | None = None,
+    min_score: int = 55,
+    max_results: int = 6,
+) -> list[TmMatchHit]:
+    """Query an ordered cascade of Project TMs, apply penalties, and deduplicate results."""
+    if not bindings or not source_plain.strip():
+        return []
+
+    by_signature: dict[tuple[str, str], tuple[int, TmMatchHit]] = {}
+    for binding in bindings:
+        # Query pre-penalty down to (min_score + penalty)? Wait: a score S becomes S - penalty >= min_score -> S >= min_score + penalty
+        pre_min = min(101, max(0, min_score + binding.penalty))
+        if pre_min > 101:
+            continue
+        tm_hits = lookup_tm_matches(
+            session,
+            tm_id=binding.tm.id,
+            source_locale=source_locale,
+            target_locale=target_locale,
+            source_text=source_text,
+            source_plain=source_plain,
+            context_hash=context_hash,
+            min_score=min_score,
+            max_results=max_results,
+            tm_name=binding.tm.name,
+            penalty=binding.penalty,
+            is_writable_tm=binding.is_writable,
+        )
+        for hit in tm_hits:
+            dedup_key = (hit.source_text.strip(), hit.target_text.strip())
+            existing = by_signature.get(dedup_key)
+            if existing is None:
+                by_signature[dedup_key] = (binding.priority, hit)
+            else:
+                prev_prio, prev_hit = existing
+                if (hit.score, -binding.priority) > (prev_hit.score, -prev_prio):
+                    by_signature[dedup_key] = (binding.priority, hit)
+
+    ranked = sorted(
+        by_signature.values(),
+        key=lambda item: (item[1].score, item[1].status == "approved", -item[0], item[1].usage_count),
+        reverse=True,
+    )
+    return [h for _, h in ranked[:max_results]]
 
 
 def search_concordance(
@@ -386,19 +557,35 @@ def search_concordance(
     tm_id: str,
     query: str,
     locale: str = "und",
+    side: str = "both",
     limit: int = 30,
 ) -> list[dict[str, Any]]:
-    """Substring/phrase concordance search across TM source and target texts."""
-    q_norm = normalize_for_matching(query, locale)
-    if not q_norm:
+    """Side-aware (`source` | `target` | `both`) concordance search on a Translation Memory."""
+    raw_q = query.strip()
+    if not raw_q:
+        return []
+
+    tm = session.get(TranslationMemory, tm_id)
+    src_locale = tm.source_locale if tm else locale
+    tgt_locale = tm.target_locale if tm else locale
+    tm_name = tm.name if tm else ""
+
+    side_norm = side.strip().lower() if side else "both"
+    if side_norm not in {"source", "target", "both"}:
+        side_norm = "both"
+
+    q_src_norm = normalize_for_matching(raw_q, src_locale)
+    q_tgt_norm = normalize_for_matching(raw_q, tgt_locale)
+    q_fts = q_src_norm if side_norm == "source" else (q_tgt_norm if side_norm == "target" else (q_src_norm or q_tgt_norm))
+    if not q_fts:
         return []
 
     dialect_name = session.get_bind().dialect.name
     candidates: list[TmEntry] = []
     seen_ids: set[str] = set()
 
-    if dialect_name == "sqlite" and len(q_norm) >= 3:
-        escaped = '"' + q_norm.replace('"', '""') + '"'
+    if dialect_name == "sqlite" and len(q_fts) >= 3:
+        escaped = '"' + q_fts.replace('"', '""') + '"'
         fts_rows = session.execute(
             text(
                 """
@@ -417,22 +604,24 @@ def search_concordance(
                 candidates.append(row)
                 seen_ids.add(row.id)
     elif dialect_name == "postgresql":
-        like_pat = f"%{q_norm}%"
-        raw_pat = f"%{query.strip()}%"
+        src_pat = f"%{q_src_norm}%"
+        tgt_pat = f"%{raw_q}%"
+        if side_norm == "source":
+            cond = TmEntry.source_norm.ilike(src_pat)
+        elif side_norm == "target":
+            cond = TmEntry.target_plain.ilike(tgt_pat)
+        else:
+            cond = (TmEntry.source_norm.ilike(src_pat)) | (TmEntry.target_plain.ilike(tgt_pat))
         for row in session.scalars(
             select(TmEntry)
-            .where(
-                TmEntry.tm_id == tm_id,
-                TmEntry.status != "deprecated",
-                (TmEntry.source_norm.ilike(like_pat)) | (TmEntry.target_plain.ilike(raw_pat)),
-            )
+            .where(TmEntry.tm_id == tm_id, TmEntry.status != "deprecated", cond)
             .order_by(TmEntry.updated_at.desc())
             .limit(250)
         ).all():
             candidates.append(row)
             seen_ids.add(row.id)
 
-    # Supplement with recent entries so short queries (<3 chars) and script-variant target hits are never missed
+    # Supplement with recent entries so short queries (<3 chars) and Arabic/Persian script variants are never missed
     if len(candidates) < 250:
         for row in session.scalars(
             select(TmEntry)
@@ -446,19 +635,65 @@ def search_concordance(
 
     results: list[dict[str, Any]] = []
     for e in candidates:
+        in_src = bool(q_src_norm and q_src_norm in e.source_norm)
         t_norm = normalize_for_matching(e.target_plain, e.target_locale)
-        if q_norm in e.source_norm or q_norm in t_norm:
+        in_tgt = bool(q_tgt_norm and q_tgt_norm in t_norm)
+
+        matched = (
+            in_src
+            if side_norm == "source"
+            else (in_tgt if side_norm == "target" else (in_src or in_tgt))
+        )
+        if matched:
+            matched_side = "both" if (in_src and in_tgt) else ("source" if in_src else "target")
             results.append(
                 {
                     "entry_id": e.id,
+                    "tm_id": e.tm_id,
+                    "tm_name": tm_name,
                     "source_locale": e.source_locale,
                     "target_locale": e.target_locale,
+                    "source_text": e.source_text,
+                    "target_text": e.target_text,
                     "source_plain": e.source_plain,
                     "target_plain": e.target_plain,
                     "origin": e.origin,
                     "status": e.status,
+                    "matched_side": matched_side,
+                    "usage_count": e.usage_count,
+                    "updated_at": e.updated_at.isoformat() if e.updated_at else None,
                 }
             )
             if len(results) >= limit:
                 break
     return results
+
+
+def search_cascade_concordance(
+    session: Session,
+    *,
+    bindings: Sequence["ResolvedTmBinding"],
+    query: str,
+    side: str = "both",
+    limit: int = 30,
+) -> list[dict[str, Any]]:
+    """Concordance search across all bound Project TMs in priority order."""
+    combined: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for b in bindings:
+        hits = search_concordance(
+            session,
+            tm_id=b.tm.id,
+            query=query,
+            locale=b.tm.source_locale,
+            side=side,
+            limit=limit,
+        )
+        for h in hits:
+            pair_key = (h["source_plain"].strip(), h["target_plain"].strip())
+            if pair_key not in seen_pairs:
+                seen_pairs.add(pair_key)
+                combined.append(h)
+                if len(combined) >= limit:
+                    return combined
+    return combined

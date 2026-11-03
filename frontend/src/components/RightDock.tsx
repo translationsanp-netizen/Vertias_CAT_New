@@ -6,6 +6,7 @@ import {
   FileCheck2,
   History,
   MessageSquare,
+  Plus,
   RefreshCw,
   Search,
   Send,
@@ -29,9 +30,13 @@ interface RightDockProps {
   onChangeTab: (tab: DockTab) => void;
   activeSegment: SegmentDto | null;
   assistance: SegmentAssistanceResponse | null;
+  projectId?: string;
   primaryTmId: string | null;
   documentId: string;
   currentRole: UserRole;
+  quickTermOpen?: boolean;
+  onToggleQuickTerm?: (open: boolean) => void;
+  onRefreshAssistance?: () => Promise<void>;
   onApplyTmTranslation: (targetText: string) => void;
   onInsertTermText: (termText: string) => void;
   onJumpToSegmentId: (segmentId: string) => void;
@@ -44,9 +49,13 @@ export const RightDock: React.FC<RightDockProps> = ({
   onChangeTab,
   activeSegment,
   assistance,
+  projectId,
   primaryTmId,
   documentId,
   currentRole,
+  quickTermOpen = false,
+  onToggleQuickTerm,
+  onRefreshAssistance,
   onApplyTmTranslation,
   onInsertTermText,
   onJumpToSegmentId,
@@ -55,10 +64,32 @@ export const RightDock: React.FC<RightDockProps> = ({
 }) => {
   // Concordance state
   const [concQuery, setConcQuery] = useState("");
-  const [concSide, setConcSide] = useState<"source" | "target">("source");
+  const [concSide, setConcSide] = useState<"source" | "target" | "both">("both");
   const [concHits, setConcHits] = useState<
-    Array<{ entry_id: string; source_plain: string; target_plain: string }>
+    Array<{
+      entry_id: string;
+      tm_name?: string;
+      matched_side?: string;
+      source_plain: string;
+      target_plain: string;
+    }>
   >([]);
+  const [concSearched, setConcSearched] = useState(false);
+
+  // Quick Add Term state
+  const [localQuickTermOpen, setLocalQuickTermOpen] = useState(false);
+  const [qtSource, setQtSource] = useState("");
+  const [qtTarget, setQtTarget] = useState("");
+  const [qtStatus, setQtStatus] = useState<"preferred" | "admitted" | "forbidden">("preferred");
+  const [qtNote, setQtNote] = useState("");
+  const [qtSaving, setQtSaving] = useState(false);
+  const [qtFeedback, setQtFeedback] = useState<string | null>(null);
+
+  const isQuickTermVisible = onToggleQuickTerm ? quickTermOpen : localQuickTermOpen;
+  const setQuickTermVisible = (v: boolean) => {
+    if (onToggleQuickTerm) onToggleQuickTerm(v);
+    else setLocalQuickTermOpen(v);
+  };
 
   // Segment comments state
   const [comments, setComments] = useState<SegmentCommentItem[]>([]);
@@ -103,9 +134,69 @@ export const RightDock: React.FC<RightDockProps> = ({
 
   const handleConcordanceSearch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!primaryTmId || !concQuery.trim()) return;
-    const res = await api.searchConcordance(primaryTmId, concQuery.trim(), concSide);
-    setConcHits(res.items);
+    const q = concQuery.trim();
+    if (!q) return;
+    if (projectId) {
+      const res = await api.searchProjectConcordance(projectId, q, concSide);
+      setConcHits(res.items);
+      setConcSearched(true);
+    } else if (primaryTmId) {
+      const res = await api.searchConcordance(primaryTmId, q, concSide);
+      setConcHits(res.items);
+      setConcSearched(true);
+    }
+  };
+
+  const handleQuickAddTerm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!projectId || !qtSource.trim() || !qtTarget.trim()) return;
+    setQtSaving(true);
+    setQtFeedback(null);
+    try {
+      const created = await api.quickAddProjectTerm(projectId, {
+        source_term: qtSource.trim(),
+        target_term: qtTarget.trim(),
+        target_status: qtStatus,
+        note: qtNote.trim(),
+      });
+      setQtSource("");
+      setQtTarget("");
+      setQtNote("");
+      setQtFeedback(`Added '${created.source_term}' → '${created.target_term}'`);
+      setQuickTermVisible(false);
+      if (onRefreshAssistance) {
+        await onRefreshAssistance();
+      }
+    } catch (err) {
+      setQtFeedback(err instanceof Error ? err.message : "Could not add term.");
+    } finally {
+      setQtSaving(false);
+    }
+  };
+
+  const renderHighlightedSubstring = (text: string, needle: string) => {
+    const clean = needle.trim();
+    if (!clean || !text) return text;
+    const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const parts = text.split(new RegExp(`(${escaped})`, "gi"));
+    if (parts.length <= 1) return text;
+    return parts.map((p, idx) =>
+      p.toLowerCase() === clean.toLowerCase() ? (
+        <mark
+          key={idx}
+          style={{
+            background: "var(--warning-bg)",
+            color: "var(--text-primary)",
+            padding: "0 2px",
+            borderRadius: 2,
+          }}
+        >
+          {p}
+        </mark>
+      ) : (
+        <React.Fragment key={idx}>{p}</React.Fragment>
+      )
+    );
   };
 
   const handleAddComment = async (e: React.FormEvent) => {
@@ -231,41 +322,111 @@ export const RightDock: React.FC<RightDockProps> = ({
                     No TM matches for this segment yet. Confirming segments automatically indexes them into the writable Project TM.
                   </div>
                 ) : (
-                  assistance.tm_matches.map((m, i) => (
-                    <div
-                      key={m.entry_id}
-                      style={{
-                        padding: "7px 8px",
-                        border: "1px solid var(--border)",
-                        borderRadius: 6,
-                        marginBottom: 6,
-                        background: "var(--bg-subtle)",
-                      }}
-                    >
-                      <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
-                        <span
-                          className={
-                            m.score >= 100 ? "badge badge-success" : "badge badge-warning"
-                          }
+                  assistance.tm_matches.map((m, i) => {
+                    const tierLabel =
+                      m.match_Tier === "context_101"
+                        ? "101% Context"
+                        : m.match_Tier === "exact_100"
+                          ? "100% Exact"
+                          : m.match_Tier === "exact_tag_mismatch"
+                            ? "99% Tag Diff"
+                            : `${m.score}% Fuzzy`;
+                    const hasDiff =
+                      m.score < 100 && m.diff_tokens && m.diff_tokens.length > 0;
+                    return (
+                      <div
+                        key={m.entry_id}
+                        data-testid={`tm-match-card-${i}`}
+                        style={{
+                          padding: "7px 8px",
+                          border: "1px solid var(--border)",
+                          borderRadius: 6,
+                          marginBottom: 6,
+                          background: "var(--bg-subtle)",
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: 4,
+                            marginBottom: 4,
+                            flexWrap: "wrap",
+                          }}
                         >
-                          {m.match_Tier === "context_101" ? "101% Context" : `${m.score}%`}
-                        </span>
-                        <button
-                          type="button"
-                          className="btn btn-xs"
-                          onClick={() => onApplyTmTranslation(m.target_text)}
+                          <div style={{ display: "inline-flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
+                            <span
+                              className={
+                                m.score >= 100 ? "badge badge-success" : "badge badge-warning"
+                              }
+                            >
+                              {tierLabel}
+                            </span>
+                            {m.tm_name && (
+                              <span
+                                className="badge"
+                                style={{ fontSize: 10 }}
+                                title={m.is_writable_tm ? "Writable Project TM" : "Reference Read-Only TM"}
+                              >
+                                {m.tm_name}
+                                {(m.penalty_applied ?? 0) > 0 ? ` (-${m.penalty_applied}%)` : ""}
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            onClick={() => onApplyTmTranslation(m.target_text)}
+                          >
+                            Apply (Ctrl+{i + 1})
+                          </button>
+                        </div>
+                        <div
+                          data-testid={`tm-match-source-${i}`}
+                          style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.4 }}
                         >
-                          Apply (Ctrl+{i + 1})
-                        </button>
+                          {hasDiff
+                            ? m.diff_tokens!.map((dt, dIdx) =>
+                                dt.op === "delete" ? (
+                                  <span key={dIdx} className="tm-diff-del" title="Removed from TM source">
+                                    {dt.text}
+                                  </span>
+                                ) : dt.op === "insert" ? (
+                                  <span key={dIdx} className="tm-diff-ins" title="Added in active segment">
+                                    {dt.text}
+                                  </span>
+                                ) : (
+                                  <React.Fragment key={dIdx}>{dt.text}</React.Fragment>
+                                )
+                              )
+                            : m.source_plain}
+                        </div>
+                        <div style={{ fontSize: 12.5, fontWeight: 600, marginTop: 3 }}>
+                          {m.target_text}
+                        </div>
+                        {m.explanations && m.explanations.length > 0 && (
+                          <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
+                            {m.explanations.map((ex, exIdx) => (
+                              <span
+                                key={exIdx}
+                                style={{
+                                  fontSize: 10,
+                                  color: "var(--text-muted)",
+                                  background: "var(--bg-surface)",
+                                  border: "1px solid var(--border)",
+                                  borderRadius: 3,
+                                  padding: "0 5px",
+                                }}
+                              >
+                                {ex}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
-                      <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                        {m.source_plain}
-                      </div>
-                      <div style={{ fontSize: 12.5, fontWeight: 600, marginTop: 2 }}>
-                        {m.target_text}
-                      </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>
@@ -273,8 +434,106 @@ export const RightDock: React.FC<RightDockProps> = ({
             <div className="card">
               <div className="card-header" style={{ padding: "8px 12px" }}>
                 <strong style={{ fontSize: 12 }}>Recognized Terminology</strong>
+                {projectId && (
+                  <button
+                    type="button"
+                    data-testid="toggle-quick-term-btn"
+                    className="btn btn-xs"
+                    title="Quickly add a glossary concept to the Project Termbase (Ctrl+Shift+A)"
+                    onClick={() => setQuickTermVisible(!isQuickTermVisible)}
+                  >
+                    <Plus size={11} /> Quick Term
+                  </button>
+                )}
               </div>
               <div className="card-body" style={{ padding: 10 }}>
+                {qtFeedback && (
+                  <div
+                    style={{
+                      fontSize: 11,
+                      padding: "4px 7px",
+                      marginBottom: 8,
+                      borderRadius: 4,
+                      background: "var(--success-bg)",
+                      border: "1px solid var(--success-border)",
+                    }}
+                  >
+                    {qtFeedback}
+                  </div>
+                )}
+
+                {isQuickTermVisible && projectId && (
+                  <form
+                    data-testid="quick-add-term-form"
+                    onSubmit={handleQuickAddTerm}
+                    style={{
+                      padding: 8,
+                      marginBottom: 10,
+                      borderRadius: 6,
+                      border: "1px solid var(--border-strong)",
+                      background: "var(--bg-subtle)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 6,
+                    }}
+                  >
+                    <div style={{ fontSize: 11, fontWeight: 600 }}>Add Concept to Project Termbase</div>
+                    <input
+                      aria-label="Quick term source"
+                      className="input"
+                      style={{ height: 27, fontSize: 12 }}
+                      placeholder="Source term…"
+                      value={qtSource}
+                      onChange={(e) => setQtSource(e.target.value)}
+                      required
+                    />
+                    <input
+                      aria-label="Quick term target"
+                      className="input"
+                      style={{ height: 27, fontSize: 12 }}
+                      placeholder="Target term…"
+                      value={qtTarget}
+                      onChange={(e) => setQtTarget(e.target.value)}
+                      required
+                    />
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <select
+                        aria-label="Quick term status"
+                        className="select"
+                        style={{ height: 27, fontSize: 11.5 }}
+                        value={qtStatus}
+                        onChange={(e) =>
+                          setQtStatus(e.target.value as "preferred" | "admitted" | "forbidden")
+                        }
+                      >
+                        <option value="preferred">Preferred</option>
+                        <option value="admitted">Admitted</option>
+                        <option value="forbidden">Forbidden (Do Not Use)</option>
+                      </select>
+                      <input
+                        aria-label="Quick term note"
+                        className="input"
+                        style={{ height: 27, fontSize: 11.5 }}
+                        placeholder="Usage note (optional)"
+                        value={qtNote}
+                        onChange={(e) => setQtNote(e.target.value)}
+                      />
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={() => setQuickTermVisible(false)}
+                      >
+                        Cancel
+                      </button>
+                      <button type="submit" className="btn btn-primary btn-xs" disabled={qtSaving}>
+                        {qtSaving ? "Saving…" : "Save Term"}
+                      </button>
+                    </div>
+                  </form>
+                )}
+
                 {!assistance || assistance.term_hits.length === 0 ? (
                   <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
                     No glossary terms matched in active source segment.
@@ -283,6 +542,7 @@ export const RightDock: React.FC<RightDockProps> = ({
                   assistance.term_hits.map((hit) => (
                     <div
                       key={hit.concept_id}
+                      data-testid={`recognized-term-card-${hit.concept_id}`}
                       style={{
                         padding: "7px 8px",
                         border: "1px solid var(--border)",
@@ -290,8 +550,20 @@ export const RightDock: React.FC<RightDockProps> = ({
                         marginBottom: 6,
                       }}
                     >
-                      <div style={{ fontSize: 12, fontWeight: 600 }}>{hit.source_term}</div>
-                      <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 4 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
+                        <div style={{ fontSize: 12, fontWeight: 600 }}>{hit.source_term}</div>
+                        {(hit.domain || hit.termbase_name) && (
+                          <span className="badge" style={{ fontSize: 9.5 }}>
+                            {hit.domain || hit.termbase_name}
+                          </span>
+                        )}
+                      </div>
+                      {hit.definition && (
+                        <div style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 2 }}>
+                          {hit.definition}
+                        </div>
+                      )}
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 5 }}>
                         {hit.target_terms.map((tt, idx) => (
                           <button
                             key={`${hit.concept_id}-${idx}`}
@@ -303,8 +575,8 @@ export const RightDock: React.FC<RightDockProps> = ({
                             onClick={() => onInsertTermText(tt.term_text)}
                             title={
                               tt.status === "forbidden"
-                                ? "Forbidden term — do not use"
-                                : "Click to insert target term at cursor"
+                                ? `Forbidden term — do not use${tt.note ? `: ${tt.note}` : ""}`
+                                : `Click to insert target term at cursor${tt.note ? ` (${tt.note})` : ""}`
                             }
                           >
                             {tt.term_text} ({tt.status})
@@ -324,24 +596,27 @@ export const RightDock: React.FC<RightDockProps> = ({
           <div className="card">
             <div className="card-header" style={{ padding: "8px 12px" }}>
               <strong style={{ fontSize: 12 }}>TM Concordance Search</strong>
+              <span style={{ fontSize: 10.5, color: "var(--text-secondary)" }}>Multi-TM</span>
             </div>
             <div className="card-body" style={{ padding: 10 }}>
               <form onSubmit={handleConcordanceSearch} style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
                 <input
                   ref={concordanceInputRef}
                   className="input"
-                  placeholder="Phrase or term in TM…"
+                  placeholder="Phrase or term in source or target…"
                   value={concQuery}
                   onChange={(e) => setConcQuery(e.target.value)}
                 />
                 <div style={{ display: "flex", gap: 6 }}>
                   <select
+                    aria-label="Concordance side"
                     className="select"
                     value={concSide}
-                    onChange={(e) => setConcSide(e.target.value as "source" | "target")}
+                    onChange={(e) => setConcSide(e.target.value as "source" | "target" | "both")}
                   >
-                    <option value="source">Search Source</option>
-                    <option value="target">Search Target</option>
+                    <option value="both">Source & Target</option>
+                    <option value="source">Source Only</option>
+                    <option value="target">Target Only</option>
                   </select>
                   <button type="submit" className="btn btn-primary">
                     Search
@@ -349,17 +624,41 @@ export const RightDock: React.FC<RightDockProps> = ({
                 </div>
               </form>
 
-              {concHits.map((h) => (
+              {concSearched && concHits.length === 0 && (
+                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                  No concordance hits found for "{concQuery.trim()}".
+                </div>
+              )}
+
+              {concHits.map((h, cIdx) => (
                 <div
-                  key={h.entry_id}
+                  key={h.entry_id || `conc-${cIdx}`}
                   style={{
-                    padding: "6px 0",
+                    padding: "7px 0",
                     borderBottom: "1px solid var(--border)",
                     fontSize: 12,
                   }}
                 >
-                  <div style={{ color: "var(--text-secondary)" }}>{h.source_plain}</div>
-                  <div style={{ fontWeight: 600, marginTop: 2 }}>{h.target_plain}</div>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 2 }}>
+                    <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                      {h.tm_name || "Project TM"}
+                      {h.matched_side ? ` · ${h.matched_side}` : ""}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => onInsertTermText(h.target_plain)}
+                      title="Insert concordance target text at cursor"
+                    >
+                      Insert
+                    </button>
+                  </div>
+                  <div style={{ color: "var(--text-secondary)" }}>
+                    {renderHighlightedSubstring(h.source_plain, concQuery)}
+                  </div>
+                  <div style={{ fontWeight: 600, marginTop: 2 }}>
+                    {renderHighlightedSubstring(h.target_plain, concQuery)}
+                  </div>
                 </div>
               ))}
             </div>

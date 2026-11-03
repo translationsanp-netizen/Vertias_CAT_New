@@ -22,8 +22,10 @@ from app.api.schemas import (
     CreateProjectRequest,
     CreateTermbaseRequest,
     CreateTmRequest,
+    DocumentFindReplaceRequest,
     ExportDocxRequest,
     OverrideQaFindingRequest,
+    PretranslateDocumentRequest,
     SaveSegmentTargetRequest,
 )
 from app.config import REPO_ROOT, Settings, get_settings, is_serverless_environment
@@ -55,27 +57,36 @@ from app.interchange.tbx import (
     import_tbx_bytes,
 )
 from app.interchange.tmx import export_tmx_bytes, import_tmx_bytes
+from app.qa.engine import normalize_qa_profile
 from app.security.auth import ActorContext, resolve_actor
 from app.services.audit_service import record_audit_event
 from app.services.document_service import (
+    analyze_document_tm_leverage,
     export_document_docx,
     export_document_xliff_package,
     get_document_details,
     get_documents_details_batch,
     ingest_docx_into_project,
     override_qa_finding,
+    pretranslate_document_from_tm,
     serialize_project_summaries_batch,
     serialize_project_summary,
 )
 from app.services.preview_service import build_verified_document_preview
+from app.services.project_resources import (
+    get_project_tm_cascade,
+    serialize_project_resource_bindings,
+    sync_primary_resource_bindings,
+)
 from app.services.segment_service import (
     acquire_segment_lease,
+    find_and_replace_in_document,
     get_segment_assistance,
     query_document_segments,
     save_segment_target,
 )
 from app.services.term_service import add_concept_with_terms, list_termbase_concepts
-from app.services.tm_service import search_concordance
+from app.services.tm_service import search_cascade_concordance, search_concordance
 from app.storage.artifacts import create_artifact_store
 
 
@@ -335,11 +346,12 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             default_translator_id=payload.default_translator_id or None,
             default_reviewer_id=payload.default_reviewer_id or None,
             due_at=parse_iso_datetime(payload.due_at),
-            qa_settings_json=payload.qa_settings or {},
+            qa_settings_json=normalize_qa_profile(payload.qa_settings) if payload.qa_settings else {},
             created_by=actor.user_id,
         )
         session.add(proj)
         session.flush()
+        sync_primary_resource_bindings(session, proj)
 
         record_audit_event(
             session,
@@ -421,11 +433,16 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             else 0
         )
 
+        resource_bindings = serialize_project_resource_bindings(session, proj)
+        total_tm_entries = sum(int(b["entry_count"]) for b in resource_bindings["tm_bindings"])
+        total_tb_concepts = sum(int(b["concept_count"]) for b in resource_bindings["termbase_bindings"])
+
         return {
             **_serialize_project_summary(session, proj),
-            "qa_settings": proj.qa_settings_json or {},
-            "tm_entry_count": int(tm_entry_count),
-            "termbase_concept_count": tb_concepts_count,
+            "qa_settings": normalize_qa_profile(proj.qa_settings_json),
+            "resource_bindings": resource_bindings,
+            "tm_entry_count": int(total_tm_entries or tm_entry_count),
+            "termbase_concept_count": int(total_tb_concepts or tb_concepts_count),
             "documents": documents,
             "version_history": version_history,
             "recent_jobs": [
@@ -523,6 +540,9 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         status: str | None = Query(default=None),
         story: str | None = Query(default=None),
         qa: str | None = Query(default=None),
+        origin: str | None = Query(default=None),
+        repetitions_only: bool = Query(default=False),
+        has_comments: bool = Query(default=False),
         offset: int = Query(default=0, ge=0),
         limit: int = Query(default=500, ge=1, le=2000),
         session: Session = Depends(get_db),
@@ -536,8 +556,61 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             status_filter=status,
             story_filter=story,
             qa_filter=qa,
+            origin_filter=origin,
+            repetitions_only=repetitions_only,
+            has_comments=has_comments,
             offset=offset,
             limit=limit,
+        )
+
+    @app.get("/api/v1/documents/{document_id}/analysis")
+    def read_document_leverage_analysis(
+        document_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return analyze_document_tm_leverage(
+            session,
+            document_id=document_id,
+            actor=actor,
+        )
+
+    @app.post("/api/v1/documents/{document_id}/pretranslate")
+    def run_document_pretranslate(
+        document_id: str,
+        payload: PretranslateDocumentRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return pretranslate_document_from_tm(
+            session,
+            document_id=document_id,
+            min_score=payload.min_score,
+            confirm_exact=payload.confirm_exact,
+            overwrite_drafts=payload.overwrite_drafts,
+            propagate_repetitions=payload.propagate_repetitions,
+            actor=actor,
+        )
+
+    @app.post("/api/v1/documents/{document_id}/replace")
+    def run_document_find_replace(
+        document_id: str,
+        payload: DocumentFindReplaceRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return find_and_replace_in_document(
+            session,
+            document_id=document_id,
+            find_text=payload.find_text,
+            replace_text=payload.replace_text,
+            search_in=payload.search_in,
+            match_case=payload.match_case,
+            whole_word=payload.whole_word,
+            segment_ids=payload.segment_ids,
+            preview_only=payload.preview_only,
+            keep_confirmed=payload.keep_confirmed,
+            actor=actor,
         )
 
     @app.get("/api/v1/documents/{document_id}/preview")
@@ -827,6 +900,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     def tm_concordance(
         tm_id: str,
         q: str = Query(..., min_length=1),
+        side: str = Query(default="both"),
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
@@ -837,8 +911,38 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                 f"Translation Memory '{tm_id}' not found.",
                 http_status=404,
             )
-        hits = search_concordance(session, tm_id=tm.id, query=q, locale=tm.source_locale)
-        return {"tm_id": tm.id, "query": q, "items": hits}
+        hits = search_concordance(
+            session,
+            tm_id=tm.id,
+            query=q,
+            locale=tm.source_locale,
+            side=side,
+        )
+        return {"tm_id": tm.id, "query": q, "side": side, "items": hits}
+
+    @app.get("/api/v1/projects/{project_id}/concordance")
+    def project_concordance(
+        project_id: str,
+        q: str = Query(..., min_length=1),
+        side: str = Query(default="both"),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        proj = session.get(Project, project_id)
+        if proj is None or proj.organisation_id != actor.organisation_id:
+            raise CatDomainError(
+                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                f"Project '{project_id}' not found.",
+                http_status=404,
+            )
+        bindings = get_project_tm_cascade(session, proj)
+        hits = search_cascade_concordance(
+            session,
+            bindings=bindings,
+            query=q,
+            side=side,
+        )
+        return {"project_id": proj.id, "query": q, "side": side, "count": len(hits), "items": hits}
 
     @app.post("/api/v1/tms/{tm_id}/import-tmx")
     def import_tmx_endpoint(

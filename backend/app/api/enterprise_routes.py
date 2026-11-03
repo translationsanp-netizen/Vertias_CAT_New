@@ -27,11 +27,13 @@ from app.api.schemas import (
     CreateSegmentCommentRequest,
     DocumentWorkflowTransitionRequest,
     LoginRequest,
+    QuickAddProjectTermRequest,
     ResolveSegmentCommentRequest,
     SegmentReviewActionRequest,
     UpdateDocumentRequest,
     UpdateProfileRequest,
     UpdateProjectRequest,
+    UpdateProjectResourcesRequest,
     UpdateTermbaseRequest,
     UpdateTmRequest,
     UpsertTmEntryRequest,
@@ -66,6 +68,7 @@ from app.domain.identifiers import (
     normalize_for_matching,
 )
 from app.domain.tags import compute_tag_signature, extract_tag_tokens_snapshot, render_plain_text
+from app.qa.engine import normalize_qa_profile
 from app.security.auth import (
     ActorContext,
     create_user_session,
@@ -83,6 +86,13 @@ from app.services.document_service import (
     resolve_document_and_version,
     serialize_project_summaries_batch,
 )
+from app.services.project_resources import (
+    get_project_termbase_cascade,
+    serialize_project_resource_bindings,
+    sync_primary_resource_bindings,
+    update_project_resource_bindings,
+)
+from app.services.term_service import add_concept_with_terms
 from app.storage.artifacts import ArtifactStore
 
 
@@ -740,9 +750,10 @@ def build_enterprise_router(
         if payload.primary_termbase_id is not None:
             proj.primary_termbase_id = payload.primary_termbase_id or None
         if payload.qa_settings is not None:
-            proj.qa_settings_json = payload.qa_settings
+            proj.qa_settings_json = normalize_qa_profile(payload.qa_settings)
 
         proj.updated_at = utcnow()
+        sync_primary_resource_bindings(session, proj)
         record_audit_event(
             session,
             organisation_id=actor.organisation_id,
@@ -755,6 +766,131 @@ def build_enterprise_router(
         )
         session.commit()
         return serialize_project_summary(session, proj)
+
+    @router.get("/api/v1/projects/{project_id}/resources")
+    def get_project_resources(
+        project_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        proj = session.get(Project, project_id)
+        if proj is None or proj.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Project not found.", http_status=404)
+        return {
+            "project_id": proj.id,
+            "qa_settings": normalize_qa_profile(proj.qa_settings_json),
+            **serialize_project_resource_bindings(session, proj),
+        }
+
+    @router.put("/api/v1/projects/{project_id}/resources")
+    def put_project_resources(
+        project_id: str,
+        payload: UpdateProjectResourcesRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin", "pm"}, "configure project linguistic resource cascade")
+        proj = session.get(Project, project_id)
+        if proj is None or proj.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Project not found.", http_status=404)
+        updated = update_project_resource_bindings(
+            session,
+            project=proj,
+            tm_bindings_input=[b.model_dump() for b in payload.tm_bindings]
+            if payload.tm_bindings is not None
+            else None,
+            termbase_bindings_input=[b.model_dump() for b in payload.termbase_bindings]
+            if payload.termbase_bindings is not None
+            else None,
+            actor=actor,
+        )
+        session.commit()
+        return {
+            "project_id": proj.id,
+            "primary_tm_id": proj.primary_tm_id,
+            "primary_termbase_id": proj.primary_termbase_id,
+            **updated,
+        }
+
+    @router.post("/api/v1/projects/{project_id}/quick-term", status_code=201)
+    def quick_add_project_term(
+        project_id: str,
+        payload: QuickAddProjectTermRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        proj = session.get(Project, project_id)
+        if proj is None or proj.organisation_id != actor.organisation_id:
+            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Project not found.", http_status=404)
+
+        tb: Termbase | None = None
+        if payload.termbase_id:
+            tb = session.get(Termbase, payload.termbase_id)
+            if tb is None or tb.organisation_id != actor.organisation_id:
+                raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Termbase not found.", http_status=404)
+        else:
+            tb_cascade = get_project_termbase_cascade(session, proj)
+            if tb_cascade:
+                tb = tb_cascade[0].termbase
+            else:
+                tb = Termbase(
+                    organisation_id=actor.organisation_id,
+                    name=f"{proj.name} — Project Termbase",
+                    description="Concept-oriented project glossary",
+                )
+                session.add(tb)
+                session.flush()
+                proj.primary_termbase_id = tb.id
+                sync_primary_resource_bindings(session, proj)
+
+        tgt_status = payload.target_status.strip().lower()
+        if tgt_status not in {"preferred", "admitted", "forbidden"}:
+            tgt_status = "preferred"
+
+        concept = add_concept_with_terms(
+            session,
+            termbase=tb,
+            domain=payload.domain.strip() or proj.domain,
+            definition=payload.definition.strip(),
+            terms_input=[
+                {
+                    "locale": proj.source_locale,
+                    "term_text": payload.source_term.strip(),
+                    "status": "preferred",
+                    "part_of_speech": payload.part_of_speech.strip(),
+                    "note": "",
+                },
+                {
+                    "locale": proj.target_locale,
+                    "term_text": payload.target_term.strip(),
+                    "status": tgt_status,
+                    "part_of_speech": payload.part_of_speech.strip(),
+                    "note": payload.note.strip(),
+                },
+            ],
+        )
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=proj.id,
+            actor_id=actor.user_id,
+            action="termbase.quick_term_added",
+            entity_type="term_concept",
+            entity_id=concept.id,
+            summary=(
+                f"Added glossary concept '{payload.source_term.strip()}' -> "
+                f"'{payload.target_term.strip()}' ({tgt_status}) to '{tb.name}'."
+            ),
+        )
+        session.commit()
+        return {
+            "concept_id": concept.id,
+            "termbase_id": tb.id,
+            "termbase_name": tb.name,
+            "source_term": payload.source_term.strip(),
+            "target_term": payload.target_term.strip(),
+            "target_status": tgt_status,
+        }
 
     @router.post("/api/v1/projects/{project_id}/archive")
     def archive_project(

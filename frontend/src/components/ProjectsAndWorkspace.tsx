@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
+  BarChart3,
   BookOpen,
   CheckCircle2,
   Database,
@@ -14,6 +15,8 @@ import {
   Plus,
   Search,
   Settings,
+  ShieldCheck,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -22,9 +25,14 @@ import { api, downloadAuthenticatedFile } from "../api/client";
 import { useRouter } from "../router";
 import type {
   ActorSummary,
+  DocumentLeverageAnalysis,
   ExportDeliveryItem,
   ProjectDetail,
   ProjectSummary,
+  ProjectTermbaseBindingDto,
+  ProjectTmBindingDto,
+  QaProfileSettings,
+  QaRuleSeveritySetting,
   TermConceptItem,
   TermbaseResource,
   TmResource,
@@ -558,6 +566,37 @@ export const ProjectDetailView: React.FC<{
   const [deleteConfirmName, setDeleteConfirmName] = useState("");
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
 
+  // Release 2: Multi-Resource Cascade & Configurable QA Profile state
+  const [orgTms, setOrgTms] = useState<TmResource[]>([]);
+  const [orgTbs, setOrgTbs] = useState<TermbaseResource[]>([]);
+  const [tmBindingsDraft, setTmBindingsDraft] = useState<ProjectTmBindingDto[]>([]);
+  const [tbBindingsDraft, setTbBindingsDraft] = useState<ProjectTermbaseBindingDto[]>([]);
+  const [selectedAddTmId, setSelectedAddTmId] = useState("");
+  const [selectedAddTbId, setSelectedAddTbId] = useState("");
+  const [qaProfileDraft, setQaProfileDraft] = useState<QaProfileSettings>({
+    preset: "standard",
+    numbers_severity: "warning",
+    forbidden_terms_severity: "error",
+    preferred_terms_severity: "warning",
+    urls_emails_severity: "warning",
+    repeated_words_severity: "warning",
+    brackets_severity: "warning",
+    whitespace_severity: "warning",
+    punctuation_severity: "warning",
+    unchanged_source_severity: "warning",
+    inconsistency_severity: "warning",
+    length_expansion_severity: "warning",
+    max_length_expansion_pct: 250,
+  });
+
+  // Document Leverage Analysis & Pre-Translation modal state
+  const [analysisModalDocId, setAnalysisModalDocId] = useState<string | null>(null);
+  const [analysisData, setAnalysisData] = useState<DocumentLeverageAnalysis | null>(null);
+  const [analysisLoading, setAnalysisLoading] = useState(false);
+  const [pretransMinScore, setPretransMinScore] = useState(100);
+  const [pretransConfirmExact, setPretransConfirmExact] = useState(true);
+  const [pretransBusy, setPretransBusy] = useState(false);
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -571,6 +610,16 @@ export const ProjectDetailView: React.FC<{
       setEditClient(detail.client_name || "");
       setEditDomain(detail.domain || "general");
       setEditDesc(detail.description || "");
+      if (detail.resource_bindings) {
+        setTmBindingsDraft(detail.resource_bindings.tm_bindings);
+        setTbBindingsDraft(detail.resource_bindings.termbase_bindings);
+      }
+      if (detail.qa_settings) {
+        setQaProfileDraft((prev) => ({
+          ...prev,
+          ...(detail.qa_settings as QaProfileSettings),
+        }));
+      }
       if (detail.primary_termbase_id) {
         const c = await api.listConcepts(detail.primary_termbase_id);
         setConcepts(c.items);
@@ -582,6 +631,19 @@ export const ProjectDetailView: React.FC<{
       setLoading(false);
     }
   }, [projectId]);
+
+  useEffect(() => {
+    if (activeTab !== "resources" || (currentRole !== "admin" && currentRole !== "pm")) {
+      return;
+    }
+    void Promise.all([
+      api.listTms().catch(() => ({ items: [] as TmResource[] })),
+      api.listTermbases().catch(() => ({ items: [] as TermbaseResource[] })),
+    ]).then(([allTms, allTbs]) => {
+      setOrgTms(allTms.items);
+      setOrgTbs(allTbs.items);
+    });
+  }, [activeTab, currentRole]);
 
   useEffect(() => {
     void load();
@@ -871,7 +933,7 @@ export const ProjectDetailView: React.FC<{
                           </div>
                           <div style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 2 }}>
                             {doc.total_segments} segments · {doc.total_words} words · SHA-256{" "}
-                            <code>{doc.source_sha256.slice(0, 10)}</code>
+                            <code>{(doc.source_sha256 || "").slice(0, 10)}</code>
                           </div>
                         </td>
                         <td>
@@ -972,7 +1034,28 @@ export const ProjectDetailView: React.FC<{
                           )}
                         </td>
                         <td style={{ textAlign: "right" }}>
-                          <div style={{ display: "inline-flex", gap: 6 }}>
+                          <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                            <button
+                              type="button"
+                              data-testid={`analyze-doc-btn-${doc.id}`}
+                              className="btn btn-xs"
+                              onClick={async () => {
+                                setAnalysisModalDocId(doc.id);
+                                setAnalysisLoading(true);
+                                try {
+                                  const res = await api.analyzeDocumentLeverage(doc.id);
+                                  setAnalysisData(res);
+                                } catch (err) {
+                                  setError(err instanceof Error ? err.message : "Analysis failed.");
+                                  setAnalysisModalDocId(null);
+                                } finally {
+                                  setAnalysisLoading(false);
+                                }
+                              }}
+                              title="Analyze TM match-band leverage & run batch pre-translation"
+                            >
+                              <BarChart3 size={12} /> Analyze
+                            </button>
                             <button
                               type="button"
                               className="btn btn-xs"
@@ -1002,7 +1085,7 @@ export const ProjectDetailView: React.FC<{
           </div>
 
           {/* Explicit Superseded Version History (DEF-002 transparency) */}
-          {project.version_history.length > 0 && (
+          {(project.version_history || []).length > 0 && (
             <div className="card">
               <div className="card-header">
                 <h2 className="card-title">
@@ -1054,7 +1137,7 @@ export const ProjectDetailView: React.FC<{
           )}
 
           {/* Ingestion & Reconstruction Job Diagnostics */}
-          {project.recent_jobs.length > 0 && (
+          {(project.recent_jobs || []).length > 0 && (
             <div className="card">
               <div className="card-header">
                 <h2 className="card-title">Processing & Ingestion Pipeline Jobs</h2>
@@ -1099,56 +1182,218 @@ export const ProjectDetailView: React.FC<{
         </div>
       )}
 
-      {/* TAB 2: LINGUISTIC RESOURCES */}
+      {/* TAB 2: LINGUISTIC RESOURCES (MULTI-TM & MULTI-TERMBASE CASCADE) */}
       {activeTab === "resources" && (
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
           <div className="card">
             <div className="card-header">
               <h2 className="card-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <Database size={15} /> Linked Translation Memory
+                <Database size={15} /> Translation Memory Cascade ({tmBindingsDraft.length})
               </h2>
-              {project.primary_tm_id && (
-                <button
-                  type="button"
-                  className="btn btn-xs"
-                  onClick={() => navigate(`/resources/tm?tmId=${project.primary_tm_id}`)}
-                >
-                  Open TM Studio
-                </button>
-              )}
-            </div>
-            <div className="card-body">
-              <p style={{ marginTop: 0 }}>
-                <strong>{project.tm_entry_count}</strong> translation unit(s) indexed for exact (100%), context (101%), fuzzy, and FTS5 concordance lookup.
-              </p>
-              {project.primary_tm_id && (() => {
-                const linkedTmId = project.primary_tm_id;
-                return (
+              <div style={{ display: "inline-flex", gap: 6 }}>
+                {project.primary_tm_id && (() => {
+                  const linkedTmId = project.primary_tm_id;
+                  return (
+                    <button
+                      type="button"
+                      data-testid="project-export-tmx-btn"
+                      className="btn btn-xs"
+                      disabled={downloadingKey === `tmx:${linkedTmId}`}
+                      onClick={() =>
+                        void handleDownloadResourceOrDelivery(
+                          `tmx:${linkedTmId}`,
+                          `/api/v1/tms/${linkedTmId}/export-tmx`,
+                          `${linkedTmId.slice(0, 8)}_memory.tmx`,
+                          ".tmx"
+                        )
+                      }
+                    >
+                      <Download size={12} /> Export TMX 1.4b
+                    </button>
+                  );
+                })()}
+                {project.primary_tm_id && (
                   <button
                     type="button"
-                    data-testid="project-export-tmx-btn"
                     className="btn btn-xs"
-                    disabled={downloadingKey === `tmx:${linkedTmId}`}
-                    onClick={() =>
-                      void handleDownloadResourceOrDelivery(
-                        `tmx:${linkedTmId}`,
-                        `/api/v1/tms/${linkedTmId}/export-tmx`,
-                        `${linkedTmId.slice(0, 8)}_memory.tmx`,
-                        ".tmx"
-                      )
-                    }
+                    onClick={() => navigate(`/resources/tm?tmId=${project.primary_tm_id}`)}
                   >
-                    <Download size={12} /> Export TMX 1.4b
+                    Open TM Studio
                   </button>
-                );
-              })()}
+                )}
+              </div>
+            </div>
+            <div className="card-body">
+              <p style={{ marginTop: 0, fontSize: 12.5, color: "var(--text-secondary)" }}>
+                <strong>{project.tm_entry_count}</strong> translation unit(s) indexed across bound TMs. Attach reference TMs with optional score penalties (<code>0–30%</code>) for cascade lookup and batch pre-translation.
+              </p>
+
+              {tmBindingsDraft.length === 0 ? (
+                <div style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 10 }}>
+                  No Translation Memories bound to this project.
+                </div>
+              ) : (
+                <table className="data-table" style={{ marginBottom: 10 }}>
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>Translation Memory</th>
+                      <th>Writable</th>
+                      <th>Penalty</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {tmBindingsDraft.map((b, idx) => (
+                      <tr key={b.tm_id}>
+                        <td>{idx + 1}</td>
+                        <td>
+                          <div style={{ fontWeight: 600 }}>{b.name}</div>
+                          <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                            {b.entry_count} entries · {b.source_locale} → {b.target_locale}
+                          </div>
+                        </td>
+                        <td>
+                          <input
+                            type="checkbox"
+                            aria-label={`Writable TM ${b.name}`}
+                            checked={b.is_writable}
+                            disabled={!canManage || b.tm_allows_writes === false}
+                            onChange={(e) =>
+                              setTmBindingsDraft((prev) =>
+                                prev.map((item) =>
+                                  item.tm_id === b.tm_id
+                                    ? { ...item, is_writable: e.target.checked }
+                                    : item
+                                )
+                              )
+                            }
+                          />
+                        </td>
+                        <td>
+                          <input
+                            type="number"
+                            aria-label={`Penalty for ${b.name}`}
+                            className="input"
+                            style={{ width: 64, height: 26, fontSize: 12 }}
+                            min={0}
+                            max={30}
+                            disabled={!canManage}
+                            value={b.penalty}
+                            onChange={(e) =>
+                              setTmBindingsDraft((prev) =>
+                                prev.map((item) =>
+                                  item.tm_id === b.tm_id
+                                    ? {
+                                        ...item,
+                                        penalty: Math.max(0, Math.min(30, Number(e.target.value) || 0)),
+                                      }
+                                    : item
+                                )
+                              )
+                            }
+                          />
+                        </td>
+                        <td style={{ textAlign: "right" }}>
+                          {canManage && (
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              onClick={() =>
+                                setTmBindingsDraft((prev) =>
+                                  prev.filter((item) => item.tm_id !== b.tm_id)
+                                )
+                              }
+                            >
+                              <X size={11} />
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+
+              {canManage && (
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  <select
+                    aria-label="Attach reference TM"
+                    className="select"
+                    style={{ flex: 1, minWidth: 180 }}
+                    value={selectedAddTmId}
+                    onChange={(e) => setSelectedAddTmId(e.target.value)}
+                  >
+                    <option value="">Attach additional TM to cascade…</option>
+                    {orgTms
+                      .filter((tm) => !tmBindingsDraft.some((b) => b.tm_id === tm.id))
+                      .map((tm) => (
+                        <option key={tm.id} value={tm.id}>
+                          {tm.name} ({tm.source_locale} → {tm.target_locale})
+                        </option>
+                      ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    disabled={!selectedAddTmId}
+                    onClick={() => {
+                      const found = orgTms.find((t) => t.id === selectedAddTmId);
+                      if (!found) return;
+                      setTmBindingsDraft((prev) => [
+                        ...prev,
+                        {
+                          tm_id: found.id,
+                          name: found.name,
+                          source_locale: found.source_locale,
+                          target_locale: found.target_locale,
+                          priority: prev.length + 1,
+                          is_writable: false,
+                          tm_allows_writes: found.is_writable,
+                          penalty: prev.length === 0 ? 0 : 2,
+                          entry_count: found.entry_count,
+                        },
+                      ]);
+                      setSelectedAddTmId("");
+                    }}
+                  >
+                    <Plus size={12} /> Attach TM
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="save-tm-cascade-btn"
+                    className="btn btn-primary btn-xs"
+                    onClick={async () => {
+                      try {
+                        await api.updateProjectResources(project.id, {
+                          tm_bindings: tmBindingsDraft.map((b, i) => ({
+                            tm_id: b.tm_id,
+                            priority: i + 1,
+                            is_writable: b.is_writable,
+                            penalty: b.penalty,
+                          })),
+                          termbase_bindings: tbBindingsDraft.map((tb, i) => ({
+                            termbase_id: tb.termbase_id,
+                            priority: i + 1,
+                          })),
+                        });
+                        await load();
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : "Failed to save cascade.");
+                      }
+                    }}
+                  >
+                    Save Cascade
+                  </button>
+                </div>
+              )}
             </div>
           </div>
 
           <div className="card">
             <div className="card-header">
               <h2 className="card-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <BookOpen size={15} /> Project Termbase ({concepts.length} concepts)
+                <BookOpen size={15} /> Project Termbase Cascade ({project.termbase_concept_count} concepts)
               </h2>
               {project.primary_termbase_id && (
                 <button
@@ -1163,6 +1408,78 @@ export const ProjectDetailView: React.FC<{
               )}
             </div>
             <div className="card-body">
+              {tbBindingsDraft.length > 0 && (
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
+                  {tbBindingsDraft.map((tb, idx) => (
+                    <span key={tb.termbase_id} className="badge badge-blue" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      #{idx + 1} {tb.name} ({tb.concept_count})
+                      {canManage && tbBindingsDraft.length > 1 && (
+                        <button
+                          type="button"
+                          style={{ border: "none", background: "none", cursor: "pointer", padding: 0, color: "inherit" }}
+                          onClick={() =>
+                            setTbBindingsDraft((prev) =>
+                              prev.filter((x) => x.termbase_id !== tb.termbase_id)
+                            )
+                          }
+                        >
+                          ×
+                        </button>
+                      )}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {canManage && (
+                <div style={{ display: "flex", gap: 6, marginBottom: 12 }}>
+                  <select
+                    aria-label="Attach secondary termbase"
+                    className="select"
+                    value={selectedAddTbId}
+                    onChange={(e) => setSelectedAddTbId(e.target.value)}
+                  >
+                    <option value="">Attach secondary Termbase…</option>
+                    {orgTbs
+                      .filter((tb) => !tbBindingsDraft.some((b) => b.termbase_id === tb.id))
+                      .map((tb) => (
+                        <option key={tb.id} value={tb.id}>
+                          {tb.name} ({tb.concept_count} concepts)
+                        </option>
+                      ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    disabled={!selectedAddTbId}
+                    onClick={async () => {
+                      const found = orgTbs.find((t) => t.id === selectedAddTbId);
+                      if (!found) return;
+                      const nextList = [
+                        ...tbBindingsDraft,
+                        {
+                          termbase_id: found.id,
+                          name: found.name,
+                          priority: tbBindingsDraft.length + 1,
+                          concept_count: found.concept_count,
+                        },
+                      ];
+                      setTbBindingsDraft(nextList);
+                      setSelectedAddTbId("");
+                      await api.updateProjectResources(project.id, {
+                        termbase_bindings: nextList.map((b, i) => ({
+                          termbase_id: b.termbase_id,
+                          priority: i + 1,
+                        })),
+                      });
+                      await load();
+                    }}
+                  >
+                    <Plus size={12} /> Attach
+                  </button>
+                </div>
+              )}
+
               <form
                 onSubmit={handleAddTerm}
                 style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto auto", gap: 8, marginBottom: 12 }}
@@ -1337,129 +1654,417 @@ export const ProjectDetailView: React.FC<{
         </div>
       )}
 
-      {/* TAB 5: PROJECT SETTINGS, ARCHIVAL & CONTROLLED RETENTION */}
+      {/* TAB 5: PROJECT SETTINGS, QA PROFILE GOVERNANCE & CONTROLLED RETENTION */}
       {activeTab === "settings" && canManage && (
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
-          <div className="card">
+        <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          <div className="card" data-testid="project-qa-profile-card">
             <div className="card-header">
-              <h2 className="card-title">Project Metadata & Scope</h2>
+              <h2 className="card-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <ShieldCheck size={15} /> Quality Assurance Profile & Rule Severities
+              </h2>
+              <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                XML/inline-tag/placeholder structural rules remain unconditionally enforced as blocking errors
+              </span>
             </div>
             <form
               className="card-body"
               onSubmit={async (e) => {
                 e.preventDefault();
-                await api.updateProject(project.id, {
-                  name: editName,
-                  client_name: editClient,
-                  domain: editDomain,
-                  description: editDesc,
-                });
-                await load();
+                setBusyMessage("Saving Project QA Profile & re-evaluating active documents…");
+                try {
+                  await api.updateProject(project.id, { qa_settings: qaProfileDraft });
+                  await Promise.all(project.documents.map((d) => api.rerunDocumentQa(d.id)));
+                  await load();
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : "Failed to update QA profile.");
+                } finally {
+                  setBusyMessage(null);
+                }
               }}
             >
-              <div style={{ marginBottom: 10 }}>
-                <label className="field-label">Project Name</label>
-                <input
-                  className="input"
-                  value={editName}
-                  onChange={(e) => setEditName(e.target.value)}
-                  required
-                />
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 10, marginBottom: 12 }}>
+                <div>
+                  <label className="field-label" htmlFor="qa-preset-select">
+                    QA Profile Preset
+                  </label>
+                  <select
+                    id="qa-preset-select"
+                    className="select"
+                    value={qaProfileDraft.preset || "standard"}
+                    onChange={(e) => {
+                      const nextPreset = e.target.value;
+                      if (nextPreset === "strict") {
+                        setQaProfileDraft({
+                          preset: "strict",
+                          numbers_severity: "error",
+                          forbidden_terms_severity: "error",
+                          preferred_terms_severity: "error",
+                          urls_emails_severity: "error",
+                          repeated_words_severity: "warning",
+                          brackets_severity: "error",
+                          whitespace_severity: "warning",
+                          punctuation_severity: "warning",
+                          unchanged_source_severity: "error",
+                          inconsistency_severity: "error",
+                          length_expansion_severity: "warning",
+                          max_length_expansion_pct: 200,
+                        });
+                      } else if (nextPreset === "rapid") {
+                        setQaProfileDraft({
+                          preset: "rapid",
+                          numbers_severity: "warning",
+                          forbidden_terms_severity: "error",
+                          preferred_terms_severity: "warning",
+                          urls_emails_severity: "warning",
+                          repeated_words_severity: "off",
+                          brackets_severity: "off",
+                          whitespace_severity: "off",
+                          punctuation_severity: "off",
+                          unchanged_source_severity: "off",
+                          inconsistency_severity: "warning",
+                          length_expansion_severity: "off",
+                          max_length_expansion_pct: 300,
+                        });
+                      } else if (nextPreset === "standard") {
+                        setQaProfileDraft({
+                          preset: "standard",
+                          numbers_severity: "warning",
+                          forbidden_terms_severity: "error",
+                          preferred_terms_severity: "warning",
+                          urls_emails_severity: "warning",
+                          repeated_words_severity: "warning",
+                          brackets_severity: "warning",
+                          whitespace_severity: "warning",
+                          punctuation_severity: "warning",
+                          unchanged_source_severity: "warning",
+                          inconsistency_severity: "warning",
+                          length_expansion_severity: "warning",
+                          max_length_expansion_pct: 250,
+                        });
+                      } else {
+                        setQaProfileDraft((prev) => ({ ...prev, preset: "custom" }));
+                      }
+                    }}
+                  >
+                    <option value="standard">Standard Enterprise</option>
+                    <option value="strict">Strict Legal / Regulatory</option>
+                    <option value="rapid">Rapid Draft</option>
+                    <option value="custom">Custom Rule Matrix</option>
+                  </select>
+                </div>
+
+                {(
+                  [
+                    ["numbers_severity", "Numbers Parity (Western & Dari/Arabic)"],
+                    ["forbidden_terms_severity", "Forbidden Terminology"],
+                    ["preferred_terms_severity", "Missing Preferred Terminology"],
+                    ["urls_emails_severity", "Protected URLs & Email Addresses"],
+                    ["repeated_words_severity", "Consecutive Repeated Words"],
+                    ["brackets_severity", "Paired Brackets / Guillemets"],
+                    ["whitespace_severity", "Double & Boundary Whitespace"],
+                    ["punctuation_severity", "Terminal Punctuation (? / !)"],
+                    ["unchanged_source_severity", "Unchanged Source Copy"],
+                    ["inconsistency_severity", "Repetition Target Inconsistency"],
+                    ["length_expansion_severity", "Target Length Expansion"],
+                  ] as Array<[keyof QaProfileSettings, string]>
+                ).map(([fieldKey, label]) => (
+                  <div key={fieldKey}>
+                    <label className="field-label" htmlFor={`qa-${fieldKey}`}>
+                      {label}
+                    </label>
+                    <select
+                      id={`qa-${fieldKey}`}
+                      className="select"
+                      value={(qaProfileDraft[fieldKey] as string) || "warning"}
+                      onChange={(e) =>
+                        setQaProfileDraft((prev) => ({
+                          ...prev,
+                          preset: "custom",
+                          [fieldKey]: e.target.value as QaRuleSeveritySetting,
+                        }))
+                      }
+                    >
+                      <option value="error">Blocking Error</option>
+                      <option value="warning">Warning</option>
+                      <option value="off">Disabled (Off)</option>
+                    </select>
+                  </div>
+                ))}
+
+                <div>
+                  <label className="field-label" htmlFor="qa-max-expansion">
+                    Max Length Expansion (%)
+                  </label>
+                  <input
+                    id="qa-max-expansion"
+                    type="number"
+                    min={110}
+                    max={500}
+                    className="input"
+                    value={qaProfileDraft.max_length_expansion_pct ?? 250}
+                    onChange={(e) =>
+                      setQaProfileDraft((prev) => ({
+                        ...prev,
+                        preset: "custom",
+                        max_length_expansion_pct: Number(e.target.value) || 250,
+                      }))
+                    }
+                  />
+                </div>
               </div>
-              <div style={{ marginBottom: 10 }}>
-                <label className="field-label">Client Name</label>
-                <input
-                  className="input"
-                  value={editClient}
-                  onChange={(e) => setEditClient(e.target.value)}
-                />
-              </div>
-              <div style={{ marginBottom: 10 }}>
-                <label className="field-label">Domain</label>
-                <input
-                  className="input"
-                  value={editDomain}
-                  onChange={(e) => setEditDomain(e.target.value)}
-                />
-              </div>
-              <div style={{ marginBottom: 12 }}>
-                <label className="field-label">Scope & Instructions</label>
-                <textarea
-                  className="textarea"
-                  rows={3}
-                  value={editDesc}
-                  onChange={(e) => setEditDesc(e.target.value)}
-                />
-              </div>
-              <button type="submit" className="btn btn-primary">
-                Save Project Settings
+
+              <button type="submit" data-testid="save-qa-profile-btn" className="btn btn-primary">
+                Save QA Profile & Re-run Project QA
               </button>
             </form>
           </div>
 
-          <div className="card">
-            <div className="card-header">
-              <h2 className="card-title">Retention, Archive & Controlled Deletion</h2>
-            </div>
-            <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-              <div>
-                <div style={{ fontWeight: 600, marginBottom: 4 }}>Archive / Restore Project</div>
-                <p style={{ margin: "0 0 8px", fontSize: 12, color: "var(--text-secondary)" }}>
-                  Archiving removes the project from active translation queues while preserving 100% of segments, revisions, TM entries, and SHA-256 artifacts.
-                </p>
-                {project.status !== "archived" ? (
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={async () => {
-                      await api.archiveProject(project.id);
-                      await load();
-                    }}
-                  >
-                    <Archive size={14} /> Archive Project
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={async () => {
-                      await api.restoreProject(project.id);
-                      await load();
-                    }}
-                  >
-                    <ArchiveRestore size={14} /> Restore Project to Active Workspace
-                  </button>
-                )}
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+            <div className="card">
+              <div className="card-header">
+                <h2 className="card-title">Project Metadata & Scope</h2>
               </div>
+              <form
+                className="card-body"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  await api.updateProject(project.id, {
+                    name: editName,
+                    client_name: editClient,
+                    domain: editDomain,
+                    description: editDesc,
+                  });
+                  await load();
+                }}
+              >
+                <div style={{ marginBottom: 10 }}>
+                  <label className="field-label">Project Name</label>
+                  <input
+                    className="input"
+                    value={editName}
+                    onChange={(e) => setEditName(e.target.value)}
+                    required
+                  />
+                </div>
+                <div style={{ marginBottom: 10 }}>
+                  <label className="field-label">Client Name</label>
+                  <input
+                    className="input"
+                    value={editClient}
+                    onChange={(e) => setEditClient(e.target.value)}
+                  />
+                </div>
+                <div style={{ marginBottom: 10 }}>
+                  <label className="field-label">Domain</label>
+                  <input
+                    className="input"
+                    value={editDomain}
+                    onChange={(e) => setEditDomain(e.target.value)}
+                  />
+                </div>
+                <div style={{ marginBottom: 12 }}>
+                  <label className="field-label">Scope & Instructions</label>
+                  <textarea
+                    className="textarea"
+                    rows={3}
+                    value={editDesc}
+                    onChange={(e) => setEditDesc(e.target.value)}
+                  />
+                </div>
+                <button type="submit" className="btn btn-primary">
+                  Save Project Settings
+                </button>
+              </form>
+            </div>
 
-              {currentRole === "admin" && (
-                <div style={{ borderTop: "1px solid var(--border)", paddingTop: 12 }}>
-                  <div style={{ fontWeight: 600, color: "var(--danger)", marginBottom: 4 }}>
-                    Permanent Deletion (Administrator Only)
-                  </div>
+            <div className="card">
+              <div className="card-header">
+                <h2 className="card-title">Retention, Archive & Controlled Deletion</h2>
+              </div>
+              <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                <div>
+                  <div style={{ fontWeight: 600, marginBottom: 4 }}>Archive / Restore Project</div>
                   <p style={{ margin: "0 0 8px", fontSize: 12, color: "var(--text-secondary)" }}>
-                    Project must be archived first. Type <code>{project.name}</code> below to permanently delete project documents and segment records.
+                    Archiving removes the project from active translation queues while preserving 100% of segments, revisions, TM entries, and SHA-256 artifacts.
                   </p>
-                  <div style={{ display: "flex", gap: 8 }}>
-                    <input
-                      className="input"
-                      placeholder={project.name}
-                      value={deleteConfirmName}
-                      onChange={(e) => setDeleteConfirmName(e.target.value)}
-                    />
+                  {project.status !== "archived" ? (
                     <button
                       type="button"
-                      className="btn btn-danger"
-                      disabled={project.status !== "archived" || deleteConfirmName !== project.name}
+                      className="btn"
                       onClick={async () => {
-                        await api.deleteProject(project.id, deleteConfirmName);
-                        navigate("/projects");
+                        await api.archiveProject(project.id);
+                        await load();
                       }}
                     >
-                      <Trash2 size={14} /> Delete
+                      <Archive size={14} /> Archive Project
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={async () => {
+                        await api.restoreProject(project.id);
+                        await load();
+                      }}
+                    >
+                      <ArchiveRestore size={14} /> Restore Project to Active Workspace
+                    </button>
+                  )}
+                </div>
+
+                {currentRole === "admin" && (
+                  <div style={{ borderTop: "1px solid var(--border)", paddingTop: 12 }}>
+                    <div style={{ fontWeight: 600, color: "var(--danger)", marginBottom: 4 }}>
+                      Permanent Deletion (Administrator Only)
+                    </div>
+                    <p style={{ margin: "0 0 8px", fontSize: 12, color: "var(--text-secondary)" }}>
+                      Project must be archived first. Type <code>{project.name}</code> below to permanently delete project documents and segment records.
+                    </p>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <input
+                        className="input"
+                        placeholder={project.name}
+                        value={deleteConfirmName}
+                        onChange={(e) => setDeleteConfirmName(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        disabled={project.status !== "archived" || deleteConfirmName !== project.name}
+                        onClick={async () => {
+                          await api.deleteProject(project.id, deleteConfirmName);
+                          navigate("/projects");
+                        }}
+                      >
+                        <Trash2 size={14} /> Delete
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Document TM Leverage Analysis & Batch Pre-Translation Modal */}
+      {analysisModalDocId && (
+        <div className="modal-backdrop" onClick={() => setAnalysisModalDocId(null)}>
+          <div
+            className="modal-dialog"
+            data-testid="workspace-leverage-modal"
+            style={{ maxWidth: 640 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="card-header">
+              <h2 className="card-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <BarChart3 size={15} /> Document TM Leverage Analysis & Pre-Translation
+              </h2>
+              <button type="button" className="btn btn-xs" onClick={() => setAnalysisModalDocId(null)}>
+                <X size={14} />
+              </button>
+            </div>
+            <div className="card-body">
+              {analysisLoading || !analysisData ? (
+                <div>Analyzing document segments against Project TM cascade…</div>
+              ) : (
+                <>
+                  <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 12 }}>
+                    <span className="badge badge-blue">
+                      File: {analysisData.filename}
+                    </span>
+                    <span className="badge badge-success">
+                      TM Leverage: {analysisData.tm_leverage_pct}% ({analysisData.leveraged_words}/{analysisData.total_words} words)
+                    </span>
+                    <span className="badge">
+                      Weighted Effort: {analysisData.weighted_effort_words} words
+                    </span>
+                  </div>
+
+                  <table className="data-table" style={{ marginBottom: 14 }}>
+                    <thead>
+                      <tr>
+                        <th>Match Band</th>
+                        <th>Segments</th>
+                        <th>Words</th>
+                        <th>Word Share</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {analysisData.bands.map((b) => (
+                        <tr key={b.band}>
+                          <td style={{ fontWeight: 500 }}>{b.label}</td>
+                          <td>{b.segments}</td>
+                          <td>{b.words}</td>
+                          <td>{b.pct_words}%</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+
+                  <div
+                    style={{
+                      padding: 12,
+                      borderRadius: 6,
+                      border: "1px solid var(--border)",
+                      background: "var(--bg-subtle)",
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 10,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div style={{ display: "inline-flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                      <select
+                        aria-label="Workspace pretranslate threshold"
+                        className="select"
+                        style={{ width: 205 }}
+                        value={pretransMinScore}
+                        onChange={(e) => setPretransMinScore(Number(e.target.value))}
+                      >
+                        <option value={100}>100%+ Exact & Context</option>
+                        <option value={95}>95%+ High Fuzzy & Above</option>
+                        <option value={85}>85%+ Medium Fuzzy & Above</option>
+                        <option value={75}>75%+ Low Fuzzy & Above</option>
+                      </select>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }}>
+                        <input
+                          type="checkbox"
+                          checked={pretransConfirmExact}
+                          onChange={(e) => setPretransConfirmExact(e.target.checked)}
+                        />
+                        Confirm clean 100%/101%
+                      </label>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="workspace-run-pretranslate-btn"
+                      className="btn btn-primary btn-xs"
+                      disabled={pretransBusy}
+                      onClick={async () => {
+                        setPretransBusy(true);
+                        try {
+                          await api.pretranslateDocument(analysisModalDocId, {
+                            min_score: pretransMinScore,
+                            confirm_exact: pretransConfirmExact,
+                            overwrite_drafts: false,
+                            propagate_repetitions: true,
+                          });
+                          setAnalysisModalDocId(null);
+                          await load();
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : "Pre-translation failed.");
+                        } finally {
+                          setPretransBusy(false);
+                        }
+                      }}
+                    >
+                      <Sparkles size={12} />{" "}
+                      {pretransBusy ? "Pre-translating…" : "Run Pre-Translation"}
                     </button>
                   </div>
-                </div>
+                </>
               )}
             </div>
           </div>
