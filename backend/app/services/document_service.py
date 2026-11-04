@@ -32,6 +32,7 @@ from app.db.models import (
 )
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.domain.identifiers import is_rtl_locale
+from app.domain.lifecycle import derive_document_lifecycle_summary
 from app.domain.tags import (
     TagSpec,
     extract_tag_tokens_snapshot,
@@ -721,7 +722,7 @@ def get_documents_details_batch(
     user_ids = {
         uid
         for sfv in valid_sfvs
-        for uid in (sfv.assigned_translator_id, sfv.assigned_reviewer_id)
+        for uid in (sfv.assigned_translator_id, sfv.assigned_reviewer_id, sfv.approved_by_id)
         if uid
     } | {dec.reviewer_id for dec in latest_decision_by_doc.values() if dec.reviewer_id}
     users_by_id = (
@@ -769,6 +770,14 @@ def get_documents_details_batch(
         src_sha, src_size = arts_by_id.get(sfv.source_artifact_id, ("", 0))
         completion_pct = round((100.0 * completed_segs / total_segs), 1) if total_segs else 0.0
         review_progress_pct = round((100.0 * reviewed_segs / total_segs), 1) if total_segs else 0.0
+        lifecycle_summary = derive_document_lifecycle_summary(
+            sfv,
+            total_segments=total_segs,
+            confirmed_segments=completed_segs,
+            reviewed_segments=reviewed_segs,
+            blocking_qa_count=blocking_count,
+            pending_tracked_changes=pending_tcs,
+        )
 
         details_by_sfv_id[sfv.id] = {
             "id": doc.id,
@@ -782,6 +791,15 @@ def get_documents_details_batch(
             "state": sfv.state,
             "version_state": sfv.state,
             "workflow_status": sfv.workflow_status,
+            "lifecycle": lifecycle_summary,
+            "approved_revision_no": int(sfv.approved_revision_no or 0),
+            "approved_decision_id": sfv.approved_decision_id,
+            "approved_by_id": sfv.approved_by_id,
+            "approved_by_name": users_by_id.get(sfv.approved_by_id or ""),
+            "approved_at": sfv.approved_at.isoformat() if sfv.approved_at else None,
+            "delivered_revision_no": int(sfv.delivered_revision_no or 0),
+            "delivered_at": sfv.delivered_at.isoformat() if sfv.delivered_at else None,
+            "acknowledged_at": sfv.acknowledged_at.isoformat() if sfv.acknowledged_at else None,
             "assigned_translator_id": sfv.assigned_translator_id,
             "assigned_translator_name": users_by_id.get(sfv.assigned_translator_id or ""),
             "assigned_reviewer_id": sfv.assigned_reviewer_id,
@@ -816,6 +834,8 @@ def get_documents_details_batch(
                     "reviewer_name": users_by_id.get(latest_dec.reviewer_id or "", "System"),
                     "reason": latest_dec.reason,
                     "overridden_qa_count": latest_dec.overridden_qa_count,
+                    "approved_revision_no": int(latest_dec.approved_revision_no or 0),
+                    "content_sha256": latest_dec.content_sha256,
                     "created_at": latest_dec.created_at.isoformat() if latest_dec.created_at else None,
                 }
                 if latest_dec is not None

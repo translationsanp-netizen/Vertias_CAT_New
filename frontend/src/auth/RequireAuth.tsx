@@ -4,7 +4,7 @@ import { clearStoredSession } from "../api/client";
 import { useRouter } from "../router";
 import { formatUserRoleLabel } from "../types/cat";
 import type { UserRole } from "../types/cat";
-import { useAuth } from "./AuthContext";
+import { getDefaultRouteForRole, useAuth } from "./AuthContext";
 
 export const SessionLoadingScreen: React.FC<{
   message?: string;
@@ -151,9 +151,12 @@ export const RequireAuth: React.FC<RequireAuthProps> = ({ allowedRoles, children
             <button
               type="button"
               className="btn btn-primary"
-              onClick={() => navigate("/dashboard")}
+              onClick={() => navigate(getDefaultRouteForRole(auth.user.role))}
             >
-              <ArrowLeft size={14} /> Return to Operational Dashboard
+              <ArrowLeft size={14} />{" "}
+              {auth.user.role === "client"
+                ? "Return to Client Handover Portal"
+                : "Return to Operational Dashboard"}
             </button>
           </div>
         </div>

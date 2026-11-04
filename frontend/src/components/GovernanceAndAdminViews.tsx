@@ -7,6 +7,7 @@ import {
   Cpu,
   History,
   Link2,
+  Package,
   Plus,
   ShieldAlert,
   ShieldCheck,
@@ -15,6 +16,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { useRouter } from "../router";
+import { DeliveryReportingPanel } from "./DeliveryAndHandoverViews";
 import type {
   AdminDiagnosticsResponse,
   AuditEventItem,
@@ -241,12 +243,23 @@ export const QaCenterView: React.FC = () => {
 
 export const ReportsView: React.FC = () => {
   const [report, setReport] = useState<ReportsSummaryResponse | null>(null);
+  const [reportTab, setReportTab] = useState<"summary" | "deliveries">("summary");
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
 
   useEffect(() => {
     void api.getReportsSummary().then(setReport);
   }, []);
 
-  if (!report) {
+  useEffect(() => {
+    if (reportTab === "deliveries" && projects.length === 0) {
+      void api
+        .listProjects()
+        .then((res) => setProjects(res.items))
+        .catch(() => undefined);
+    }
+  }, [reportTab, projects.length]);
+
+  if (!report && reportTab === "summary") {
     return <div className="page-container">Loading operational reports…</div>;
   }
 
@@ -261,6 +274,31 @@ export const ReportsView: React.FC = () => {
         </div>
       </div>
 
+      <div className="tabs-bar" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={reportTab === "summary"}
+          className={`tab-btn ${reportTab === "summary" ? "active" : ""}`}
+          onClick={() => setReportTab("summary")}
+        >
+          <BarChart3 size={14} /> Project, Team &amp; Asset Summary
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={reportTab === "deliveries"}
+          className={`tab-btn ${reportTab === "deliveries" ? "active" : ""}`}
+          onClick={() => setReportTab("deliveries")}
+        >
+          <Package size={14} /> Delivery &amp; Handover Operations
+        </button>
+      </div>
+
+      {reportTab === "deliveries" ? (
+        <DeliveryReportingPanel projects={projects} />
+      ) : report ? (
+      <>
       <div className="kpi-grid">
         <div className="kpi-card">
           <div className="kpi-label">
@@ -354,6 +392,8 @@ export const ReportsView: React.FC = () => {
           </div>
         </div>
       </div>
+      </>
+      ) : null}
     </div>
   );
 };
@@ -666,6 +706,7 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
                             <option value="reviewer">reviewer</option>
                             <option value="pm">pm</option>
                             <option value="admin">admin</option>
+                            <option value="client">client</option>
                           </select>
                         ) : (
                           <span className="badge badge-blue">{u.role}</span>
@@ -758,6 +799,7 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
                     <option value="reviewer">Reviewer</option>
                     <option value="pm">Project Manager</option>
                     <option value="admin">Administrator</option>
+                    <option value="client">Client Representative</option>
                   </select>
                 </div>
                 <div style={{ marginBottom: 12 }}>

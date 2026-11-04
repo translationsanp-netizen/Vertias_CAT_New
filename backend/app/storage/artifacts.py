@@ -66,8 +66,16 @@ class DiagnosticSampleResult:
 class ArtifactStore(Protocol):
     backend_kind: str
     root_dir: Path
+    quarantine_dir: Path
+    max_upload_bytes: int
 
-    def stage_bytes(self, data: bytes | BinaryIO, original_filename: str) -> StagedBlob: ...
+    def stage_bytes(
+        self,
+        data: bytes | BinaryIO,
+        original_filename: str,
+        *,
+        max_bytes: int | None = None,
+    ) -> StagedBlob: ...
 
     def promote_staged_blob(
         self,
@@ -214,8 +222,15 @@ class LocalImmutableArtifactStore:
         self.quarantine_dir.mkdir(parents=True, exist_ok=True)
         self.objects_dir.mkdir(parents=True, exist_ok=True)
 
-    def stage_bytes(self, data: bytes | BinaryIO, original_filename: str) -> StagedBlob:
-        return _stage_to_quarantine(self.quarantine_dir, self.max_upload_bytes, data, original_filename)
+    def stage_bytes(
+        self,
+        data: bytes | BinaryIO,
+        original_filename: str,
+        *,
+        max_bytes: int | None = None,
+    ) -> StagedBlob:
+        limit = max_bytes if max_bytes is not None else self.max_upload_bytes
+        return _stage_to_quarantine(self.quarantine_dir, limit, data, original_filename)
 
     def promote_staged_blob(
         self,
@@ -590,8 +605,15 @@ class R2ImmutableArtifactStore:
 
         return urllib.request.Request(url=url, data=payload, headers=req_headers, method=method.upper())
 
-    def stage_bytes(self, data: bytes | BinaryIO, original_filename: str) -> StagedBlob:
-        return _stage_to_quarantine(self.quarantine_dir, self.max_upload_bytes, data, original_filename)
+    def stage_bytes(
+        self,
+        data: bytes | BinaryIO,
+        original_filename: str,
+        *,
+        max_bytes: int | None = None,
+    ) -> StagedBlob:
+        limit = max_bytes if max_bytes is not None else self.max_upload_bytes
+        return _stage_to_quarantine(self.quarantine_dir, limit, data, original_filename)
 
     def promote_staged_blob(
         self,

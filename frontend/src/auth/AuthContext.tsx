@@ -38,12 +38,25 @@ export interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
-export function getDefaultRouteForRole(_role: UserRole): string {
+export function getDefaultRouteForRole(role: UserRole): string {
+  if (role === "client") {
+    return "/handover";
+  }
   return "/dashboard";
 }
 
 export function canRoleAccessPath(pathname: string, role: UserRole): boolean {
+  if (role === "client") {
+    return (
+      pathname === "/handover" ||
+      pathname.startsWith("/handover/") ||
+      pathname === "/settings"
+    );
+  }
   if (pathname === "/admin" || pathname.startsWith("/admin/")) {
+    return role === "admin" || role === "pm";
+  }
+  if (pathname === "/handover" || pathname.startsWith("/handover/")) {
     return role === "admin" || role === "pm";
   }
   return true;
@@ -104,9 +117,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!me?.user?.id || me.auth_method !== "session") {
       throw new ApiClientError(401, {}, "Valid authenticated session required.");
     }
-    const actorRes = await api
-      .listActors()
-      .catch(() => ({ dev_quick_switch_enabled: false, items: [] as ActorSummary[] }));
+    const actorRes =
+      me.user.role === "client"
+        ? { dev_quick_switch_enabled: false, items: [] as ActorSummary[] }
+        : await api
+            .listActors()
+            .catch(() => ({ dev_quick_switch_enabled: false, items: [] as ActorSummary[] }));
     setAuth(me);
     setActors(actorRes.items);
     setConnectionError(null);

@@ -57,9 +57,11 @@ from app.interchange.tbx import (
     import_tbx_bytes,
 )
 from app.interchange.tmx import export_tmx_bytes, import_tmx_bytes
+from app.api.delivery_routes import build_delivery_router
 from app.qa.engine import normalize_qa_profile
-from app.security.auth import ActorContext, resolve_actor
+from app.security.auth import ActorContext, enforce_client_portal_boundary, resolve_actor
 from app.services.audit_service import record_audit_event
+from app.services.delivery_service import authorize_artifact_download
 from app.services.document_service import (
     analyze_document_tm_leverage,
     export_document_docx,
@@ -152,16 +154,19 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         yield from db_manager.get_session()
 
     def get_actor(
+        request: Request,
         session: Session = Depends(get_db),
         authorization: str | None = Header(default=None),
         x_tmu_actor_id: str | None = Header(default=None),
     ) -> ActorContext:
-        return resolve_actor(
+        actor = resolve_actor(
             session,
             settings,
             actor_header=x_tmu_actor_id,
             authorization_header=authorization,
         )
+        enforce_client_portal_boundary(actor, request.url.path)
+        return actor
 
     # ── Health, Diagnostics & Actors ──────────────────────────────────────────
 
@@ -766,6 +771,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                 f"Artifact '{artifact_id}' not found.",
                 http_status=404,
             )
+        authorize_artifact_download(session, actor=actor, artifact=art)
         verified_path = artifact_store.acquire_verified_path(art)
         try:
             return FileResponse(
@@ -1194,6 +1200,14 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             get_db=get_db,
             get_actor=get_actor,
             serialize_project_summary=_serialize_project_summary,
+        )
+    )
+    app.include_router(
+        build_delivery_router(
+            settings=settings,
+            artifact_store=artifact_store,
+            get_db=get_db,
+            get_actor=get_actor,
         )
     )
 

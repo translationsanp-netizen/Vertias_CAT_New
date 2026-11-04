@@ -1,4 +1,4 @@
-export type UserRole = "admin" | "pm" | "translator" | "reviewer";
+export type UserRole = "admin" | "pm" | "translator" | "reviewer" | "client";
 
 export type SegmentStatus =
   | "untranslated"
@@ -13,7 +13,8 @@ export type DocumentWorkflowStatus =
   | "in_review"
   | "qa_check"
   | "approved"
-  | "delivered";
+  | "delivered"
+  | "acknowledged";
 
 export interface UserProfile {
   id: string;
@@ -69,6 +70,8 @@ export function formatUserRoleLabel(role: UserRole | string): string {
       return "Reviewer / QA";
     case "translator":
       return "Translator";
+    case "client":
+      return "Client Representative";
     default:
       return role;
   }
@@ -160,6 +163,14 @@ export interface DocumentSummary {
   accepted_tracked_changes_count?: number;
   rejected_tracked_changes_count?: number;
   latest_review_decision?: DocumentReviewDecisionDto | null;
+  lifecycle?: DocumentLifecycleSummaryDto;
+  approved_revision_no?: number;
+  approved_decision_id?: string | null;
+  approved_by_name?: string | null;
+  approved_at?: string | null;
+  delivered_revision_no?: number;
+  delivered_at?: string | null;
+  acknowledged_at?: string | null;
   completion_pct: number;
   part_inventory: Array<{
     part_name: string;
@@ -917,3 +928,340 @@ export class ApiClientError extends Error {
     this.details = payload.details || payload.diagnostics || {};
   }
 }
+
+/* ── Release 2 Increment 3: Delivery Management, Client Handover & Lifecycle ── */
+
+export type DeliveryPackageStatus =
+  | "prepared"
+  | "ready"
+  | "delivered"
+  | "acknowledged"
+  | "revised";
+
+export interface DocumentLifecycleSummaryDto {
+  stage: string;
+  translation_completed: boolean;
+  review_completed: boolean;
+  is_approved: boolean;
+  approved_revision_no: number;
+  approved_decision_id: string | null;
+  approved_at: string | null;
+  is_delivered: boolean;
+  delivered_revision_no: number;
+  delivered_at: string | null;
+  is_acknowledged: boolean;
+  acknowledged_at: string | null;
+  in_revision_cycle: boolean;
+  eligible_for_delivery: boolean;
+}
+
+export interface DeliveryPackageItemDto {
+  id: string;
+  item_kind: "deliverable" | "xliff" | "supporting";
+  document_id: string | null;
+  source_file_version_id: string | null;
+  approval_decision_id: string | null;
+  artifact_id: string;
+  logical_filename: string;
+  deliverable_filename: string;
+  archive_member_path: string;
+  file_format: string;
+  source_locale: string;
+  target_locale: string;
+  version_number: number;
+  approved_revision_no: number;
+  approved_content_sha256: string;
+  approved_by_name: string;
+  approved_at: string | null;
+  total_segments: number;
+  total_words: number;
+  sha256: string;
+  size_bytes: number;
+  download_url: string;
+}
+
+export interface DeliveryLifecycleEventDto {
+  id: string;
+  event_type: string;
+  from_state: string;
+  to_state: string;
+  actor_name: string;
+  actor_role: string;
+  client_visible?: boolean;
+  summary: string;
+  metadata?: Record<string, unknown>;
+  created_at: string | null;
+}
+
+export interface DeliveryPackageDto {
+  id: string;
+  project_id: string;
+  project_name: string;
+  delivery_ref: string;
+  revision_number: number;
+  title: string;
+  status: DeliveryPackageStatus;
+  source_locale: string;
+  target_locale: string;
+  client_name: string;
+  recipient: {
+    user_id: string | null;
+    name: string;
+    email: string;
+    organisation: string;
+  };
+  delivery_notes: string;
+  internal_notes: string;
+  include_xliff: boolean;
+  document_count: number;
+  total_words: number;
+  package_artifact_id: string | null;
+  package_filename: string;
+  package_sha256: string;
+  package_size_bytes: number;
+  download_url: string | null;
+  manifest_url: string;
+  supersedes_package_id: string | null;
+  supersedes_delivery_ref?: string | null;
+  superseded_by_package_id: string | null;
+  superseded_by_delivery_ref?: string | null;
+  revision_reason: string;
+  created_by_id: string | null;
+  created_by_name: string;
+  prepared_at: string | null;
+  ready_at: string | null;
+  ready_by_name: string | null;
+  delivered_at: string | null;
+  delivered_by_name: string | null;
+  acknowledged_at: string | null;
+  acknowledged_by_name: string | null;
+  acknowledgement_note: string;
+  revised_at: string | null;
+  updated_at: string | null;
+  items: DeliveryPackageItemDto[];
+  manifest?: Record<string, unknown>;
+  events?: DeliveryLifecycleEventDto[];
+}
+
+export interface ClientHandoverDeliverableDto {
+  id: string;
+  item_kind: "deliverable" | "xliff";
+  original_filename: string;
+  deliverable_filename: string;
+  file_format: string;
+  source_locale: string;
+  target_locale: string;
+  version_number: number;
+  approved_revision_no: number;
+  total_words: number;
+  sha256: string;
+  size_bytes: number;
+  download_url: string | null;
+}
+
+export interface ClientHandoverSupportingFileDto {
+  id: string;
+  filename: string;
+  file_format: string;
+  sha256: string;
+  size_bytes: number;
+  download_url: string | null;
+}
+
+export interface ClientHandoverPackageDto {
+  id: string;
+  delivery_ref: string;
+  revision_number: number;
+  title: string;
+  status: DeliveryPackageStatus;
+  handover_category: "pending" | "completed";
+  project_id: string;
+  project_name: string;
+  client_name: string;
+  source_locale: string;
+  target_locale: string;
+  recipient_name: string;
+  recipient_organisation: string;
+  delivery_notes: string;
+  document_count: number;
+  total_words: number;
+  package_filename: string | null;
+  package_sha256: string | null;
+  package_size_bytes: number;
+  download_url: string | null;
+  manifest_url: string | null;
+  supersedes_delivery_ref?: string | null;
+  superseded_by_delivery_ref?: string | null;
+  revision_reason: string;
+  ready_at: string | null;
+  delivered_at: string | null;
+  acknowledged_at: string | null;
+  acknowledged_by_name: string | null;
+  acknowledgement_note: string;
+  revised_at: string | null;
+  can_acknowledge: boolean;
+  deliverables: ClientHandoverDeliverableDto[];
+  supporting_files: ClientHandoverSupportingFileDto[];
+  timeline?: Array<{
+    id: string;
+    event_type: string;
+    to_state: string;
+    summary: string;
+    created_at: string | null;
+  }>;
+}
+
+export interface ClientHandoverListResponse {
+  summary: {
+    total: number;
+    pending_handover: number;
+    awaiting_acknowledgement: number;
+    acknowledged: number;
+  };
+  items: ClientHandoverPackageDto[];
+}
+
+export interface ProjectClientAccessResponse {
+  project_id: string;
+  memberships: Array<{
+    user_id: string;
+    display_name: string;
+    email: string;
+    can_acknowledge: boolean;
+    created_at: string | null;
+  }>;
+  available_client_users: Array<{
+    id: string;
+    display_name: string;
+    email: string;
+    job_title: string;
+  }>;
+}
+
+export interface DocumentLifecycleResponse {
+  document: DocumentSummary;
+  current_content_sha256: string;
+  segment_revision_summary: {
+    segment_count: number;
+    head_revision_sum: number;
+  };
+  approval_is_current: boolean;
+  needs_reapproval: boolean;
+  versions: Array<{
+    source_file_version_id: string;
+    document_id: string | null;
+    version_number: number;
+    state: string;
+    workflow_status: string;
+    approved_revision_no: number;
+    approved_by_name: string | null;
+    approved_at: string | null;
+    delivered_revision_no: number;
+    delivered_at: string | null;
+    acknowledged_at: string | null;
+    created_at: string | null;
+  }>;
+  approval_history: Array<{
+    id: string;
+    decision: string;
+    from_workflow_status: string;
+    to_workflow_status: string;
+    approved_revision_no: number;
+    content_sha256: string;
+    reviewer_name: string;
+    reason: string;
+    reviewed_segments: number;
+    total_segments: number;
+    created_at: string | null;
+  }>;
+  deliveries: Array<{
+    package_id: string;
+    delivery_ref: string;
+    revision_number: number;
+    package_status: DeliveryPackageStatus;
+    version_number: number;
+    approved_revision_no: number;
+    approved_content_sha256: string;
+    deliverable_filename: string;
+    sha256: string;
+    prepared_at: string | null;
+    delivered_at: string | null;
+    acknowledged_at: string | null;
+    acknowledged_by_name: string | null;
+  }>;
+  lifecycle_events: DeliveryLifecycleEventDto[];
+}
+
+export interface DeliveryOperationsReportResponse {
+  kpis: {
+    total_packages: number;
+    pending_deliveries: number;
+    completed_deliveries: number;
+    awaiting_acknowledgement: number;
+    acknowledged_deliveries: number;
+    revised_deliveries: number;
+    approved_undelivered_documents: number;
+    avg_upload_to_delivery_hours: number | null;
+    avg_delivery_to_ack_hours: number | null;
+  };
+  project_handover_progress: Array<{
+    project_id: string;
+    project_name: string;
+    client_name: string;
+    source_locale: string;
+    target_locale: string;
+    ready_documents: number;
+    approved_documents: number;
+    delivered_documents: number;
+    acknowledged_documents: number;
+    approved_undelivered_documents: number;
+    handover_completion_pct: number;
+  }>;
+  packages: Array<{
+    id: string;
+    delivery_ref: string;
+    revision_number: number;
+    title: string;
+    status: DeliveryPackageStatus;
+    project_id: string;
+    project_name: string;
+    client_name: string;
+    source_locale: string;
+    target_locale: string;
+    recipient_name: string;
+    recipient_email: string;
+    document_count: number;
+    total_words: number;
+    created_by_name: string;
+    delivered_by_name: string | null;
+    prepared_at: string | null;
+    ready_at: string | null;
+    delivered_at: string | null;
+    acknowledged_at: string | null;
+    acknowledged_by_name: string | null;
+  }>;
+  document_audit_trail: Array<{
+    item_id: string;
+    package_id: string;
+    delivery_ref: string;
+    package_status: DeliveryPackageStatus;
+    project_id: string;
+    project_name: string;
+    client_name: string;
+    document_id: string | null;
+    filename: string;
+    deliverable_filename: string;
+    source_locale: string;
+    target_locale: string;
+    version_number: number;
+    approved_revision_no: number;
+    approved_by_name: string;
+    approved_at: string | null;
+    sha256: string;
+    total_words: number;
+    delivered_at: string | null;
+    acknowledged_at: string | null;
+    acknowledged_by_name: string | null;
+  }>;
+}
+

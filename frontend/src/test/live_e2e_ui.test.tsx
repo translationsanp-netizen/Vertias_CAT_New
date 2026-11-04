@@ -7,6 +7,8 @@ import { App } from "../App";
 const liveOrigin = process.env.TMU_CAT_LIVE_API_ORIGIN;
 const e2eTranslatorEmail = process.env.TMU_CAT_E2E_TRANSLATOR_EMAIL || "";
 const e2eReviewerEmail = process.env.TMU_CAT_E2E_REVIEWER_EMAIL || "reviewer@tmu.local";
+const e2ePmEmail = process.env.TMU_CAT_E2E_PM_EMAIL || "pm@tmu.local";
+const e2eClientEmail = process.env.TMU_CAT_E2E_CLIENT_EMAIL || "client@tmu.local";
 const e2eAdminEmail = process.env.TMU_CAT_E2E_ADMIN_EMAIL || "";
 const e2ePassword = process.env.TMU_CAT_E2E_PASSWORD || "";
 const originalFetch = globalThis.fetch;
@@ -384,6 +386,142 @@ describe.runIf(Boolean(liveOrigin && e2ePassword))(
         expect([zipHeader[0], zipHeader[1], zipHeader[2], zipHeader[3]]).toEqual([
           0x50, 0x4b, 0x03, 0x04,
         ]);
+        unmount();
+      },
+      60000
+    );
+
+    it(
+      "completes Release 2 Increment 3 live Delivery Management -> Client Handover Portal -> ZIP Download -> Client Acknowledgement with zero internal leakage",
+      async () => {
+        window.history.replaceState(null, "", "/deliveries");
+        const user = userEvent.setup();
+        const { unmount } = render(<App />);
+
+        // 1. Sign in as PM -> lands on /deliveries
+        await screen.findByTestId("login-page");
+        await user.type(screen.getByLabelText(/Email Address/i), e2ePmEmail);
+        await user.type(screen.getByLabelText(/^Password$/i), e2ePassword);
+        await user.click(screen.getByTestId("login-submit-btn"));
+
+        await screen.findByTestId("delivery-management-view");
+
+        // 2. Open Prepare Delivery Package modal for the project approved in Test 2
+        const prepBtns = await screen.findAllByRole("button", {
+          name: /Prepare Delivery Package/i,
+        });
+        await user.click(prepBtns[0]);
+
+        // Select the Increment 2 approved project in the modal project dropdown if needed
+        const projSelect = screen.queryByLabelText(/^Project$/i) as HTMLSelectElement | null;
+        if (projSelect) {
+          const opt = Array.from(projSelect.options).find((o) =>
+            /Increment 2|Review/i.test(o.textContent || "")
+          );
+          if (opt) {
+            await user.selectOptions(projSelect, opt.value);
+          }
+        }
+
+        // Wait for approved document checkbox to be auto-selected & choose Client Portal Recipient
+        await waitFor(() => {
+          const recipSelect = screen.getByLabelText(
+            /Client Portal Recipient Account/i
+          ) as HTMLSelectElement;
+          expect(recipSelect.options.length).toBeGreaterThan(1);
+        });
+        const recipSelect = screen.getByLabelText(
+          /Client Portal Recipient Account/i
+        ) as HTMLSelectElement;
+        const nadiaOpt = Array.from(recipSelect.options).find((o) =>
+          o.textContent?.includes("client@tmu.local")
+        );
+        expect(nadiaOpt).toBeDefined();
+        await user.selectOptions(recipSelect, nadiaOpt!.value);
+
+        await user.type(
+          screen.getByLabelText(/Client Handover Notes/i),
+          "Official approved Dari deliverable for Ministry signature."
+        );
+        await user.type(
+          screen.getByLabelText(/Internal Delivery Notes/i),
+          "LIVE_E2E_CONFIDENTIAL_INTERNAL_PM_NOTE_DO_NOT_LEAK"
+        );
+
+        await user.click(screen.getByRole("button", { name: /Assemble Delivery Package/i }));
+
+        // 3. Release & Deliver to Client
+        const releaseBtn = await screen.findByRole("button", {
+          name: /Release & Deliver to Client/i,
+        });
+        await user.click(releaseBtn);
+        await screen.findByText(/released and delivered to client/i);
+
+        // 4. Sign out of PM session and sign in as External Client Representative (client@tmu.local)
+        await user.click(screen.getByTestId("logout-btn"));
+        await screen.findByTestId("login-page");
+
+        await user.type(screen.getByLabelText(/Email Address/i), e2eClientEmail);
+        await user.type(screen.getByLabelText(/^Password$/i), e2ePassword);
+        await user.click(screen.getByTestId("login-submit-btn"));
+
+        // Automatically lands on sanitized Client Handover & Deliverables Portal
+        await screen.findByTestId("client-handover-view");
+        expect(
+          await screen.findByText(/Official approved Dari deliverable for Ministry signature\./i)
+        ).toBeInTheDocument();
+
+        // Strictly zero leakage of internal PM notes or internal reviewer comments
+        expect(
+          screen.queryByText(/LIVE_E2E_CONFIDENTIAL_INTERNAL_PM_NOTE_DO_NOT_LEAK/i)
+        ).not.toBeInTheDocument();
+
+        // 5. Client downloads the complete verified ZIP package
+        const dlPkgBtn = await screen.findByRole("button", {
+          name: /Download Complete Package \(\.zip\)/i,
+        });
+        let clientZipBlob: Blob | null = null;
+        const createUrlSpy = vi
+          .spyOn(URL, "createObjectURL")
+          .mockImplementation((obj: Blob | MediaSource) => {
+            clientZipBlob = obj as Blob;
+            return "blob:http://localhost/live-inc3-client-zip";
+          });
+        const revokeUrlSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+        const anchorClickSpy = vi
+          .spyOn(HTMLAnchorElement.prototype, "click")
+          .mockImplementation(() => {});
+
+        try {
+          await user.click(dlPkgBtn);
+          await waitFor(() => {
+            expect(clientZipBlob).not.toBeNull();
+          });
+        } finally {
+          createUrlSpy.mockRestore();
+          revokeUrlSpy.mockRestore();
+          anchorClickSpy.mockRestore();
+        }
+
+        const zipMagic = new Uint8Array(await new Response(clientZipBlob!).arrayBuffer());
+        expect([zipMagic[0], zipMagic[1], zipMagic[2], zipMagic[3]]).toEqual([
+          0x50, 0x4b, 0x03, 0x04,
+        ]);
+
+        // 6. Client acknowledges & accepts the delivery
+        await user.type(
+          screen.getByLabelText("Client acceptance note"),
+          "Verified and accepted via live Client Handover Portal"
+        );
+        await user.click(
+          screen.getByRole("button", { name: /Acknowledge & Accept Delivery/i })
+        );
+        await screen.findByText(/Thank you — receipt and acceptance recorded/i);
+        const ackMatches = await screen.findAllByText(
+          /Verified and accepted via live Client Handover Portal/i
+        );
+        expect(ackMatches.length).toBeGreaterThan(0);
+
         unmount();
       },
       60000

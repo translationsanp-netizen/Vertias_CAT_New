@@ -199,3 +199,30 @@ def require_roles(actor: ActorContext, allowed_roles: set[str] | tuple[str, ...]
             recovery_hint=f"Sign in as an authorized role ({allowed_str}) or request elevated access.",
             diagnostics={"actor_role": actor.role, "required_roles": sorted(allowed_roles), "action": action_label},
         )
+
+
+def enforce_client_portal_boundary(actor: ActorContext, request_path: str) -> None:
+    """Strictly confine 'client' accounts to sanitized Client Handover & authorized download routes."""
+    if actor.role != "client":
+        return
+    clean_path = (request_path or "").rstrip("/") or "/"
+    if (
+        clean_path.startswith("/api/v1/auth/")
+        or clean_path == "/api/v1/notifications"
+        or clean_path.startswith("/api/v1/notifications/")
+        or clean_path.startswith("/api/v1/handover/")
+        or (clean_path.startswith("/api/v1/artifacts/") and clean_path.endswith("/download"))
+        or (
+            clean_path.startswith("/api/v1/delivery-packages/")
+            and (clean_path.endswith("/download") or clean_path.endswith("/manifest"))
+        )
+    ):
+        return
+    raise CatDomainError(
+        DiagnosticErrorCode.AUTHORIZATION_DENIED,
+        "Client portal accounts can only access authorized Client Handover endpoints.",
+        stage=ProcessingStage.UPLOAD_STREAM,
+        http_status=403,
+        recovery_hint="Use the Client Handover Workspace (/handover) to view and acknowledge authorized deliveries.",
+        diagnostics={"actor_role": actor.role, "blocked_path": clean_path},
+    )
