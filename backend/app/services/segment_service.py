@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.config import Settings
 from app.db.models import (
+    DeliveryLifecycleEvent,
     DocumentModel,
     DocumentNode,
     InlineTag,
@@ -657,6 +658,25 @@ def save_segment_target(
     project = session.get(Project, seg.project_id)
     assert node is not None and project is not None
 
+    doc_model = session.get(DocumentModel, seg.document_id)
+    sfv_row = (
+        session.get(SourceFileVersion, doc_model.source_file_version_id)
+        if doc_model is not None
+        else None
+    )
+    if sfv_row is not None and sfv_row.workflow_status in {"delivered", "acknowledged"}:
+        session.rollback()
+        raise CatDomainError(
+            DiagnosticErrorCode.DELIVERY_IMMUTABLE_STATE,
+            (
+                f"Document '{sfv_row.logical_filename}' is currently '{sfv_row.workflow_status}'. "
+                "Reopen the document for a controlled revision before modifying segment translations."
+            ),
+            stage=ProcessingStage.PERSIST_MODEL,
+            http_status=409,
+            recovery_hint="Use 'Reopen for Revision' on the document lifecycle panel to initiate a governed revision cycle.",
+        )
+
     if seg.status == "locked" and actor.role == "translator":
         session.rollback()
         raise CatDomainError(
@@ -919,6 +939,33 @@ def save_segment_target(
     seg.lease_expires_at = utcnow() + timedelta(seconds=settings.segment_lease_seconds)
     seg.updated_at = utcnow()
     project.updated_at = utcnow()
+    if sfv_row is not None and sfv_row.workflow_status == "approved" and not same_target:
+        prev_wf_stage = sfv_row.workflow_status
+        sfv_row.workflow_status = "in_review"
+        sfv_row.approved_decision_id = None
+        sfv_row.approved_content_sha256 = ""
+        sfv_row.updated_at = utcnow()
+        session.add(
+            DeliveryLifecycleEvent(
+                organisation_id=actor.organisation_id,
+                project_id=project.id,
+                package_id=None,
+                document_id=seg.document_id,
+                source_file_version_id=sfv_row.id,
+                event_type="document.approval_invalidated",
+                from_state=prev_wf_stage,
+                to_state="in_review",
+                actor_id=actor.user_id,
+                actor_name=actor.display_name,
+                actor_role=actor.role,
+                client_visible=False,
+                summary=(
+                    f"Segment #{seg.ordinal} modified after approval on '{sfv_row.logical_filename}'; "
+                    "document returned to 'in_review' requiring re-approval before delivery."
+                ),
+                metadata_json={"segment_id": seg.id, "ordinal": seg.ordinal, "revision_no": new_rev_no},
+            )
+        )
     session.flush()
     session.expire(seg, ["qa_findings"])
 

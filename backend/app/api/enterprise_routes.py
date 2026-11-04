@@ -47,6 +47,7 @@ from app.db.models import (
     Artifact,
     AuditEvent,
     DocumentModel,
+    DeliveryLifecycleEvent,
     DocumentReviewDecision,
     ExportDelivery,
     Notification,
@@ -68,6 +69,7 @@ from app.db.models import (
     utcnow,
 )
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
+from app.domain.lifecycle import compute_document_content_sha256
 from app.domain.identifiers import (
     canonicalize_bcp47,
     compute_source_hash,
@@ -1065,7 +1067,48 @@ def build_enterprise_router(
             if payload.workflow_status not in valid_wf:
                 raise CatDomainError(DiagnosticErrorCode.TAG_SYNTAX_INVALID, "Invalid workflow status.")
             if payload.workflow_status in {"approved", "delivered"}:
-                validate_document_approval_gates(session, doc=doc, sfv=sfv, actor=actor)
+                require_roles(actor, {"reviewer", "pm", "admin"}, f"mark document as '{payload.workflow_status}'")
+                approval_stats_patch = validate_document_approval_gates(session, doc=doc, sfv=sfv, actor=actor)
+                if payload.workflow_status == "approved" and sfv.workflow_status != "approved":
+                    now_patch = utcnow()
+                    digest_patch, _ = compute_document_content_sha256(session, doc.id)
+                    next_rev_patch = int(sfv.approved_revision_no or 0) + 1
+                    dec_patch = DocumentReviewDecision(
+                        organisation_id=actor.organisation_id,
+                        project_id=proj.id,
+                        document_id=doc.id,
+                        source_file_version_id=sfv.id,
+                        decision="approved",
+                        from_workflow_status=sfv.workflow_status,
+                        to_workflow_status="approved",
+                        reviewer_id=actor.user_id,
+                        reason="Approved via document assignment update",
+                        blocking_qa_count=approval_stats_patch["blocking_qa_count"],
+                        overridden_qa_count=approval_stats_patch["overridden_qa_count"],
+                        pending_tracked_changes_count=approval_stats_patch["pending_tracked_changes_count"],
+                        total_segments=approval_stats_patch["total_segments"],
+                        reviewed_segments=approval_stats_patch["reviewed_segments"],
+                        approved_revision_no=next_rev_patch,
+                        content_sha256=digest_patch,
+                        created_at=now_patch,
+                    )
+                    session.add(dec_patch)
+                    session.flush()
+                    sfv.approved_decision_id = dec_patch.id
+                    sfv.approved_revision_no = next_rev_patch
+                    sfv.approved_content_sha256 = digest_patch
+                    sfv.approved_by_id = actor.user_id
+                    sfv.approved_at = now_patch
+            elif payload.workflow_status == "in_translation" and sfv.workflow_status in {
+                "in_review",
+                "qa_check",
+                "approved",
+                "delivered",
+                "acknowledged",
+            }:
+                require_roles(actor, {"reviewer", "pm", "admin"}, "return document to translation")
+                sfv.approved_decision_id = None
+                sfv.approved_content_sha256 = ""
             sfv.workflow_status = payload.workflow_status
 
         sfv.updated_at = utcnow()
@@ -1109,7 +1152,13 @@ def build_enterprise_router(
             approval_stats = validate_document_approval_gates(
                 session, doc=doc, sfv=sfv, actor=actor
             )
-        elif target == "in_translation" and sfv.workflow_status in {"in_review", "qa_check", "approved"}:
+        elif target == "in_translation" and sfv.workflow_status in {
+            "in_review",
+            "qa_check",
+            "approved",
+            "delivered",
+            "acknowledged",
+        }:
             require_roles(actor, {"reviewer", "pm", "admin"}, "return document to translation")
 
         prev = sfv.workflow_status
@@ -1119,22 +1168,85 @@ def build_enterprise_router(
         proj.updated_at = now_ts
 
         if target == "approved" and approval_stats is not None:
+            approved_digest, _ = compute_document_content_sha256(session, doc.id)
+            next_approved_rev = int(sfv.approved_revision_no or 0) + 1
+            dec_wf = DocumentReviewDecision(
+                organisation_id=actor.organisation_id,
+                project_id=proj.id,
+                document_id=doc.id,
+                source_file_version_id=sfv.id,
+                decision="approved",
+                from_workflow_status=prev,
+                to_workflow_status=target,
+                reviewer_id=actor.user_id,
+                reason=payload.note.strip(),
+                blocking_qa_count=approval_stats["blocking_qa_count"],
+                overridden_qa_count=approval_stats["overridden_qa_count"],
+                pending_tracked_changes_count=approval_stats["pending_tracked_changes_count"],
+                total_segments=approval_stats["total_segments"],
+                reviewed_segments=approval_stats["reviewed_segments"],
+                approved_revision_no=next_approved_rev,
+                content_sha256=approved_digest,
+                created_at=now_ts,
+            )
+            session.add(dec_wf)
+            session.flush()
+            sfv.approved_decision_id = dec_wf.id
+            sfv.approved_revision_no = next_approved_rev
+            sfv.approved_content_sha256 = approved_digest
+            sfv.approved_by_id = actor.user_id
+            sfv.approved_at = now_ts
             session.add(
-                DocumentReviewDecision(
+                DeliveryLifecycleEvent(
                     organisation_id=actor.organisation_id,
                     project_id=proj.id,
+                    package_id=None,
                     document_id=doc.id,
                     source_file_version_id=sfv.id,
-                    decision="approved",
-                    from_workflow_status=prev,
-                    to_workflow_status=target,
-                    reviewer_id=actor.user_id,
-                    reason=payload.note.strip(),
-                    blocking_qa_count=approval_stats["blocking_qa_count"],
-                    overridden_qa_count=approval_stats["overridden_qa_count"],
-                    pending_tracked_changes_count=approval_stats["pending_tracked_changes_count"],
-                    total_segments=approval_stats["total_segments"],
-                    reviewed_segments=approval_stats["reviewed_segments"],
+                    event_type="document.approved_revision",
+                    from_state=prev,
+                    to_state=target,
+                    actor_id=actor.user_id,
+                    actor_name=actor.display_name,
+                    actor_role=actor.role,
+                    client_visible=False,
+                    summary=f"Approved revision r{next_approved_rev} of '{sfv.logical_filename}' v{sfv.version_number}.",
+                    metadata_json={
+                        "decision_id": dec_wf.id,
+                        "approved_revision_no": next_approved_rev,
+                        "content_sha256": approved_digest,
+                    },
+                    created_at=now_ts,
+                )
+            )
+        elif target == "in_translation" and prev in {
+            "in_review",
+            "qa_check",
+            "approved",
+            "delivered",
+            "acknowledged",
+        }:
+            sfv.approved_decision_id = None
+            sfv.approved_content_sha256 = ""
+            session.add(
+                DeliveryLifecycleEvent(
+                    organisation_id=actor.organisation_id,
+                    project_id=proj.id,
+                    package_id=None,
+                    document_id=doc.id,
+                    source_file_version_id=sfv.id,
+                    event_type="document.reopened_for_revision",
+                    from_state=prev,
+                    to_state=target,
+                    actor_id=actor.user_id,
+                    actor_name=actor.display_name,
+                    actor_role=actor.role,
+                    client_visible=False,
+                    summary=(
+                        f"Returned '{sfv.logical_filename}' v{sfv.version_number} from '{prev}' "
+                        f"to '{target}' for revision."
+                    ),
+                    metadata_json={"note": payload.note.strip()},
                     created_at=now_ts,
                 )
             )
@@ -2185,7 +2297,7 @@ def build_enterprise_router(
     ) -> dict[str, Any]:
         require_roles(actor, {"admin"}, "create workspace user")
         role = payload.role.strip().lower()
-        if role not in {"admin", "pm", "translator", "reviewer"}:
+        if role not in {"admin", "pm", "translator", "reviewer", "client"}:
             raise CatDomainError(DiagnosticErrorCode.TAG_SYNTAX_INVALID, f"Invalid role '{role}'.")
         email_norm = payload.email.strip().lower()
         existing = session.scalar(select(User).where(func.lower(User.email) == email_norm))
@@ -2239,7 +2351,7 @@ def build_enterprise_router(
             )
         if payload.role is not None:
             role = payload.role.strip().lower()
-            if role not in {"admin", "pm", "translator", "reviewer"}:
+            if role not in {"admin", "pm", "translator", "reviewer", "client"}:
                 raise CatDomainError(DiagnosticErrorCode.TAG_SYNTAX_INVALID, f"Invalid role '{role}'.")
             if user.id == actor.user_id and role != "admin":
                 raise CatDomainError(

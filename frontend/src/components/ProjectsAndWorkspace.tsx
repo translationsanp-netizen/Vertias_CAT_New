@@ -11,22 +11,35 @@ import {
   FilePlus2,
   FileSpreadsheet,
   FileText,
+  GitBranch,
   History,
+  Package,
   Plus,
   Search,
+  Send,
   Settings,
   ShieldCheck,
   Sparkles,
   Trash2,
   Upload,
+  Users,
   X,
 } from "lucide-react";
 import { api, downloadAuthenticatedFile } from "../api/client";
 import { useRouter } from "../router";
+import {
+  CreateDeliveryPackageModal,
+  deliveryStatusBadgeClass,
+  DocumentLifecycleModal,
+  formatDeliveryStatusLabel,
+  formatLifecycleStageLabel,
+} from "./DeliveryAndHandoverViews";
 import type {
   ActorSummary,
+  DeliveryPackageDto,
   DocumentLeverageAnalysis,
   ExportDeliveryItem,
+  ProjectClientAccessResponse,
   ProjectDetail,
   ProjectSummary,
   ProjectTermbaseBindingDto,
@@ -411,11 +424,13 @@ export const ProjectsListView: React.FC<{
                     onChange={(e) => setTranslatorId(e.target.value)}
                   >
                     <option value="">Unassigned (Open Queue)</option>
-                    {actors.map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.display_name} ({a.role})
-                      </option>
-                    ))}
+                    {actors
+                      .filter((a) => a.role !== "client")
+                      .map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.display_name} ({a.role})
+                        </option>
+                      ))}
                   </select>
                 </div>
                 <div>
@@ -430,7 +445,7 @@ export const ProjectsListView: React.FC<{
                   >
                     <option value="">Unassigned</option>
                     {actors
-                      .filter((a) => a.role !== "translator")
+                      .filter((a) => a.role !== "translator" && a.role !== "client")
                       .map((a) => (
                         <option key={a.id} value={a.id}>
                           {a.display_name} ({a.role})
@@ -596,6 +611,35 @@ export const ProjectDetailView: React.FC<{
   const [pretransMinScore, setPretransMinScore] = useState(100);
   const [pretransConfirmExact, setPretransConfirmExact] = useState(true);
   const [pretransBusy, setPretransBusy] = useState(false);
+
+  // Release 2 Increment 3: Lazy-loaded Delivery Packages, Client Access & Document Lifecycle
+  const [deliveryPackages, setDeliveryPackages] = useState<DeliveryPackageDto[]>([]);
+  const [clientAccess, setClientAccess] = useState<ProjectClientAccessResponse | null>(null);
+  const [showCreatePkgModal, setShowCreatePkgModal] = useState(false);
+  const [lifecycleModalDocId, setLifecycleModalDocId] = useState<string | null>(null);
+  const [selectedClientUserId, setSelectedClientUserId] = useState("");
+  const [selectedClientCanAck, setSelectedClientCanAck] = useState(true);
+
+  const loadDeliveryGovernance = useCallback(async () => {
+    const pkgRes = await api
+      .listDeliveryPackages({ project_id: projectId })
+      .catch(() => null);
+    if (pkgRes && Array.isArray(pkgRes.items)) {
+      setDeliveryPackages(pkgRes.items);
+    }
+    if (currentRole === "admin" || currentRole === "pm") {
+      const accessRes = await api.getProjectClientAccess(projectId).catch(() => null);
+      if (accessRes && Array.isArray(accessRes.memberships)) {
+        setClientAccess(accessRes);
+      }
+    }
+  }, [projectId, currentRole]);
+
+  useEffect(() => {
+    if (activeTab === "deliveries") {
+      void loadDeliveryGovernance();
+    }
+  }, [activeTab, loadDeliveryGovernance]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -942,6 +986,10 @@ export const ProjectDetailView: React.FC<{
                             className="select"
                             style={{ width: 148, height: 28, fontSize: 12 }}
                             value={doc.workflow_status}
+                            disabled={
+                              doc.workflow_status === "delivered" ||
+                              doc.workflow_status === "acknowledged"
+                            }
                             onChange={async (e) => {
                               try {
                                 await api.transitionDocumentWorkflow(doc.id, e.target.value);
@@ -958,7 +1006,18 @@ export const ProjectDetailView: React.FC<{
                             <option value="qa_check">QA Verification</option>
                             <option value="approved">Approved</option>
                             <option value="delivered">Delivered</option>
+                            {doc.workflow_status === "acknowledged" && (
+                              <option value="acknowledged">Acknowledged</option>
+                            )}
                           </select>
+                          {doc.lifecycle && (
+                            <div style={{ fontSize: 10.5, color: "var(--text-secondary)", marginTop: 3 }}>
+                              {formatLifecycleStageLabel(doc.lifecycle.stage)}
+                              {doc.lifecycle.approved_revision_no > 0
+                                ? ` · Rev r${doc.lifecycle.approved_revision_no}`
+                                : ""}
+                            </div>
+                          )}
                         </td>
                         <td style={{ fontSize: 11.5 }}>
                           {canAssign ? (
@@ -976,11 +1035,13 @@ export const ProjectDetailView: React.FC<{
                                 }}
                               >
                                 <option value="">Translator: Unassigned</option>
-                                {actors.map((a) => (
-                                  <option key={a.id} value={a.id}>
-                                    T: {a.display_name}
-                                  </option>
-                                ))}
+                                {actors
+                                  .filter((a) => a.role !== "client")
+                                  .map((a) => (
+                                    <option key={a.id} value={a.id}>
+                                      T: {a.display_name}
+                                    </option>
+                                  ))}
                               </select>
                               <select
                                 aria-label={`Reviewer for ${doc.filename}`}
@@ -996,7 +1057,7 @@ export const ProjectDetailView: React.FC<{
                               >
                                 <option value="">Reviewer: Unassigned</option>
                                 {actors
-                                  .filter((a) => a.role !== "translator")
+                                  .filter((a) => a.role !== "translator" && a.role !== "client")
                                   .map((a) => (
                                     <option key={a.id} value={a.id}>
                                       R: {a.display_name}
@@ -1035,6 +1096,15 @@ export const ProjectDetailView: React.FC<{
                         </td>
                         <td style={{ textAlign: "right" }}>
                           <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                            <button
+                              type="button"
+                              data-testid={`lifecycle-doc-btn-${doc.id}`}
+                              className="btn btn-xs"
+                              onClick={() => setLifecycleModalDocId(doc.id)}
+                              title="Inspect document lifecycle, revision watermarks & delivery lineage"
+                            >
+                              <GitBranch size={12} /> Lifecycle
+                            </button>
                             <button
                               type="button"
                               data-testid={`analyze-doc-btn-${doc.id}`}
@@ -1548,75 +1618,301 @@ export const ProjectDetailView: React.FC<{
 
       {/* TAB 3: DELIVERIES & EXPORTS LEDGER */}
       {activeTab === "deliveries" && (
-        <div className="card">
-          <div className="card-header">
-            <h2 className="card-title">Verified Export & Delivery Packages</h2>
-            <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-              Distinguishes native reconstructed <code>.docx</code> deliverables from OASIS XLIFF 1.2 interchange packages
-            </span>
-          </div>
-          <div className="data-table-wrap">
-            {deliveries.length === 0 ? (
-              <div className="card-body" style={{ color: "var(--text-secondary)" }}>
-                No exports generated yet. Export a document from the CAT Editor or Document Preview to record a verified delivery package.
+        <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          {/* Controlled Client Delivery Packages */}
+          <div className="card">
+            <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+              <div>
+                <h2 className="card-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <Package size={15} /> Controlled Client Delivery Packages ({deliveryPackages.length})
+                </h2>
+                <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                  Governed single &amp; bulk handover packages with SHA-256 manifests and exact approved-revision
+                  traceability
+                </span>
               </div>
-            ) : (
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Deliverable Filename</th>
-                    <th>Format</th>
-                    <th>QA Gate at Export</th>
-                    <th>SHA-256 Checksum</th>
-                    <th>Exported By</th>
-                    <th style={{ textAlign: "right" }}>Download</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {deliveries.map((d) => (
-                    <tr key={d.id}>
-                      <td style={{ fontWeight: 600 }}>{d.filename}</td>
-                      <td>
-                        <span
-                          className={
-                            d.export_format === "docx" ? "badge badge-blue" : "badge"
-                          }
-                        >
-                          <FileSpreadsheet size={11} />{" "}
-                          {d.export_format === "docx"
-                            ? "Native Word (.docx)"
-                            : "XLIFF 1.2 (.xlf)"}
-                        </span>
-                      </td>
-                      <td>
-                        {d.qa_errors_count} errors · {d.qa_warnings_count} warnings
-                      </td>
-                      <td>
-                        <code>{d.sha256.slice(0, 14)}</code>
-                      </td>
-                      <td>{d.exported_by_name}</td>
-                      <td style={{ textAlign: "right" }}>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => navigate("/deliveries")}
+                >
+                  Open Delivery Console
+                </button>
+                {canManage && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-xs"
+                    onClick={() => setShowCreatePkgModal(true)}
+                  >
+                    <Plus size={12} /> Prepare Delivery Package
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="data-table-wrap">
+              {deliveryPackages.length === 0 ? (
+                <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: 12.5 }}>
+                  No controlled client delivery packages prepared yet for this project. Approve completed
+                  documents and click <strong>Prepare Delivery Package</strong> to assemble a verified handover
+                  bundle.
+                </div>
+              ) : (
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Delivery Ref</th>
+                      <th>Package Title</th>
+                      <th>Status</th>
+                      <th>Documents</th>
+                      <th>Recipient</th>
+                      <th style={{ textAlign: "right" }}>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {deliveryPackages.map((pkg) => (
+                      <tr key={pkg.id}>
+                        <td style={{ fontWeight: 700 }}>
+                          {pkg.delivery_ref}
+                          {pkg.revision_number > 1 ? ` (R${pkg.revision_number})` : ""}
+                        </td>
+                        <td>{pkg.title}</td>
+                        <td>
+                          <span className={deliveryStatusBadgeClass(pkg.status)}>
+                            {formatDeliveryStatusLabel(pkg.status)}
+                          </span>
+                        </td>
+                        <td>
+                          {pkg.document_count} doc(s) · {pkg.total_words.toLocaleString()} words
+                        </td>
+                        <td>{pkg.recipient.name || pkg.recipient.email || "—"}</td>
+                        <td style={{ textAlign: "right" }}>
+                          <div style={{ display: "inline-flex", gap: 6 }}>
+                            {canManage && pkg.status === "prepared" && (
+                              <button
+                                type="button"
+                                className="btn btn-xs"
+                                onClick={async () => {
+                                  await api.transitionDeliveryPackage(pkg.id, "ready");
+                                  await loadDeliveryGovernance();
+                                  await load();
+                                }}
+                              >
+                                Mark Ready
+                              </button>
+                            )}
+                            {canManage && (pkg.status === "prepared" || pkg.status === "ready") && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-xs"
+                                onClick={async () => {
+                                  await api.transitionDeliveryPackage(pkg.id, "delivered");
+                                  await loadDeliveryGovernance();
+                                  await load();
+                                }}
+                              >
+                                <Send size={11} /> Deliver
+                              </button>
+                            )}
+                            {pkg.package_artifact_id && (
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-xs"
+                                disabled={downloadingKey === `dlvpkg:${pkg.id}`}
+                                onClick={() =>
+                                  void handleDownloadResourceOrDelivery(
+                                    `dlvpkg:${pkg.id}`,
+                                    `/api/v1/delivery-packages/${pkg.id}/download`,
+                                    pkg.package_filename,
+                                    ".zip"
+                                  )
+                                }
+                              >
+                                <Download size={11} /> Package (.zip)
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+
+          {/* Client Portal Access Grants (PM / Admin) */}
+          {canManage && clientAccess && (
+            <div className="card">
+              <div className="card-header">
+                <h2 className="card-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <Users size={15} /> Client Handover Portal Access ({clientAccess.memberships.length})
+                </h2>
+                <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                  Restrict which client accounts can view and acknowledge deliveries for this project
+                </span>
+              </div>
+              <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                  <select
+                    aria-label="Grant client portal access"
+                    className="select"
+                    style={{ maxWidth: 320 }}
+                    value={selectedClientUserId}
+                    onChange={(e) => setSelectedClientUserId(e.target.value)}
+                  >
+                    <option value="">Select client representative account…</option>
+                    {clientAccess.available_client_users
+                      .filter((cu) => !clientAccess.memberships.some((m) => m.user_id === cu.id))
+                      .map((cu) => (
+                        <option key={cu.id} value={cu.id}>
+                          {cu.display_name} ({cu.email})
+                        </option>
+                      ))}
+                  </select>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      checked={selectedClientCanAck}
+                      onChange={(e) => setSelectedClientCanAck(e.target.checked)}
+                    />
+                    Permit delivery acknowledgement
+                  </label>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-xs"
+                    disabled={!selectedClientUserId}
+                    onClick={async () => {
+                      const nextGrants = [
+                        ...clientAccess.memberships.map((m) => ({
+                          user_id: m.user_id,
+                          can_acknowledge: m.can_acknowledge,
+                        })),
+                        {
+                          user_id: selectedClientUserId,
+                          can_acknowledge: selectedClientCanAck,
+                        },
+                      ];
+                      const updated = await api.updateProjectClientAccess(project.id, nextGrants);
+                      setClientAccess(updated);
+                      setSelectedClientUserId("");
+                    }}
+                  >
+                    <Plus size={12} /> Grant Access
+                  </button>
+                </div>
+
+                {clientAccess.memberships.length > 0 && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    {clientAccess.memberships.map((m) => (
+                      <span
+                        key={m.user_id}
+                        className="badge badge-blue"
+                        style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "4px 8px" }}
+                      >
+                        {m.display_name} ({m.email}){m.can_acknowledge ? " · Can Acknowledge" : " · Read-Only"}
                         <button
                           type="button"
-                          className="btn btn-primary btn-xs"
-                          disabled={downloadingKey === `delivery:${d.id}`}
-                          onClick={() =>
-                            void handleDownloadResourceOrDelivery(
-                              `delivery:${d.id}`,
-                              d.download_url,
-                              d.filename,
-                              d.export_format === "docx" ? ".docx" : ".xlf"
-                            )
-                          }
+                          style={{
+                            border: "none",
+                            background: "transparent",
+                            cursor: "pointer",
+                            fontWeight: 700,
+                            padding: 0,
+                          }}
+                          aria-label={`Revoke client access for ${m.display_name}`}
+                          onClick={async () => {
+                            const remaining = clientAccess.memberships
+                              .filter((x) => x.user_id !== m.user_id)
+                              .map((x) => ({
+                                user_id: x.user_id,
+                                can_acknowledge: x.can_acknowledge,
+                              }));
+                            const updated = await api.updateProjectClientAccess(project.id, remaining);
+                            setClientAccess(updated);
+                          }}
                         >
-                          <Download size={12} /> Download
+                          ×
                         </button>
-                      </td>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Individual Export Ledger */}
+          <div className="card">
+            <div className="card-header">
+              <h2 className="card-title">Verified Export & Delivery Packages</h2>
+              <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                Distinguishes native reconstructed <code>.docx</code> deliverables from OASIS XLIFF 1.2 interchange packages
+              </span>
+            </div>
+            <div className="data-table-wrap">
+              {deliveries.length === 0 ? (
+                <div className="card-body" style={{ color: "var(--text-secondary)" }}>
+                  No exports generated yet. Export a document from the CAT Editor or Document Preview to record a verified delivery package.
+                </div>
+              ) : (
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Deliverable Filename</th>
+                      <th>Format</th>
+                      <th>QA Gate at Export</th>
+                      <th>SHA-256 Checksum</th>
+                      <th>Exported By</th>
+                      <th style={{ textAlign: "right" }}>Download</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
+                  </thead>
+                  <tbody>
+                    {deliveries.map((d) => (
+                      <tr key={d.id}>
+                        <td style={{ fontWeight: 600 }}>{d.filename}</td>
+                        <td>
+                          <span
+                            className={
+                              d.export_format === "docx" ? "badge badge-blue" : "badge"
+                            }
+                          >
+                            <FileSpreadsheet size={11} />{" "}
+                            {d.export_format === "docx"
+                              ? "Native Word (.docx)"
+                              : "XLIFF 1.2 (.xlf)"}
+                          </span>
+                        </td>
+                        <td>
+                          {d.qa_errors_count} errors · {d.qa_warnings_count} warnings
+                        </td>
+                        <td>
+                          <code>{d.sha256.slice(0, 14)}</code>
+                        </td>
+                        <td>{d.exported_by_name}</td>
+                        <td style={{ textAlign: "right" }}>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-xs"
+                            disabled={downloadingKey === `delivery:${d.id}`}
+                            onClick={() =>
+                              void handleDownloadResourceOrDelivery(
+                                `delivery:${d.id}`,
+                                d.download_url,
+                                d.filename,
+                                d.export_format === "docx" ? ".docx" : ".xlf"
+                              )
+                            }
+                          >
+                            <Download size={12} /> Download
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -2069,6 +2365,27 @@ export const ProjectDetailView: React.FC<{
             </div>
           </div>
         </div>
+      )}
+
+      {showCreatePkgModal && (
+        <CreateDeliveryPackageModal
+          initialProjectId={project.id}
+          onClose={() => setShowCreatePkgModal(false)}
+          onCreated={async () => {
+            setShowCreatePkgModal(false);
+            await loadDeliveryGovernance();
+            await load();
+          }}
+        />
+      )}
+
+      {lifecycleModalDocId && (
+        <DocumentLifecycleModal
+          documentId={lifecycleModalDocId}
+          currentRole={currentRole}
+          onClose={() => setLifecycleModalDocId(null)}
+          onChanged={() => void load()}
+        />
       )}
     </div>
   );

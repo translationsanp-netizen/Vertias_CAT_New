@@ -4,9 +4,14 @@ import {
   ApiClientError,
   AuditEventItem,
   AuthMeResponse,
+  ClientHandoverListResponse,
+  ClientHandoverPackageDto,
   DashboardData,
+  DeliveryOperationsReportResponse,
+  DeliveryPackageDto,
   DocumentFindReplaceResponse,
   DocumentLeverageAnalysis,
+  DocumentLifecycleResponse,
   DocumentQaSummary,
   DocumentReviewDecisionDto,
   DocumentRevisionCompareDto,
@@ -19,6 +24,7 @@ import {
   LoginResponse,
   NotificationItem,
   PretranslateDocumentResponse,
+  ProjectClientAccessResponse,
   ProjectDetail,
   ProjectResourceBindings,
   ProjectSummary,
@@ -1669,4 +1675,191 @@ export const api = {
       fallbackFilename: fallbackFilename || `${tbId.slice(0, 8)}_glossary.csv`,
       expectedExtension: ".csv",
     }),
+
+  /* Release 2 Increment 3: Delivery Management, Client Handover & Document Lifecycle */
+  listDeliveryPackages: (params?: {
+    project_id?: string;
+    client?: string;
+    source_locale?: string;
+    target_locale?: string;
+    status?: string;
+    search?: string;
+    date_from?: string;
+    date_to?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.project_id) qs.set("project_id", params.project_id);
+    if (params?.client) qs.set("client", params.client);
+    if (params?.source_locale) qs.set("source_locale", params.source_locale);
+    if (params?.target_locale) qs.set("target_locale", params.target_locale);
+    if (params?.status && params.status !== "all") qs.set("status", params.status);
+    if (params?.search) qs.set("search", params.search);
+    if (params?.date_from) qs.set("date_from", params.date_from);
+    if (params?.date_to) qs.set("date_to", params.date_to);
+    const suffix = qs.toString();
+    return requestJson<{ total: number; items: DeliveryPackageDto[] }>(
+      `/api/v1/delivery-packages${suffix ? `?${suffix}` : ""}`
+    );
+  },
+
+  createDeliveryPackage: (
+    projectId: string,
+    payload: {
+      document_ids: string[];
+      title?: string;
+      recipient_user_id?: string | null;
+      recipient_name?: string;
+      recipient_email?: string;
+      recipient_organisation?: string;
+      delivery_notes?: string;
+      internal_notes?: string;
+      include_xliff?: boolean;
+      supersedes_package_id?: string | null;
+      revision_reason?: string;
+      auto_mark_ready?: boolean;
+    }
+  ) =>
+    requestJson<DeliveryPackageDto>(`/api/v1/projects/${projectId}/delivery-packages`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getDeliveryPackage: (packageId: string) =>
+    requestJson<DeliveryPackageDto>(`/api/v1/delivery-packages/${packageId}`),
+
+  updateDeliveryPackage: (
+    packageId: string,
+    payload: {
+      title?: string;
+      recipient_user_id?: string | null;
+      recipient_name?: string;
+      recipient_email?: string;
+      recipient_organisation?: string;
+      delivery_notes?: string;
+      internal_notes?: string;
+    }
+  ) =>
+    requestJson<DeliveryPackageDto>(`/api/v1/delivery-packages/${packageId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  attachDeliverySupportingFile: (packageId: string, file: File) => {
+    const formData = new FormData();
+    formData.append("file", file);
+    return requestJson<DeliveryPackageDto>(
+      `/api/v1/delivery-packages/${packageId}/supporting-files`,
+      {
+        method: "POST",
+        body: formData,
+      }
+    );
+  },
+
+  transitionDeliveryPackage: (
+    packageId: string,
+    targetStatus: "ready" | "delivered",
+    note = ""
+  ) =>
+    requestJson<DeliveryPackageDto>(`/api/v1/delivery-packages/${packageId}/transition`, {
+      method: "POST",
+      body: JSON.stringify({ target_status: targetStatus, note }),
+    }),
+
+  acknowledgeDeliveryPackage: (
+    packageId: string,
+    payload: { acknowledged_by_name?: string; acknowledgement_note?: string }
+  ) =>
+    requestJson<DeliveryPackageDto>(`/api/v1/delivery-packages/${packageId}/acknowledge`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  downloadDeliveryPackageZip: (packageId: string, fallbackFilename?: string) =>
+    downloadAuthenticatedFile(`/api/v1/delivery-packages/${packageId}/download`, {
+      fallbackFilename: fallbackFilename || `${packageId.slice(0, 8)}_delivery.zip`,
+      expectedExtension: ".zip",
+    }),
+
+  downloadDeliveryManifest: (packageId: string, deliveryRef?: string) =>
+    downloadAuthenticatedFile(`/api/v1/delivery-packages/${packageId}/manifest`, {
+      fallbackFilename: `${deliveryRef || packageId.slice(0, 8)}_manifest.json`,
+      expectedExtension: ".json",
+    }),
+
+  getProjectClientAccess: (projectId: string) =>
+    requestJson<ProjectClientAccessResponse>(`/api/v1/projects/${projectId}/client-access`),
+
+  updateProjectClientAccess: (
+    projectId: string,
+    grants: Array<{ user_id: string; can_acknowledge: boolean }>
+  ) =>
+    requestJson<ProjectClientAccessResponse>(`/api/v1/projects/${projectId}/client-access`, {
+      method: "PUT",
+      body: JSON.stringify({ grants }),
+    }),
+
+  listClientHandoverDeliveries: (params?: {
+    project_id?: string;
+    status?: string;
+    search?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.project_id) qs.set("project_id", params.project_id);
+    if (params?.status && params.status !== "all") qs.set("status", params.status);
+    if (params?.search) qs.set("search", params.search);
+    const suffix = qs.toString();
+    return requestJson<ClientHandoverListResponse>(
+      `/api/v1/handover/deliveries${suffix ? `?${suffix}` : ""}`
+    );
+  },
+
+  getClientHandoverDelivery: (packageId: string) =>
+    requestJson<ClientHandoverPackageDto>(`/api/v1/handover/deliveries/${packageId}`),
+
+  clientAcknowledgeDelivery: (
+    packageId: string,
+    payload: { acknowledged_by_name?: string; acknowledgement_note?: string }
+  ) =>
+    requestJson<ClientHandoverPackageDto>(
+      `/api/v1/handover/deliveries/${packageId}/acknowledge`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  getDocumentLifecycle: (documentId: string) =>
+    requestJson<DocumentLifecycleResponse>(`/api/v1/documents/${documentId}/lifecycle`),
+
+  reopenDocumentRevision: (documentId: string, reason: string) =>
+    requestJson<DocumentLifecycleResponse>(`/api/v1/documents/${documentId}/reopen-revision`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
+
+  getDeliveryOperationsReport: (params?: {
+    client?: string;
+    project_id?: string;
+    source_locale?: string;
+    target_locale?: string;
+    status?: string;
+    date_from?: string;
+    date_to?: string;
+    search?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.client) qs.set("client", params.client);
+    if (params?.project_id) qs.set("project_id", params.project_id);
+    if (params?.source_locale) qs.set("source_locale", params.source_locale);
+    if (params?.target_locale) qs.set("target_locale", params.target_locale);
+    if (params?.status && params.status !== "all") qs.set("status", params.status);
+    if (params?.date_from) qs.set("date_from", params.date_from);
+    if (params?.date_to) qs.set("date_to", params.date_to);
+    if (params?.search) qs.set("search", params.search);
+    const suffix = qs.toString();
+    return requestJson<DeliveryOperationsReportResponse>(
+      `/api/v1/reports/deliveries${suffix ? `?${suffix}` : ""}`
+    );
+  },
 };

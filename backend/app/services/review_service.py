@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.config import Settings
 from app.db.models import (
+    DeliveryLifecycleEvent,
     DocumentModel,
     DocumentNode,
     DocumentReviewDecision,
@@ -36,6 +37,7 @@ from app.domain.diagnostics import (
     DiagnosticErrorCode,
     ProcessingStage,
 )
+from app.domain.lifecycle import compute_document_content_sha256
 from app.domain.tags import (
     TagSpec,
     extract_tag_tokens_snapshot,
@@ -1957,6 +1959,13 @@ def submit_document_review_decision(
     sfv.updated_at = now_ts
     proj.updated_at = now_ts
 
+    approved_rev_no = 0
+    approved_digest = ""
+    if clean_decision == "approved":
+        session.flush()
+        approved_digest, _snap = compute_document_content_sha256(session, doc.id)
+        approved_rev_no = int(sfv.approved_revision_no or 0) + 1
+
     dec_row = DocumentReviewDecision(
         organisation_id=actor.organisation_id,
         project_id=proj.id,
@@ -1972,9 +1981,54 @@ def submit_document_review_decision(
         pending_tracked_changes_count=gate_stats["pending_tracked_changes_count"],
         total_segments=gate_stats["total_segments"],
         reviewed_segments=gate_stats["reviewed_segments"],
+        approved_revision_no=approved_rev_no,
+        content_sha256=approved_digest,
         created_at=now_ts,
     )
     session.add(dec_row)
+    session.flush()
+
+    if clean_decision == "approved":
+        sfv.approved_decision_id = dec_row.id
+        sfv.approved_revision_no = approved_rev_no
+        sfv.approved_content_sha256 = approved_digest
+        sfv.approved_by_id = actor.user_id
+        sfv.approved_at = now_ts
+    else:
+        sfv.approved_decision_id = None
+        sfv.approved_content_sha256 = ""
+
+    session.add(
+        DeliveryLifecycleEvent(
+            organisation_id=actor.organisation_id,
+            project_id=proj.id,
+            package_id=None,
+            document_id=doc.id,
+            source_file_version_id=sfv.id,
+            event_type=(
+                "document.approved_revision"
+                if clean_decision == "approved"
+                else f"document.review_{clean_decision}"
+            ),
+            from_state=prev_wf,
+            to_state=target_wf,
+            actor_id=actor.user_id,
+            actor_name=actor.display_name,
+            actor_role=actor.role,
+            client_visible=False,
+            summary=(
+                f"Approved revision r{approved_rev_no} of '{sfv.logical_filename}' v{sfv.version_number}."
+                if clean_decision == "approved"
+                else f"Review decision '{clean_decision}' on '{sfv.logical_filename}' v{sfv.version_number}."
+            ),
+            metadata_json={
+                "decision_id": dec_row.id,
+                "approved_revision_no": approved_rev_no,
+                "content_sha256": approved_digest,
+            },
+            created_at=now_ts,
+        )
+    )
 
     if sfv.assigned_translator_id and sfv.assigned_translator_id != actor.user_id:
         if clean_decision == "approved":
@@ -2038,6 +2092,8 @@ def submit_document_review_decision(
             "overridden_qa_count": dec_row.overridden_qa_count,
             "reviewed_segments": dec_row.reviewed_segments,
             "total_segments": dec_row.total_segments,
+            "approved_revision_no": dec_row.approved_revision_no,
+            "content_sha256": dec_row.content_sha256,
             "created_at": dec_row.created_at.isoformat(),
         },
         "document": doc_details,
@@ -2075,6 +2131,8 @@ def list_document_review_decisions(
                 "pending_tracked_changes_count": r.pending_tracked_changes_count,
                 "reviewed_segments": r.reviewed_segments,
                 "total_segments": r.total_segments,
+                "approved_revision_no": r.approved_revision_no,
+                "content_sha256": r.content_sha256,
                 "created_at": r.created_at.isoformat() if r.created_at else None,
             }
             for r in rows

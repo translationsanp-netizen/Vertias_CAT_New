@@ -47,6 +47,12 @@ function makeAuthMe(role: UserRole, overrides: Partial<AuthMeResponse["user"]> =
       name: "Tariq Mansoor",
       title: "Localization Project Manager",
     },
+    client: {
+      id: "00000000-0000-4000-8000-000000000014",
+      email: "client@tmu.local",
+      name: "Nadia Wardak",
+      title: "External Client Representative",
+    },
   };
   const base = roleProfiles[role];
   return {

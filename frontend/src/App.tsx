@@ -3,6 +3,10 @@ import { AuthProvider, useAuth } from "./auth/AuthContext";
 import { RequireAuth } from "./auth/RequireAuth";
 import { CatEditorView } from "./components/CatEditorView";
 import { DashboardView, MyWorkView } from "./components/DashboardAndMyWork";
+import {
+  ClientHandoverView,
+  DeliveryManagementView,
+} from "./components/DeliveryAndHandoverViews";
 import { DocumentPreviewView } from "./components/DocumentPreviewView";
 import { EnterpriseShell } from "./components/EnterpriseShell";
 import {
@@ -44,12 +48,66 @@ const ProtectedWorkspaceShell: React.FC = () => {
   const projectDetailMatch = matchPath("/projects/:projectId", pathname);
 
   let breadcrumbs: Array<{ label: string; to?: string }> = [
-    { label: "Workspace", to: "/dashboard" },
+    currentRole === "client"
+      ? { label: "Client Portal", to: "/handover" }
+      : { label: "Workspace", to: "/dashboard" },
   ];
   let noScrollViewport = false;
   let content: React.ReactNode;
 
-  if (editorMatch) {
+  if (pathname === "/handover" || pathname.startsWith("/handover/")) {
+    breadcrumbs = [
+      currentRole === "client"
+        ? { label: "Client Portal", to: "/handover" }
+        : { label: "Governance", to: "/deliveries" },
+      { label: "Client Handover & Deliverables" },
+    ];
+    content = (
+      <RequireAuth allowedRoles={["client", "admin", "pm"]}>
+        <ClientHandoverView
+          currentRole={currentRole}
+          userDisplayName={auth.user.display_name}
+        />
+      </RequireAuth>
+    );
+  } else if (pathname === "/settings") {
+    breadcrumbs = [
+      currentRole === "client"
+        ? { label: "Client Portal", to: "/handover" }
+        : { label: "Governance", to: "/settings" },
+      { label: "Settings" },
+    ];
+    content = <SettingsView auth={auth} onProfileSaved={refreshIdentity} />;
+  } else if (currentRole === "client") {
+    if (pathname === "/" || pathname === "" || pathname === "/dashboard") {
+      breadcrumbs = [
+        { label: "Client Portal", to: "/handover" },
+        { label: "Client Handover & Deliverables" },
+      ];
+      content = (
+        <ClientHandoverView
+          currentRole={currentRole}
+          userDisplayName={auth.user.display_name}
+        />
+      );
+    } else {
+      breadcrumbs = [
+        { label: "Client Portal", to: "/handover" },
+        { label: "Access Restricted" },
+      ];
+      content = (
+        <RequireAuth allowedRoles={["admin", "pm", "reviewer", "translator"]}>
+          <div />
+        </RequireAuth>
+      );
+    }
+  } else if (pathname === "/deliveries" || pathname.startsWith("/deliveries/")) {
+    breadcrumbs = [
+      { label: "Workspace", to: "/dashboard" },
+      { label: "Delivery Management" },
+    ];
+    content = <DeliveryManagementView currentRole={currentRole} />;
+  } else if (editorMatch) {
     noScrollViewport = true;
     breadcrumbs = [
       { label: "Projects", to: "/projects" },
@@ -120,9 +178,6 @@ const ProtectedWorkspaceShell: React.FC = () => {
   } else if (pathname === "/reports") {
     breadcrumbs = [{ label: "Governance", to: "/reports" }, { label: "Reports" }];
     content = <ReportsView />;
-  } else if (pathname === "/settings") {
-    breadcrumbs = [{ label: "Governance", to: "/settings" }, { label: "Settings" }];
-    content = <SettingsView auth={auth} onProfileSaved={refreshIdentity} />;
   } else if (pathname === "/admin" || pathname.startsWith("/admin/")) {
     breadcrumbs = [
       { label: "Governance", to: "/admin" },

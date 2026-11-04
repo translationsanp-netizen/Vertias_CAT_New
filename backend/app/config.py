@@ -125,6 +125,7 @@ class Settings(BaseSettings):
     default_translator_id: str = "00000000-0000-4000-8000-000000000011"
     default_reviewer_id: str = "00000000-0000-4000-8000-000000000012"
     default_pm_id: str = "00000000-0000-4000-8000-000000000013"
+    default_client_id: str = "00000000-0000-4000-8000-000000000014"
     default_demo_password: str = DEFAULT_DEV_DEMO_PASSWORD
 
     def parsed_cors_origins(self) -> list[str]:

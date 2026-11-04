@@ -58,7 +58,7 @@ class Organisation(Base):
 class User(Base):
     __tablename__ = "users"
     __table_args__ = (
-        CheckConstraint("role IN ('admin','pm','translator','reviewer')", name="ck_users_role"),
+        CheckConstraint("role IN ('admin','pm','translator','reviewer','client')", name="ck_users_role"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
@@ -221,7 +221,7 @@ class Artifact(Base):
     __tablename__ = "artifacts"
     __table_args__ = (
         CheckConstraint(
-            "kind IN ('source','skeleton','preview','export','xliff_export','report','tm_import','term_import')",
+            "kind IN ('source','skeleton','preview','export','xliff_export','report','tm_import','term_import','delivery_package','delivery_manifest','delivery_support')",
             name="ck_artifacts_kind",
         ),
         CheckConstraint(
@@ -291,6 +291,16 @@ class SourceFileVersion(Base):
         String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approved_decision_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    approved_revision_no: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    approved_content_sha256: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    approved_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivered_revision_no: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
@@ -843,4 +853,234 @@ class DocumentReviewDecision(Base):
     pending_tracked_changes_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     total_segments: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     reviewed_segments: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    approved_revision_no: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    content_sha256: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class ProjectClientMembership(Base):
+    """Project-level authorization granting a client portal account access to project deliveries."""
+
+    __tablename__ = "project_client_memberships"
+    __table_args__ = (
+        UniqueConstraint("project_id", "user_id", name="uq_proj_client_member"),
+        Index("ix_proj_client_user", "user_id", "organisation_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    can_acknowledge: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    granted_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class DeliveryPackage(Base):
+    """Controlled single-document or bulk client delivery package with revision lineage."""
+
+    __tablename__ = "delivery_packages"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('prepared','ready','delivered','acknowledged','revised')",
+            name="ck_delivery_pkg_status",
+        ),
+        CheckConstraint("revision_number >= 1", name="ck_delivery_pkg_rev_pos"),
+        UniqueConstraint("organisation_id", "delivery_ref", name="uq_delivery_pkg_org_ref"),
+        Index("ix_delivery_pkg_org_status_created", "organisation_id", "status", "prepared_at"),
+        Index("ix_delivery_pkg_proj_created", "project_id", "prepared_at"),
+        Index("ix_delivery_pkg_recipient", "recipient_user_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="RESTRICT"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    delivery_ref: Mapped[str] = mapped_column(String(64), nullable=False)
+    revision_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    title: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="prepared")
+    source_locale: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_locale: Mapped[str] = mapped_column(String(32), nullable=False)
+    client_name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    recipient_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    recipient_name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    recipient_email: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    recipient_organisation: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    delivery_notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    internal_notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    include_xliff: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    package_artifact_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("artifacts.id", ondelete="SET NULL"), nullable=True
+    )
+    manifest_artifact_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("artifacts.id", ondelete="SET NULL"), nullable=True
+    )
+    manifest_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    package_filename: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    package_sha256: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    package_size_bytes: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), nullable=False, default=0
+    )
+    document_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_words: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    supersedes_package_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("delivery_packages.id", ondelete="SET NULL"), nullable=True
+    )
+    superseded_by_package_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("delivery_packages.id", ondelete="SET NULL"), nullable=True
+    )
+    revision_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    prepared_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    ready_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ready_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivered_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    acknowledged_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    acknowledged_by_name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    acknowledgement_note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    revised_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    items: Mapped[list["DeliveryPackageItem"]] = relationship(
+        "DeliveryPackageItem",
+        back_populates="package",
+        cascade="all, delete-orphan",
+    )
+    events: Mapped[list["DeliveryLifecycleEvent"]] = relationship(
+        "DeliveryLifecycleEvent",
+        back_populates="package",
+        cascade="all, delete-orphan",
+    )
+
+
+class DeliveryPackageItem(Base):
+    """Exact approved document revision or supporting file bundled inside a DeliveryPackage."""
+
+    __tablename__ = "delivery_package_items"
+    __table_args__ = (
+        CheckConstraint(
+            "item_kind IN ('deliverable','xliff','supporting')",
+            name="ck_delivery_item_kind",
+        ),
+        Index("ix_delivery_items_pkg", "package_id", "item_kind"),
+        Index("ix_delivery_items_doc", "document_id", "created_at"),
+        Index("ix_delivery_items_artifact", "artifact_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="RESTRICT"), nullable=False
+    )
+    package_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("delivery_packages.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    item_kind: Mapped[str] = mapped_column(String(32), nullable=False, default="deliverable")
+    document_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("document_models.id", ondelete="SET NULL"), nullable=True
+    )
+    source_file_version_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("source_file_versions.id", ondelete="SET NULL"), nullable=True
+    )
+    approval_decision_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("document_review_decisions.id", ondelete="SET NULL"), nullable=True
+    )
+    export_delivery_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("export_deliveries.id", ondelete="SET NULL"), nullable=True
+    )
+    artifact_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("artifacts.id", ondelete="CASCADE"), nullable=False
+    )
+    logical_filename: Mapped[str] = mapped_column(String(512), nullable=False)
+    deliverable_filename: Mapped[str] = mapped_column(String(512), nullable=False)
+    archive_member_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    file_format: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_locale: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    target_locale: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    version_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    approved_revision_no: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    approved_content_sha256: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    segment_revisions_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    approved_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    approved_by_name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    total_segments: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_words: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), nullable=False, default=0
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    package: Mapped["DeliveryPackage"] = relationship("DeliveryPackage", back_populates="items")
+
+
+class DeliveryLifecycleEvent(Base):
+    """Immutable delivery package and document lifecycle audit event."""
+
+    __tablename__ = "delivery_lifecycle_events"
+    __table_args__ = (
+        Index("ix_dlv_events_pkg_created", "package_id", "created_at"),
+        Index("ix_dlv_events_doc_created", "document_id", "created_at"),
+        Index("ix_dlv_events_org_created", "organisation_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="RESTRICT"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    package_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("delivery_packages.id", ondelete="CASCADE"), nullable=True
+    )
+    document_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("document_models.id", ondelete="CASCADE"), nullable=True
+    )
+    source_file_version_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("source_file_versions.id", ondelete="CASCADE"), nullable=True
+    )
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    from_state: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    to_state: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    actor_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    actor_name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    actor_role: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    client_visible: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    package: Mapped["DeliveryPackage | None"] = relationship("DeliveryPackage", back_populates="events")
+

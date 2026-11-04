@@ -11,7 +11,9 @@ import {
   FolderKanban,
   LayoutDashboard,
   LogOut,
+  PackageCheck,
   Search,
+  Send,
   Settings,
   ShieldAlert,
   ShieldCheck,
@@ -121,37 +123,53 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
   };
 
   const role = auth.user.role;
+  const isClientPortal = role === "client";
+  const homePath = isClientPortal ? "/handover" : "/dashboard";
   const canAccessAdmin = role === "admin" || role === "pm";
 
-  const navGroups = [
-    {
-      section: "Workspace",
-      items: [
-        { label: "Dashboard", path: "/dashboard", icon: LayoutDashboard },
-        { label: "My Work", path: "/my-work", icon: Briefcase },
-        { label: "Reviews", path: "/reviews", icon: CheckCheck },
-        { label: "Projects", path: "/projects", icon: FolderKanban },
-      ],
-    },
-    {
-      section: "Linguistic Assets",
-      items: [
-        { label: "Translation Memories", path: "/resources/tm", icon: Database },
-        { label: "Termbases", path: "/resources/termbases", icon: BookOpen },
-      ],
-    },
-    {
-      section: "Governance",
-      items: [
-        { label: "Quality Assurance", path: "/qa", icon: ShieldAlert },
-        { label: "Reports", path: "/reports", icon: BarChart3 },
-        { label: "Settings", path: "/settings", icon: Settings },
-        ...(canAccessAdmin
-          ? [{ label: "Administration", path: "/admin", icon: ShieldCheck }]
-          : []),
-      ],
-    },
-  ];
+  const navGroups = isClientPortal
+    ? [
+        {
+          section: "Client Portal",
+          items: [
+            { label: "Client Handover", path: "/handover", icon: Send },
+            { label: "Settings", path: "/settings", icon: Settings },
+          ],
+        },
+      ]
+    : [
+        {
+          section: "Workspace",
+          items: [
+            { label: "Dashboard", path: "/dashboard", icon: LayoutDashboard },
+            { label: "My Work", path: "/my-work", icon: Briefcase },
+            { label: "Reviews", path: "/reviews", icon: CheckCheck },
+            { label: "Projects", path: "/projects", icon: FolderKanban },
+            { label: "Deliveries", path: "/deliveries", icon: PackageCheck },
+          ],
+        },
+        {
+          section: "Linguistic Assets",
+          items: [
+            { label: "Translation Memories", path: "/resources/tm", icon: Database },
+            { label: "Termbases", path: "/resources/termbases", icon: BookOpen },
+          ],
+        },
+        {
+          section: "Governance",
+          items: [
+            { label: "Quality Assurance", path: "/qa", icon: ShieldAlert },
+            { label: "Reports", path: "/reports", icon: BarChart3 },
+            { label: "Settings", path: "/settings", icon: Settings },
+            ...(canAccessAdmin
+              ? [
+                  { label: "Client Handover", path: "/handover", icon: Send },
+                  { label: "Administration", path: "/admin", icon: ShieldCheck },
+                ]
+              : []),
+          ],
+        },
+      ];
 
   const isNavActive = (targetPath: string) => {
     if (targetPath === "/projects") {
@@ -170,16 +188,18 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
         <div className="sidebar-brand">
           <div
             className="brand-identity"
-            onClick={() => navigate("/dashboard")}
+            onClick={() => navigate(homePath)}
             role="button"
             tabIndex={0}
-            onKeyDown={(e) => e.key === "Enter" && navigate("/dashboard")}
+            onKeyDown={(e) => e.key === "Enter" && navigate(homePath)}
           >
             <span className="brand-mark">TMU</span>
             {!collapsed && (
               <div>
                 <div className="brand-title">TMU CAT Studio</div>
-                <div className="brand-subtitle">Enterprise Localization</div>
+                <div className="brand-subtitle">
+                  {isClientPortal ? "Client Handover Portal" : "Enterprise Localization"}
+                </div>
               </div>
             )}
           </div>
@@ -233,8 +253,8 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
                 justifyContent: "space-between",
               }}
             >
-              <span>Standalone Workspace</span>
-              <span>OOXML · XLIFF · TMX</span>
+              <span>{isClientPortal ? "Client Handover Portal" : "Standalone Workspace"}</span>
+              <span>{isClientPortal ? "SHA-256 Verified" : "OOXML · XLIFF · TMX"}</span>
             </div>
           </div>
         )}
@@ -272,7 +292,8 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
           </div>
 
           <div className="topbar-actions">
-            {/* Global Workspace Search */}
+            {/* Global Workspace Search (Internal CAT Roles Only) */}
+            {!isClientPortal && (
             <div className="global-search-box">
               <Search size={14} className="global-search-icon" />
               <input
@@ -444,6 +465,7 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
                 </div>
               )}
             </div>
+            )}
 
             {/* Notifications Bell */}
             <div style={{ position: "relative" }}>

@@ -77,4 +77,5 @@ npm run dev --prefix frontend
 - [`docs/tmu-integration.md`](docs/tmu-integration.md) — Phase 2 gated TMU integration specification
 - [`docs/release2-enterprise-cat-increment1.md`](docs/release2-enterprise-cat-increment1.md) — Release 2 Increment 1 research mapping, multi-TM/TB cascade, QA profiles, and editor workflow specification
 - [`docs/release2-enterprise-cat-increment2.md`](docs/release2-enterprise-cat-increment2.md) — Release 2 Increment 2 professional review workspace, AST-preserving tracked changes, revision comparison/restore, threaded comments, and approval governance
+- [`docs/release2-enterprise-cat-increment3.md`](docs/release2-enterprise-cat-increment3.md) — Release 2 Increment 3 controlled delivery packages, sanitized client handover portal, exact revision watermarks, and document lifecycle governance
 

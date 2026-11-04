@@ -39,15 +39,30 @@ def run_migrations_offline() -> None:
 
 def run_migrations_online() -> None:
     url = get_url()
+    is_sqlite = url.startswith("sqlite")
     connectable = create_db_engine(url)
     with connectable.connect() as connection:
-        context.configure(
-            connection=connection,
-            target_metadata=target_metadata,
-            render_as_batch=url.startswith("sqlite"),
-        )
-        with context.begin_transaction():
-            context.run_migrations()
+        if is_sqlite:
+            if connection.in_transaction():
+                connection.commit()
+            connection.exec_driver_sql("PRAGMA foreign_keys = OFF")
+            connection.exec_driver_sql("PRAGMA legacy_alter_table = ON")
+        try:
+            context.configure(
+                connection=connection,
+                target_metadata=target_metadata,
+                render_as_batch=is_sqlite,
+            )
+            with context.begin_transaction():
+                context.run_migrations()
+            if is_sqlite and connection.in_transaction():
+                connection.commit()
+        finally:
+            if is_sqlite:
+                if connection.in_transaction():
+                    connection.commit()
+                connection.exec_driver_sql("PRAGMA legacy_alter_table = OFF")
+                connection.exec_driver_sql("PRAGMA foreign_keys = ON")
 
 
 if context.is_offline_mode():

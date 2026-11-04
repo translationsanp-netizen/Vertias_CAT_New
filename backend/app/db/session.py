@@ -148,6 +148,13 @@ def seed_default_identities(session: Session, settings: Settings) -> None:
             "reviewer",
             "Lead Linguistic Reviewer",
         ),
+        (
+            settings.default_client_id,
+            "client@tmu.local",
+            "Nadia Wardak",
+            "client",
+            "External Client Representative",
+        ),
     ]
     rotate_default_pw = settings.default_demo_password != DEFAULT_DEV_DEMO_PASSWORD
     shared_pw_hash: str | None = None
