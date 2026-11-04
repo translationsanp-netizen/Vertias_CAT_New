@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { api, downloadAuthenticatedFile } from "../api/client";
 import { useRouter } from "../router";
+import { isOrgManagerRole } from "../types/cat";
 import type {
   TermConceptItem,
   TermbaseResource,
@@ -48,8 +49,9 @@ export const TmManagementView: React.FC<{ currentRole: UserRole }> = ({
   const [conflictPolicy, setConflictPolicy] = useState("keep_existing");
   const tmxInputRef = useRef<HTMLInputElement | null>(null);
 
-  const canDeleteResource = currentRole === "admin" || currentRole === "pm";
-  const canEditEntry = currentRole !== "translator";
+  const canManageResources = isOrgManagerRole(currentRole);
+  const canDeleteResource = canManageResources;
+  const canEditEntry = canManageResources;
 
   const loadTms = useCallback(async () => {
     const res = await api.listTms();
@@ -147,61 +149,65 @@ export const TmManagementView: React.FC<{ currentRole: UserRole }> = ({
             </div>
           </div>
 
-          <div className="card">
-            <div className="card-header">
-              <h2 className="card-title">Create Translation Memory</h2>
+          {canManageResources && (
+            <div className="card">
+              <div className="card-header">
+                <h2 className="card-title">Create Translation Memory</h2>
+              </div>
+              <form
+                className="card-body"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!newName.trim()) return;
+                  const created = await api.createTm({
+                    name: newName.trim(),
+                    source_locale: srcLoc,
+                    target_locale: tgtLoc,
+                  });
+                  setNewName("");
+                  setSelectedTmId(created.id);
+                  await loadTms();
+                }}
+              >
+                <div style={{ marginBottom: 8 }}>
+                  <label className="field-label">TM Name</label>
+                  <input
+                    className="input"
+                    placeholder="e.g., Legal Master EN-FA"
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                    required
+                  />
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, marginBottom: 10 }}>
+                  <input
+                    className="input"
+                    value={srcLoc}
+                    onChange={(e) => setSrcLoc(e.target.value)}
+                    placeholder="en-US"
+                  />
+                  <input
+                    className="input"
+                    value={tgtLoc}
+                    onChange={(e) => setTgtLoc(e.target.value)}
+                    placeholder="fa-AF"
+                  />
+                </div>
+                <button type="submit" className="btn btn-primary" style={{ width: "100%" }}>
+                  <Plus size={14} /> Create TM
+                </button>
+              </form>
             </div>
-            <form
-              className="card-body"
-              onSubmit={async (e) => {
-                e.preventDefault();
-                if (!newName.trim()) return;
-                const created = await api.createTm({
-                  name: newName.trim(),
-                  source_locale: srcLoc,
-                  target_locale: tgtLoc,
-                });
-                setNewName("");
-                setSelectedTmId(created.id);
-                await loadTms();
-              }}
-            >
-              <div style={{ marginBottom: 8 }}>
-                <label className="field-label">TM Name</label>
-                <input
-                  className="input"
-                  placeholder="e.g., Legal Master EN-FA"
-                  value={newName}
-                  onChange={(e) => setNewName(e.target.value)}
-                  required
-                />
-              </div>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, marginBottom: 10 }}>
-                <input
-                  className="input"
-                  value={srcLoc}
-                  onChange={(e) => setSrcLoc(e.target.value)}
-                  placeholder="en-US"
-                />
-                <input
-                  className="input"
-                  value={tgtLoc}
-                  onChange={(e) => setTgtLoc(e.target.value)}
-                  placeholder="fa-AF"
-                />
-              </div>
-              <button type="submit" className="btn btn-primary" style={{ width: "100%" }}>
-                <Plus size={14} /> Create TM
-              </button>
-            </form>
-          </div>
+          )}
         </div>
 
         {/* Right Pane: TM Entry Explorer, TMX Import/Export & Manual Curation */}
         <div className="card">
           {!activeTm ? (
             <div className="card-body" style={{ color: "var(--text-secondary)" }}>
-              Select or create a Translation Memory on the left to inspect translation units.
+              {canManageResources
+                ? "Select or create a Translation Memory on the left to inspect translation units."
+                : "Select an assigned project Translation Memory on the left to inspect translation units."}
             </div>
           ) : (
             <>
@@ -215,111 +221,115 @@ export const TmManagementView: React.FC<{ currentRole: UserRole }> = ({
                   </div>
                 </div>
 
-                <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                  <select
-                    aria-label="TMX conflict policy"
-                    className="select"
-                    style={{ width: 155, height: 30, fontSize: 12 }}
-                    value={conflictPolicy}
-                    onChange={(e) => setConflictPolicy(e.target.value)}
-                  >
-                    <option value="keep_existing">TMX: Keep Existing</option>
-                    <option value="overwrite_with_imported">TMX: Overwrite Existing</option>
-                    <option value="keep_both_unapproved">TMX: Keep Variants</option>
-                  </select>
-                  <button
-                    type="button"
-                    className="btn btn-xs"
-                    onClick={() => tmxInputRef.current?.click()}
-                  >
-                    <Upload size={12} /> Import TMX
-                  </button>
-                  <input
-                    ref={tmxInputRef}
-                    type="file"
-                    accept=".tmx,.xml"
-                    style={{ display: "none" }}
-                    onChange={async (e) => {
-                      const f = e.target.files?.[0];
-                      if (!f) return;
-                      try {
-                        const r = await api.importTmx(activeTm.id, f, conflictPolicy);
-                        setMessage(
-                          `TMX Imported: ${r.entries_imported} added, ${r.entries_updated} updated, ${r.duplicates_skipped} duplicates skipped.`
-                        );
-                        await loadTms();
-                        await loadEntries();
-                      } catch (err) {
-                        setError(err instanceof Error ? err.message : "TMX import failed.");
-                      }
-                      e.target.value = "";
-                    }}
-                  />
-                  <button
-                    type="button"
-                    data-testid="tm-export-tmx-btn"
-                    className="btn btn-xs"
-                    disabled={exportingTmx}
-                    onClick={() => void handleExportTmx(activeTm.id)}
-                  >
-                    <Download size={12} /> Export TMX
-                  </button>
-                  {canDeleteResource && (
+                {canManageResources && (
+                  <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                    <select
+                      aria-label="TMX conflict policy"
+                      className="select"
+                      style={{ width: 155, height: 30, fontSize: 12 }}
+                      value={conflictPolicy}
+                      onChange={(e) => setConflictPolicy(e.target.value)}
+                    >
+                      <option value="keep_existing">TMX: Keep Existing</option>
+                      <option value="overwrite_with_imported">TMX: Overwrite Existing</option>
+                      <option value="keep_both_unapproved">TMX: Keep Variants</option>
+                    </select>
                     <button
                       type="button"
-                      className="btn btn-danger btn-xs"
-                      onClick={async () => {
-                        await api.deleteTm(activeTm.id);
-                        setSelectedTmId(null);
-                        await loadTms();
-                      }}
+                      className="btn btn-xs"
+                      onClick={() => tmxInputRef.current?.click()}
                     >
-                      <Trash2 size={12} /> Delete
+                      <Upload size={12} /> Import TMX
                     </button>
-                  )}
-                </div>
+                    <input
+                      ref={tmxInputRef}
+                      type="file"
+                      accept=".tmx,.xml"
+                      style={{ display: "none" }}
+                      onChange={async (e) => {
+                        const f = e.target.files?.[0];
+                        if (!f) return;
+                        try {
+                          const r = await api.importTmx(activeTm.id, f, conflictPolicy);
+                          setMessage(
+                            `TMX Imported: ${r.entries_imported} added, ${r.entries_updated} updated, ${r.duplicates_skipped} duplicates skipped.`
+                          );
+                          await loadTms();
+                          await loadEntries();
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : "TMX import failed.");
+                        }
+                        e.target.value = "";
+                      }}
+                    />
+                    <button
+                      type="button"
+                      data-testid="tm-export-tmx-btn"
+                      className="btn btn-xs"
+                      disabled={exportingTmx}
+                      onClick={() => void handleExportTmx(activeTm.id)}
+                    >
+                      <Download size={12} /> Export TMX
+                    </button>
+                    {canDeleteResource && (
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-xs"
+                        onClick={async () => {
+                          await api.deleteTm(activeTm.id);
+                          setSelectedTmId(null);
+                          await loadTms();
+                        }}
+                      >
+                        <Trash2 size={12} /> Delete
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="card-body">
-                {/* Add Manual Translation Unit */}
-                <form
-                  onSubmit={async (e) => {
-                    e.preventDefault();
-                    if (!entrySrc.trim() || !entryTgt.trim()) return;
-                    await api.addTmEntry(activeTm.id, {
-                      source_text: entrySrc.trim(),
-                      target_text: entryTgt.trim(),
-                    });
-                    setEntrySrc("");
-                    setEntryTgt("");
-                    await loadTms();
-                    await loadEntries();
-                  }}
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "1fr 1fr auto",
-                    gap: 8,
-                    marginBottom: 12,
-                  }}
-                >
-                  <input
-                    className="input"
-                    placeholder={`Source segment (${activeTm.source_locale})`}
-                    value={entrySrc}
-                    onChange={(e) => setEntrySrc(e.target.value)}
-                    required
-                  />
-                  <input
-                    className="input"
-                    placeholder={`Target translation (${activeTm.target_locale})`}
-                    value={entryTgt}
-                    onChange={(e) => setEntryTgt(e.target.value)}
-                    required
-                  />
-                  <button type="submit" className="btn btn-primary">
-                    <Plus size={14} /> Add Unit
-                  </button>
-                </form>
+                {/* Add Manual Translation Unit (Managers only) */}
+                {canManageResources && (
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (!entrySrc.trim() || !entryTgt.trim()) return;
+                      await api.addTmEntry(activeTm.id, {
+                        source_text: entrySrc.trim(),
+                        target_text: entryTgt.trim(),
+                      });
+                      setEntrySrc("");
+                      setEntryTgt("");
+                      await loadTms();
+                      await loadEntries();
+                    }}
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "1fr 1fr auto",
+                      gap: 8,
+                      marginBottom: 12,
+                    }}
+                  >
+                    <input
+                      className="input"
+                      placeholder={`Source segment (${activeTm.source_locale})`}
+                      value={entrySrc}
+                      onChange={(e) => setEntrySrc(e.target.value)}
+                      required
+                    />
+                    <input
+                      className="input"
+                      placeholder={`Target translation (${activeTm.target_locale})`}
+                      value={entryTgt}
+                      onChange={(e) => setEntryTgt(e.target.value)}
+                      required
+                    />
+                    <button type="submit" className="btn btn-primary">
+                      <Plus size={14} /> Add Unit
+                    </button>
+                  </form>
+                )}
 
                 <div style={{ position: "relative", marginBottom: 12 }}>
                   <Search size={13} style={{ position: "absolute", left: 9, top: 9, color: "var(--text-muted)" }} />
@@ -416,8 +426,9 @@ export const TermbaseManagementView: React.FC<{ currentRole: UserRole }> = ({
   );
   const importRef = useRef<HTMLInputElement | null>(null);
 
-  const canDeleteResource = currentRole === "admin" || currentRole === "pm";
-  const canEditConcept = currentRole !== "translator";
+  const canManageResources = isOrgManagerRole(currentRole);
+  const canDeleteResource = canManageResources;
+  const canEditConcept = canManageResources;
 
   const loadTbs = useCallback(async () => {
     const res = await api.listTermbases();
@@ -518,54 +529,58 @@ export const TermbaseManagementView: React.FC<{ currentRole: UserRole }> = ({
             </div>
           </div>
 
-          <div className="card">
-            <div className="card-header">
-              <h2 className="card-title">Create Termbase</h2>
+          {canManageResources && (
+            <div className="card">
+              <div className="card-header">
+                <h2 className="card-title">Create Termbase</h2>
+              </div>
+              <form
+                className="card-body"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!tbName.trim()) return;
+                  const created = await api.createTermbase({
+                    name: tbName.trim(),
+                    description: tbDesc.trim(),
+                  });
+                  setTbName("");
+                  setTbDesc("");
+                  setSelectedTbId(created.id);
+                  await loadTbs();
+                }}
+              >
+                <div style={{ marginBottom: 8 }}>
+                  <label className="field-label">Termbase Name</label>
+                  <input
+                    className="input"
+                    placeholder="e.g., Official Procurement Glossary"
+                    value={tbName}
+                    onChange={(e) => setTbName(e.target.value)}
+                    required
+                  />
+                </div>
+                <div style={{ marginBottom: 10 }}>
+                  <label className="field-label">Description</label>
+                  <input
+                    className="input"
+                    value={tbDesc}
+                    onChange={(e) => setTbDesc(e.target.value)}
+                  />
+                </div>
+                <button type="submit" className="btn btn-primary" style={{ width: "100%" }}>
+                  <Plus size={14} /> Create Termbase
+                </button>
+              </form>
             </div>
-            <form
-              className="card-body"
-              onSubmit={async (e) => {
-                e.preventDefault();
-                if (!tbName.trim()) return;
-                const created = await api.createTermbase({
-                  name: tbName.trim(),
-                  description: tbDesc.trim(),
-                });
-                setTbName("");
-                setTbDesc("");
-                setSelectedTbId(created.id);
-                await loadTbs();
-              }}
-            >
-              <div style={{ marginBottom: 8 }}>
-                <label className="field-label">Termbase Name</label>
-                <input
-                  className="input"
-                  placeholder="e.g., Official Procurement Glossary"
-                  value={tbName}
-                  onChange={(e) => setTbName(e.target.value)}
-                  required
-                />
-              </div>
-              <div style={{ marginBottom: 10 }}>
-                <label className="field-label">Description</label>
-                <input
-                  className="input"
-                  value={tbDesc}
-                  onChange={(e) => setTbDesc(e.target.value)}
-                />
-              </div>
-              <button type="submit" className="btn btn-primary" style={{ width: "100%" }}>
-                <Plus size={14} /> Create Termbase
-              </button>
-            </form>
-          </div>
+          )}
         </div>
 
         <div className="card">
           {!activeTb ? (
             <div className="card-body" style={{ color: "var(--text-secondary)" }}>
-              Select or create a Termbase on the left to manage terminology concepts.
+              {canManageResources
+                ? "Select or create a Termbase on the left to manage terminology concepts."
+                : "Select an assigned project Termbase on the left to inspect terminology concepts."}
             </div>
           ) : (
             <>
@@ -575,154 +590,158 @@ export const TermbaseManagementView: React.FC<{ currentRole: UserRole }> = ({
                     <BookOpen size={15} /> {activeTb.name}
                   </h2>
                 </div>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <button
-                    type="button"
-                    className="btn btn-xs"
-                    onClick={() => importRef.current?.click()}
-                  >
-                    <Upload size={12} /> Import TBX / CSV
-                  </button>
-                  <input
-                    ref={importRef}
-                    type="file"
-                    accept=".tbx,.csv,.xml"
-                    style={{ display: "none" }}
-                    onChange={async (e) => {
-                      const f = e.target.files?.[0];
-                      if (!f) return;
-                      try {
-                        const r = await api.importGlossary(activeTb.id, f, srcLocale, tgtLocale);
-                        setError(null);
-                        setMessage(
-                          `Imported ${r.concepts_imported} concepts (${r.terms_imported} terms).`
-                        );
-                        await loadTbs();
-                        await loadConcepts();
-                      } catch (err) {
-                        setError(
-                          err instanceof Error ? err.message : "Glossary import failed."
-                        );
-                      }
-                      e.target.value = "";
-                    }}
-                  />
-                  <button
-                    type="button"
-                    data-testid="tb-export-tbx-btn"
-                    className="btn btn-xs"
-                    disabled={exportingFormat === "tbx"}
-                    onClick={() => void handleExportTermbase(activeTb.id, "tbx")}
-                  >
-                    <Download size={12} /> Export TBX
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="tb-export-csv-btn"
-                    className="btn btn-xs"
-                    disabled={exportingFormat === "csv"}
-                    onClick={() => void handleExportTermbase(activeTb.id, "csv")}
-                  >
-                    <Download size={12} /> Export CSV
-                  </button>
-                  {canDeleteResource && (
+                {canManageResources && (
+                  <div style={{ display: "flex", gap: 6 }}>
                     <button
                       type="button"
-                      className="btn btn-danger btn-xs"
-                      onClick={async () => {
-                        await api.deleteTermbase(activeTb.id);
-                        setSelectedTbId(null);
-                        await loadTbs();
-                      }}
+                      className="btn btn-xs"
+                      onClick={() => importRef.current?.click()}
                     >
-                      <Trash2 size={12} />
+                      <Upload size={12} /> Import TBX / CSV
                     </button>
-                  )}
-                </div>
+                    <input
+                      ref={importRef}
+                      type="file"
+                      accept=".tbx,.csv,.xml"
+                      style={{ display: "none" }}
+                      onChange={async (e) => {
+                        const f = e.target.files?.[0];
+                        if (!f) return;
+                        try {
+                          const r = await api.importGlossary(activeTb.id, f, srcLocale, tgtLocale);
+                          setError(null);
+                          setMessage(
+                            `Imported ${r.concepts_imported} concepts (${r.terms_imported} terms).`
+                          );
+                          await loadTbs();
+                          await loadConcepts();
+                        } catch (err) {
+                          setError(
+                            err instanceof Error ? err.message : "Glossary import failed."
+                          );
+                        }
+                        e.target.value = "";
+                      }}
+                    />
+                    <button
+                      type="button"
+                      data-testid="tb-export-tbx-btn"
+                      className="btn btn-xs"
+                      disabled={exportingFormat === "tbx"}
+                      onClick={() => void handleExportTermbase(activeTb.id, "tbx")}
+                    >
+                      <Download size={12} /> Export TBX
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="tb-export-csv-btn"
+                      className="btn btn-xs"
+                      disabled={exportingFormat === "csv"}
+                      onClick={() => void handleExportTermbase(activeTb.id, "csv")}
+                    >
+                      <Download size={12} /> Export CSV
+                    </button>
+                    {canDeleteResource && (
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-xs"
+                        onClick={async () => {
+                          await api.deleteTermbase(activeTb.id);
+                          setSelectedTbId(null);
+                          await loadTbs();
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="card-body">
-                <form
-                  onSubmit={async (e) => {
-                    e.preventDefault();
-                    if (!srcTerm.trim() || !tgtTerm.trim()) return;
-                    await api.addConcept(activeTb.id, {
-                      domain,
-                      definition,
-                      terms: [
-                        { locale: srcLocale, term_text: srcTerm.trim(), status: "preferred" },
-                        { locale: tgtLocale, term_text: tgtTerm.trim(), status: tgtStatus },
-                      ],
-                    });
-                    setSrcTerm("");
-                    setTgtTerm("");
-                    setDefinition("");
-                    await loadTbs();
-                    await loadConcepts();
-                  }}
-                  style={{
-                    padding: 12,
-                    background: "var(--bg-subtle)",
-                    borderRadius: 6,
-                    border: "1px solid var(--border)",
-                    marginBottom: 14,
-                  }}
-                >
-                  <div style={{ display: "grid", gridTemplateColumns: "95px 1fr 95px 1fr 125px auto", gap: 6, marginBottom: 8 }}>
-                    <input
-                      className="input"
-                      value={srcLocale}
-                      onChange={(e) => setSrcLocale(e.target.value)}
-                    />
-                    <input
-                      className="input"
-                      placeholder="Source term"
-                      value={srcTerm}
-                      onChange={(e) => setSrcTerm(e.target.value)}
-                      required
-                    />
-                    <input
-                      className="input"
-                      value={tgtLocale}
-                      onChange={(e) => setTgtLocale(e.target.value)}
-                    />
-                    <input
-                      className="input"
-                      placeholder="Target term"
-                      value={tgtTerm}
-                      onChange={(e) => setTgtTerm(e.target.value)}
-                      required
-                    />
-                    <select
-                      className="select"
-                      value={tgtStatus}
-                      onChange={(e) =>
-                        setTgtStatus(e.target.value as "preferred" | "admitted" | "forbidden")
-                      }
-                    >
-                      <option value="preferred">Preferred</option>
-                      <option value="admitted">Admitted</option>
-                      <option value="forbidden">Forbidden</option>
-                    </select>
-                    <button type="submit" className="btn btn-primary">
-                      Add Concept
-                    </button>
-                  </div>
-                  <div style={{ display: "grid", gridTemplateColumns: "160px 1fr", gap: 6 }}>
-                    <input
-                      className="input"
-                      placeholder="Domain"
-                      value={domain}
-                      onChange={(e) => setDomain(e.target.value)}
-                    />
-                    <input
-                      className="input"
-                      placeholder="Concept definition / usage note (optional)"
-                      value={definition}
-                      onChange={(e) => setDefinition(e.target.value)}
-                    />
-                  </div>
-                </form>
+                {canManageResources && (
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (!srcTerm.trim() || !tgtTerm.trim()) return;
+                      await api.addConcept(activeTb.id, {
+                        domain,
+                        definition,
+                        terms: [
+                          { locale: srcLocale, term_text: srcTerm.trim(), status: "preferred" },
+                          { locale: tgtLocale, term_text: tgtTerm.trim(), status: tgtStatus },
+                        ],
+                      });
+                      setSrcTerm("");
+                      setTgtTerm("");
+                      setDefinition("");
+                      await loadTbs();
+                      await loadConcepts();
+                    }}
+                    style={{
+                      padding: 12,
+                      background: "var(--bg-subtle)",
+                      borderRadius: 6,
+                      border: "1px solid var(--border)",
+                      marginBottom: 14,
+                    }}
+                  >
+                    <div style={{ display: "grid", gridTemplateColumns: "95px 1fr 95px 1fr 125px auto", gap: 6, marginBottom: 8 }}>
+                      <input
+                        className="input"
+                        value={srcLocale}
+                        onChange={(e) => setSrcLocale(e.target.value)}
+                      />
+                      <input
+                        className="input"
+                        placeholder="Source term"
+                        value={srcTerm}
+                        onChange={(e) => setSrcTerm(e.target.value)}
+                        required
+                      />
+                      <input
+                        className="input"
+                        value={tgtLocale}
+                        onChange={(e) => setTgtLocale(e.target.value)}
+                      />
+                      <input
+                        className="input"
+                        placeholder="Target term"
+                        value={tgtTerm}
+                        onChange={(e) => setTgtTerm(e.target.value)}
+                        required
+                      />
+                      <select
+                        className="select"
+                        value={tgtStatus}
+                        onChange={(e) =>
+                          setTgtStatus(e.target.value as "preferred" | "admitted" | "forbidden")
+                        }
+                      >
+                        <option value="preferred">Preferred</option>
+                        <option value="admitted">Admitted</option>
+                        <option value="forbidden">Forbidden</option>
+                      </select>
+                      <button type="submit" className="btn btn-primary">
+                        Add Concept
+                      </button>
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "160px 1fr", gap: 6 }}>
+                      <input
+                        className="input"
+                        placeholder="Domain"
+                        value={domain}
+                        onChange={(e) => setDomain(e.target.value)}
+                      />
+                      <input
+                        className="input"
+                        placeholder="Concept definition / usage note (optional)"
+                        value={definition}
+                        onChange={(e) => setDefinition(e.target.value)}
+                      />
+                    </div>
+                  </form>
+                )}
 
                 <input
                   className="input"

@@ -21,8 +21,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
+E2E_DEMO_PW="RunAllLiveE2e!2026"
 export TMU_CAT_DATABASE_URL="sqlite:///${TMP_E2E_DIR}/ui_e2e.sqlite3"
 export TMU_CAT_STORAGE_ROOT="${TMP_E2E_DIR}/storage"
+export TMU_CAT_REQUIRE_AUTHENTICATED_SESSION="true"
+export TMU_CAT_ALLOW_DEV_ACTOR_HEADER="false"
+export TMU_CAT_DEFAULT_DEMO_PASSWORD="${E2E_DEMO_PW}"
 
 (
   cd backend
@@ -37,6 +41,13 @@ for _ in $(seq 1 40); do
   sleep 0.2
 done
 
-TMU_CAT_LIVE_API_ORIGIN="http://127.0.0.1:18089" npm test --prefix frontend
+TMU_CAT_LIVE_API_ORIGIN="http://127.0.0.1:18089" \
+TMU_CAT_E2E_PASSWORD="${E2E_DEMO_PW}" \
+TMU_CAT_E2E_TRANSLATOR_EMAIL="translator@tmu.local" \
+TMU_CAT_E2E_REVIEWER_EMAIL="reviewer@tmu.local" \
+TMU_CAT_E2E_PM_EMAIL="pm@tmu.local" \
+TMU_CAT_E2E_CLIENT_EMAIL="client@tmu.local" \
+TMU_CAT_E2E_ADMIN_EMAIL="admin@tmu.local" \
+npm test --prefix frontend
 
 echo "==> ALL BACKEND + UNMOCKED LIVE FRONTEND E2E SUITES PASSED!"

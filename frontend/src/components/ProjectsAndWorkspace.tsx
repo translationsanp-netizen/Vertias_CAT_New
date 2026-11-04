@@ -34,6 +34,7 @@ import {
   formatDeliveryStatusLabel,
   formatLifecycleStageLabel,
 } from "./DeliveryAndHandoverViews";
+import { isOrgManagerRole } from "../types/cat";
 import type {
   ActorSummary,
   DeliveryPackageDto,
@@ -143,7 +144,7 @@ export const ProjectsListView: React.FC<{
     }
   };
 
-  const canManageProjects = currentRole === "admin" || currentRole === "pm";
+  const canManageProjects = isOrgManagerRole(currentRole);
 
   return (
     <div className="page-container">
@@ -151,12 +152,16 @@ export const ProjectsListView: React.FC<{
         <div>
           <h1 className="page-title">Projects Portfolio</h1>
           <p className="page-subtitle">
-            Manage localization projects, language pairs, linguistic resource bindings, assignments, and retention lifecycle.
+            {canManageProjects
+              ? "Manage localization projects, language pairs, linguistic resource bindings, assignments, and retention lifecycle."
+              : "View assigned localization projects, open CAT workspaces, and track translation and review progress."}
           </p>
         </div>
-        <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(true)}>
-          <Plus size={14} /> Create Project
-        </button>
+        {canManageProjects && (
+          <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(true)}>
+            <Plus size={14} /> Create Project
+          </button>
+        )}
       </div>
 
       {error && <div className="banner banner-error">{error}</div>}
@@ -322,7 +327,7 @@ export const ProjectsListView: React.FC<{
       </div>
 
       {/* Structured Create Project Modal */}
-      {createOpen && (
+      {canManageProjects && createOpen && (
         <div className="modal-backdrop" onClick={() => setCreateOpen(false)}>
           <div className="modal-dialog" onClick={(e) => e.stopPropagation()}>
             <div className="card-header">
@@ -621,17 +626,18 @@ export const ProjectDetailView: React.FC<{
   const [selectedClientCanAck, setSelectedClientCanAck] = useState(true);
 
   const loadDeliveryGovernance = useCallback(async () => {
+    if (!isOrgManagerRole(currentRole)) {
+      return;
+    }
     const pkgRes = await api
       .listDeliveryPackages({ project_id: projectId })
       .catch(() => null);
     if (pkgRes && Array.isArray(pkgRes.items)) {
       setDeliveryPackages(pkgRes.items);
     }
-    if (currentRole === "admin" || currentRole === "pm") {
-      const accessRes = await api.getProjectClientAccess(projectId).catch(() => null);
-      if (accessRes && Array.isArray(accessRes.memberships)) {
-        setClientAccess(accessRes);
-      }
+    const accessRes = await api.getProjectClientAccess(projectId).catch(() => null);
+    if (accessRes && Array.isArray(accessRes.memberships)) {
+      setClientAccess(accessRes);
     }
   }, [projectId, currentRole]);
 
@@ -677,7 +683,7 @@ export const ProjectDetailView: React.FC<{
   }, [projectId]);
 
   useEffect(() => {
-    if (activeTab !== "resources" || (currentRole !== "admin" && currentRole !== "pm")) {
+    if (activeTab !== "resources" || !isOrgManagerRole(currentRole)) {
       return;
     }
     void Promise.all([
@@ -749,13 +755,12 @@ export const ProjectDetailView: React.FC<{
   const handleAddTerm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!project?.primary_termbase_id || !srcTerm.trim() || !tgtTerm.trim()) return;
-    await api.addConcept(project.primary_termbase_id, {
+    await api.quickAddProjectTerm(project.id, {
+      termbase_id: project.primary_termbase_id,
+      source_term: srcTerm.trim(),
+      target_term: tgtTerm.trim(),
+      target_status: termStatus,
       domain: project.domain || "general",
-      definition: "",
-      terms: [
-        { locale: project.source_locale, term_text: srcTerm.trim(), status: "preferred" },
-        { locale: project.target_locale, term_text: tgtTerm.trim(), status: termStatus },
-      ],
     });
     setSrcTerm("");
     setTgtTerm("");
@@ -774,8 +779,8 @@ export const ProjectDetailView: React.FC<{
     );
   }
 
-  const canManage = currentRole === "admin" || currentRole === "pm";
-  const canAssign = currentRole === "admin" || currentRole === "pm" || currentRole === "reviewer";
+  const canManage = isOrgManagerRole(currentRole);
+  const canAssign = canManage;
 
   return (
     <div className="page-container">
@@ -800,35 +805,37 @@ export const ProjectDetailView: React.FC<{
           </p>
         </div>
 
-        <div style={{ display: "flex", gap: 8 }}>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={handleGenerateSampleDocx}
-            disabled={Boolean(busyMessage) || project.status === "archived"}
-          >
-            <FilePlus2 size={14} /> Generate Rich Sample DOCX
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={Boolean(busyMessage) || project.status === "archived"}
-          >
-            <Upload size={14} /> Upload .docx
-          </button>
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".docx"
-            style={{ display: "none" }}
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) void handleUploadFile(f);
-              e.target.value = "";
-            }}
-          />
-        </div>
+        {canManage && (
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={handleGenerateSampleDocx}
+              disabled={Boolean(busyMessage) || project.status === "archived"}
+            >
+              <FilePlus2 size={14} /> Generate Rich Sample DOCX
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={Boolean(busyMessage) || project.status === "archived"}
+            >
+              <Upload size={14} /> Upload .docx
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".docx"
+              style={{ display: "none" }}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void handleUploadFile(f);
+                e.target.value = "";
+              }}
+            />
+          </div>
+        )}
       </div>
 
       {busyMessage && <div className="banner banner-info">{busyMessage}</div>}
@@ -863,15 +870,17 @@ export const ProjectDetailView: React.FC<{
         >
           <Download size={14} /> Deliveries & Exports ({deliveries.length})
         </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "activity"}
-          className={`tab-btn ${activeTab === "activity" ? "active" : ""}`}
-          onClick={() => setActiveTab("activity")}
-        >
-          <History size={14} /> Audit History ({project.audit_events.length})
-        </button>
+        {canManage && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "activity"}
+            className={`tab-btn ${activeTab === "activity" ? "active" : ""}`}
+            onClick={() => setActiveTab("activity")}
+          >
+            <History size={14} /> Audit History ({project.audit_events.length})
+          </button>
+        )}
         {canManage && (
           <button
             type="button"
@@ -888,57 +897,59 @@ export const ProjectDetailView: React.FC<{
       {/* TAB 1: DOCUMENTS, INGESTION & VERSION LINEAGE */}
       {activeTab === "documents" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-          {/* Drag-and-drop OOXML Upload Card */}
-          <div
-            className={`dropzone ${dragging ? "dragging" : ""}`}
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDragging(true);
-            }}
-            onDragLeave={() => setDragging(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setDragging(false);
-              const f = e.dataTransfer.files?.[0];
-              if (f) void handleUploadFile(f);
-            }}
-          >
-            <div style={{ fontWeight: 600, marginBottom: 4 }}>
-              Drop a Microsoft Word <code>.docx</code> file here to parse & segment, or re-upload an updated version to auto-leverage confirmed segments
+          {/* Drag-and-drop OOXML Upload Card (Managers only) */}
+          {canManage && (
+            <div
+              className={`dropzone ${dragging ? "dragging" : ""}`}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragging(true);
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragging(false);
+                const f = e.dataTransfer.files?.[0];
+                if (f) void handleUploadFile(f);
+              }}
+            >
+              <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                Drop a Microsoft Word <code>.docx</code> file here to parse & segment, or re-upload an updated version to auto-leverage confirmed segments
+              </div>
+              <div style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 10 }}>
+                Full OOXML structural preservation: headings, tables, merged cells, lists, inline formatting tags, headers/footers, footnotes, and comments.{" "}
+                <span>
+                  (v1 native format: <code>.docx</code> only; <code>.pptx</code>, <code>.xlsx</code>, <code>.idml</code>, and scanned PDF OCR require future format filters.)
+                </span>
+              </div>
+              <div style={{ display: "inline-flex", gap: 14, flexWrap: "wrap", fontSize: 12 }}>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <input
+                    type="checkbox"
+                    checked={extractHeaders}
+                    onChange={(e) => setExtractHeaders(e.target.checked)}
+                  />
+                  Extract Headers & Footers
+                </label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <input
+                    type="checkbox"
+                    checked={extractFootnotes}
+                    onChange={(e) => setExtractFootnotes(e.target.checked)}
+                  />
+                  Extract Footnotes & Endnotes
+                </label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <input
+                    type="checkbox"
+                    checked={extractComments}
+                    onChange={(e) => setExtractComments(e.target.checked)}
+                  />
+                  Extract Document Comments
+                </label>
+              </div>
             </div>
-            <div style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 10 }}>
-              Full OOXML structural preservation: headings, tables, merged cells, lists, inline formatting tags, headers/footers, footnotes, and comments.{" "}
-              <span>
-                (v1 native format: <code>.docx</code> only; <code>.pptx</code>, <code>.xlsx</code>, <code>.idml</code>, and scanned PDF OCR require future format filters.)
-              </span>
-            </div>
-            <div style={{ display: "inline-flex", gap: 14, flexWrap: "wrap", fontSize: 12 }}>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                <input
-                  type="checkbox"
-                  checked={extractHeaders}
-                  onChange={(e) => setExtractHeaders(e.target.checked)}
-                />
-                Extract Headers & Footers
-              </label>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                <input
-                  type="checkbox"
-                  checked={extractFootnotes}
-                  onChange={(e) => setExtractFootnotes(e.target.checked)}
-                />
-                Extract Footnotes & Endnotes
-              </label>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                <input
-                  type="checkbox"
-                  checked={extractComments}
-                  onChange={(e) => setExtractComments(e.target.checked)}
-                />
-                Extract Document Comments
-              </label>
-            </div>
-          </div>
+          )}
 
           {/* Active Ready Documents Table (len === active_documents_count guaranteed!) */}
           <div className="card">
@@ -1261,7 +1272,7 @@ export const ProjectDetailView: React.FC<{
                 <Database size={15} /> Translation Memory Cascade ({tmBindingsDraft.length})
               </h2>
               <div style={{ display: "inline-flex", gap: 6 }}>
-                {project.primary_tm_id && (() => {
+                {canManage && project.primary_tm_id && (() => {
                   const linkedTmId = project.primary_tm_id;
                   return (
                     <button

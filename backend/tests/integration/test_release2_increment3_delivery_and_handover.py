@@ -159,6 +159,8 @@ def test_single_and_bulk_delivery_packaging_manifest_supporting_files_and_zip_in
                 "client_name": "Ministry of Finance Legal",
                 "source_locale": "en-US",
                 "target_locale": "fa-AF",
+                "default_translator_id": settings.default_translator_id,
+                "default_reviewer_id": settings.default_reviewer_id,
             },
         ).json()
         project_id = proj["id"]
@@ -364,6 +366,8 @@ def test_post_approval_edit_invalidation_delivered_immutability_and_controlled_r
                 "name": "Controlled Revision Lifecycle Project",
                 "source_locale": "en-US",
                 "target_locale": "fa-AF",
+                "default_translator_id": settings.default_translator_id,
+                "default_reviewer_id": settings.default_reviewer_id,
             },
         ).json()
         project_id = proj["id"]
@@ -596,12 +600,24 @@ def test_client_handover_portal_security_zero_internal_leakage_and_acknowledgeme
         proj_a = client.post(
             "/api/v1/projects",
             headers=pm_hdr,
-            json={"name": "Client Authorized Project A", "source_locale": "en-US", "target_locale": "fa-AF"},
+            json={
+                "name": "Client Authorized Project A",
+                "source_locale": "en-US",
+                "target_locale": "fa-AF",
+                "default_translator_id": settings.default_translator_id,
+                "default_reviewer_id": settings.default_reviewer_id,
+            },
         ).json()
         proj_b = client.post(
             "/api/v1/projects",
             headers=pm_hdr,
-            json={"name": "Other Confidential Project B", "source_locale": "en-US", "target_locale": "ps-AF"},
+            json={
+                "name": "Other Confidential Project B",
+                "source_locale": "en-US",
+                "target_locale": "ps-AF",
+                "default_translator_id": settings.default_translator_id,
+                "default_reviewer_id": settings.default_reviewer_id,
+            },
         ).json()
 
         doc_a = client.post(
@@ -808,7 +824,13 @@ def test_cross_org_isolation_rbac_and_corrupted_or_missing_artifact_safety(
         proj_a = client.post(
             "/api/v1/projects",
             headers=pm_a,
-            json={"name": "Org A Protected Project", "source_locale": "en-US", "target_locale": "fa-AF"},
+            json={
+                "name": "Org A Protected Project",
+                "source_locale": "en-US",
+                "target_locale": "fa-AF",
+                "default_translator_id": settings.default_translator_id,
+                "default_reviewer_id": settings.default_reviewer_id,
+            },
         ).json()
         doc_a = client.post(
             f"/api/v1/projects/{proj_a['id']}/documents",
@@ -851,7 +873,7 @@ def test_cross_org_isolation_rbac_and_corrupted_or_missing_artifact_safety(
             == 404
         )
         assert (
-            client.get(f"/api/v1/documents/{doc_a['id']}/lifecycle", headers=pm_b).status_code == 403
+            client.get(f"/api/v1/documents/{doc_a['id']}/lifecycle", headers=pm_b).status_code == 404
         )
         assert client.get("/api/v1/handover/deliveries", headers=cl_b).json()["items"] == []
         assert (
@@ -909,6 +931,8 @@ def test_large_streaming_bulk_package_and_delivery_reporting_query_budget(
                 "client_name": "Central Statistics Office",
                 "source_locale": "en-US",
                 "target_locale": "fa-AF",
+                "default_translator_id": settings.default_translator_id,
+                "default_reviewer_id": settings.default_reviewer_id,
             },
         ).json()
         project_id = proj["id"]

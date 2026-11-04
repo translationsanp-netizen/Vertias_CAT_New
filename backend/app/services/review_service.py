@@ -37,7 +37,11 @@ from app.domain.diagnostics import (
     DiagnosticErrorCode,
     ProcessingStage,
 )
-from app.domain.lifecycle import compute_document_content_sha256
+from app.domain.lifecycle import (
+    assert_document_mutable_for_edit,
+    compute_document_content_sha256,
+    invalidate_document_approval_if_needed,
+)
 from app.domain.tags import (
     TagSpec,
     extract_tag_tokens_snapshot,
@@ -49,6 +53,11 @@ from app.domain.tracked_changes import (
 )
 from app.qa.engine import evaluate_document_inconsistencies, evaluate_segment_qa
 from app.security.auth import ActorContext
+from app.security.permissions import (
+    assert_segment_access,
+    emit_org_notification,
+    is_sfv_accessible_to_actor,
+)
 from app.services.audit_service import record_audit_event
 from app.services.document_service import (
     get_document_details,
@@ -223,12 +232,8 @@ def list_segment_tracked_changes(
     actor: ActorContext,
 ) -> dict[str, Any]:
     seg = session.get(Segment, segment_id)
-    if seg is None or seg.organisation_id != actor.organisation_id:
-        raise CatDomainError(
-            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-            f"Segment '{segment_id}' not found.",
-            http_status=404,
-        )
+    assert_segment_access(session, seg, actor)
+    assert seg is not None
 
     stmt = (
         select(SegmentTrackedChange)
@@ -327,12 +332,8 @@ def propose_segment_tracked_changes(
     """Create persistent AST-safe tracked changes from a reviewer edit."""
     _require_review_role(actor, "propose tracked changes")
     seg = session.get(Segment, segment_id)
-    if seg is None or seg.organisation_id != actor.organisation_id:
-        raise CatDomainError(
-            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-            f"Segment '{segment_id}' not found.",
-            http_status=404,
-        )
+    assert_segment_access(session, seg, actor, require_reviewer_assignment=True)
+    assert seg is not None
     req_status = (
         "confirmed"
         if seg.status in {"confirmed", "reviewed"}
@@ -402,10 +403,22 @@ def decide_tracked_change(
         stmt = stmt.with_for_update()
 
     seg = session.scalar(stmt)
+    doc_model, sfv_row, project = assert_segment_access(
+        session,
+        seg,
+        actor,
+        require_reviewer_assignment=True,
+        rollback_on_error=True,
+    )
     assert seg is not None
     node = session.get(DocumentNode, seg.node_id)
-    project = session.get(Project, seg.project_id)
-    assert node is not None and project is not None
+    assert node is not None
+    assert_document_mutable_for_edit(
+        session,
+        sfv_row,
+        document_id=doc_model.id,
+        rollback_on_error=True,
+    )
 
     if based_on_revision_no != seg.current_revision_no:
         base_rev = next((r for r in seg.revisions if r.revision_no == based_on_revision_no), None)
@@ -523,6 +536,15 @@ def decide_tracked_change(
     )
     seg.lease_user_id = actor.user_id
     seg.lease_expires_at = now_ts + timedelta(seconds=settings.segment_lease_seconds)
+    invalidate_document_approval_if_needed(
+        session,
+        sfv=sfv_row,
+        document_id=doc_model.id,
+        segment_ordinal=seg.ordinal,
+        new_revision_no=new_rev_no,
+        actor=actor,
+        action_description=f"tracked change {target_tc.status}",
+    )
 
     remaining_pending = sum(1 for item in seg.tracked_changes if item.status == "pending")
     tm_updated = False
@@ -617,17 +639,22 @@ def decide_all_segment_tracked_changes(
         stmt = stmt.with_for_update()
 
     seg = session.scalar(stmt)
-    if seg is None:
-        session.rollback()
-        raise CatDomainError(
-            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-            f"Segment '{segment_id}' not found.",
-            http_status=404,
-        )
-
+    doc_model, sfv_row, project = assert_segment_access(
+        session,
+        seg,
+        actor,
+        require_reviewer_assignment=True,
+        rollback_on_error=True,
+    )
+    assert seg is not None
     node = session.get(DocumentNode, seg.node_id)
-    project = session.get(Project, seg.project_id)
-    assert node is not None and project is not None
+    assert node is not None
+    assert_document_mutable_for_edit(
+        session,
+        sfv_row,
+        document_id=doc_model.id,
+        rollback_on_error=True,
+    )
 
     if based_on_revision_no != seg.current_revision_no:
         base_rev = next((r for r in seg.revisions if r.revision_no == based_on_revision_no), None)
@@ -739,6 +766,15 @@ def decide_all_segment_tracked_changes(
     )
     seg.lease_user_id = actor.user_id
     seg.lease_expires_at = now_ts + timedelta(seconds=settings.segment_lease_seconds)
+    invalidate_document_approval_if_needed(
+        session,
+        sfv=sfv_row,
+        document_id=doc_model.id,
+        segment_ordinal=seg.ordinal,
+        new_revision_no=new_rev_no,
+        actor=actor,
+        action_description=f"tracked changes {clean_decision}ed",
+    )
 
     tm_updated = False
     if seg.status in {"confirmed", "reviewed"} and not has_blocking:
@@ -862,12 +898,8 @@ def list_segment_revisions(
             selectinload(Segment.tracked_changes),
         )
     )
-    if seg is None:
-        raise CatDomainError(
-            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-            f"Segment '{segment_id}' not found.",
-            http_status=404,
-        )
+    assert_segment_access(session, seg, actor)
+    assert seg is not None
 
     users_map = _load_users_map(session, {r.author_id for r in seg.revisions if r.author_id})
     created_tc_by_rev: dict[int, int] = {}
@@ -925,12 +957,8 @@ def compare_segment_revisions(
         .where(Segment.id == segment_id, Segment.organisation_id == actor.organisation_id)
         .options(selectinload(Segment.revisions), selectinload(Segment.inline_tags))
     )
-    if seg is None:
-        raise CatDomainError(
-            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-            f"Segment '{segment_id}' not found.",
-            http_status=404,
-        )
+    assert_segment_access(session, seg, actor)
+    assert seg is not None
 
     revs_by_no = {r.revision_no: r for r in seg.revisions}
     users_map = _load_users_map(session, {r.author_id for r in seg.revisions if r.author_id})
@@ -1011,12 +1039,8 @@ def restore_segment_revision(
         .where(Segment.id == segment_id, Segment.organisation_id == actor.organisation_id)
         .options(selectinload(Segment.revisions))
     )
-    if seg is None:
-        raise CatDomainError(
-            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-            f"Segment '{segment_id}' not found.",
-            http_status=404,
-        )
+    assert_segment_access(session, seg, actor)
+    assert seg is not None
 
     if target_revision_no == 0:
         restored_target_text = ""
@@ -1354,12 +1378,8 @@ def list_threaded_segment_comments(
     actor: ActorContext,
 ) -> dict[str, Any]:
     seg = session.get(Segment, segment_id)
-    if seg is None or seg.organisation_id != actor.organisation_id:
-        raise CatDomainError(
-            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-            "Segment not found.",
-            http_status=404,
-        )
+    assert_segment_access(session, seg, actor)
+    assert seg is not None
     rows = session.scalars(
         select(SegmentComment)
         .where(SegmentComment.segment_id == seg.id)
@@ -1456,12 +1476,8 @@ def create_threaded_segment_comment(
     actor: ActorContext,
 ) -> dict[str, Any]:
     seg = session.get(Segment, segment_id)
-    if seg is None or seg.organisation_id != actor.organisation_id:
-        raise CatDomainError(
-            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-            "Segment not found.",
-            http_status=404,
-        )
+    doc, sfv, proj = assert_segment_access(session, seg, actor)
+    assert seg is not None
 
     clean_body = body.strip()
     if not clean_body:
@@ -1480,6 +1496,8 @@ def create_threaded_segment_comment(
         )
     if kind == "return_for_correction":
         _require_review_role(actor, "return segment for correction")
+        assert_segment_access(session, seg, actor, require_reviewer_assignment=True)
+        assert_document_mutable_for_edit(session, sfv, document_id=doc.id)
 
     parent_row: SegmentComment | None = None
     if parent_comment_id:
@@ -1495,12 +1513,28 @@ def create_threaded_segment_comment(
                 http_status=404,
             )
 
-    mentioned_users = resolve_mentioned_org_users(
+    raw_mentioned_users = resolve_mentioned_org_users(
         session,
         organisation_id=actor.organisation_id,
         body=clean_body,
         explicit_user_ids=mentioned_user_ids,
     )
+    mentioned_users = [
+        mu
+        for mu in raw_mentioned_users
+        if is_sfv_accessible_to_actor(
+            sfv,
+            proj,
+            ActorContext(
+                user_id=mu.id,
+                organisation_id=mu.organisation_id,
+                email=mu.email,
+                display_name=mu.display_name,
+                role=mu.role,
+                auth_method="internal",
+            ),
+        )
+    ]
     resolved_mention_ids = [u.id for u in mentioned_users]
 
     row = SegmentComment(
@@ -1517,8 +1551,6 @@ def create_threaded_segment_comment(
     )
     session.add(row)
 
-    doc = session.get(DocumentModel, seg.document_id)
-    sfv = session.get(SourceFileVersion, doc.source_file_version_id) if doc else None
     notified_user_ids: set[str] = {actor.user_id}
 
     if kind == "return_for_correction":
@@ -1541,33 +1573,40 @@ def create_threaded_segment_comment(
                 comment=f"Returned for correction: {clean_body[:140]}",
             )
         )
+        invalidate_document_approval_if_needed(
+            session,
+            sfv=sfv,
+            document_id=doc.id,
+            segment_ordinal=seg.ordinal,
+            new_revision_no=next_rev,
+            actor=actor,
+            action_description="returned for correction",
+        )
         if sfv and sfv.assigned_translator_id and sfv.assigned_translator_id not in notified_user_ids:
-            session.add(
-                Notification(
-                    organisation_id=actor.organisation_id,
-                    recipient_user_id=sfv.assigned_translator_id,
-                    kind="segment_returned",
-                    title=f"Segment #{seg.ordinal} returned in {sfv.logical_filename}",
-                    body=clean_body[:240],
-                    link_path=f"/projects/{seg.project_id}/documents/{seg.document_id}/editor?seg={seg.ordinal}",
-                )
+            emit_org_notification(
+                session,
+                organisation_id=actor.organisation_id,
+                recipient_user_id=sfv.assigned_translator_id,
+                kind="segment_returned",
+                title=f"Segment #{seg.ordinal} returned in {sfv.logical_filename}",
+                body=clean_body[:240],
+                link_path=f"/projects/{seg.project_id}/documents/{seg.document_id}/editor?seg={seg.ordinal}",
             )
             notified_user_ids.add(sfv.assigned_translator_id)
 
-    # Notify mentioned organisation colleagues
+    # Notify mentioned organisation colleagues who hold document access
     doc_label = sfv.logical_filename if sfv else "document"
     for mu in mentioned_users:
         if mu.id in notified_user_ids:
             continue
-        session.add(
-            Notification(
-                organisation_id=actor.organisation_id,
-                recipient_user_id=mu.id,
-                kind="mention",
-                title=f"{actor.display_name} mentioned you on Seg #{seg.ordinal} ({doc_label})",
-                body=clean_body[:240],
-                link_path=f"/projects/{seg.project_id}/documents/{seg.document_id}/editor?seg={seg.ordinal}",
-            )
+        emit_org_notification(
+            session,
+            organisation_id=actor.organisation_id,
+            recipient_user_id=mu.id,
+            kind="mention",
+            title=f"{actor.display_name} mentioned you on Seg #{seg.ordinal} ({doc_label})",
+            body=clean_body[:240],
+            link_path=f"/projects/{seg.project_id}/documents/{seg.document_id}/editor?seg={seg.ordinal}",
         )
         notified_user_ids.add(mu.id)
 
@@ -1577,15 +1616,14 @@ def create_threaded_segment_comment(
         and parent_row.author_id
         and parent_row.author_id not in notified_user_ids
     ):
-        session.add(
-            Notification(
-                organisation_id=actor.organisation_id,
-                recipient_user_id=parent_row.author_id,
-                kind="comment_reply",
-                title=f"{actor.display_name} replied on Seg #{seg.ordinal} ({doc_label})",
-                body=clean_body[:240],
-                link_path=f"/projects/{seg.project_id}/documents/{seg.document_id}/editor?seg={seg.ordinal}",
-            )
+        emit_org_notification(
+            session,
+            organisation_id=actor.organisation_id,
+            recipient_user_id=parent_row.author_id,
+            kind="comment_reply",
+            title=f"{actor.display_name} replied on Seg #{seg.ordinal} ({doc_label})",
+            body=clean_body[:240],
+            link_path=f"/projects/{seg.project_id}/documents/{seg.document_id}/editor?seg={seg.ordinal}",
         )
         notified_user_ids.add(parent_row.author_id)
 
@@ -1632,6 +1670,8 @@ def toggle_segment_comment_resolution(
             "Comment not found.",
             http_status=404,
         )
+    seg = session.get(Segment, row.segment_id)
+    assert_segment_access(session, seg, actor)
 
     now_ts = utcnow()
     if resolved:
@@ -1660,17 +1700,15 @@ def toggle_segment_comment_resolution(
                 rep.reopened_by = actor.user_id
                 rep.reopened_at = now_ts
 
-    seg = session.get(Segment, row.segment_id)
     if not resolved and row.author_id and row.author_id != actor.user_id and seg is not None:
-        session.add(
-            Notification(
-                organisation_id=actor.organisation_id,
-                recipient_user_id=row.author_id,
-                kind="comment_reopened",
-                title=f"Discussion reopened on Seg #{seg.ordinal}",
-                body=row.body[:200],
-                link_path=f"/projects/{row.project_id}/documents/{row.document_id}/editor?seg={seg.ordinal}",
-            )
+        emit_org_notification(
+            session,
+            organisation_id=actor.organisation_id,
+            recipient_user_id=row.author_id,
+            kind="comment_reopened",
+            title=f"Discussion reopened on Seg #{seg.ordinal}",
+            body=row.body[:200],
+            link_path=f"/projects/{row.project_id}/documents/{row.document_id}/editor?seg={seg.ordinal}",
         )
 
     record_audit_event(
@@ -1871,6 +1909,7 @@ def submit_document_review_decision(
         )
 
     _require_review_role(actor, f"record review decision '{clean_decision}'")
+    assert_document_mutable_for_edit(session, sfv, document_id=doc.id)
     clean_reason = reason.strip()
 
     if clean_decision in {"rejected", "returned_for_revision"} and len(clean_reason) < 3:
@@ -1885,6 +1924,12 @@ def submit_document_review_decision(
 
     if clean_decision == "approved":
         gate_stats = validate_document_approval_gates(session, doc=doc, sfv=sfv, actor=actor)
+        if not is_sfv_accessible_to_actor(sfv, proj, actor, require_reviewer_assignment=True):
+            raise CatDomainError(
+                DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                "You are not assigned as the reviewer for this document.",
+                http_status=403,
+            )
         target_wf = "approved"
         if mark_confirmed_as_reviewed:
             confirmed_segs = session.scalars(
@@ -1916,6 +1961,12 @@ def submit_document_review_decision(
                 )
             gate_stats["reviewed_segments"] += len(confirmed_segs)
     else:
+        if not is_sfv_accessible_to_actor(sfv, proj, actor, require_reviewer_assignment=True):
+            raise CatDomainError(
+                DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                "You are not assigned as the reviewer for this document.",
+                http_status=403,
+            )
         target_wf = "in_translation"
         total_segs = int(
             session.scalar(select(func.count(Segment.id)).where(Segment.document_id == doc.id)) or 0
@@ -2032,27 +2083,25 @@ def submit_document_review_decision(
 
     if sfv.assigned_translator_id and sfv.assigned_translator_id != actor.user_id:
         if clean_decision == "approved":
-            session.add(
-                Notification(
-                    organisation_id=actor.organisation_id,
-                    recipient_user_id=sfv.assigned_translator_id,
-                    kind="approved",
-                    title=f"Approved: {sfv.logical_filename}",
-                    body=clean_reason or f"Reviewer {actor.display_name} approved '{sfv.logical_filename}'.",
-                    link_path=f"/projects/{proj.id}/documents/{doc.id}/editor",
-                )
+            emit_org_notification(
+                session,
+                organisation_id=actor.organisation_id,
+                recipient_user_id=sfv.assigned_translator_id,
+                kind="approved",
+                title=f"Approved: {sfv.logical_filename}",
+                body=clean_reason or f"Reviewer {actor.display_name} approved '{sfv.logical_filename}'.",
+                link_path=f"/projects/{proj.id}/documents/{doc.id}/editor",
             )
         else:
             label = "Rejected" if clean_decision == "rejected" else "Returned for Revision"
-            session.add(
-                Notification(
-                    organisation_id=actor.organisation_id,
-                    recipient_user_id=sfv.assigned_translator_id,
-                    kind="returned",
-                    title=f"{label}: {sfv.logical_filename}",
-                    body=clean_reason,
-                    link_path=f"/projects/{proj.id}/documents/{doc.id}/editor",
-                )
+            emit_org_notification(
+                session,
+                organisation_id=actor.organisation_id,
+                recipient_user_id=sfv.assigned_translator_id,
+                kind="returned",
+                title=f"{label}: {sfv.logical_filename}",
+                body=clean_reason,
+                link_path=f"/projects/{proj.id}/documents/{doc.id}/editor",
             )
 
     record_audit_event(
@@ -2148,6 +2197,7 @@ def get_reviewer_workspace_overview(
     actor: ActorContext,
 ) -> dict[str, Any]:
     """Return dedicated Reviewer Workspace KPIs and document review queue for the organisation."""
+    _require_review_role(actor, "access reviewer workspace queue")
     stmt = (
         select(SourceFileVersion, Project, DocumentModel)
         .join(Project, Project.id == SourceFileVersion.project_id)
@@ -2159,7 +2209,11 @@ def get_reviewer_workspace_overview(
         )
         .order_by(SourceFileVersion.updated_at.desc())
     )
-    all_rows = session.execute(stmt).all()
+    all_rows = [
+        (sfv, proj, doc)
+        for sfv, proj, doc in session.execute(stmt).all()
+        if is_sfv_accessible_to_actor(sfv, proj, actor)
+    ]
     all_sfvs = [sfv for sfv, _, _ in all_rows]
     docs_map = {sfv.id: doc for sfv, _, doc in all_rows}
     projs_map = {sfv.id: proj for sfv, proj, _ in all_rows}

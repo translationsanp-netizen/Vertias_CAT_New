@@ -90,11 +90,28 @@ def ensure_search_indexes(engine: Engine) -> None:
                 )
             )
         elif dialect == "postgresql":
-            conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
             conn.execute(
                 text(
-                    "CREATE INDEX IF NOT EXISTS ix_tm_source_trgm "
-                    "ON tm_entries USING gin (source_norm gin_trgm_ops)"
+                    """
+                    DO $$
+                    BEGIN
+                        IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'pg_trgm') THEN
+                            CREATE EXTENSION IF NOT EXISTS pg_trgm;
+                        END IF;
+                    END $$;
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    DO $$
+                    BEGIN
+                        IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm') THEN
+                            CREATE INDEX IF NOT EXISTS ix_tm_source_trgm ON tm_entries USING gin (source_norm gin_trgm_ops);
+                        END IF;
+                    END $$;
+                    """
                 )
             )
         for ddl in (

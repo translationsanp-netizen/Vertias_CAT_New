@@ -23,7 +23,16 @@ def upgrade() -> None:
     dialect = bind.dialect.name
     if dialect == "postgresql":
         op.execute("ALTER TABLE alembic_version ALTER COLUMN version_num TYPE VARCHAR(128)")
-        op.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+        op.execute(
+            """
+            DO $$
+            BEGIN
+                IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'pg_trgm') THEN
+                    CREATE EXTENSION IF NOT EXISTS pg_trgm;
+                END IF;
+            END $$;
+            """
+        )
 
     op.create_table(
         "organisations",
@@ -294,8 +303,14 @@ def upgrade() -> None:
         )
     elif dialect == "postgresql":
         op.execute(
-            "CREATE INDEX IF NOT EXISTS ix_tm_source_trgm "
-            "ON tm_entries USING gin (source_norm gin_trgm_ops)"
+            """
+            DO $$
+            BEGIN
+                IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm') THEN
+                    CREATE INDEX IF NOT EXISTS ix_tm_source_trgm ON tm_entries USING gin (source_norm gin_trgm_ops);
+                END IF;
+            END $$;
+            """
         )
 
     op.create_table(

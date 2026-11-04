@@ -32,7 +32,10 @@ from app.db.models import (
 )
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.domain.identifiers import is_rtl_locale
-from app.domain.lifecycle import derive_document_lifecycle_summary
+from app.domain.lifecycle import (
+    assert_document_mutable_for_edit,
+    derive_document_lifecycle_summary,
+)
 from app.domain.tags import (
     TagSpec,
     extract_tag_tokens_snapshot,
@@ -45,6 +48,12 @@ from app.filters.docx.parser import parse_docx_package
 from app.interchange.xliff import export_document_xliff12
 from app.qa.engine import evaluate_document_inconsistencies, evaluate_segment_qa, normalize_qa_profile
 from app.security.auth import ActorContext
+from app.security.permissions import (
+    assert_segment_access,
+    is_platform_operator,
+    is_sfv_accessible_to_actor,
+    require_project_management_permission,
+)
 from app.services.audit_service import record_audit_event
 from app.services.project_resources import get_project_termbase_cascade, get_project_tm_cascade
 from app.services.term_service import build_termbase_matcher
@@ -71,17 +80,18 @@ def resolve_document_and_version(
             http_status=404,
         )
     sfv = session.get(SourceFileVersion, doc.source_file_version_id)
-    if sfv is None:
+    if sfv is None or (not is_platform_operator(actor) and sfv.organisation_id != actor.organisation_id):
         raise CatDomainError(
             DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-            f"Source version for document '{doc.id}' not found.",
+            f"Document '{document_or_version_id}' not found.",
             http_status=404,
         )
-    if sfv.organisation_id != actor.organisation_id:
+    proj = session.get(Project, sfv.project_id)
+    if proj is None or not is_sfv_accessible_to_actor(sfv, proj, actor):
         raise CatDomainError(
-            DiagnosticErrorCode.AUTHORIZATION_DENIED,
-            "Access denied to document.",
-            http_status=403,
+            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+            f"Document '{document_or_version_id}' not found.",
+            http_status=404,
         )
     return doc, sfv
 
@@ -103,6 +113,7 @@ def ingest_docx_into_project(
     If parsing or validation fails at any stage, partial document/segment state is rolled
     back and a structured failed ProcessingJob record is persisted with stage + error_code.
     """
+    require_project_management_permission(actor, "upload or supersede project source document")
     project = session.get(Project, project_id)
     if project is None or project.organisation_id != actor.organisation_id:
         raise CatDomainError(
@@ -900,6 +911,14 @@ def override_qa_finding(
             f"QA finding '{finding_id}' not found.",
             http_status=404,
         )
+    seg = session.get(Segment, finding.segment_id) if finding.segment_id else None
+    if seg is not None:
+        doc_row, sfv_row, _proj_row = assert_segment_access(session, seg, actor)
+        assert_document_mutable_for_edit(session, sfv_row, document_id=doc_row.id)
+    else:
+        doc_row, sfv_row = resolve_document_and_version(session, finding.document_id, actor)
+        assert_document_mutable_for_edit(session, sfv_row, document_id=doc_row.id)
+
     if not finding.can_override:
         raise CatDomainError(
             DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,
@@ -907,14 +926,6 @@ def override_qa_finding(
             stage=ProcessingStage.QA_GATE,
             http_status=422,
             recovery_hint="Fix the broken inline tag, placeholder, or illegal character in the segment.",
-        )
-
-    seg = session.get(Segment, finding.segment_id) if finding.segment_id else None
-    if seg is not None and seg.organisation_id != actor.organisation_id:
-        raise CatDomainError(
-            DiagnosticErrorCode.AUTHORIZATION_DENIED,
-            "Access denied.",
-            http_status=403,
         )
 
     finding.overridden = True
@@ -1546,6 +1557,7 @@ def pretranslate_document_from_tm(
 ) -> dict[str, Any]:
     """Batch pre-translate eligible segments from the Project TM cascade with inline-tag & QA safety."""
     doc, sfv = resolve_document_and_version(session, document_id, actor)
+    assert_document_mutable_for_edit(session, sfv, document_id=doc.id)
     if sfv.workflow_status == "approved":
         raise CatDomainError(
             DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,

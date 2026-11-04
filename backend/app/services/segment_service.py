@@ -43,6 +43,10 @@ from app.domain.diagnostics import (
     DiagnosticErrorCode,
     ProcessingStage,
 )
+from app.domain.lifecycle import (
+    assert_document_mutable_for_edit,
+    invalidate_document_approval_if_needed,
+)
 from app.domain.tags import (
     AstNode,
     AstPairNode,
@@ -60,7 +64,9 @@ from app.domain.tracked_changes import (
 )
 from app.qa.engine import evaluate_document_inconsistencies, evaluate_segment_qa
 from app.security.auth import ActorContext
+from app.security.permissions import assert_segment_access
 from app.services.audit_service import record_audit_event
+from app.services.document_service import resolve_document_and_version
 from app.services.project_resources import get_project_termbase_cascade, get_project_tm_cascade
 from app.services.term_service import build_termbase_matcher, recognize_terms_for_segment
 from app.services.tm_service import (
@@ -412,12 +418,9 @@ def acquire_segment_lease(
     settings: Settings,
 ) -> dict[str, Any]:
     seg = session.get(Segment, segment_id)
-    if seg is None or seg.organisation_id != actor.organisation_id:
-        raise CatDomainError(
-            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-            f"Segment '{segment_id}' not found.",
-            http_status=404,
-        )
+    doc_row, sfv_row, _proj = assert_segment_access(session, seg, actor)
+    assert seg is not None
+    assert_document_mutable_for_edit(session, sfv_row, document_id=doc_row.id)
     now = utcnow()
     expires = now + timedelta(seconds=settings.segment_lease_seconds)
     seg.lease_user_id = actor.user_id
@@ -446,14 +449,8 @@ def get_segment_assistance(
             selectinload(Segment.tracked_changes),
         )
     )
-    if seg is None:
-        raise CatDomainError(
-            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-            f"Segment '{segment_id}' not found.",
-            http_status=404,
-        )
-    project = session.get(Project, seg.project_id)
-    assert project is not None
+    _doc, _sfv, project = assert_segment_access(session, seg, actor)
+    assert seg is not None
 
     tm_cascade = get_project_tm_cascade(session, project)
     raw_hits = lookup_tm_matches_cascade(
@@ -646,36 +643,23 @@ def save_segment_target(
         stmt = stmt.with_for_update()
 
     seg = session.scalar(stmt)
-    if seg is None:
-        session.rollback()
-        raise CatDomainError(
-            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-            f"Segment '{segment_id}' not found.",
-            http_status=404,
-        )
-
-    node = session.get(DocumentNode, seg.node_id)
-    project = session.get(Project, seg.project_id)
-    assert node is not None and project is not None
-
-    doc_model = session.get(DocumentModel, seg.document_id)
-    sfv_row = (
-        session.get(SourceFileVersion, doc_model.source_file_version_id)
-        if doc_model is not None
-        else None
+    doc_model, sfv_row, project = assert_segment_access(
+        session,
+        seg,
+        actor,
+        require_reviewer_assignment=bool(track_changes or requested_status in {"reviewed", "locked"}),
+        rollback_on_error=True,
     )
-    if sfv_row is not None and sfv_row.workflow_status in {"delivered", "acknowledged"}:
-        session.rollback()
-        raise CatDomainError(
-            DiagnosticErrorCode.DELIVERY_IMMUTABLE_STATE,
-            (
-                f"Document '{sfv_row.logical_filename}' is currently '{sfv_row.workflow_status}'. "
-                "Reopen the document for a controlled revision before modifying segment translations."
-            ),
-            stage=ProcessingStage.PERSIST_MODEL,
-            http_status=409,
-            recovery_hint="Use 'Reopen for Revision' on the document lifecycle panel to initiate a governed revision cycle.",
-        )
+    assert seg is not None
+    node = session.get(DocumentNode, seg.node_id)
+    assert node is not None
+
+    assert_document_mutable_for_edit(
+        session,
+        sfv_row,
+        document_id=doc_model.id,
+        rollback_on_error=True,
+    )
 
     if seg.status == "locked" and actor.role == "translator":
         session.rollback()
@@ -939,33 +923,15 @@ def save_segment_target(
     seg.lease_expires_at = utcnow() + timedelta(seconds=settings.segment_lease_seconds)
     seg.updated_at = utcnow()
     project.updated_at = utcnow()
-    if sfv_row is not None and sfv_row.workflow_status == "approved" and not same_target:
-        prev_wf_stage = sfv_row.workflow_status
-        sfv_row.workflow_status = "in_review"
-        sfv_row.approved_decision_id = None
-        sfv_row.approved_content_sha256 = ""
-        sfv_row.updated_at = utcnow()
-        session.add(
-            DeliveryLifecycleEvent(
-                organisation_id=actor.organisation_id,
-                project_id=project.id,
-                package_id=None,
-                document_id=seg.document_id,
-                source_file_version_id=sfv_row.id,
-                event_type="document.approval_invalidated",
-                from_state=prev_wf_stage,
-                to_state="in_review",
-                actor_id=actor.user_id,
-                actor_name=actor.display_name,
-                actor_role=actor.role,
-                client_visible=False,
-                summary=(
-                    f"Segment #{seg.ordinal} modified after approval on '{sfv_row.logical_filename}'; "
-                    "document returned to 'in_review' requiring re-approval before delivery."
-                ),
-                metadata_json={"segment_id": seg.id, "ordinal": seg.ordinal, "revision_no": new_rev_no},
-            )
-        )
+    invalidate_document_approval_if_needed(
+        session,
+        sfv=sfv_row,
+        document_id=seg.document_id,
+        segment_ordinal=seg.ordinal,
+        new_revision_no=new_rev_no,
+        actor=actor,
+        action_description="modified",
+    )
     session.flush()
     session.expire(seg, ["qa_findings"])
 
@@ -1214,30 +1180,15 @@ def find_and_replace_in_document(
             http_status=422,
         )
 
-    doc = session.get(DocumentModel, document_id)
-    if doc is None:
-        doc = session.scalar(
-            select(DocumentModel).where(DocumentModel.source_file_version_id == document_id)
-        )
-    if doc is None:
-        raise CatDomainError(
-            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-            f"Document '{document_id}' not found.",
-            http_status=404,
-        )
-    sfv = session.get(SourceFileVersion, doc.source_file_version_id)
-    if sfv is None or sfv.organisation_id != actor.organisation_id:
-        raise CatDomainError(
-            DiagnosticErrorCode.AUTHORIZATION_DENIED,
-            "Access denied to document.",
-            http_status=403,
-        )
-    if not preview_only and sfv.workflow_status == "approved":
-        raise CatDomainError(
-            DiagnosticErrorCode.WORKFLOW_STATE_INVALID if hasattr(DiagnosticErrorCode, "WORKFLOW_STATE_INVALID") else DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,
-            "Document is approved; reopen workflow before applying batch Find & Replace.",
-            http_status=409,
-        )
+    doc, sfv = resolve_document_and_version(session, document_id, actor)
+    if not preview_only:
+        assert_document_mutable_for_edit(session, sfv, document_id=doc.id)
+        if sfv.workflow_status == "approved":
+            raise CatDomainError(
+                DiagnosticErrorCode.WORKFLOW_STATE_INVALID if hasattr(DiagnosticErrorCode, "WORKFLOW_STATE_INVALID") else DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,
+                "Document is approved; reopen workflow before applying batch Find & Replace.",
+                http_status=409,
+            )
 
     project = session.get(Project, sfv.project_id)
     assert project is not None

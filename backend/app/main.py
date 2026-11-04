@@ -60,6 +60,25 @@ from app.interchange.tmx import export_tmx_bytes, import_tmx_bytes
 from app.api.delivery_routes import build_delivery_router
 from app.qa.engine import normalize_qa_profile
 from app.security.auth import ActorContext, enforce_client_portal_boundary, resolve_actor
+from app.security.permissions import (
+    ELIGIBLE_PM_ROLES,
+    ELIGIBLE_REVIEWER_ASSIGNEE_ROLES,
+    ELIGIBLE_TRANSLATOR_ASSIGNEE_ROLES,
+    apply_project_assignment_filter,
+    get_accessible_termbase_ids,
+    get_accessible_tm_ids,
+    is_org_manager,
+    is_sfv_accessible_to_actor,
+    require_project_access,
+    require_project_management_permission,
+    require_resource_export_permission,
+    require_resource_management_permission,
+    require_termbase_read_access,
+    require_tm_read_access,
+    validate_org_termbase_reference,
+    validate_org_tm_reference,
+    validate_org_user_assignment,
+)
 from app.services.audit_service import record_audit_event
 from app.services.delivery_service import authorize_artifact_download
 from app.services.document_service import (
@@ -208,11 +227,13 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        users = session.scalars(
-            select(User)
-            .where(User.organisation_id == actor.organisation_id, User.is_active.is_(True))
-            .order_by(User.created_at.asc())
-        ).all()
+        users_stmt = select(User).where(
+            User.organisation_id == actor.organisation_id,
+            User.is_active.is_(True),
+        )
+        if not is_org_manager(actor):
+            users_stmt = users_stmt.where(User.role != "client")
+        users = session.scalars(users_stmt.order_by(User.created_at.asc())).all()
         env_norm = settings.environment.strip().lower()
         is_hardened = env_norm in {"staging", "production"} or env_norm.startswith(
             ("prod", "vercel-production")
@@ -273,6 +294,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
         stmt = select(Project).where(Project.organisation_id == actor.organisation_id)
+        stmt = apply_project_assignment_filter(stmt, actor)
         if status and status != "all":
             stmt = stmt.where(Project.status == status)
         elif not include_archived and status != "all":
@@ -307,11 +329,46 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        require_project_management_permission(actor, "create project")
         src_loc = canonicalize_bcp47(payload.source_locale)
         tgt_loc = canonicalize_bcp47(payload.target_locale)
 
-        tm_id = payload.primary_tm_id
-        tb_id = payload.primary_termbase_id
+        validated_tm = validate_org_tm_reference(
+            session,
+            payload.primary_tm_id,
+            organisation_id=actor.organisation_id,
+            source_locale=src_loc,
+            target_locale=tgt_loc,
+        )
+        validated_tb = validate_org_termbase_reference(
+            session,
+            payload.primary_termbase_id,
+            organisation_id=actor.organisation_id,
+        )
+        validated_pm = validate_org_user_assignment(
+            session,
+            payload.project_manager_id,
+            organisation_id=actor.organisation_id,
+            allowed_roles=ELIGIBLE_PM_ROLES,
+            field_label="project manager",
+        )
+        validated_tr = validate_org_user_assignment(
+            session,
+            payload.default_translator_id,
+            organisation_id=actor.organisation_id,
+            allowed_roles=ELIGIBLE_TRANSLATOR_ASSIGNEE_ROLES,
+            field_label="default translator",
+        )
+        validated_rv = validate_org_user_assignment(
+            session,
+            payload.default_reviewer_id,
+            organisation_id=actor.organisation_id,
+            allowed_roles=ELIGIBLE_REVIEWER_ASSIGNEE_ROLES,
+            field_label="default reviewer",
+        )
+
+        tm_id = validated_tm.id if validated_tm is not None else None
+        tb_id = validated_tb.id if validated_tb is not None else None
 
         if payload.create_default_resources:
             if not tm_id:
@@ -347,9 +404,9 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             status="active",
             primary_tm_id=tm_id,
             primary_termbase_id=tb_id,
-            project_manager_id=payload.project_manager_id or (actor.user_id if actor.role in {"pm", "admin"} else None),
-            default_translator_id=payload.default_translator_id or None,
-            default_reviewer_id=payload.default_reviewer_id or None,
+            project_manager_id=validated_pm.id if validated_pm is not None else actor.user_id,
+            default_translator_id=validated_tr.id if validated_tr is not None else None,
+            default_reviewer_id=validated_rv.id if validated_rv is not None else None,
             due_at=parse_iso_datetime(payload.due_at),
             qa_settings_json=normalize_qa_profile(payload.qa_settings) if payload.qa_settings else {},
             created_by=actor.user_id,
@@ -377,19 +434,18 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        proj = session.get(Project, project_id)
-        if proj is None or proj.organisation_id != actor.organisation_id:
-            raise CatDomainError(
-                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-                f"Project '{project_id}' not found.",
-                http_status=404,
-            )
+        proj = require_project_access(session, project_id, actor)
 
-        sfvs = session.scalars(
+        all_sfvs = session.scalars(
             select(SourceFileVersion)
             .where(SourceFileVersion.project_id == proj.id)
             .order_by(SourceFileVersion.created_at.desc())
         ).all()
+        sfvs = [
+            sfv
+            for sfv in all_sfvs
+            if is_sfv_accessible_to_actor(sfv, proj, actor)
+        ]
 
         # DEF-002 Fix: `documents` strictly contains active ('ready') document versions so
         # len(documents) ALWAYS matches `active_documents_count` 1:1. Superseded historical
@@ -405,49 +461,55 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                 else:
                     version_history.append(detail)
 
-        jobs = session.scalars(
-            select(ProcessingJob)
-            .where(ProcessingJob.project_id == proj.id)
-            .order_by(ProcessingJob.created_at.desc())
-            .limit(25)
-        ).all()
+        visible_sfv_ids = {sfv.id for sfv in sfvs}
+        visible_doc_ids = {d["id"] for d in documents} | {d["id"] for d in version_history}
 
-        audits = session.scalars(
-            select(AuditEvent)
-            .where(AuditEvent.project_id == proj.id)
-            .order_by(AuditEvent.created_at.desc())
-            .limit(30)
-        ).all()
+        jobs_stmt = select(ProcessingJob).where(ProcessingJob.project_id == proj.id)
+        if not is_org_manager(actor):
+            if visible_sfv_ids:
+                jobs_stmt = jobs_stmt.where(ProcessingJob.source_file_version_id.in_(visible_sfv_ids))
+            else:
+                jobs_stmt = jobs_stmt.where(ProcessingJob.id == "__none__")
+        jobs = session.scalars(jobs_stmt.order_by(ProcessingJob.created_at.desc()).limit(25)).all()
 
-        tm_entry_count = 0
-        if proj.primary_tm_id:
-            tm_entry_count = session.scalar(
-                select(func.count(TmEntry.id)).where(TmEntry.tm_id == proj.primary_tm_id)
-            ) or 0
-
-        tb_concepts_count = (
-            int(
-                session.scalar(
-                    select(func.count(TermConcept.id)).where(
-                        TermConcept.termbase_id == proj.primary_termbase_id
-                    )
-                )
-                or 0
+        audits: list[AuditEvent] = []
+        if is_org_manager(actor):
+            audits = list(
+                session.scalars(
+                    select(AuditEvent)
+                    .where(AuditEvent.project_id == proj.id)
+                    .order_by(AuditEvent.created_at.desc())
+                    .limit(30)
+                ).all()
             )
-            if proj.primary_termbase_id
-            else 0
-        )
+        elif visible_doc_ids:
+            audits = list(
+                session.scalars(
+                    select(AuditEvent)
+                    .where(
+                        AuditEvent.project_id == proj.id,
+                        AuditEvent.entity_id.in_(visible_doc_ids),
+                    )
+                    .order_by(AuditEvent.created_at.desc())
+                    .limit(30)
+                ).all()
+            )
 
         resource_bindings = serialize_project_resource_bindings(session, proj)
         total_tm_entries = sum(int(b["entry_count"]) for b in resource_bindings["tm_bindings"])
         total_tb_concepts = sum(int(b["concept_count"]) for b in resource_bindings["termbase_bindings"])
 
+        summary_payload = _serialize_project_summary(session, proj)
+        if not is_org_manager(actor):
+            summary_payload["active_documents_count"] = len(documents)
+            summary_payload["documents_count"] = len(documents)
+
         return {
-            **_serialize_project_summary(session, proj),
+            **summary_payload,
             "qa_settings": normalize_qa_profile(proj.qa_settings_json),
             "resource_bindings": resource_bindings,
-            "tm_entry_count": int(total_tm_entries or tm_entry_count),
-            "termbase_concept_count": int(total_tb_concepts or tb_concepts_count),
+            "tm_entry_count": int(total_tm_entries),
+            "termbase_concept_count": int(total_tb_concepts),
             "documents": documents,
             "version_history": version_history,
             "recent_jobs": [
@@ -492,6 +554,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        require_project_management_permission(actor, "upload project source document")
         return ingest_docx_into_project(
             session,
             project_id=project_id,
@@ -514,6 +577,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        require_project_management_permission(actor, "generate sample project document")
         sample_bytes = generate_tmu_sample_docx_bytes()
         return ingest_docx_into_project(
             session,
@@ -689,13 +753,8 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        proj = session.get(Project, project_id)
-        if proj is None or proj.organisation_id != actor.organisation_id:
-            raise CatDomainError(
-                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-                f"Project '{project_id}' not found.",
-                http_status=404,
-            )
+        require_project_management_permission(actor, "view project audit trail")
+        proj = require_project_access(session, project_id, actor)
         audits = session.scalars(
             select(AuditEvent)
             .where(AuditEvent.project_id == proj.id)
@@ -850,11 +909,15 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        tms = session.scalars(
-            select(TranslationMemory)
-            .where(TranslationMemory.organisation_id == actor.organisation_id)
-            .order_by(TranslationMemory.created_at.desc())
-        ).all()
+        allowed_tm_ids = get_accessible_tm_ids(session, actor)
+        tm_stmt = select(TranslationMemory).where(
+            TranslationMemory.organisation_id == actor.organisation_id
+        )
+        if allowed_tm_ids is not None:
+            if not allowed_tm_ids:
+                return {"items": []}
+            tm_stmt = tm_stmt.where(TranslationMemory.id.in_(allowed_tm_ids))
+        tms = session.scalars(tm_stmt.order_by(TranslationMemory.created_at.desc())).all()
         counts_by_tm = (
             {
                 tmid: int(cnt)
@@ -888,6 +951,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        require_resource_management_permission(actor, "create translation memory")
         tm = TranslationMemory(
             organisation_id=actor.organisation_id,
             name=payload.name.strip(),
@@ -915,13 +979,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        tm = session.get(TranslationMemory, tm_id)
-        if tm is None or tm.organisation_id != actor.organisation_id:
-            raise CatDomainError(
-                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-                f"Translation Memory '{tm_id}' not found.",
-                http_status=404,
-            )
+        tm = require_tm_read_access(session, tm_id, actor)
         hits = search_concordance(
             session,
             tm_id=tm.id,
@@ -939,13 +997,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        proj = session.get(Project, project_id)
-        if proj is None or proj.organisation_id != actor.organisation_id:
-            raise CatDomainError(
-                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-                f"Project '{project_id}' not found.",
-                http_status=404,
-            )
+        proj = require_project_access(session, project_id, actor)
         bindings = get_project_tm_cascade(session, proj)
         hits = search_cascade_concordance(
             session,
@@ -963,6 +1015,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        require_resource_management_permission(actor, "import TMX into translation memory")
         tm = session.get(TranslationMemory, tm_id)
         if tm is None or tm.organisation_id != actor.organisation_id:
             raise CatDomainError(
@@ -998,6 +1051,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> Response:
+        require_resource_export_permission(actor, "export translation memory TMX")
         tm = session.get(TranslationMemory, tm_id)
         if tm is None or tm.organisation_id != actor.organisation_id:
             raise CatDomainError(
@@ -1019,11 +1073,13 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        tbs = session.scalars(
-            select(Termbase)
-            .where(Termbase.organisation_id == actor.organisation_id)
-            .order_by(Termbase.created_at.desc())
-        ).all()
+        allowed_tb_ids = get_accessible_termbase_ids(session, actor)
+        tb_stmt = select(Termbase).where(Termbase.organisation_id == actor.organisation_id)
+        if allowed_tb_ids is not None:
+            if not allowed_tb_ids:
+                return {"items": []}
+            tb_stmt = tb_stmt.where(Termbase.id.in_(allowed_tb_ids))
+        tbs = session.scalars(tb_stmt.order_by(Termbase.created_at.desc())).all()
         counts_by_tb = (
             {
                 tbid: int(cnt)
@@ -1054,6 +1110,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        require_resource_management_permission(actor, "create termbase")
         tb = Termbase(
             organisation_id=actor.organisation_id,
             name=payload.name.strip(),
@@ -1069,13 +1126,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        tb = session.get(Termbase, tb_id)
-        if tb is None or tb.organisation_id != actor.organisation_id:
-            raise CatDomainError(
-                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-                f"Termbase '{tb_id}' not found.",
-                http_status=404,
-            )
+        tb = require_termbase_read_access(session, tb_id, actor)
         return {"termbase_id": tb.id, "name": tb.name, "items": list_termbase_concepts(session, tb.id)}
 
     @app.post("/api/v1/termbases/{tb_id}/concepts", status_code=201)
@@ -1085,6 +1136,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        require_resource_management_permission(actor, "add terminology concept")
         tb = session.get(Termbase, tb_id)
         if tb is None or tb.organisation_id != actor.organisation_id:
             raise CatDomainError(
@@ -1121,6 +1173,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        require_resource_management_permission(actor, "import glossary into termbase")
         tb = session.get(Termbase, tb_id)
         if tb is None or tb.organisation_id != actor.organisation_id:
             raise CatDomainError(
@@ -1161,6 +1214,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> Response:
+        require_resource_export_permission(actor, "export termbase TBX")
         tb = session.get(Termbase, tb_id)
         if tb is None or tb.organisation_id != actor.organisation_id:
             raise CatDomainError(
@@ -1180,6 +1234,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> Response:
+        require_resource_export_permission(actor, "export termbase CSV")
         tb = session.get(Termbase, tb_id)
         if tb is None or tb.organisation_id != actor.organisation_id:
             raise CatDomainError(

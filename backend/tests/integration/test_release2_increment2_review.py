@@ -529,26 +529,27 @@ def test_threaded_comments_mentions_governance_separation_of_duties_qa_overrides
             )
             assert r.status_code == 200, r.text
 
-        # 2. Threaded comments, @mentions (strictly org-scoped), resolve & reopen
+        # 2. Threaded comments, @mentions (strictly org-scoped + document-assignment-scoped), resolve & reopen
         root_cmt = client.post(
             f"/api/v1/segments/{tagged_seg['id']}/comments",
             headers=pm_hdr,
             json={
                 "comment_kind": "review_feedback",
-                "body": "Please check terminology @translator@tmu.local and @reviewer@org-b.example",
+                "body": "Please check terminology @reviewer@tmu.local @translator@tmu.local and @reviewer@org-b.example",
             },
         )
         assert root_cmt.status_code == 201, root_cmt.text
         root_id = root_cmt.json()["id"]
-        # Only Org A translator is resolved in mentions; Org B email is NEVER leaked or notified!
+        # Only assigned Org A collaborator (`rv_actor`) is resolved in mentions; unassigned `tr_actor` and Org B email are NEVER leaked or notified!
         mention_ids = [m["user_id"] for m in root_cmt.json()["mentions"]]
-        assert tr_actor["id"] in mention_ids
+        assert rv_actor["id"] in mention_ids
+        assert tr_actor["id"] not in mention_ids
         assert len(mention_ids) == 1
 
-        # Reply in thread
+        # Reply in thread as assigned collaborator
         reply_cmt = client.post(
             f"/api/v1/segments/{tagged_seg['id']}/comments",
-            headers=tr_hdr,
+            headers=rv_hdr,
             json={
                 "comment_kind": "comment",
                 "parent_comment_id": root_id,
@@ -583,14 +584,18 @@ def test_threaded_comments_mentions_governance_separation_of_duties_qa_overrides
         assert reopen_patch.json()["reopened_by_name"] == rv_actor["display_name"]
         assert reopen_patch.json()["reopened_at"] is not None
 
-        # Verify internal Notification table received mention + reply + reopen notifications (and 0 for Org B!)
+        # Verify internal Notification table received mention + reply + reopen notifications (and 0 for unassigned tr_actor & Org B!)
         engine = create_db_engine(settings.database_url)
         try:
             with Session(engine) as db_sess:
+                rv_notifs = db_sess.scalars(
+                    select(Notification).where(Notification.recipient_user_id == rv_actor["id"])
+                ).all()
+                assert any(n.kind == "mention" for n in rv_notifs)
                 tr_notifs = db_sess.scalars(
                     select(Notification).where(Notification.recipient_user_id == tr_actor["id"])
                 ).all()
-                assert any(n.kind == "mention" for n in tr_notifs)
+                assert len(tr_notifs) == 0
                 org_b_notifs = db_sess.scalars(
                     select(Notification).join(User, User.id == Notification.recipient_user_id).where(
                         User.email == "reviewer@org-b.example"
@@ -703,19 +708,19 @@ def test_threaded_comments_mentions_governance_separation_of_duties_qa_overrides
         assert decisions_ledger[0]["decision"] == "approved"
         assert decisions_ledger[1]["decision"] == "returned_for_revision"
 
-        # 6. Cross-Organisation access denial across EVERY Increment 2 endpoint
-        assert client.get(f"/api/v1/documents/{doc_id}/tracked-changes", headers=org_b_hdr).status_code == 403
-        assert client.get(f"/api/v1/documents/{doc_id}/revisions", headers=org_b_hdr).status_code == 403
-        assert client.get(f"/api/v1/documents/{doc_id}/revisions/compare", headers=org_b_hdr).status_code == 403
-        assert client.get(f"/api/v1/documents/{doc_id}/comments", headers=org_b_hdr).status_code == 403
-        assert client.get(f"/api/v1/documents/{doc_id}/review-decisions", headers=org_b_hdr).status_code == 403
+        # 6. Cross-Organisation access denial across EVERY Increment 2 endpoint (returns 404 without leaking existence)
+        assert client.get(f"/api/v1/documents/{doc_id}/tracked-changes", headers=org_b_hdr).status_code == 404
+        assert client.get(f"/api/v1/documents/{doc_id}/revisions", headers=org_b_hdr).status_code == 404
+        assert client.get(f"/api/v1/documents/{doc_id}/revisions/compare", headers=org_b_hdr).status_code == 404
+        assert client.get(f"/api/v1/documents/{doc_id}/comments", headers=org_b_hdr).status_code == 404
+        assert client.get(f"/api/v1/documents/{doc_id}/review-decisions", headers=org_b_hdr).status_code == 404
         assert (
             client.post(
                 f"/api/v1/documents/{doc_id}/review-decision",
                 headers=org_b_hdr,
                 json={"decision": "approved", "reason": "Cross-org"},
             ).status_code
-            == 403
+            == 404
         )
         assert client.get(f"/api/v1/segments/{tagged_seg['id']}/tracked-changes", headers=org_b_hdr).status_code == 404
         assert client.get(f"/api/v1/segments/{tagged_seg['id']}/revisions", headers=org_b_hdr).status_code == 404
@@ -765,7 +770,13 @@ def test_hyperlinks_placeholders_images_and_non_overridable_tag_qa_during_review
         proj = client.post(
             "/api/v1/projects",
             headers=pm_hdr,
-            json={"name": "Hyperlink & Media Fidelity", "source_locale": "en-US", "target_locale": "fa-AF"},
+            json={
+                "name": "Hyperlink & Media Fidelity",
+                "source_locale": "en-US",
+                "target_locale": "fa-AF",
+                "default_translator_id": settings.default_translator_id,
+                "default_reviewer_id": settings.default_reviewer_id,
+            },
         ).json()
         project_id = proj["id"]
 

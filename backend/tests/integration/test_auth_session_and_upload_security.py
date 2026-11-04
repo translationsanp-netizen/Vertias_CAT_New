@@ -73,7 +73,7 @@ def test_hardened_staging_auth_login_upload_logout_and_rbac(tmp_path: Path) -> N
         )
         assert bad_login.status_code == 401
 
-        # 3. Valid Translator login -> create project -> verify unauthenticated upload rejected (401) -> authenticated upload succeeds (201)
+        # 3. Valid Translator & PM logins -> enforce P0-A RBAC (Translator denied project/upload creation; PM authorized)
         tr_login = client.post(
             "/api/v1/auth/login",
             json={"email": "translator@tmu.local", "password": staging_pw},
@@ -88,14 +88,35 @@ def test_hardened_staging_auth_login_upload_logout_and_rbac(tmp_path: Path) -> N
         assert me_res.status_code == 200
         assert me_res.json()["auth_method"] == "session"
         assert me_res.json()["security_mode"]["dev_quick_switch_enabled"] is False
+        tr_user_id = me_res.json()["user"]["id"]
+
+        # Translator cannot create projects (403)
+        tr_proj_denied = client.post(
+            "/api/v1/projects",
+            headers=tr_headers,
+            json={
+                "name": "Translator Unauthorized Project",
+                "source_locale": "en-US",
+                "target_locale": "fa-AF",
+            },
+        )
+        assert tr_proj_denied.status_code == 403
+        assert tr_proj_denied.json()["error_code"] == "AUTHORIZATION_DENIED"
+
+        pm_token = client.post(
+            "/api/v1/auth/login",
+            json={"email": "pm@tmu.local", "password": staging_pw},
+        ).json()["access_token"]
+        pm_headers = {"Authorization": f"Bearer {pm_token}"}
 
         proj_res = client.post(
             "/api/v1/projects",
-            headers=tr_headers,
+            headers=pm_headers,
             json={
                 "name": "Auth Upload Verification",
                 "source_locale": "en-US",
                 "target_locale": "fa-AF",
+                "default_translator_id": tr_user_id,
             },
         )
         assert proj_res.status_code == 201
@@ -114,9 +135,23 @@ def test_hardened_staging_auth_login_upload_logout_and_rbac(tmp_path: Path) -> N
         assert unauth_upload.status_code == 401
         assert unauth_upload.json()["error_code"] == "AUTHORIZATION_DENIED"
 
-        auth_upload = client.post(
+        # Translator cannot upload source documents (403)
+        tr_upload_denied = client.post(
             f"/api/v1/projects/{project_id}/documents",
             headers=tr_headers,
+            files={
+                "file": (
+                    "tr_denied.docx",
+                    docx_bytes,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        assert tr_upload_denied.status_code == 403
+
+        auth_upload = client.post(
+            f"/api/v1/projects/{project_id}/documents",
+            headers=pm_headers,
             files={
                 "file": (
                     "authenticated.docx",
@@ -132,15 +167,11 @@ def test_hardened_staging_auth_login_upload_logout_and_rbac(tmp_path: Path) -> N
         )
         assert auth_upload.status_code == 201
         assert auth_upload.json()["total_segments"] >= 2
+        # Assigned translator can access segments on the assigned project
+        assert client.get(f"/api/v1/documents/{auth_upload.json()['id']}/segments", headers=tr_headers).status_code == 200
 
         # 4. RBAC checks across Translator, Reviewer, PM, and Admin
         assert client.get("/api/v1/admin/users", headers=tr_headers).status_code == 403
-
-        pm_token = client.post(
-            "/api/v1/auth/login",
-            json={"email": "pm@tmu.local", "password": staging_pw},
-        ).json()["access_token"]
-        pm_headers = {"Authorization": f"Bearer {pm_token}"}
         assert client.get("/api/v1/admin/users", headers=pm_headers).status_code == 200
         assert client.get("/api/v1/admin/diagnostics", headers=pm_headers).status_code == 403
 

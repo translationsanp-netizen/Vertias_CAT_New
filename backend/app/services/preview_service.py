@@ -19,6 +19,7 @@ from app.db.models import Artifact, DocumentModel, DocumentNode, Segment, Source
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.domain.identifiers import is_rtl_locale
 from app.security.auth import ActorContext
+from app.services.document_service import resolve_document_and_version
 from app.storage.artifacts import ArtifactStore
 
 
@@ -29,37 +30,7 @@ def build_verified_document_preview(
     actor: ActorContext,
     store: ArtifactStore,
 ) -> dict[str, Any]:
-    doc = session.get(DocumentModel, document_or_version_id)
-    if doc is None:
-        doc = session.scalar(
-            select(DocumentModel).where(DocumentModel.source_file_version_id == document_or_version_id)
-        )
-    if doc is None:
-        raise CatDomainError(
-            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-            f"Document '{document_or_version_id}' not found.",
-            stage=ProcessingStage.QUARANTINE_HASH,
-            http_status=404,
-            recovery_hint="Verify the document exists in the selected project. On multi-instance serverless deployments, attach PostgreSQL (TMU_CAT_DATABASE_URL) rather than ephemeral /tmp SQLite.",
-            diagnostics={"requested_id": document_or_version_id},
-        )
-
-    sfv = session.get(SourceFileVersion, doc.source_file_version_id)
-    if sfv is None:
-        raise CatDomainError(
-            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-            f"Source file version for document '{doc.id}' is missing.",
-            stage=ProcessingStage.QUARANTINE_HASH,
-            http_status=404,
-        )
-
-    if sfv.organisation_id != actor.organisation_id:
-        raise CatDomainError(
-            DiagnosticErrorCode.AUTHORIZATION_DENIED,
-            "Access denied to document preview.",
-            stage=ProcessingStage.QUARANTINE_HASH,
-            http_status=403,
-        )
+    doc, sfv = resolve_document_and_version(session, document_or_version_id, actor)
 
     artifact_id = doc.skeleton_artifact_id or sfv.source_artifact_id
     artifact = session.get(Artifact, artifact_id) if artifact_id else None
