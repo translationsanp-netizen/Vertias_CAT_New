@@ -52,7 +52,11 @@ from app.domain.tracked_changes import (
     compute_ast_revision_diff,
 )
 from app.qa.engine import evaluate_document_inconsistencies, evaluate_segment_qa
-from app.security.auth import ActorContext
+from app.security.auth import (
+    ActorContext,
+    ensure_sqlite_immediate_write_tx,
+    revalidate_live_actor,
+)
 from app.security.permissions import (
     REVIEW_CAPABLE_ROLES,
     assert_segment_access,
@@ -329,17 +333,36 @@ def propose_segment_tracked_changes(
     comment: str = "",
     actor: ActorContext,
     settings: Settings,
+    _actor_revalidated: bool = False,
 ) -> dict[str, Any]:
     """Create persistent AST-safe tracked changes from a reviewer edit."""
-    _require_review_role(actor, "propose tracked changes")
-    seg = session.get(Segment, segment_id)
-    assert_segment_access(session, seg, actor, require_reviewer_assignment=True)
-    assert seg is not None
-    req_status = (
-        "confirmed"
-        if seg.status in {"confirmed", "reviewed"}
-        else ("translated" if target_text.strip() else "draft")
-    )
+    ensure_sqlite_immediate_write_tx(session)
+    if not _actor_revalidated:
+        actor = revalidate_live_actor(session, actor, settings)
+    try:
+        _require_review_role(actor, "propose tracked changes")
+        with session.no_autoflush:
+            seg = session.scalar(
+                select(Segment)
+                .where(Segment.id == segment_id)
+                .execution_options(populate_existing=True)
+            )
+        assert_segment_access(
+            session,
+            seg,
+            actor,
+            require_reviewer_assignment=True,
+            rollback_on_error=True,
+        )
+        assert seg is not None
+        req_status = (
+            "confirmed"
+            if seg.status in {"confirmed", "reviewed"}
+            else ("translated" if target_text.strip() else "draft")
+        )
+    except Exception:
+        session.rollback()
+        raise
     return save_segment_target(
         session,
         segment_id=seg.id,
@@ -365,23 +388,32 @@ def decide_tracked_change(
     note: str = "",
     actor: ActorContext,
     settings: Settings,
+    _actor_revalidated: bool = False,
 ) -> dict[str, Any]:
     """Accept or reject an individual pending tracked change atomically."""
-    _require_review_role(actor, f"{decision} tracked change")
-    clean_decision = decision.strip().lower()
-    if clean_decision not in {"accept", "reject"}:
-        raise CatDomainError(
-            DiagnosticErrorCode.TAG_SYNTAX_INVALID,
-            f"Invalid tracked-change decision '{decision}'. Expected 'accept' or 'reject'.",
-            http_status=400,
+    ensure_sqlite_immediate_write_tx(session)
+    if not _actor_revalidated:
+        actor = revalidate_live_actor(session, actor, settings)
+
+    try:
+        _require_review_role(actor, f"{decision} tracked change")
+        clean_decision = decision.strip().lower()
+        if clean_decision not in {"accept", "reject"}:
+            raise CatDomainError(
+                DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+                f"Invalid tracked-change decision '{decision}'. Expected 'accept' or 'reject'.",
+                http_status=400,
+            )
+    except Exception:
+        session.rollback()
+        raise
+
+    with session.no_autoflush:
+        tc = session.scalar(
+            select(SegmentTrackedChange)
+            .where(SegmentTrackedChange.id == change_id)
+            .execution_options(populate_existing=True)
         )
-
-    if session.get_bind().dialect.name == "sqlite":
-        if session.in_transaction():
-            session.commit()
-        session.execute(text("BEGIN IMMEDIATE"))
-
-    tc = session.get(SegmentTrackedChange, change_id)
     if tc is None or tc.organisation_id != actor.organisation_id:
         session.rollback()
         raise CatDomainError(
@@ -393,6 +425,7 @@ def decide_tracked_change(
     stmt = (
         select(Segment)
         .where(Segment.id == tc.segment_id, Segment.organisation_id == actor.organisation_id)
+        .execution_options(populate_existing=True)
         .options(
             selectinload(Segment.inline_tags),
             selectinload(Segment.qa_findings),
@@ -403,7 +436,8 @@ def decide_tracked_change(
     if session.get_bind().dialect.name == "postgresql":
         stmt = stmt.with_for_update()
 
-    seg = session.scalar(stmt)
+    with session.no_autoflush:
+        seg = session.scalar(stmt)
     doc_model, sfv_row, project = assert_segment_access(
         session,
         seg,
@@ -412,7 +446,8 @@ def decide_tracked_change(
         rollback_on_error=True,
     )
     assert seg is not None
-    node = session.get(DocumentNode, seg.node_id)
+    with session.no_autoflush:
+        node = session.get(DocumentNode, seg.node_id)
     assert node is not None
     assert_document_mutable_for_edit(
         session,
@@ -610,25 +645,30 @@ def decide_all_segment_tracked_changes(
     note: str = "",
     actor: ActorContext,
     settings: Settings,
+    _actor_revalidated: bool = False,
 ) -> dict[str, Any]:
     """Accept or reject all pending tracked changes in a segment in one atomic revision."""
-    _require_review_role(actor, f"{decision} all tracked changes in segment")
-    clean_decision = decision.strip().lower()
-    if clean_decision not in {"accept", "reject"}:
-        raise CatDomainError(
-            DiagnosticErrorCode.TAG_SYNTAX_INVALID,
-            f"Invalid tracked-change decision '{decision}'. Expected 'accept' or 'reject'.",
-            http_status=400,
-        )
+    ensure_sqlite_immediate_write_tx(session)
+    if not _actor_revalidated:
+        actor = revalidate_live_actor(session, actor, settings)
 
-    if session.get_bind().dialect.name == "sqlite":
-        if session.in_transaction():
-            session.commit()
-        session.execute(text("BEGIN IMMEDIATE"))
+    try:
+        _require_review_role(actor, f"{decision} all tracked changes in segment")
+        clean_decision = decision.strip().lower()
+        if clean_decision not in {"accept", "reject"}:
+            raise CatDomainError(
+                DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+                f"Invalid tracked-change decision '{decision}'. Expected 'accept' or 'reject'.",
+                http_status=400,
+            )
+    except Exception:
+        session.rollback()
+        raise
 
     stmt = (
         select(Segment)
         .where(Segment.id == segment_id, Segment.organisation_id == actor.organisation_id)
+        .execution_options(populate_existing=True)
         .options(
             selectinload(Segment.inline_tags),
             selectinload(Segment.qa_findings),
@@ -639,7 +679,8 @@ def decide_all_segment_tracked_changes(
     if session.get_bind().dialect.name == "postgresql":
         stmt = stmt.with_for_update()
 
-    seg = session.scalar(stmt)
+    with session.no_autoflush:
+        seg = session.scalar(stmt)
     doc_model, sfv_row, project = assert_segment_access(
         session,
         seg,
@@ -648,7 +689,8 @@ def decide_all_segment_tracked_changes(
         rollback_on_error=True,
     )
     assert seg is not None
-    node = session.get(DocumentNode, seg.node_id)
+    with session.no_autoflush:
+        node = session.get(DocumentNode, seg.node_id)
     assert node is not None
     assert_document_mutable_for_edit(
         session,
@@ -1033,14 +1075,25 @@ def restore_segment_revision(
     idempotency_key: str | None = None,
     actor: ActorContext,
     settings: Settings,
+    _actor_revalidated: bool = False,
 ) -> dict[str, Any]:
     """Restore an earlier segment revision strictly by creating a new audited revision."""
-    seg = session.scalar(
+    ensure_sqlite_immediate_write_tx(session)
+    if not _actor_revalidated:
+        actor = revalidate_live_actor(session, actor, settings)
+
+    stmt = (
         select(Segment)
         .where(Segment.id == segment_id, Segment.organisation_id == actor.organisation_id)
+        .execution_options(populate_existing=True)
         .options(selectinload(Segment.revisions))
     )
-    assert_segment_access(session, seg, actor)
+    if session.get_bind().dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+
+    with session.no_autoflush:
+        seg = session.scalar(stmt)
+    assert_segment_access(session, seg, actor, rollback_on_error=True)
     assert seg is not None
 
     if target_revision_no == 0:
@@ -1049,6 +1102,7 @@ def restore_segment_revision(
     else:
         target_rev = next((r for r in seg.revisions if r.revision_no == target_revision_no), None)
         if target_rev is None:
+            session.rollback()
             raise CatDomainError(
                 DiagnosticErrorCode.RESOURCE_NOT_FOUND,
                 f"Revision r{target_revision_no} not found on segment #{seg.ordinal}.",
@@ -1070,42 +1124,49 @@ def restore_segment_revision(
     )
     idem = (idempotency_key or "").strip() or f"restore:{seg.id}:from-r{target_revision_no}:{uuid.uuid4().hex[:12]}"
 
-    result = save_segment_target(
-        session,
-        segment_id=seg.id,
-        target_text=restored_target_text,
-        requested_status=requested_status,
-        based_on_revision_no=based_on_revision_no,
-        idempotency_key=idem,
-        origin="review_edit" if actor.role in REVIEW_CAPABLE_ROLES else "human",
-        comment=audit_comment,
-        propagate_repetitions=False,
-        track_changes=False,
-        actor=actor,
-        settings=settings,
-    )
+    try:
+        result = save_segment_target(
+            session,
+            segment_id=seg.id,
+            target_text=restored_target_text,
+            requested_status=requested_status,
+            based_on_revision_no=based_on_revision_no,
+            idempotency_key=idem,
+            origin="review_edit" if actor.role in REVIEW_CAPABLE_ROLES else "human",
+            comment=audit_comment,
+            propagate_repetitions=False,
+            track_changes=False,
+            actor=actor,
+            settings=settings,
+            commit=False,
+        )
 
-    new_rev_no = int(result["segment"]["current_revision_no"])
-    record_audit_event(
-        session,
-        organisation_id=actor.organisation_id,
-        project_id=seg.project_id,
-        actor_id=actor.user_id,
-        action="segment.revision_restored",
-        entity_type="segment",
-        entity_id=seg.id,
-        summary=(
-            f"'{actor.display_name}' restored segment #{seg.ordinal} from r{target_revision_no} "
-            f"as new audited revision r{new_rev_no}."
-        ),
-        metadata={
-            "ordinal": seg.ordinal,
-            "restored_from_revision_no": target_revision_no,
-            "new_revision_no": new_rev_no,
-            "reason": clean_reason,
-        },
-    )
-    session.commit()
+        if not result.get("idempotent_replay"):
+            new_rev_no = int(result["segment"]["current_revision_no"])
+            record_audit_event(
+                session,
+                organisation_id=actor.organisation_id,
+                project_id=seg.project_id,
+                actor_id=actor.user_id,
+                action="segment.revision_restored",
+                entity_type="segment",
+                entity_id=seg.id,
+                summary=(
+                    f"'{actor.display_name}' restored segment #{seg.ordinal} from r{target_revision_no} "
+                    f"as new audited revision r{new_rev_no}."
+                ),
+                metadata={
+                    "ordinal": seg.ordinal,
+                    "restored_from_revision_no": target_revision_no,
+                    "new_revision_no": new_rev_no,
+                    "reason": clean_reason,
+                },
+            )
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+
     result["restored_from_revision_no"] = target_revision_no
     return result
 
@@ -1475,30 +1536,66 @@ def create_threaded_segment_comment(
     parent_comment_id: str | None = None,
     mentioned_user_ids: list[str] | None = None,
     actor: ActorContext,
+    settings: Settings | None = None,
+    _actor_revalidated: bool = False,
 ) -> dict[str, Any]:
-    seg = session.get(Segment, segment_id)
-    doc, sfv, proj = assert_segment_access(session, seg, actor)
-    assert seg is not None
-
-    clean_body = body.strip()
-    if not clean_body:
-        raise CatDomainError(
-            DiagnosticErrorCode.TAG_SYNTAX_INVALID,
-            "Comment body cannot be empty.",
-            http_status=422,
-        )
-
-    valid_kinds = {"comment", "issue", "review_feedback", "return_for_correction"}
     kind = comment_kind.strip()
-    if kind not in valid_kinds:
-        raise CatDomainError(
-            DiagnosticErrorCode.TAG_SYNTAX_INVALID,
-            f"Unsupported comment kind '{kind}'.",
+    is_return_governance = kind == "return_for_correction"
+    if is_return_governance:
+        ensure_sqlite_immediate_write_tx(session)
+        if settings is not None and not _actor_revalidated:
+            actor = revalidate_live_actor(session, actor, settings)
+
+    try:
+        valid_kinds = {"comment", "issue", "review_feedback", "return_for_correction"}
+        if kind not in valid_kinds:
+            raise CatDomainError(
+                DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+                f"Unsupported comment kind '{kind}'.",
+            )
+        clean_body = body.strip()
+        if not clean_body:
+            raise CatDomainError(
+                DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+                "Comment body cannot be empty.",
+                http_status=422,
+            )
+
+        seg_stmt = select(Segment).where(Segment.id == segment_id)
+        if is_return_governance:
+            seg_stmt = seg_stmt.execution_options(populate_existing=True)
+            if session.get_bind().dialect.name == "postgresql":
+                seg_stmt = seg_stmt.with_for_update()
+        with session.no_autoflush:
+            seg = session.scalar(seg_stmt)
+
+        doc, sfv, proj = assert_segment_access(
+            session,
+            seg,
+            actor,
+            rollback_on_error=is_return_governance,
         )
-    if kind == "return_for_correction":
-        _require_review_role(actor, "return segment for correction")
-        assert_segment_access(session, seg, actor, require_reviewer_assignment=True)
-        assert_document_mutable_for_edit(session, sfv, document_id=doc.id)
+        assert seg is not None
+
+        if is_return_governance:
+            _require_review_role(actor, "return segment for correction")
+            assert_segment_access(
+                session,
+                seg,
+                actor,
+                require_reviewer_assignment=True,
+                rollback_on_error=True,
+            )
+            assert_document_mutable_for_edit(
+                session,
+                sfv,
+                document_id=doc.id,
+                rollback_on_error=True,
+            )
+    except Exception:
+        if is_return_governance:
+            session.rollback()
+        raise
 
     parent_row: SegmentComment | None = None
     if parent_comment_id:

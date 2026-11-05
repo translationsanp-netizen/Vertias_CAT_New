@@ -63,7 +63,7 @@ from app.domain.tracked_changes import (
     remap_pending_changes_across_edit,
 )
 from app.qa.engine import evaluate_document_inconsistencies, evaluate_segment_qa
-from app.security.auth import ActorContext
+from app.security.auth import ActorContext, ensure_sqlite_immediate_write_tx
 from app.security.permissions import REVIEW_CAPABLE_ROLES, assert_segment_access
 from app.services.audit_service import record_audit_event
 from app.services.document_service import resolve_document_and_version
@@ -593,15 +593,18 @@ def save_segment_target(
     track_changes: bool = False,
     actor: ActorContext,
     settings: Settings,
+    commit: bool = True,
 ) -> dict[str, Any]:
     """Persist a segment revision atomically with optimistic concurrency and QA enforcement."""
     if requested_status not in {"untranslated", "draft", "translated", "confirmed", "reviewed", "locked"}:
+        session.rollback()
         raise CatDomainError(
             DiagnosticErrorCode.TAG_SYNTAX_INVALID,
             f"Unsupported segment status '{requested_status}'.",
             stage=ProcessingStage.PERSIST_MODEL,
         )
     if track_changes and actor.role not in REVIEW_CAPABLE_ROLES:
+        session.rollback()
         raise CatDomainError(
             DiagnosticErrorCode.AUTHORIZATION_DENIED,
             f"Role '{actor.role}' cannot record reviewer tracked changes. Reviewer, PM, or Admin role required.",
@@ -609,6 +612,7 @@ def save_segment_target(
             http_status=403,
         )
     if requested_status in {"reviewed", "locked"} and actor.role not in REVIEW_CAPABLE_ROLES:
+        session.rollback()
         raise CatDomainError(
             DiagnosticErrorCode.AUTHORIZATION_DENIED,
             f"Role '{actor.role}' cannot mark segments as '{requested_status}'. Reviewer, PM, or Admin role required.",
@@ -617,21 +621,20 @@ def save_segment_target(
             recovery_hint="Confirm segment as 'confirmed' and submit document for review.",
         )
     if not idempotency_key.strip():
+        session.rollback()
         raise CatDomainError(
             DiagnosticErrorCode.TAG_SYNTAX_INVALID,
             "idempotency_key is required for segment persistence.",
             stage=ProcessingStage.PERSIST_MODEL,
         )
 
-    # Acquire serialized write transaction on SQLite so concurrent requests never race
-    if session.get_bind().dialect.name == "sqlite":
-        if session.in_transaction():
-            session.commit()
-        session.execute(text("BEGIN IMMEDIATE"))
+    # Acquire serialized write transaction on SQLite without prematurely committing caller state
+    ensure_sqlite_immediate_write_tx(session)
 
     stmt = (
         select(Segment)
         .where(Segment.id == segment_id, Segment.organisation_id == actor.organisation_id)
+        .execution_options(populate_existing=True)
         .options(
             selectinload(Segment.inline_tags),
             selectinload(Segment.qa_findings),
@@ -642,7 +645,8 @@ def save_segment_target(
     if session.get_bind().dialect.name == "postgresql":
         stmt = stmt.with_for_update()
 
-    seg = session.scalar(stmt)
+    with session.no_autoflush:
+        seg = session.scalar(stmt)
     doc_model, sfv_row, project = assert_segment_access(
         session,
         seg,
@@ -651,7 +655,8 @@ def save_segment_target(
         rollback_on_error=True,
     )
     assert seg is not None
-    node = session.get(DocumentNode, seg.node_id)
+    with session.no_autoflush:
+        node = session.get(DocumentNode, seg.node_id)
     assert node is not None
 
     assert_document_mutable_for_edit(
@@ -677,7 +682,8 @@ def save_segment_target(
         None,
     )
     if existing_idem is not None:
-        session.commit()
+        if commit:
+            session.commit()
         return {
             "idempotent_replay": True,
             "tm_updated": False,
@@ -1051,7 +1057,10 @@ def save_segment_target(
             metadata={"revision_no": new_rev_no, "propagated_count": len(propagated_ids)},
         )
 
-    session.commit()
+    if commit:
+        session.commit()
+    else:
+        session.flush()
     session.refresh(seg)
     refreshed_tcs = session.scalars(
         select(SegmentTrackedChange)

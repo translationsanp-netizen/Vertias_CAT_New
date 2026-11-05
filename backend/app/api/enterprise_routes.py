@@ -87,6 +87,7 @@ from app.security.auth import (
     ActorContext,
     build_user_sessions_query,
     create_user_session,
+    ensure_sqlite_immediate_write_tx,
     extract_bearer_token,
     hash_password,
     require_roles,
@@ -1843,15 +1844,20 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        ensure_sqlite_immediate_write_tx(session)
         actor = revalidate_live_actor(session, actor, settings)
-        return submit_document_review_decision(
-            session,
-            document_id=document_id,
-            decision=payload.decision,
-            reason=payload.reason,
-            mark_confirmed_as_reviewed=payload.mark_confirmed_as_reviewed,
-            actor=actor,
-        )
+        try:
+            return submit_document_review_decision(
+                session,
+                document_id=document_id,
+                decision=payload.decision,
+                reason=payload.reason,
+                mark_confirmed_as_reviewed=payload.mark_confirmed_as_reviewed,
+                actor=actor,
+            )
+        except Exception:
+            session.rollback()
+            raise
 
     @router.get("/api/v1/documents/{document_id}/tracked-changes")
     def read_document_tracked_changes(
@@ -1888,6 +1894,8 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        ensure_sqlite_immediate_write_tx(session)
+        actor = revalidate_live_actor(session, actor, settings)
         return propose_segment_tracked_changes(
             session,
             segment_id=segment_id,
@@ -1897,6 +1905,7 @@ def build_enterprise_router(
             comment=payload.comment,
             actor=actor,
             settings=settings,
+            _actor_revalidated=True,
         )
 
     @router.post("/api/v1/tracked-changes/{change_id}/decision")
@@ -1906,6 +1915,8 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        ensure_sqlite_immediate_write_tx(session)
+        actor = revalidate_live_actor(session, actor, settings)
         return decide_tracked_change(
             session,
             change_id=change_id,
@@ -1914,6 +1925,7 @@ def build_enterprise_router(
             note=payload.note,
             actor=actor,
             settings=settings,
+            _actor_revalidated=True,
         )
 
     @router.post("/api/v1/segments/{segment_id}/tracked-changes/decision-all")
@@ -1923,6 +1935,8 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        ensure_sqlite_immediate_write_tx(session)
+        actor = revalidate_live_actor(session, actor, settings)
         return decide_all_segment_tracked_changes(
             session,
             segment_id=segment_id,
@@ -1931,6 +1945,7 @@ def build_enterprise_router(
             note=payload.note,
             actor=actor,
             settings=settings,
+            _actor_revalidated=True,
         )
 
     @router.get("/api/v1/segments/{segment_id}/revisions")
@@ -1965,6 +1980,8 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        ensure_sqlite_immediate_write_tx(session)
+        actor = revalidate_live_actor(session, actor, settings)
         return restore_segment_revision(
             session,
             segment_id=segment_id,
@@ -1974,6 +1991,7 @@ def build_enterprise_router(
             idempotency_key=payload.idempotency_key,
             actor=actor,
             settings=settings,
+            _actor_revalidated=True,
         )
 
     @router.get("/api/v1/documents/{document_id}/revisions")
@@ -2041,6 +2059,10 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        is_return_governance = payload.comment_kind.strip() == "return_for_correction"
+        if is_return_governance:
+            ensure_sqlite_immediate_write_tx(session)
+            actor = revalidate_live_actor(session, actor, settings)
         return create_threaded_segment_comment(
             session,
             segment_id=segment_id,
@@ -2049,6 +2071,8 @@ def build_enterprise_router(
             parent_comment_id=payload.parent_comment_id,
             mentioned_user_ids=payload.mentioned_user_ids,
             actor=actor,
+            settings=settings,
+            _actor_revalidated=is_return_governance,
         )
 
     @router.patch("/api/v1/comments/{comment_id}")
@@ -2073,118 +2097,155 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        require_review_permission(actor, f"segment review action '{payload.action}'")
-        seg = session.get(Segment, segment_id)
-        doc, sfv, proj = assert_segment_access(session, seg, actor)
-        assert seg is not None
+        ensure_sqlite_immediate_write_tx(session)
+        actor = revalidate_live_actor(session, actor, settings)
 
-        action = payload.action.strip()
-        status_map = {
-            "approve": "reviewed",
-            "lock": "locked",
-            "unlock": "confirmed" if seg.current_target_plain.strip() else "untranslated",
-            "return_for_correction": "draft",
-        }
-        if action not in status_map:
-            raise CatDomainError(DiagnosticErrorCode.TAG_SYNTAX_INVALID, f"Unknown review action '{action}'.")
-
-        # Enforce delivered/acknowledged document & active delivery package immutability
-        assert_document_mutable_for_edit(session, sfv, document_id=doc.id)
-
-        if action in {"approve", "lock"} and (not seg.current_target_plain.strip() or seg.has_blocking_qa):
-            raise CatDomainError(
-                DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,
-                "Cannot approve or lock an empty segment or a segment with unresolved blocking QA errors.",
-                http_status=422,
+        try:
+            require_review_permission(actor, f"segment review action '{payload.action}'")
+            seg_stmt = (
+                select(Segment)
+                .where(Segment.id == segment_id)
+                .execution_options(populate_existing=True)
             )
+            if session.get_bind().dialect.name == "postgresql":
+                seg_stmt = seg_stmt.with_for_update()
+            with session.no_autoflush:
+                seg = session.scalar(seg_stmt)
 
-        if action == "approve":
-            enforce_separation_of_duties(
-                session, doc=doc, sfv=sfv, actor=actor, segment=seg
+            doc, sfv, proj = assert_segment_access(
+                session, seg, actor, rollback_on_error=True
             )
+            assert seg is not None
 
-        # Verify actor holds reviewer assignment on this document (not merely translator assignment)
-        assert_segment_access(session, seg, actor, require_reviewer_assignment=True)
-
-        if action in {"approve", "lock"}:
-            pending_tc_cnt = int(
-                session.scalar(
-                    select(func.count(SegmentTrackedChange.id)).where(
-                        SegmentTrackedChange.segment_id == seg.id,
-                        SegmentTrackedChange.status == "pending",
-                    )
+            action = payload.action.strip()
+            status_map = {
+                "approve": "reviewed",
+                "lock": "locked",
+                "unlock": "confirmed" if seg.current_target_plain.strip() else "untranslated",
+                "return_for_correction": "draft",
+            }
+            if action not in status_map:
+                raise CatDomainError(
+                    DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+                    f"Unknown review action '{action}'.",
                 )
-                or 0
+
+            # Enforce delivered/acknowledged document & active delivery package immutability
+            assert_document_mutable_for_edit(
+                session, sfv, document_id=doc.id, rollback_on_error=True
             )
-            if pending_tc_cnt > 0:
+
+            if action in {"approve", "lock"} and (
+                not seg.current_target_plain.strip() or seg.has_blocking_qa
+            ):
                 raise CatDomainError(
                     DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,
-                    f"Cannot {action} segment #{seg.ordinal} while {pending_tc_cnt} tracked change(s) remain pending.",
+                    "Cannot approve or lock an empty segment or a segment with unresolved blocking QA errors.",
                     http_status=422,
-                    recovery_hint="Accept or reject pending tracked changes on this segment first.",
                 )
 
-        next_status = status_map[action]
-        now_ts = utcnow()
-        next_rev = seg.current_revision_no + 1
-        seg.current_revision_no = next_rev
-        seg.status = next_status
-        seg.updated_at = now_ts
-        proj.updated_at = now_ts
+            if action == "approve":
+                enforce_separation_of_duties(
+                    session, doc=doc, sfv=sfv, actor=actor, segment=seg
+                )
 
-        session.add(
-            SegmentRevision(
-                segment_id=seg.id,
-                revision_no=next_rev,
-                based_on_revision_no=next_rev - 1,
-                target_text=seg.current_target_text,
-                target_plain=seg.current_target_plain,
-                tag_snapshot_json=extract_tag_tokens_snapshot(seg.current_target_text),
-                status=next_status,
-                origin="review_edit",
-                author_id=actor.user_id,
-                idempotency_key=f"review:{action}:{seg.id}:r{next_rev}",
-                comment=payload.note.strip() or f"Reviewer action: {action}",
-                created_at=now_ts,
+            # Verify actor holds reviewer assignment on this document (not merely translator assignment)
+            assert_segment_access(
+                session,
+                seg,
+                actor,
+                require_reviewer_assignment=True,
+                rollback_on_error=True,
             )
-        )
-        invalidate_document_approval_if_needed(
-            session,
-            sfv=sfv,
-            document_id=doc.id,
-            segment_ordinal=seg.ordinal,
-            new_revision_no=next_rev,
-            actor=actor,
-            action_description=f"review action '{action}'",
-        )
-        if action in {"approve", "lock"} and not seg.has_blocking_qa:
-            for binding in get_project_tm_cascade(session, proj):
-                if binding.is_writable:
-                    upsert_tm_entry_from_confirmed_segment(
-                        session,
-                        tm=binding.tm,
-                        source_locale=proj.source_locale,
-                        target_locale=proj.target_locale,
-                        source_text=seg.source_text,
-                        target_text=seg.current_target_text,
-                        source_plain=seg.source_plain,
-                        target_plain=seg.current_target_plain,
-                        context_hash=seg.context_hash,
-                        origin="review_edit",
-                        provenance={"project_id": proj.id, "segment_id": seg.id, "revision_no": next_rev},
+
+            if action in {"approve", "lock"}:
+                with session.no_autoflush:
+                    pending_tc_cnt = int(
+                        session.scalar(
+                            select(func.count(SegmentTrackedChange.id)).where(
+                                SegmentTrackedChange.segment_id == seg.id,
+                                SegmentTrackedChange.status == "pending",
+                            )
+                        )
+                        or 0
+                    )
+                if pending_tc_cnt > 0:
+                    raise CatDomainError(
+                        DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,
+                        f"Cannot {action} segment #{seg.ordinal} while {pending_tc_cnt} tracked change(s) remain pending.",
+                        http_status=422,
+                        recovery_hint="Accept or reject pending tracked changes on this segment first.",
                     )
 
-        record_audit_event(
-            session,
-            organisation_id=actor.organisation_id,
-            project_id=seg.project_id,
-            actor_id=actor.user_id,
-            action=f"segment.review_{action}",
-            entity_type="segment",
-            entity_id=seg.id,
-            summary=f"Reviewer '{actor.display_name}' applied '{action}' on segment #{seg.ordinal} (→ {next_status}).",
-        )
-        session.commit()
+            next_status = status_map[action]
+            now_ts = utcnow()
+            next_rev = seg.current_revision_no + 1
+            seg.current_revision_no = next_rev
+            seg.status = next_status
+            seg.updated_at = now_ts
+            proj.updated_at = now_ts
+
+            session.add(
+                SegmentRevision(
+                    segment_id=seg.id,
+                    revision_no=next_rev,
+                    based_on_revision_no=next_rev - 1,
+                    target_text=seg.current_target_text,
+                    target_plain=seg.current_target_plain,
+                    tag_snapshot_json=extract_tag_tokens_snapshot(seg.current_target_text),
+                    status=next_status,
+                    origin="review_edit",
+                    author_id=actor.user_id,
+                    idempotency_key=f"review:{action}:{seg.id}:r{next_rev}",
+                    comment=payload.note.strip() or f"Reviewer action: {action}",
+                    created_at=now_ts,
+                )
+            )
+            invalidate_document_approval_if_needed(
+                session,
+                sfv=sfv,
+                document_id=doc.id,
+                segment_ordinal=seg.ordinal,
+                new_revision_no=next_rev,
+                actor=actor,
+                action_description=f"review action '{action}'",
+            )
+            if action in {"approve", "lock"} and not seg.has_blocking_qa:
+                for binding in get_project_tm_cascade(session, proj):
+                    if binding.is_writable:
+                        upsert_tm_entry_from_confirmed_segment(
+                            session,
+                            tm=binding.tm,
+                            source_locale=proj.source_locale,
+                            target_locale=proj.target_locale,
+                            source_text=seg.source_text,
+                            target_text=seg.current_target_text,
+                            source_plain=seg.source_plain,
+                            target_plain=seg.current_target_plain,
+                            context_hash=seg.context_hash,
+                            origin="review_edit",
+                            provenance={
+                                "project_id": proj.id,
+                                "segment_id": seg.id,
+                                "revision_no": next_rev,
+                            },
+                        )
+
+            record_audit_event(
+                session,
+                organisation_id=actor.organisation_id,
+                project_id=seg.project_id,
+                actor_id=actor.user_id,
+                action=f"segment.review_{action}",
+                entity_type="segment",
+                entity_id=seg.id,
+                summary=f"Reviewer '{actor.display_name}' applied '{action}' on segment #{seg.ordinal} (→ {next_status}).",
+            )
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
+
         return {
             "segment_id": seg.id,
             "status": seg.status,

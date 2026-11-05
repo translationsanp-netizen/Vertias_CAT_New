@@ -25,7 +25,7 @@ Covers all backend & database verification requirements (WP-1 Section 5 #1–#19
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import io
@@ -40,7 +40,7 @@ from docx import Document as PythonDocx
 from fastapi.testclient import TestClient
 import psycopg
 import pytest
-from sqlalchemy import create_engine, event, inspect, select, text, update
+from sqlalchemy import create_engine, event, func, inspect, select, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -51,6 +51,10 @@ from app.db.models import (
     AuthSecurityEvent,
     Organisation,
     Project,
+    QaFinding,
+    Segment,
+    SegmentRevision,
+    SegmentTrackedChange,
     User,
     UserSession,
     ensure_utc,
@@ -67,6 +71,7 @@ from app.security.auth import (
     revoke_user_sessions,
     touch_session_activity_if_due,
 )
+from app.services.review_service import decide_tracked_change, restore_segment_revision
 from app.services.security_audit_service import (
     _is_trusted_proxy_peer,
     compute_email_hmac,
@@ -2137,4 +2142,851 @@ def test_wp1_f05_adversarial_security_metadata_sanitization(tmp_path: Path) -> N
         assert "cert@agency.org" not in note_stored
         assert "eyJhbGci" not in note_stored
         assert "Compromise reported by [REDACTED]" in note_stored
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Targeted Follow-Up Remediation Tests: Reviewer Governance (WP1-F03) &
+# Zero-__str__/__repr__ Exception Sanitization (WP1-F05)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_wp1_f03_reviewer_governance_mutations_revalidation_locks_and_dirty_rollback(
+    tmp_path: Path,
+    wp1_pg16_admin_url: str,
+) -> None:
+    """Verify WP1-F03 across SQLite and live PostgreSQL 16 for reviewer-governance mutations:
+    `perform_segment_review_action`, `restore_prior_segment_revision`, tracked-change decisions,
+    `return_for_correction` comments, and QA overrides — including revoked/deactivated/demoted/
+    stale-identity-map/cross-org rejections, unchanged segment/revision state, zero accidental
+    commit of unrelated pending ORM state, and PostgreSQL FOR SHARE + FOR UPDATE locks.
+    """
+    pg_url = _create_wp1_pg_db(wp1_pg16_admin_url, "wp1_f03_revgov")
+    for dialect_label, db_url in (
+        ("sqlite", f"sqlite:///{(tmp_path / 'wp1_f03_revgov.db').as_posix()}"),
+        ("postgresql", pg_url),
+    ):
+        settings = Settings(
+            environment="staging",
+            database_url=db_url,
+            storage_backend="local",
+            storage_root=tmp_path / f"f03_revgov_store_{dialect_label}",
+            session_secret="f03_revgov_secret_0123456789abcdef0123456789abcdef0123456789ab",
+            require_authenticated_session=True,
+            allow_dev_actor_header=False,
+            default_demo_password="Wp1RevGovPassword!2026",
+            cors_origins="https://tmu-cat-staging-frontend.pages.dev",
+            session_idle_timeout_seconds=3600,
+            session_activity_touch_interval_seconds=300,
+        )
+        app = create_app(settings)
+
+        with TestClient(app) as client:
+            seeded = _seed_second_org_and_platform_admins(settings)
+            engine = create_db_engine(db_url)
+            try:
+                # Seed an active Reviewer in Org B as well for cross-org reviewer boundary testing
+                with Session(engine) as seed_db:
+                    rev_b = User(
+                        id="00000000-0000-4000-8000-000000000095",
+                        organisation_id=seeded["org_b_id"],
+                        email="reviewer_b@orgb.local",
+                        display_name="Reviewer Org B",
+                        role="reviewer",
+                        is_active=True,
+                        password_hash=hash_password("Wp1RevGovPassword!2026"),
+                    )
+                    unassigned_rev_a = User(
+                        id="00000000-0000-4000-8000-000000000096",
+                        organisation_id=settings.default_org_id,
+                        email="unassigned_rev@tmu.local",
+                        display_name="Unassigned Reviewer A",
+                        role="reviewer",
+                        is_active=True,
+                        password_hash=hash_password("Wp1RevGovPassword!2026"),
+                    )
+                    seed_db.add_all([rev_b, unassigned_rev_a])
+                    seed_db.commit()
+
+                _, ad_hdr, _ = _login(
+                    client, "admin@tmu.local", password="Wp1RevGovPassword!2026"
+                )
+                _, pm_hdr, _ = _login(
+                    client, "pm@tmu.local", password="Wp1RevGovPassword!2026"
+                )
+                _, tr_hdr, _ = _login(
+                    client, "translator@tmu.local", password="Wp1RevGovPassword!2026"
+                )
+                rev_tok, rev_hdr, rev_login = _login(
+                    client, "reviewer@tmu.local", password="Wp1RevGovPassword!2026"
+                )
+                _, unrev_hdr, _ = _login(
+                    client, "unassigned_rev@tmu.local", password="Wp1RevGovPassword!2026"
+                )
+                _, rev_b_hdr, _ = _login(
+                    client, "reviewer_b@orgb.local", password="Wp1RevGovPassword!2026"
+                )
+
+                # Create project, upload DOCX, assign Translator + Reviewer, translate & submit to review
+                proj = client.post(
+                    "/api/v1/projects",
+                    json={
+                        "name": f"Reviewer Governance Project ({dialect_label})",
+                        "source_locale": "en-US",
+                        "target_locale": "fa-AF",
+                    },
+                    headers=pm_hdr,
+                )
+                assert proj.status_code == 201
+                proj_id = proj.json()["id"]
+
+                up = client.post(
+                    f"/api/v1/projects/{proj_id}/documents",
+                    files={
+                        "file": (
+                            "gov.docx",
+                            _make_docx("Governance", ["First sentence.", "Second sentence."]),
+                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        )
+                    },
+                    headers=pm_hdr,
+                )
+                assert up.status_code == 201
+                doc_id = up.json()["id"]
+
+                assign = client.patch(
+                    f"/api/v1/documents/{doc_id}",
+                    json={
+                        "assigned_translator_id": settings.default_translator_id,
+                        "assigned_reviewer_id": settings.default_reviewer_id,
+                        "workflow_status": "in_translation",
+                    },
+                    headers=pm_hdr,
+                )
+                assert assign.status_code == 200
+
+                segs = client.get(
+                    f"/api/v1/documents/{doc_id}/segments", headers=tr_hdr
+                ).json()["items"]
+                seg_id = segs[0]["id"]
+                seg2_id = segs[1]["id"]
+
+                # Translator creates r1 and r2 on segment 1, and confirms all remaining segments
+                r1 = client.put(
+                    f"/api/v1/segments/{seg_id}/target",
+                    json={
+                        "target_text": "جمله نخست نسخه اول.",
+                        "status": "confirmed",
+                        "based_on_revision_no": 0,
+                        "idempotency_key": f"tr-r1-{dialect_label}",
+                    },
+                    headers=tr_hdr,
+                )
+                assert r1.status_code == 200
+                r2 = client.put(
+                    f"/api/v1/segments/{seg_id}/target",
+                    json={
+                        "target_text": "جمله نخست نسخه دوم.",
+                        "status": "confirmed",
+                        "based_on_revision_no": 1,
+                        "idempotency_key": f"tr-r2-{dialect_label}",
+                    },
+                    headers=tr_hdr,
+                )
+                assert r2.status_code == 200
+                for idx_rem, rem_seg in enumerate(segs[1:], start=2):
+                    assert (
+                        client.put(
+                            f"/api/v1/segments/{rem_seg['id']}/target",
+                            json={
+                                "target_text": f"جمله تایید شده شماره {idx_rem}.",
+                                "status": "confirmed",
+                                "based_on_revision_no": 0,
+                                "idempotency_key": f"tr-seg{idx_rem}-r1-{dialect_label}",
+                            },
+                            headers=tr_hdr,
+                        ).status_code
+                        == 200
+                    )
+
+                assert (
+                    client.post(
+                        f"/api/v1/documents/{doc_id}/workflow",
+                        json={"target_workflow_status": "in_review"},
+                        headers=tr_hdr,
+                    ).status_code
+                    == 200
+                )
+
+                # ── A. Valid reviewer performs authorized actions + revalidated display_name attribution ──
+                # Update reviewer's live display_name in DB after `rev_tok` login to verify revalidated
+                # actor attributes are used in audit records rather than stale ActorContext fields!
+                with Session(engine) as snap_db:
+                    stale_display_actor = resolve_actor(
+                        snap_db,
+                        settings,
+                        authorization_header=f"Bearer {rev_tok}",
+                    )
+                    assert stale_display_actor.display_name != "Live Revalidated Reviewer"
+                with Session(engine) as name_tx:
+                    name_tx.execute(
+                        update(User)
+                        .where(User.id == settings.default_reviewer_id)
+                        .values(display_name="Live Revalidated Reviewer")
+                    )
+                    name_tx.commit()
+
+                get_actor_dep = next(
+                    dep.call
+                    for route in app.routes
+                    if getattr(route, "path", None) == "/api/v1/projects"
+                    for dep in getattr(route, "dependant", ()).dependencies
+                    if getattr(dep.call, "__name__", "") == "get_actor"
+                )
+                get_db_dep = next(
+                    dep.call
+                    for route in app.routes
+                    if getattr(route, "path", None) == "/api/v1/projects"
+                    for dep in getattr(route, "dependant", ()).dependencies
+                    if getattr(dep.call, "__name__", "") == "get_db"
+                )
+
+                app.dependency_overrides[get_actor_dep] = lambda: stale_display_actor
+                try:
+                    ok_approve = client.post(
+                        f"/api/v1/segments/{seg_id}/review-action",
+                        json={"action": "approve", "note": "Verified accurate"},
+                        headers=rev_hdr,
+                    )
+                    assert ok_approve.status_code == 200
+                    assert ok_approve.json()["status"] == "reviewed"
+                    assert ok_approve.json()["current_revision_no"] == 3
+
+                    ok_restore = client.post(
+                        f"/api/v1/segments/{seg_id}/revisions/1/restore",
+                        json={
+                            "based_on_revision_no": 3,
+                            "reason": "Prefer r1 phrasing",
+                            "idempotency_key": f"rev-restore-ok-{dialect_label}",
+                        },
+                        headers=rev_hdr,
+                    )
+                    assert ok_restore.status_code == 200
+                    assert ok_restore.json()["restored_from_revision_no"] == 1
+                    assert ok_restore.json()["segment"]["current_revision_no"] == 4
+                    assert ok_restore.json()["segment"]["target_text"] == "جمله نخست نسخه اول."
+                finally:
+                    app.dependency_overrides.clear()
+
+                # Verify audit summaries used the LIVE revalidated display_name ("Live Revalidated Reviewer")
+                with Session(engine) as aud_db:
+                    rev_audits = aud_db.scalars(
+                        select(AuditEvent)
+                        .where(
+                            AuditEvent.entity_id == seg_id,
+                            AuditEvent.action.in_(("segment.review_approve", "segment.revision_restored")),
+                        )
+                        .order_by(AuditEvent.created_at.asc())
+                    ).all()
+                    assert len(rev_audits) == 2
+                    assert all("Live Revalidated Reviewer" in a.summary for a in rev_audits)
+                    assert all(a.actor_id == settings.default_reviewer_id for a in rev_audits)
+
+                # Also verify assigned translator RBAC/SoD (`403`) & unassigned same-org reviewer SFV isolation (`404`)
+                assert (
+                    client.post(
+                        f"/api/v1/segments/{seg_id}/review-action",
+                        json={"action": "approve"},
+                        headers=tr_hdr,
+                    ).status_code
+                    == 403
+                )
+                assert (
+                    client.post(
+                        f"/api/v1/segments/{seg_id}/review-action",
+                        json={"action": "approve"},
+                        headers=unrev_hdr,
+                    ).status_code
+                    == 404
+                )
+                # Propose tracked change on seg2 so we can test tracked-change decision revalidation too
+                tc_prop = client.post(
+                    f"/api/v1/segments/{seg2_id}/tracked-changes",
+                    json={
+                        "target_text": "جمله دوم بازنگری شده.",
+                        "based_on_revision_no": 1,
+                        "idempotency_key": f"tc-prop-{dialect_label}",
+                    },
+                    headers=rev_hdr,
+                )
+                assert tc_prop.status_code == 200
+                seg2_rev_after_tc = tc_prop.json()["segment"]["current_revision_no"]
+                tc_list = client.get(
+                    f"/api/v1/segments/{seg2_id}/tracked-changes", headers=rev_hdr
+                ).json()["items"]
+                assert len(tc_list) >= 1
+                tc_id = tc_list[0]["id"]
+
+                # Create an overridable QA warning on seg2 (or inspect QA override route revalidation)
+                with Session(engine) as qa_seed_db:
+                    qa_row = QaFinding(
+                        id=str(uuid.uuid4()),
+                        document_id=doc_id,
+                        segment_id=seg2_id,
+                        revision_no=seg2_rev_after_tc,
+                        rule_id="length.ratio_warning",
+                        severity="warning",
+                        scope="segment",
+                        can_override=True,
+                        overridden=False,
+                        message="Length warning",
+                        details_json={},
+                    )
+                    qa_seed_db.add(qa_row)
+                    qa_seed_db.commit()
+                    qa_finding_id = qa_row.id
+
+                # Helper to snapshot segment 1 + segment 2 + audit counts before rejected attempts
+                def _snapshot_state() -> dict[str, object]:
+                    with Session(engine) as sdb:
+                        s1 = sdb.get(Segment, seg_id)
+                        s2 = sdb.get(Segment, seg2_id)
+                        qf = sdb.get(QaFinding, qa_finding_id)
+                        tc_row = sdb.get(SegmentTrackedChange, tc_id)
+                        rev_cnt_1 = sdb.scalar(
+                            select(func.count(SegmentRevision.id)).where(
+                                SegmentRevision.segment_id == seg_id
+                            )
+                        )
+                        rev_cnt_2 = sdb.scalar(
+                            select(func.count(SegmentRevision.id)).where(
+                                SegmentRevision.segment_id == seg2_id
+                            )
+                        )
+                        aud_cnt = sdb.scalar(
+                            select(func.count(AuditEvent.id)).where(
+                                AuditEvent.project_id == proj_id
+                            )
+                        )
+                        assert s1 and s2 and qf and tc_row
+                        return {
+                            "s1_status": s1.status,
+                            "s1_rev": s1.current_revision_no,
+                            "s1_text": s1.current_target_text,
+                            "s2_status": s2.status,
+                            "s2_rev": s2.current_revision_no,
+                            "qf_overridden": qf.overridden,
+                            "tc_status": tc_row.status,
+                            "rev_cnt_1": int(rev_cnt_1 or 0),
+                            "rev_cnt_2": int(rev_cnt_2 or 0),
+                            "aud_cnt": int(aud_cnt or 0),
+                        }
+
+                baseline_snap = _snapshot_state()
+
+                # Helper to verify rejection ALSO never commits unrelated pending ORM state
+                # (testing BOTH `pre_flush=False` and `pre_flush=True` on shared `Session`!)
+                def _assert_rejected_with_dirty_orm_rollback(
+                    frozen_actor_obj: object,
+                    expected_status: int,
+                ) -> None:
+                    for pre_flush in (False, True):
+                        for endpoint_kind in ("review_action", "restore_revision"):
+                            dirty_proj_id = str(uuid.uuid4())
+                            shared_sess = Session(engine)
+                            try:
+                                shared_sess.add(
+                                    Project(
+                                        id=dirty_proj_id,
+                                        organisation_id=settings.default_org_id,
+                                        name=f"Dirty {endpoint_kind} flush={pre_flush}",
+                                        source_locale="en-US",
+                                        target_locale="fa-AF",
+                                    )
+                                )
+                                if pre_flush:
+                                    shared_sess.flush()
+
+                                def _override_db() -> Generator[Session, None, None]:
+                                    yield shared_sess
+
+                                app.dependency_overrides[get_actor_dep] = lambda: frozen_actor_obj
+                                app.dependency_overrides[get_db_dep] = _override_db
+                                if endpoint_kind == "review_action":
+                                    resp = client.post(
+                                        f"/api/v1/segments/{seg_id}/review-action",
+                                        json={"action": "lock", "note": "Should reject"},
+                                        headers=rev_hdr,
+                                    )
+                                else:
+                                    resp = client.post(
+                                        f"/api/v1/segments/{seg_id}/revisions/2/restore",
+                                        json={
+                                            "based_on_revision_no": 4,
+                                            "reason": "Should reject",
+                                        },
+                                        headers=rev_hdr,
+                                    )
+                                assert resp.status_code == expected_status
+                                shared_sess.rollback()
+                            finally:
+                                app.dependency_overrides.clear()
+                                shared_sess.close()
+
+                            with Session(engine) as vdb:
+                                assert vdb.get(Project, dirty_proj_id) is None
+                            assert _snapshot_state() == baseline_snap
+
+                # ── B. Cross-organization reviewer (`404`) + dirty-ORM rollback safety ──
+                with Session(engine) as orgb_snap_db:
+                    org_b_actor = resolve_actor(
+                        orgb_snap_db,
+                        settings,
+                        authorization_header=rev_b_hdr["Authorization"],
+                    )
+                assert (
+                    client.post(
+                        f"/api/v1/segments/{seg_id}/review-action",
+                        json={"action": "approve"},
+                        headers=rev_b_hdr,
+                    ).status_code
+                    == 404
+                )
+                assert (
+                    client.post(
+                        f"/api/v1/segments/{seg_id}/revisions/2/restore",
+                        json={"based_on_revision_no": 4, "reason": "Cross-org attempt"},
+                        headers=rev_b_hdr,
+                    ).status_code
+                    == 404
+                )
+                assert (
+                    client.post(
+                        f"/api/v1/tracked-changes/{tc_id}/decision",
+                        json={"decision": "accept", "based_on_revision_no": seg2_rev_after_tc},
+                        headers=rev_b_hdr,
+                    ).status_code
+                    == 404
+                )
+                _assert_rejected_with_dirty_orm_rollback(org_b_actor, 404)
+
+                # Capture a fresh valid `ActorContext` snapshot for Reviewer A BEFORE concurrent mutations
+                with Session(engine) as snap2_db:
+                    frozen_rev_actor = resolve_actor(
+                        snap2_db,
+                        settings,
+                        authorization_header=f"Bearer {rev_tok}",
+                    )
+                    assert frozen_rev_actor.role == "reviewer"
+                    assert frozen_rev_actor.session_id == rev_login["session_id"]
+
+                # ── C. Concurrent session revocation (`401`) with stale ActorContext & stale ORM cache ──
+                assert (
+                    client.post(
+                        f"/api/v1/admin/users/{settings.default_reviewer_id}/revoke-sessions",
+                        headers=ad_hdr,
+                    ).status_code
+                    == 200
+                )
+                _assert_rejected_with_dirty_orm_rollback(frozen_rev_actor, 401)
+
+                app.dependency_overrides[get_actor_dep] = lambda: frozen_rev_actor
+                try:
+                    assert (
+                        client.post(
+                            f"/api/v1/tracked-changes/{tc_id}/decision",
+                            json={"decision": "accept", "based_on_revision_no": seg2_rev_after_tc},
+                            headers=rev_hdr,
+                        ).status_code
+                        == 401
+                    )
+                    assert (
+                        client.post(
+                            f"/api/v1/segments/{seg2_id}/tracked-changes/decision-all",
+                            json={"decision": "accept", "based_on_revision_no": seg2_rev_after_tc},
+                            headers=rev_hdr,
+                        ).status_code
+                        == 401
+                    )
+                    assert (
+                        client.post(
+                            f"/api/v1/segments/{seg_id}/tracked-changes",
+                            json={
+                                "target_text": "جمله تغییر یافته.",
+                                "based_on_revision_no": 4,
+                                "idempotency_key": f"stale-tc-{dialect_label}",
+                            },
+                            headers=rev_hdr,
+                        ).status_code
+                        == 401
+                    )
+                    assert (
+                        client.post(
+                            f"/api/v1/segments/{seg_id}/comments",
+                            json={"body": "Return with stale actor", "comment_kind": "return_for_correction"},
+                            headers=rev_hdr,
+                        ).status_code
+                        == 401
+                    )
+                    assert (
+                        client.post(
+                            f"/api/v1/qa-findings/{qa_finding_id}/override",
+                            json={"reason": "Stale actor override attempt"},
+                            headers=rev_hdr,
+                        ).status_code
+                        == 401
+                    )
+                finally:
+                    app.dependency_overrides.clear()
+                assert _snapshot_state() == baseline_snap
+
+                # ── D. Role demotion (`reviewer -> translator` => `403`) + stale ORM identity-map proof ──
+                rev_tok2, rev_hdr2, _ = _login(
+                    client, "reviewer@tmu.local", password="Wp1RevGovPassword!2026"
+                )
+                with Session(engine) as cache_db:
+                    # Pre-populate `cache_db` identity map with `role == "reviewer"` and active `UserSession`
+                    cached_actor = resolve_actor(
+                        cache_db,
+                        settings,
+                        authorization_header=f"Bearer {rev_tok2}",
+                    )
+                    cached_user_in_map = cache_db.get(User, settings.default_reviewer_id)
+                    assert cached_user_in_map is not None and cached_user_in_map.role == "reviewer"
+
+                    # Out-of-band transaction demotes role in DB while `cache_db` still holds stale `User` in memory!
+                    with Session(engine) as demote_tx:
+                        demote_tx.execute(
+                            update(User)
+                            .where(User.id == settings.default_reviewer_id)
+                            .values(role="translator")
+                        )
+                        demote_tx.commit()
+
+                    # Direct service calls on `cache_db` MUST bypass stale identity-map `User` via `populate_existing=True`!
+                    with pytest.raises(CatDomainError) as exc_demote_restore:
+                        restore_segment_revision(
+                            cache_db,
+                            segment_id=seg_id,
+                            target_revision_no=2,
+                            based_on_revision_no=4,
+                            reason="Stale identity map restore",
+                            actor=cached_actor,
+                            settings=settings,
+                        )
+                    assert exc_demote_restore.value.http_status == 403
+
+                    with pytest.raises(CatDomainError) as exc_demote_tc:
+                        decide_tracked_change(
+                            cache_db,
+                            change_id=tc_id,
+                            decision="accept",
+                            based_on_revision_no=seg2_rev_after_tc,
+                            actor=cached_actor,
+                            settings=settings,
+                        )
+                    assert exc_demote_tc.value.http_status == 403
+
+                assert rev_hdr2
+                _assert_rejected_with_dirty_orm_rollback(cached_actor, 403)
+
+                # Restore `reviewer` role, then test concurrent deactivation (`is_active=False` => `403`)
+                with Session(engine) as restore_role_tx:
+                    restore_role_tx.execute(
+                        update(User)
+                        .where(User.id == settings.default_reviewer_id)
+                        .values(role="reviewer")
+                    )
+                    restore_role_tx.commit()
+
+                # ── E. Account deactivation (`is_active=False` => `403`) + dirty-ORM rollback safety ──
+                assert (
+                    client.patch(
+                        f"/api/v1/admin/users/{settings.default_reviewer_id}",
+                        json={"is_active": False},
+                        headers=ad_hdr,
+                    ).status_code
+                    == 200
+                )
+                _assert_rejected_with_dirty_orm_rollback(cached_actor, 403)
+
+                # ── F. Reactivate reviewer: verify authorized tracked-change decision, QA override,
+                #       return_for_correction comment, and PostgreSQL single-tx FOR SHARE + FOR UPDATE locks ──
+                assert (
+                    client.patch(
+                        f"/api/v1/admin/users/{settings.default_reviewer_id}",
+                        json={"is_active": True},
+                        headers=ad_hdr,
+                    ).status_code
+                    == 200
+                )
+                rev_tok_live, rev_hdr_live, _ = _login(
+                    client, "reviewer@tmu.local", password="Wp1RevGovPassword!2026"
+                )
+                assert (
+                    client.post(
+                        f"/api/v1/qa-findings/{qa_finding_id}/override",
+                        json={"reason": "Reviewed stylistic length variance"},
+                        headers=rev_hdr_live,
+                    ).status_code
+                    == 200
+                )
+                assert (
+                    client.post(
+                        f"/api/v1/tracked-changes/{tc_id}/decision",
+                        json={"decision": "accept", "based_on_revision_no": seg2_rev_after_tc},
+                        headers=rev_hdr_live,
+                    ).status_code
+                    == 200
+                )
+                assert (
+                    client.post(
+                        f"/api/v1/segments/{seg_id}/comments",
+                        json={"body": "Please double-check terminology.", "comment_kind": "return_for_correction"},
+                        headers=rev_hdr_live,
+                    ).status_code
+                    in (200, 201)
+                )
+
+                if dialect_label == "postgresql":
+                    with Session(engine) as lock_sess:
+                        pg_actor = resolve_actor(
+                            lock_sess,
+                            settings,
+                            authorization_header=f"Bearer {rev_tok_live}",
+                        )
+                        reval = revalidate_live_actor(lock_sess, pg_actor, settings)
+                        txid_after_reval = lock_sess.scalar(text("SELECT txid_current()"))
+                        locked_seg = lock_sess.scalar(
+                            select(Segment)
+                            .where(Segment.id == seg_id)
+                            .execution_options(populate_existing=True)
+                            .with_for_update()
+                        )
+                        txid_after_seg_lock = lock_sess.scalar(text("SELECT txid_current()"))
+                        assert locked_seg is not None
+                        assert reval.user_id == settings.default_reviewer_id
+                        assert txid_after_reval == txid_after_seg_lock
+                        locked_rels = set(
+                            lock_sess.scalars(
+                                text(
+                                    "SELECT c.relname FROM pg_locks l "
+                                    "JOIN pg_class c ON c.oid = l.relation "
+                                    "WHERE l.pid = pg_backend_pid() AND l.granted = true "
+                                    "AND l.mode = 'RowShareLock'"
+                                )
+                            ).all()
+                        )
+                        assert {"users", "user_sessions", "segments"}.issubset(locked_rels)
+                        lock_sess.rollback()
+            finally:
+                engine.dispose()
+
+
+def test_wp1_f05_exception_sanitizer_never_invokes_hostile_str_or_repr() -> None:
+    """WP1-F05: Prove hostile `__str__`, `__repr__`, `__format__`, `@property def args`,
+    and `__getattribute__` on exceptions, primitive subclasses, mappings, and custom objects
+    are NEVER called, while normal exceptions retain safe bounded diagnostic metadata.
+    """
+    call_counters = {
+        "raising_str": 0,
+        "leaky_str": 0,
+        "raising_repr": 0,
+        "hostile_prop": 0,
+        "hostile_obj": 0,
+        "hostile_str_sub": 0,
+    }
+
+    # 1. Custom Exception subclass whose `__str__` raises
+    class RaisingStrError(Exception):
+        def __str__(self) -> str:
+            call_counters["raising_str"] += 1
+            raise RuntimeError("__str__ must never be invoked")
+
+    # 2. Custom Exception subclass whose `__str__` returns fake password, email, bearer & session token
+    class LeakyStrError(Exception):
+        def __str__(self) -> str:
+            call_counters["leaky_str"] += 1
+            return (
+                "password=UltraSecretPw!99 email=ceo@secret.example.org "
+                "Authorization: Bearer live_bearer_tok_999 session=tmucat_stolen_session_777"
+            )
+
+    # 3. Custom Exception with sensitive values nested in attributes & non-string/multi-arg constructor args
+    class SensitiveAttrAndArgsError(Exception):
+        def __init__(self, *args: object) -> None:
+            super().__init__(*args)
+            self.password = "AttrPassword!123"
+            self.session_token = "tmucat_attr_session_token"
+            self.nested_context = {
+                "email": "attr.victim@example.org",
+                "bearer": "Bearer attr_bearer_secret",
+            }
+
+    # 5. Exception whose `__repr__`, `__format__`, `@property def args`, and `__getattribute__` raise
+    class HostileDescriptorsError(Exception):
+        @property
+        def args(self) -> tuple[object, ...]:  # type: ignore[override]
+            call_counters["hostile_prop"] += 1
+            raise RuntimeError("overridden args property must never be invoked")
+
+        def __getattribute__(self, name: str) -> object:
+            call_counters["hostile_prop"] += 1
+            raise RuntimeError("__getattribute__ must never be invoked")
+
+        def __str__(self) -> str:
+            call_counters["raising_str"] += 1
+            raise RuntimeError("__str__ must never be invoked")
+
+        def __repr__(self) -> str:
+            call_counters["raising_repr"] += 1
+            raise RuntimeError("__repr__ must never be invoked")
+
+        def __format__(self, spec: str) -> str:
+            call_counters["raising_repr"] += 1
+            raise RuntimeError("__format__ must never be invoked")
+
+    # 6. Arbitrary object & custom `str` / `int` subclasses with hostile `__str__` and `__repr__`
+    class HostileArbitraryObject:
+        def __str__(self) -> str:
+            call_counters["hostile_obj"] += 1
+            raise RuntimeError("object __str__ must never be called")
+
+        def __repr__(self) -> str:
+            call_counters["hostile_obj"] += 1
+            raise RuntimeError("object __repr__ must never be called")
+
+    class HostileStrSubclass(str):
+        def __str__(self) -> str:
+            call_counters["hostile_str_sub"] += 1
+            return "tmucat_from_str_subclass_override"
+
+        def __repr__(self) -> str:
+            call_counters["hostile_str_sub"] += 1
+            raise RuntimeError("str subclass __repr__ must never be called")
+
+    # 4. Extremely long exception message (50,000 chars + embedded credentials)
+    huge_exc = ValueError(
+        ("L" * 200)
+        + " user=long.leak@example.org token=tmucat_long_secret_123 "
+        + ("M" * 50_000)
+        + " trailing_secret=ShouldBeBeyondScanWindow"
+    )
+
+    pem_key = (
+        "-----BEGIN PRIVATE KEY-----\n"
+        "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7secretkeymaterial\n"
+        "-----END PRIVATE KEY-----"
+    )
+
+    payload: dict[str, object] = {
+        "raising_str_exc": RaisingStrError("safe static reason"),
+        "raising_str_empty": RaisingStrError(),
+        "leaky_str_exc": LeakyStrError("controlled message"),
+        "leaky_str_no_args": LeakyStrError(),
+        "attr_exc_dict_arg": SensitiveAttrAndArgsError(
+            {"password": "DictArgPassword!", "token": "tmucat_dict_arg_tok"}
+        ),
+        "attr_exc_multi_arg": SensitiveAttrAndArgsError(
+            "primary safe message",
+            {"password": "SecondArgPassword!", "bearer": "Bearer second_arg_tok"},
+        ),
+        "hostile_descriptors_exc": HostileDescriptorsError("c-slot message intact"),
+        "huge_message_exc": huge_exc,
+        "normal_safe_exc": ValueError("Invalid CIDR prefix length"),
+        "normal_redacted_exc": RuntimeError(
+            "Auth rejected for ops@tenant.example.org using Bearer normal_secret_tok"
+        ),
+        "hostile_object": HostileArbitraryObject(),
+        "hostile_str_subclass": HostileStrSubclass("innocent base"),
+        "nested_mix": [
+            {
+                "exc": LeakyStrError("nested controlled"),
+                "raw_buf": bytearray(b"secret_bytearray_payload"),
+                "mem_view": memoryview(b"secret_memoryview_payload"),
+                "pem_note": f"Uploaded key {pem_key} rejected",
+            },
+            (HostileArbitraryObject(), RaisingStrError("tuple exc")),
+        ],
+    }
+
+    out = sanitize_security_metadata(payload)
+
+    # Prove ZERO hostile `__str__`, `__repr__`, `__format__`, `args` property, or `__getattribute__` ran!
+    assert call_counters == {
+        "raising_str": 0,
+        "leaky_str": 0,
+        "raising_repr": 0,
+        "hostile_prop": 0,
+        "hostile_obj": 0,
+        "hostile_str_sub": 0,
+    }
+
+    # Verify exact controlled representations
+    assert out["raising_str_exc"] == "RaisingStrError: safe static reason"
+    assert out["raising_str_empty"] == "RaisingStrError"
+    assert out["leaky_str_exc"] == "LeakyStrError: controlled message"
+    assert out["leaky_str_no_args"] == "LeakyStrError"
+    assert out["attr_exc_dict_arg"] == "SensitiveAttrAndArgsError: [REDACTED_EXCEPTION_MESSAGE]"
+    assert out["attr_exc_multi_arg"] == "SensitiveAttrAndArgsError: primary safe message"
+    assert out["hostile_descriptors_exc"] == "HostileDescriptorsError: c-slot message intact"
+    assert out["normal_safe_exc"] == "ValueError: Invalid CIDR prefix length"
+    assert out["normal_redacted_exc"] == "RuntimeError: Auth rejected for [REDACTED] using [REDACTED]"
+    assert out["hostile_object"] == "[REDACTED_OBJECT:HostileArbitraryObject]"
+    assert out["hostile_str_subclass"] == "[REDACTED_OBJECT:HostileStrSubclass]"
+    assert isinstance(out["huge_message_exc"], str)
+    assert out["huge_message_exc"].startswith("ValueError: ")
+    assert len(out["huge_message_exc"]) <= 512
+
+    nested_out = out["nested_mix"]
+    assert isinstance(nested_out, list)
+    assert nested_out[0]["exc"] == "LeakyStrError: nested controlled"
+    assert nested_out[0]["raw_buf"] == "[REDACTED_BYTES]"
+    assert nested_out[0]["mem_view"] == "[REDACTED_BYTES]"
+    assert "BEGIN PRIVATE KEY" not in nested_out[0]["pem_note"]
+    assert "MIIEvgIBADANBgkqhkiG9w0BAQEF" not in nested_out[0]["pem_note"]
+    assert nested_out[1] == [
+        "[REDACTED_OBJECT:HostileArbitraryObject]",
+        "RaisingStrError: tuple exc",
+    ]
+
+    dump = repr(out)
+    for forbidden in (
+        "UltraSecretPw!99",
+        "ceo@secret.example.org",
+        "live_bearer_tok_999",
+        "tmucat_stolen_session_777",
+        "AttrPassword!123",
+        "tmucat_attr_session_token",
+        "attr.victim@example.org",
+        "attr_bearer_secret",
+        "DictArgPassword!",
+        "tmucat_dict_arg_tok",
+        "SecondArgPassword!",
+        "second_arg_tok",
+        "long.leak@example.org",
+        "tmucat_long_secret_123",
+        "ops@tenant.example.org",
+        "normal_secret_tok",
+        "tmucat_from_str_subclass_override",
+        "secret_bytearray_payload",
+        "secret_memoryview_payload",
+        "MIIEvgIBADANBgkqhkiG9w0BAQEF",
+    ):
+        assert forbidden not in dump, f"Leaked secret in sanitized output: {forbidden}"
+
+    # 8. Sanitizer failure itself fails closed without leaking raw exception content
+    class ExplodingMapping(Mapping[str, object]):
+        def __getitem__(self, key: str) -> object:
+            raise RuntimeError("mapping_secret=ExplodingMappingSecret!999")
+
+        def __iter__(self):  # type: ignore[override]
+            raise RuntimeError("mapping_secret=ExplodingMappingSecret!999")
+
+        def __len__(self) -> int:
+            return 1
+
+    failed_out = sanitize_security_metadata(ExplodingMapping())
+    assert failed_out == {"sanitizer_status": "[REDACTED_SANITIZER_ERROR]"}
+    assert "ExplodingMappingSecret" not in repr(failed_out)
+
 

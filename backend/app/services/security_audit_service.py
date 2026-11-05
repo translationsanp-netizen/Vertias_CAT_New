@@ -25,7 +25,6 @@ Architectural cryptographic constraint for subsequent P0-B work packages (WP-4 M
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -33,6 +32,7 @@ import enum
 import hashlib
 import hmac
 import ipaddress
+import itertools
 import math
 import re
 from typing import Any
@@ -61,7 +61,11 @@ _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _MULTI_SPACE_RE = re.compile(r"\s+")
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 
-# Credential, token, header, hash, DSN, MFA URI, and email patterns scrubbed from string values
+# Credential, PEM key, token, header, hash, DSN, MFA URI, and email patterns scrubbed from strings
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 _\-]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 _\-]*PRIVATE KEY-----|$)",
+    re.IGNORECASE,
+)
 _OTPAUTH_URI_RE = re.compile(r"(?i)\botpauth://[^\s,;'\"><\])]+")
 _URI_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/\s:@]+:[^@\s/]+@")
 _JWT_LIKE_RE = re.compile(
@@ -392,8 +396,9 @@ def _looks_like_whole_secret_value(val: str) -> bool:
 
 
 def _sanitize_metadata_string(raw_val: str) -> str:
-    """Scrub secrets, tokens, JWTs, headers, DSN credentials, and raw emails from a bounded string."""
+    """Scrub secrets, PEM keys, tokens, JWTs, headers, DSN credentials, and raw emails."""
     bounded = raw_val[:MAX_METADATA_SCAN_LEN]
+    bounded = _PEM_PRIVATE_KEY_RE.sub("[REDACTED]", bounded)
     cleaned = _CONTROL_CHARS_RE.sub(" ", bounded)
     cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip()
     if not cleaned:
@@ -413,92 +418,128 @@ def _sanitize_metadata_string(raw_val: str) -> str:
     return cleaned[:MAX_METADATA_STRING_LEN]
 
 
+def _safe_type_identifier(obj: Any, *, fallback: str = "Object") -> str:
+    """Read a controlled class name from `type` without invoking object descriptors or formatting."""
+    try:
+        raw_name = type.__getattribute__(type(obj), "__name__")
+    except BaseException:
+        return fallback
+    if type(raw_name) is not str:
+        return fallback
+    safe = re.sub(r"[^A-Za-z0-9_.]", "", raw_name)[:64]
+    return safe or fallback
+
+
 def _safe_key_label(raw_key: Any) -> str:
-    if isinstance(raw_key, str):
+    if type(raw_key) is str:
         base = raw_key
     elif isinstance(raw_key, enum.Enum):
-        base = str(raw_key.name)
-    elif isinstance(raw_key, (int, float, bool)) or raw_key is None:
+        try:
+            enum_name = object.__getattribute__(raw_key, "_name_")
+        except BaseException:
+            enum_name = None
+        base = enum_name if type(enum_name) is str else _safe_type_identifier(raw_key, fallback="Enum")
+    elif raw_key is None or type(raw_key) in (int, float, bool):
         base = str(raw_key)
-    elif isinstance(raw_key, uuid.UUID):
+    elif type(raw_key) is uuid.UUID:
         base = str(raw_key)
     else:
-        return f"key_{type(raw_key).__name__[:32]}"
+        return f"key_{_safe_type_identifier(raw_key, fallback='Object')[:32]}"
     cleaned = _CONTROL_CHARS_RE.sub(" ", base[:128]).strip()
     if not cleaned:
         return "empty_key"
     return cleaned[:64]
 
 
+def _sanitize_exception_object(exc: BaseException) -> str:
+    """Format an exception safely without calling `__str__`, `__repr__`, or custom properties.
+
+    Reads the C-level `BaseException.args` tuple directly via `BaseException.args.__get__`,
+    ignoring custom `__str__`/`__repr__`/`__format__`, overridden `args` properties, custom
+    `__getattribute__`, and arbitrary instance attributes (`__dict__`). Only an exact built-in
+    `str` in `args[0]` is sanitized and included; non-string or unextractable payloads are
+    replaced with a fixed redaction marker.
+    """
+    exc_type = _safe_type_identifier(exc, fallback="Exception")
+    try:
+        raw_args = BaseException.args.__get__(exc, type(exc))
+    except BaseException:
+        return f"{exc_type}: [REDACTED_EXCEPTION_MESSAGE]"
+    if type(raw_args) is not tuple:
+        return f"{exc_type}: [REDACTED_EXCEPTION_MESSAGE]"
+    if len(raw_args) == 0:
+        return exc_type
+    first_arg = raw_args[0]
+    if type(first_arg) is not str:
+        return f"{exc_type}: [REDACTED_EXCEPTION_MESSAGE]"
+    safe_msg = _sanitize_metadata_string(first_arg)
+    if not safe_msg:
+        return exc_type
+    return f"{exc_type}: {safe_msg}"[:MAX_METADATA_STRING_LEN]
+
+
 def _sanitize_metadata_value(raw_v: Any, *, _depth: int) -> Any:
     if _depth > MAX_METADATA_DEPTH:
         return "[MAX_DEPTH_EXCEEDED]"
-    if raw_v is None or isinstance(raw_v, (bool, int)):
+    val_cls = type(raw_v)
+    if raw_v is None or val_cls is bool or val_cls is int:
         return raw_v
-    if isinstance(raw_v, float):
+    if val_cls is float:
         return raw_v if math.isfinite(raw_v) else None
-    if isinstance(raw_v, str):
+    if val_cls is str:
         return _sanitize_metadata_string(raw_v)
-    if isinstance(raw_v, (bytes, bytearray, memoryview)):
+    if issubclass(val_cls, BaseException):
+        return _sanitize_exception_object(raw_v)
+    if issubclass(val_cls, (bytes, bytearray, memoryview)):
         return "[REDACTED_BYTES]"
-    if isinstance(raw_v, enum.Enum):
-        return _sanitize_metadata_value(raw_v.value, _depth=_depth + 1)
-    if isinstance(raw_v, (datetime, date)):
+    if issubclass(val_cls, enum.Enum):
+        try:
+            enum_val = object.__getattribute__(raw_v, "_value_")
+        except BaseException:
+            return f"[REDACTED_OBJECT:{_safe_type_identifier(raw_v, fallback='Enum')}]"
+        return _sanitize_metadata_value(enum_val, _depth=_depth + 1)
+    if val_cls in (datetime, date):
         return raw_v.isoformat()
-    if isinstance(
-        raw_v,
-        (
-            uuid.UUID,
-            ipaddress.IPv4Address,
-            ipaddress.IPv6Address,
-            ipaddress.IPv4Network,
-            ipaddress.IPv6Network,
-        ),
+    if val_cls in (
+        uuid.UUID,
+        ipaddress.IPv4Address,
+        ipaddress.IPv6Address,
+        ipaddress.IPv4Network,
+        ipaddress.IPv6Network,
     ):
         return str(raw_v)
-    if isinstance(raw_v, BaseException):
-        exc_type = type(raw_v).__name__[:64]
-        try:
-            raw_msg = str(raw_v)
-        except Exception:
-            return f"{exc_type}: [UNREPRESENTABLE_EXCEPTION]"
-        safe_msg = _sanitize_metadata_string(raw_msg)
-        combined = f"{exc_type}: {safe_msg}" if safe_msg else exc_type
-        return combined[:MAX_METADATA_STRING_LEN]
-    if isinstance(raw_v, Mapping):
+    if issubclass(val_cls, Mapping):
         if _depth >= MAX_METADATA_DEPTH:
             return "[MAX_DEPTH_EXCEEDED]"
-        return sanitize_security_metadata(raw_v, _depth=_depth + 1)
-    if isinstance(raw_v, (list, tuple, set, frozenset)):
+        return _sanitize_metadata_mapping(raw_v, _depth=_depth + 1)
+    if val_cls in (list, tuple, set, frozenset):
         if _depth >= MAX_METADATA_DEPTH:
             return ["[MAX_DEPTH_EXCEEDED]"]
-        items_iter = (
-            sorted(raw_v, key=lambda x: (type(x).__name__, str(x) if isinstance(x, (str, int, float, bool)) else ""))
-            if isinstance(raw_v, (set, frozenset))
-            else list(raw_v)
-        )
+        bounded_items = list(itertools.islice(raw_v, MAX_METADATA_LIST_ITEMS))
+        if val_cls in (set, frozenset) and all(
+            type(x) in (str, int, bool) for x in bounded_items
+        ):
+            bounded_items.sort(key=lambda x: (type(x).__name__, x))
         return [
             _sanitize_metadata_value(item, _depth=_depth + 1)
-            for item in items_iter[:MAX_METADATA_LIST_ITEMS]
+            for item in bounded_items
         ]
-    # Never call `str()` or `repr()` on arbitrary unknown objects (ORM models, Settings, Request, wrappers).
-    return f"[REDACTED_OBJECT:{type(raw_v).__name__[:64]}]"
+    # Never call `str()`, `repr()`, or `__getattribute__` on arbitrary unknown objects or subclasses.
+    return f"[REDACTED_OBJECT:{_safe_type_identifier(raw_v)}]"
 
 
-def sanitize_security_metadata(
-    metadata: Mapping[str, Any] | None,
+def _sanitize_metadata_mapping(
+    metadata: Mapping[str, Any],
     *,
-    _depth: int = 0,
+    _depth: int,
 ) -> dict[str, Any]:
-    """Recursively scrub secrets, credentials, raw tokens, and raw emails from audit metadata."""
-    if not metadata or not isinstance(metadata, Mapping) or _depth > MAX_METADATA_DEPTH:
+    if _depth > MAX_METADATA_DEPTH:
         return {}
-
     cleaned: dict[str, Any] = {}
-    for idx, (raw_k, raw_v) in enumerate(metadata.items()):
+    for idx, (raw_k, raw_v) in enumerate(itertools.islice(metadata.items(), MAX_METADATA_KEYS)):
         if idx >= MAX_METADATA_KEYS:
             break
-        raw_key_for_sensitivity = raw_k if isinstance(raw_k, str) else _safe_key_label(raw_k)
+        raw_key_for_sensitivity = raw_k if type(raw_k) is str else _safe_key_label(raw_k)
         key = _safe_key_label(raw_k)
         if _is_sensitive_key(raw_key_for_sensitivity):
             cleaned[key] = "[REDACTED]"
@@ -507,6 +548,21 @@ def sanitize_security_metadata(
         safe_key = _sanitize_metadata_string(key)[:64] or "redacted_key"
         cleaned[safe_key] = _sanitize_metadata_value(raw_v, _depth=_depth)
     return cleaned
+
+
+def sanitize_security_metadata(
+    metadata: Mapping[str, Any] | None,
+    *,
+    _depth: int = 0,
+) -> dict[str, Any]:
+    """Recursively scrub secrets, credentials, raw tokens, and raw emails from audit metadata."""
+    try:
+        if not metadata or not isinstance(metadata, Mapping) or _depth > MAX_METADATA_DEPTH:
+            return {}
+        return _sanitize_metadata_mapping(metadata, _depth=_depth)
+    except BaseException:
+        # Fail closed: sanitizer errors must never propagate or leak raw exception/metadata content.
+        return {"sanitizer_status": "[REDACTED_SANITIZER_ERROR]"}
 
 
 def record_auth_security_event(

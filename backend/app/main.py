@@ -62,6 +62,7 @@ from app.qa.engine import normalize_qa_profile
 from app.security.auth import (
     ActorContext,
     enforce_client_portal_boundary,
+    ensure_sqlite_immediate_write_tx,
     resolve_actor,
     revalidate_live_actor,
 )
@@ -892,11 +893,15 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        ensure_sqlite_immediate_write_tx(session)
+        actor = revalidate_live_actor(session, actor, settings)
         return override_qa_finding(
             session,
             finding_id=finding_id,
             reason=payload.reason,
             actor=actor,
+            settings=settings,
+            _actor_revalidated=True,
         )
 
     # ── Translation Memory & TMX Endpoints ───────────────────────────────────

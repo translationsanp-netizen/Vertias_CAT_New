@@ -19,7 +19,7 @@ import hmac
 import secrets
 from typing import Any
 
-from sqlalchemy import Select, select, update
+from sqlalchemy import Select, select, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
@@ -478,6 +478,23 @@ def resolve_actor(
         auth_method=auth_method,
         session_id=None,
     )
+
+
+def ensure_sqlite_immediate_write_tx(session: Session) -> None:
+    """Acquire an immediate SQLite write lock without auto-flushing or committing caller state.
+
+    On PostgreSQL this is a no-op because row-level `FOR SHARE` / `FOR UPDATE` locks run inside
+    the active MVCC transaction. On SQLite (`pysqlite`), read-only `SELECT`s leave the DBAPI
+    connection with `in_transaction == False`; issuing `BEGIN IMMEDIATE` under `no_autoflush`
+    starts a serialized write transaction without prematurely committing any already-open caller
+    DML transaction (`in_transaction == True`) or flushing staged ORM instances.
+    """
+    if session.get_bind().dialect.name != "sqlite":
+        return
+    with session.no_autoflush:
+        dbapi_conn = session.connection().connection.dbapi_connection
+        if dbapi_conn is not None and not getattr(dbapi_conn, "in_transaction", False):
+            session.execute(text("BEGIN IMMEDIATE"))
 
 
 def revalidate_live_actor(
