@@ -7,10 +7,18 @@ Create Date: 2026-11-05 09:00:00
 Upgrade summary:
 - Extends `user_sessions` with `last_active_at`, `revoked_reason`, `revoked_by_user_id`
   (FK -> `users.id` ON DELETE SET NULL), `ip_masked`, `user_agent_summary`, and
-  composite index `ix_user_sessions_org_user_active`, safely backfilling pre-existing
-  rows (`last_active_at = created_at`, empty client metadata strings, and
-  `revoked_reason = 'legacy_revoked'` for previously revoked sessions) before applying
-  NOT NULL constraints.
+  composite index `ix_user_sessions_org_user_active`.
+- Existing-session backfill policy (Option B — preserve existing valid sessions):
+  captures a single deterministic UTC `migration_ts` inside the migration transaction:
+  1. Unrevoked, unexpired sessions (`revoked_at IS NULL AND expires_at > migration_ts`)
+     receive `last_active_at = MAX(created_at, migration_ts)` so pre-WP-1 sessions that
+     had no historical `last_active_at` column begin their idle-timeout window at cutover
+     without unexpected mid-work logouts, while leaving `expires_at` (absolute session
+     expiry) completely unchanged.
+  2. Revoked sessions (`revoked_at IS NOT NULL`) and already-expired sessions
+     (`expires_at <= migration_ts`) receive `last_active_at = created_at` (and
+     `revoked_reason = 'legacy_revoked'` where `revoked_at IS NOT NULL AND revoked_reason IS NULL`),
+     preserving historical timestamps and never reactivating revoked or expired sessions.
 - Creates dedicated `auth_security_events` ledger table with outcome CHECK constraint
   and tenant/actor/type/HMAC indexes.
 
@@ -25,6 +33,7 @@ Downgrade data-discard notice (NOT zero-data-loss):
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Sequence, Union
 
 from alembic import op
@@ -64,17 +73,68 @@ def upgrade() -> None:
         sa.Column("user_agent_summary", sa.String(length=255), nullable=True, server_default=""),
     )
 
-    # 2. Deterministic backfill for any pre-existing `user_sessions` rows.
-    op.execute(
-        "UPDATE user_sessions SET last_active_at = created_at WHERE last_active_at IS NULL"
+    # 2. Deterministic Option-B backfill for pre-existing `user_sessions` rows:
+    #    - Unrevoked & unexpired rows (`revoked_at IS NULL AND expires_at > migration_ts`)
+    #      receive `MAX(created_at, migration_ts)` without modifying `expires_at`.
+    #    - Revoked or already-expired rows preserve historical `last_active_at = created_at`.
+    migration_ts = datetime.now(timezone.utc)
+    user_sessions_tbl = sa.table(
+        "user_sessions",
+        sa.column("last_active_at", sa.DateTime(timezone=True)),
+        sa.column("created_at", sa.DateTime(timezone=True)),
+        sa.column("expires_at", sa.DateTime(timezone=True)),
+        sa.column("revoked_at", sa.DateTime(timezone=True)),
+        sa.column("revoked_reason", sa.String(length=64)),
+        sa.column("ip_masked", sa.String(length=64)),
+        sa.column("user_agent_summary", sa.String(length=255)),
     )
-    op.execute("UPDATE user_sessions SET ip_masked = '' WHERE ip_masked IS NULL")
+    if is_sqlite:
+        not_expired_pred = sa.func.julianday(user_sessions_tbl.c.expires_at) > sa.func.julianday(
+            migration_ts
+        )
+        created_after_mig_pred = sa.func.julianday(
+            user_sessions_tbl.c.created_at
+        ) > sa.func.julianday(migration_ts)
+    else:
+        not_expired_pred = user_sessions_tbl.c.expires_at > migration_ts
+        created_after_mig_pred = user_sessions_tbl.c.created_at > migration_ts
+
     op.execute(
-        "UPDATE user_sessions SET user_agent_summary = '' WHERE user_agent_summary IS NULL"
+        user_sessions_tbl.update()
+        .where(
+            user_sessions_tbl.c.last_active_at.is_(None),
+            user_sessions_tbl.c.revoked_at.is_(None),
+            not_expired_pred,
+        )
+        .values(
+            last_active_at=sa.case(
+                (created_after_mig_pred, user_sessions_tbl.c.created_at),
+                else_=migration_ts,
+            )
+        )
     )
     op.execute(
-        "UPDATE user_sessions SET revoked_reason = 'legacy_revoked' "
-        "WHERE revoked_at IS NOT NULL AND revoked_reason IS NULL"
+        user_sessions_tbl.update()
+        .where(user_sessions_tbl.c.last_active_at.is_(None))
+        .values(last_active_at=user_sessions_tbl.c.created_at)
+    )
+    op.execute(
+        user_sessions_tbl.update()
+        .where(user_sessions_tbl.c.ip_masked.is_(None))
+        .values(ip_masked="")
+    )
+    op.execute(
+        user_sessions_tbl.update()
+        .where(user_sessions_tbl.c.user_agent_summary.is_(None))
+        .values(user_agent_summary="")
+    )
+    op.execute(
+        user_sessions_tbl.update()
+        .where(
+            user_sessions_tbl.c.revoked_at.is_not(None),
+            user_sessions_tbl.c.revoked_reason.is_(None),
+        )
+        .values(revoked_reason="legacy_revoked")
     )
 
     # 3. Enforce NOT NULL constraints, FK (`revoked_by_user_id` -> `users.id`), and index.

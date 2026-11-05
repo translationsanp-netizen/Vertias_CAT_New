@@ -19,7 +19,8 @@ import hmac
 import secrets
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import Select, select, update
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app.config import Settings
@@ -153,6 +154,45 @@ def serialize_user_session(
     }
 
 
+def build_user_sessions_query(
+    *,
+    organisation_id: str,
+    user_id: str,
+    include_inactive: bool,
+    now: datetime,
+    settings: Settings,
+    limit: int,
+    offset: int = 0,
+) -> Select[tuple[UserSession]]:
+    """Build bounded, SQL-filtered user session inventory query (`WP1-F01`).
+
+    Pushes active/inactive status predicates into SQL before `OFFSET`/`LIMIT` so large
+    volumes of historical revoked or expired sessions can never hide active sessions.
+    """
+    safe_limit = max(1, min(int(limit), 100))
+    safe_offset = max(0, min(int(offset), 10000))
+    stmt = select(UserSession).where(
+        UserSession.organisation_id == organisation_id,
+        UserSession.user_id == user_id,
+    )
+    if not include_inactive:
+        idle_cutoff = now - timedelta(seconds=max(1, settings.session_idle_timeout_seconds))
+        stmt = stmt.where(
+            UserSession.revoked_at.is_(None),
+            UserSession.expires_at > now,
+            UserSession.last_active_at > idle_cutoff,
+        )
+    return (
+        stmt.order_by(
+            UserSession.last_active_at.desc(),
+            UserSession.created_at.desc(),
+            UserSession.id.desc(),
+        )
+        .offset(safe_offset)
+        .limit(safe_limit)
+    )
+
+
 def revoke_session_by_token(
     session: Session,
     raw_token: str,
@@ -255,18 +295,20 @@ def touch_session_activity_if_due(
     sess_row: UserSession,
     now: datetime,
     settings: Settings,
+    caller_had_transaction: bool = False,
 ) -> bool:
     """Persist `last_active_at` only when throttle interval has elapsed and session is unrevoked.
 
     Returns `False` if a concurrent transaction revoked (or deleted) the session row before
     the conditional `UPDATE ... WHERE id = :id AND revoked_at IS NULL` executed.
+    Never auto-flushes or commits unrelated pending ORM/transaction changes on `session`.
     """
     last_act = ensure_utc(sess_row.last_active_at) or ensure_utc(sess_row.created_at) or now
     throttle_s = max(1, settings.session_activity_touch_interval_seconds)
     if (now - last_act).total_seconds() < throttle_s:
         return True
 
-    res = session.execute(
+    stmt = (
         update(UserSession)
         .where(
             UserSession.id == sess_row.id,
@@ -275,6 +317,20 @@ def touch_session_activity_if_due(
         .values(last_active_at=now)
         .execution_options(synchronize_session=False)
     )
+
+    has_pending_orm_changes = bool(session.new or session.dirty or session.deleted)
+    if caller_had_transaction or has_pending_orm_changes:
+        bind = session.get_bind()
+        if isinstance(bind, Engine) and bind.dialect.name == "postgresql":
+            with bind.begin() as touch_conn:
+                res = touch_conn.execute(stmt)
+                return bool(res.rowcount and res.rowcount > 0)
+        with session.no_autoflush:
+            res = session.execute(stmt)
+        return bool(res.rowcount and res.rowcount > 0)
+
+    with session.no_autoflush:
+        res = session.execute(stmt)
     if not res.rowcount or res.rowcount <= 0:
         session.rollback()
         return False
@@ -318,25 +374,35 @@ def resolve_actor(
     actor_header: str | None = None,
     authorization_header: str | None = None,
 ) -> ActorContext:
+    caller_had_transaction = session.in_transaction() or bool(
+        session.new or session.dirty or session.deleted
+    )
     bearer = extract_bearer_token(authorization_header)
     if bearer:
         token_hash = _hash_session_token(bearer, settings.session_secret)
-        sess_row = session.scalar(
-            select(UserSession).where(UserSession.token_hash == token_hash)
-        )
-        now = utcnow()
-        exp = ensure_utc(sess_row.expires_at) if sess_row else None
-        if (
-            sess_row is None
-            or sess_row.revoked_at is not None
-            or exp is None
-            or exp <= now
-            or is_session_idle_expired(sess_row, now, settings)
-        ):
-            _raise_invalid_session_401()
-        assert sess_row is not None
+        with session.no_autoflush:
+            sess_row = session.scalar(
+                select(UserSession)
+                .where(UserSession.token_hash == token_hash)
+                .execution_options(populate_existing=True)
+            )
+            now = utcnow()
+            exp = ensure_utc(sess_row.expires_at) if sess_row else None
+            if (
+                sess_row is None
+                or sess_row.revoked_at is not None
+                or exp is None
+                or exp <= now
+                or is_session_idle_expired(sess_row, now, settings)
+            ):
+                _raise_invalid_session_401()
+            assert sess_row is not None
 
-        user = session.get(User, sess_row.user_id)
+            user = session.scalar(
+                select(User)
+                .where(User.id == sess_row.user_id)
+                .execution_options(populate_existing=True)
+            )
         if user is None or not user.is_active:
             raise CatDomainError(
                 DiagnosticErrorCode.AUTHORIZATION_DENIED,
@@ -345,12 +411,15 @@ def resolve_actor(
                 http_status=403,
                 recovery_hint="Contact a workspace administrator to reactivate your account.",
             )
+        if user.organisation_id != sess_row.organisation_id:
+            _raise_invalid_session_401()
 
         if not touch_session_activity_if_due(
             session,
             sess_row=sess_row,
             now=now,
             settings=settings,
+            caller_had_transaction=caller_had_transaction,
         ):
             _raise_invalid_session_401()
 
@@ -364,7 +433,7 @@ def resolve_actor(
             session_id=sess_row.id,
         )
 
-    is_prod = settings.environment.lower().startswith(("prod", "vercel-production"))
+    is_prod = settings.is_hardened_environment()
     if settings.require_authenticated_session or (is_prod and not settings.allow_dev_actor_header):
         raise CatDomainError(
             DiagnosticErrorCode.AUTHORIZATION_DENIED,
@@ -378,7 +447,12 @@ def resolve_actor(
     target_user_id = (
         actor_header if (actor_header and settings.allow_dev_actor_header) else settings.default_admin_id
     )
-    user = session.get(User, target_user_id)
+    with session.no_autoflush:
+        user = session.scalar(
+            select(User)
+            .where(User.id == target_user_id)
+            .execution_options(populate_existing=True)
+        )
     if user is None:
         raise CatDomainError(
             DiagnosticErrorCode.AUTHORIZATION_DENIED,
@@ -403,6 +477,98 @@ def resolve_actor(
         role=user.role,
         auth_method=auth_method,
         session_id=None,
+    )
+
+
+def revalidate_live_actor(
+    session: Session,
+    actor: ActorContext,
+    settings: Settings,
+) -> ActorContext:
+    """Re-verify live account activation, role, organisation membership, and session validity.
+
+    Called at the database transaction boundary of sensitive write operations (`WP1-F03`) so a
+    request authenticated just before concurrent session revocation, account deactivation, or
+    role change cannot execute a sensitive mutation using a stale `ActorContext`. On PostgreSQL,
+    acquires `FOR SHARE` row locks on the live `users` and `user_sessions` rows for the duration
+    of the write transaction.
+    """
+    is_pg = session.get_bind().dialect.name == "postgresql"
+    now = utcnow()
+
+    user_stmt = (
+        select(User)
+        .where(User.id == actor.user_id)
+        .execution_options(populate_existing=True)
+    )
+    if is_pg:
+        user_stmt = user_stmt.with_for_update(read=True)
+    with session.no_autoflush:
+        live_user = session.scalar(user_stmt)
+    if live_user is None or not live_user.is_active:
+        session.rollback()
+        raise CatDomainError(
+            DiagnosticErrorCode.AUTHORIZATION_DENIED,
+            "Account is inactive or no longer exists.",
+            stage=ProcessingStage.UPLOAD_STREAM,
+            http_status=403,
+            recovery_hint="Contact a workspace administrator to reactivate your account.",
+        )
+    if live_user.organisation_id != actor.organisation_id:
+        session.rollback()
+        raise CatDomainError(
+            DiagnosticErrorCode.AUTHORIZATION_DENIED,
+            "Account organisation membership changed during request execution.",
+            stage=ProcessingStage.UPLOAD_STREAM,
+            http_status=403,
+            recovery_hint="Sign in again to refresh workspace context.",
+        )
+    if live_user.role != actor.role:
+        session.rollback()
+        raise CatDomainError(
+            DiagnosticErrorCode.AUTHORIZATION_DENIED,
+            "Account role changed during request execution. Please retry with updated permissions.",
+            stage=ProcessingStage.UPLOAD_STREAM,
+            http_status=403,
+            recovery_hint="Refresh your workspace session and verify your assigned role.",
+        )
+
+    if actor.auth_method == "session" or actor.session_id is not None:
+        if not actor.session_id:
+            session.rollback()
+            _raise_invalid_session_401()
+        sess_stmt = (
+            select(UserSession)
+            .where(
+                UserSession.id == actor.session_id,
+                UserSession.user_id == live_user.id,
+                UserSession.organisation_id == live_user.organisation_id,
+            )
+            .execution_options(populate_existing=True)
+        )
+        if is_pg:
+            sess_stmt = sess_stmt.with_for_update(read=True)
+        with session.no_autoflush:
+            live_sess = session.scalar(sess_stmt)
+        exp = ensure_utc(live_sess.expires_at) if live_sess else None
+        if (
+            live_sess is None
+            or live_sess.revoked_at is not None
+            or exp is None
+            or exp <= now
+            or is_session_idle_expired(live_sess, now, settings)
+        ):
+            session.rollback()
+            _raise_invalid_session_401()
+
+    return ActorContext(
+        user_id=live_user.id,
+        organisation_id=live_user.organisation_id,
+        email=live_user.email,
+        display_name=live_user.display_name,
+        role=live_user.role,
+        auth_method=actor.auth_method,
+        session_id=actor.session_id,
     )
 
 

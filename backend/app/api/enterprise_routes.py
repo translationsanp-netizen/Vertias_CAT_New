@@ -85,10 +85,12 @@ from app.domain.tags import compute_tag_signature, extract_tag_tokens_snapshot, 
 from app.qa.engine import normalize_qa_profile
 from app.security.auth import (
     ActorContext,
+    build_user_sessions_query,
     create_user_session,
     extract_bearer_token,
     hash_password,
     require_roles,
+    revalidate_live_actor,
     revoke_session_by_id,
     revoke_session_by_token,
     revoke_user_sessions,
@@ -326,19 +328,21 @@ def build_enterprise_router(
     def list_own_sessions(
         include_inactive: bool = Query(default=False),
         limit: int = Query(default=50, ge=1, le=100),
+        offset: int = Query(default=0, ge=0, le=10000),
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
         now = utcnow()
-        rows = session.scalars(
-            select(UserSession)
-            .where(
-                UserSession.organisation_id == actor.organisation_id,
-                UserSession.user_id == actor.user_id,
-            )
-            .order_by(UserSession.last_active_at.desc(), UserSession.created_at.desc())
-            .limit(200)
-        ).all()
+        stmt = build_user_sessions_query(
+            organisation_id=actor.organisation_id,
+            user_id=actor.user_id,
+            include_inactive=include_inactive,
+            now=now,
+            settings=settings,
+            limit=limit,
+            offset=offset,
+        )
+        rows = session.scalars(stmt).all()
         serialized = [
             serialize_user_session(
                 r,
@@ -348,10 +352,8 @@ def build_enterprise_router(
             )
             for r in rows
         ]
-        if not include_inactive:
-            serialized = [item for item in serialized if item["status"] == "active"]
         return {
-            "items": serialized[:limit],
+            "items": serialized,
             "current_session_id": actor.session_id,
             "idle_timeout_seconds": settings.session_idle_timeout_seconds,
         }
@@ -363,6 +365,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         found, newly_revoked = revoke_session_by_id(
             session,
             session_id=session_id,
@@ -423,6 +426,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         if not actor.session_id:
             raise CatDomainError(
                 DiagnosticErrorCode.AUTHORIZATION_DENIED,
@@ -474,10 +478,7 @@ def build_enterprise_router(
                 Notification.is_read.is_(False),
             )
         ) or 0
-        env_norm = settings.environment.strip().lower()
-        is_hardened = env_norm in {"staging", "production"} or env_norm.startswith(
-            ("prod", "vercel-production")
-        )
+        is_hardened = settings.is_hardened_environment()
         return {
             "user": _serialize_user(user),
             "auth_method": actor.auth_method,
@@ -500,6 +501,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         user = session.get(User, actor.user_id)
         assert user is not None
         if payload.new_password:
@@ -1061,6 +1063,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_roles(actor, {"admin", "pm"}, "update project settings")
         proj = session.get(Project, project_id)
         if proj is None or proj.organisation_id != actor.organisation_id:
@@ -1165,6 +1168,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_roles(actor, {"admin", "pm"}, "configure project linguistic resource cascade")
         proj = session.get(Project, project_id)
         if proj is None or proj.organisation_id != actor.organisation_id:
@@ -1283,6 +1287,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_roles(actor, {"admin", "pm"}, "archive project")
         proj = session.get(Project, project_id)
         if proj is None or proj.organisation_id != actor.organisation_id:
@@ -1309,6 +1314,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_roles(actor, {"admin", "pm"}, "restore project")
         proj = session.get(Project, project_id)
         if proj is None or proj.organisation_id != actor.organisation_id:
@@ -1336,6 +1342,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_roles(actor, {"admin"}, "permanently delete project")
         proj = session.get(Project, project_id)
         if proj is None or proj.organisation_id != actor.organisation_id:
@@ -1378,6 +1385,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_project_management_permission(actor, "update document assignments")
         doc, sfv = resolve_document_and_version(session, document_id, actor)
         proj = session.get(Project, sfv.project_id)
@@ -1515,6 +1523,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         doc, sfv = resolve_document_and_version(session, document_id, actor)
         proj = session.get(Project, sfv.project_id)
         assert proj is not None
@@ -1834,6 +1843,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         return submit_document_review_decision(
             session,
             document_id=document_id,
@@ -2216,6 +2226,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_resource_management_permission(actor, "update translation memory")
         tm = session.get(TranslationMemory, tm_id)
         if tm is None or tm.organisation_id != actor.organisation_id:
@@ -2235,6 +2246,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_resource_management_permission(actor, "delete translation memory")
         tm = session.get(TranslationMemory, tm_id)
         if tm is None or tm.organisation_id != actor.organisation_id:
@@ -2396,6 +2408,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_resource_management_permission(actor, "delete TM entry")
         entry = session.get(TmEntry, entry_id)
         if entry is None or entry.tm_id != tm_id or entry.organisation_id != actor.organisation_id:
@@ -2413,6 +2426,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_resource_management_permission(actor, "update termbase")
         tb = session.get(Termbase, tb_id)
         if tb is None or tb.organisation_id != actor.organisation_id:
@@ -2430,6 +2444,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_resource_management_permission(actor, "delete termbase")
         tb = session.get(Termbase, tb_id)
         if tb is None or tb.organisation_id != actor.organisation_id:
@@ -2446,6 +2461,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_resource_management_permission(actor, "edit terminology concept")
         tb = session.get(Termbase, tb_id)
         concept = session.get(TermConcept, concept_id)
@@ -2487,6 +2503,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_resource_management_permission(actor, "delete terminology concept")
         tb = session.get(Termbase, tb_id)
         concept = session.get(TermConcept, concept_id)
@@ -2732,6 +2749,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_roles(actor, {"admin"}, "create workspace user")
         role = payload.role.strip().lower()
         allowed_roles = {"admin", "pm", "translator", "reviewer", "client"}
@@ -2792,6 +2810,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_roles(actor, {"admin"}, "modify user role or status")
         user = session.get(User, user_id)
         if user is None or user.organisation_id != actor.organisation_id:
@@ -2958,6 +2977,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_roles(actor, {"admin"}, "revoke user sessions")
         user = session.scalar(
             select(User).where(

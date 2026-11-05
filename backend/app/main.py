@@ -59,7 +59,12 @@ from app.interchange.tbx import (
 from app.interchange.tmx import export_tmx_bytes, import_tmx_bytes
 from app.api.delivery_routes import build_delivery_router
 from app.qa.engine import normalize_qa_profile
-from app.security.auth import ActorContext, enforce_client_portal_boundary, resolve_actor
+from app.security.auth import (
+    ActorContext,
+    enforce_client_portal_boundary,
+    resolve_actor,
+    revalidate_live_actor,
+)
 from app.security.permissions import (
     ELIGIBLE_PM_ROLES,
     ELIGIBLE_REVIEWER_ASSIGNEE_ROLES,
@@ -331,6 +336,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_project_management_permission(actor, "create project")
         src_loc = canonicalize_bcp47(payload.source_locale)
         tgt_loc = canonicalize_bcp47(payload.target_locale)
@@ -541,6 +547,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_project_management_permission(actor, "upload project source document")
         return ingest_docx_into_project(
             session,
@@ -564,6 +571,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_project_management_permission(actor, "generate sample project document")
         sample_bytes = generate_tmu_sample_docx_bytes()
         return ingest_docx_into_project(
@@ -771,6 +779,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         artifact, _bytes, report = export_document_docx(
             session,
             document_id=document_id,
@@ -791,6 +800,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         artifact, _bytes = export_document_xliff_package(
             session,
             document_id=document_id,
@@ -938,6 +948,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_resource_management_permission(actor, "create translation memory")
         tm = TranslationMemory(
             organisation_id=actor.organisation_id,
@@ -1002,6 +1013,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_resource_management_permission(actor, "import TMX into translation memory")
         tm = session.get(TranslationMemory, tm_id)
         if tm is None or tm.organisation_id != actor.organisation_id:
@@ -1097,6 +1109,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_resource_management_permission(actor, "create termbase")
         tb = Termbase(
             organisation_id=actor.organisation_id,
@@ -1123,6 +1136,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_resource_management_permission(actor, "add terminology concept")
         tb = session.get(Termbase, tb_id)
         if tb is None or tb.organisation_id != actor.organisation_id:
@@ -1160,6 +1174,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_resource_management_permission(actor, "import glossary into termbase")
         tb = session.get(Termbase, tb_id)
         if tb is None or tb.organisation_id != actor.organisation_id:

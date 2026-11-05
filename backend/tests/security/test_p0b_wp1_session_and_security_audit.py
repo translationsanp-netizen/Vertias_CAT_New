@@ -50,20 +50,25 @@ from app.db.models import (
     AuditEvent,
     AuthSecurityEvent,
     Organisation,
+    Project,
     User,
     UserSession,
     ensure_utc,
     utcnow,
 )
 from app.db.session import create_db_engine
+from app.domain.diagnostics import CatDomainError
 from app.main import create_app
 from app.security.auth import (
     _hash_session_token,
     hash_password,
+    resolve_actor,
+    revalidate_live_actor,
     revoke_user_sessions,
     touch_session_activity_if_due,
 )
 from app.services.security_audit_service import (
+    _is_trusted_proxy_peer,
     compute_email_hmac,
     compute_ip_hmac,
     mask_ip_address,
@@ -1037,14 +1042,16 @@ def test_wp1_security_audit_completeness_secret_redaction_activity_isolation_and
 
 def test_wp1_trusted_proxy_ip_extraction_respects_cidr_allowlist(tmp_path: Path) -> None:
     """Verify proxy headers are trusted ONLY when `trust_proxy_headers=True` and peer CIDR matches."""
-    # TestClient peer host is `"testclient"` (not in `10.0.0.0/8`), so CIDR guard rejects spoofed header
-    settings_cidr_blocked = _make_settings(
+    settings_cidr = _make_settings(
         tmp_path,
         db_name="proxy_blocked.db",
         trust_proxy_headers=True,
-        trusted_proxy_cidrs="10.0.0.0/8",
+        trusted_proxy_cidrs="10.0.0.0/8, 2001:db8:abcd::/48",
     )
-    with TestClient(create_app(settings_cidr_blocked)) as c1:
+    app_cidr = create_app(settings_cidr)
+
+    # 1. Non-IP / untrusted peer (`testclient` and `192.0.2.55` outside `10.0.0.0/8`) cannot spoof CF-Connecting-IP
+    with TestClient(app_cidr) as c1:
         _, hdr1, _ = _login(
             c1,
             "admin@tmu.local",
@@ -1053,30 +1060,39 @@ def test_wp1_trusted_proxy_ip_extraction_respects_cidr_allowlist(tmp_path: Path)
         sess1 = c1.get("/api/v1/auth/sessions", headers=hdr1).json()["items"][0]
         assert sess1["ip_masked"] == ""
 
-    # When `trust_proxy_headers=True` with empty CIDR restriction (edge-terminated), CF-Connecting-IP is masked to /24
-    settings_trusted = _make_settings(
-        tmp_path,
-        db_name="proxy_trusted.db",
-        trust_proxy_headers=True,
-        trusted_proxy_cidrs="",
-    )
-    with TestClient(create_app(settings_trusted)) as c2:
+    with TestClient(app_cidr, client=("192.0.2.55", 50000)) as c_untrusted:
+        _, hdr_u, _ = _login(
+            c_untrusted,
+            "admin@tmu.local",
+            extra_headers={
+                "CF-Connecting-IP": "198.51.100.88",
+                "X-Forwarded-For": "198.51.100.88",
+                "X-Real-IP": "198.51.100.88",
+            },
+        )
+        sess_u = c_untrusted.get("/api/v1/auth/sessions", headers=hdr_u).json()["items"][0]
+        # Spoofed headers ignored; untrusted peer's own IPv4 /24 recorded instead
+        assert sess_u["ip_masked"] == "192.0.2.0/24"
+
+    # 2. Verified proxy peer inside `10.0.0.0/8` -> forwarded client IP is masked to /24
+    with TestClient(app_cidr, client=("10.12.34.56", 50000)) as c_trusted:
         _, hdr2, _ = _login(
-            c2,
+            c_trusted,
             "admin@tmu.local",
             extra_headers={"CF-Connecting-IP": "198.51.100.88"},
         )
-        sess2 = c2.get("/api/v1/auth/sessions", headers=hdr2).json()["items"][0]
+        sess2 = c_trusted.get("/api/v1/auth/sessions", headers=hdr2).json()["items"][0]
         assert sess2["ip_masked"] == "198.51.100.0/24"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 21. Migration 0009 Backfill, Constraints, Downgrade & Re-Upgrade (SQLite + PostgreSQL 16)
+# 21. Migration 0009 Backfill (Option B), Constraints, Downgrade & Re-Upgrade (SQLite + PG16)
 # ─────────────────────────────────────────────────────────────────────────────
 
 
 def _run_0008_to_0009_backfill_and_downgrade_assertions(
     db_url: str,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("TMU_CAT_DATABASE_URL", db_url)
@@ -1087,13 +1103,33 @@ def _run_0008_to_0009_backfill_and_downgrade_assertions(
     # 1. Migrate to pre-WP-1 baseline `0008`
     command.upgrade(cfg, "0008_p0a_platform_admin_role_constraint")
 
+    mig_secret = "f02_mig_secret_0123456789abcdef0123456789abcdef0123456789abcdef"
     org_id = str(uuid.uuid4())
     user_id = str(uuid.uuid4())
-    active_sid = str(uuid.uuid4())
+
+    old_valid_sid = str(uuid.uuid4())
+    old_valid_raw_tok = "tmucat_pre0009_old_valid_session_token"
+    recent_valid_sid = str(uuid.uuid4())
+    recent_valid_raw_tok = "tmucat_pre0009_recent_valid_session_token"
     revoked_sid = str(uuid.uuid4())
-    created_ts = datetime(2026, 11, 1, 10, 0, 0, tzinfo=timezone.utc)
-    expires_ts = datetime(2026, 11, 8, 10, 0, 0, tzinfo=timezone.utc)
-    revoked_ts = datetime(2026, 11, 2, 12, 0, 0, tzinfo=timezone.utc)
+    revoked_raw_tok = "tmucat_pre0009_revoked_session_token"
+    expired_sid = str(uuid.uuid4())
+    expired_raw_tok = "tmucat_pre0009_expired_session_token"
+
+    now_ref = utcnow()
+    # Old but unrevoked & unexpired: created 72h ago (>12h idle window!), expires in +96h
+    old_valid_created = now_ref - timedelta(hours=72)
+    old_valid_expires = now_ref + timedelta(hours=96)
+    # Recently created valid: created 10m ago, expires in +167h
+    recent_created = now_ref - timedelta(minutes=10)
+    recent_expires = now_ref + timedelta(hours=167)
+    # Revoked session: created 48h ago, revoked 24h ago, expires in +120h
+    revoked_created = now_ref - timedelta(hours=48)
+    revoked_at_ts = now_ref - timedelta(hours=24)
+    revoked_expires = now_ref + timedelta(hours=120)
+    # Already-expired unrevoked session: created 200h ago, expired 32h ago
+    expired_created = now_ref - timedelta(hours=200)
+    expired_expires = now_ref - timedelta(hours=32)
 
     engine = create_db_engine(db_url)
     try:
@@ -1107,7 +1143,7 @@ def _run_0008_to_0009_backfill_and_downgrade_assertions(
                     "id": org_id,
                     "slug": "pre0009-org",
                     "name": "Pre-0009 Backfill Org",
-                    "created_at": created_ts,
+                    "created_at": old_valid_created,
                 },
             )
             conn.execute(
@@ -1123,7 +1159,7 @@ def _run_0008_to_0009_backfill_and_downgrade_assertions(
                     "name": "Backfill Admin",
                     "pw": hash_password("BackfillPw!2026"),
                     "active": True,
-                    "created_at": created_ts,
+                    "created_at": old_valid_created,
                 },
             )
             conn.execute(
@@ -1133,50 +1169,89 @@ def _run_0008_to_0009_backfill_and_downgrade_assertions(
                 ),
                 [
                     {
-                        "id": active_sid,
+                        "id": old_valid_sid,
                         "org_id": org_id,
                         "uid": user_id,
-                        "th": "a" * 64,
-                        "exp": expires_ts,
+                        "th": _hash_session_token(old_valid_raw_tok, mig_secret),
+                        "exp": old_valid_expires,
                         "rev": None,
-                        "cr": created_ts,
+                        "cr": old_valid_created,
+                    },
+                    {
+                        "id": recent_valid_sid,
+                        "org_id": org_id,
+                        "uid": user_id,
+                        "th": _hash_session_token(recent_valid_raw_tok, mig_secret),
+                        "exp": recent_expires,
+                        "rev": None,
+                        "cr": recent_created,
                     },
                     {
                         "id": revoked_sid,
                         "org_id": org_id,
                         "uid": user_id,
-                        "th": "b" * 64,
-                        "exp": expires_ts,
-                        "rev": revoked_ts,
-                        "cr": created_ts,
+                        "th": _hash_session_token(revoked_raw_tok, mig_secret),
+                        "exp": revoked_expires,
+                        "rev": revoked_at_ts,
+                        "cr": revoked_created,
+                    },
+                    {
+                        "id": expired_sid,
+                        "org_id": org_id,
+                        "uid": user_id,
+                        "th": _hash_session_token(expired_raw_tok, mig_secret),
+                        "exp": expired_expires,
+                        "rev": None,
+                        "cr": expired_created,
                     },
                 ],
             )
     finally:
         engine.dispose()
 
-    # 2. Upgrade `0008 -> 0009` (`head`) and verify backfill + constraints
+    # 2. Upgrade `0008 -> 0009` (`head`) and verify Option B backfill + constraints
+    before_upgrade = utcnow() - timedelta(seconds=2)
     command.upgrade(cfg, "head")
+    after_upgrade = utcnow() + timedelta(seconds=2)
+
     engine2 = create_db_engine(db_url)
     try:
         with Session(engine2) as db:
-            act_row = db.get(UserSession, active_sid)
+            old_row = db.get(UserSession, old_valid_sid)
+            rec_row = db.get(UserSession, recent_valid_sid)
             rev_row = db.get(UserSession, revoked_sid)
-            assert act_row is not None and rev_row is not None
-            assert ensure_utc(act_row.last_active_at) == created_ts
-            assert act_row.ip_masked == ""
-            assert act_row.user_agent_summary == ""
-            assert act_row.revoked_reason is None
+            exp_row = db.get(UserSession, expired_sid)
+            assert old_row and rec_row and rev_row and exp_row
 
-            assert ensure_utc(rev_row.last_active_at) == created_ts
+            # Option B: unrevoked & unexpired rows get `migration_ts` without extending `expires_at`
+            old_last = ensure_utc(old_row.last_active_at)
+            rec_last = ensure_utc(rec_row.last_active_at)
+            assert old_last is not None and rec_last is not None
+            assert before_upgrade <= old_last <= after_upgrade
+            assert before_upgrade <= rec_last <= after_upgrade
+            assert old_last == rec_last  # Deterministic single migration timestamp
+            assert ensure_utc(old_row.expires_at) == old_valid_expires
+            assert ensure_utc(rec_row.expires_at) == recent_expires
+            assert old_row.revoked_at is None and old_row.revoked_reason is None
+            assert old_row.ip_masked == "" and old_row.user_agent_summary == ""
+
+            # Revoked session preserves historical `created_at` and is NOT reactivated
+            assert ensure_utc(rev_row.last_active_at) == revoked_created
+            assert ensure_utc(rev_row.revoked_at) == revoked_at_ts
+            assert ensure_utc(rev_row.expires_at) == revoked_expires
             assert rev_row.revoked_reason == "legacy_revoked"
+
+            # Already-expired session preserves historical `created_at` and stays expired
+            assert ensure_utc(exp_row.last_active_at) == expired_created
+            assert ensure_utc(exp_row.expires_at) == expired_expires
+            assert exp_row.revoked_at is None
 
             # Insert valid & invalid `AuthSecurityEvent` to verify `ck_auth_sec_events_outcome`
             valid_ev = AuthSecurityEvent(
                 organisation_id=org_id,
                 user_id=user_id,
                 actor_id=user_id,
-                session_id=active_sid,
+                session_id=old_valid_sid,
                 event_type="auth.login.succeeded",
                 outcome="success",
                 ip_masked="203.0.113.0/24",
@@ -1200,49 +1275,126 @@ def _run_0008_to_0009_backfill_and_downgrade_assertions(
     finally:
         engine2.dispose()
 
-    # 3. Downgrade `0009 -> 0008` and verify core `user_sessions` rows survive while WP-1 table/cols drop
-    command.downgrade(cfg, "0008_p0a_platform_admin_role_constraint")
-    engine3 = create_db_engine(db_url)
-    try:
-        with engine3.connect() as conn:
-            tables = set(inspect(conn).get_table_names())
-            assert "auth_security_events" not in tables
-            sess_cols = {c["name"] for c in inspect(conn).get_columns("user_sessions")}
-            assert "last_active_at" not in sess_cols
-            assert "revoked_reason" not in sess_cols
-            surviving = conn.execute(
-                text("SELECT COUNT(*) FROM user_sessions")
-            ).scalar_one()
-            assert int(surviving) == 2
-    finally:
-        engine3.dispose()
+    # Verify live HTTP behavior after Option B upgrade:
+    # - 72h-old valid session continues working (`200 OK`, not logged out!)
+    # - recent valid session continues working (`200 OK`)
+    # - revoked and expired sessions fail (`401`)
+    # - new post-migration sessions still enforce idle timeout strictly (`401` once idle)
+    mig_app_settings = Settings(
+        environment="staging",
+        database_url=db_url,
+        storage_backend="local",
+        storage_root=tmp_path / f"mig_store_{uuid.uuid4().hex[:6]}",
+        session_secret=mig_secret,
+        require_authenticated_session=True,
+        allow_dev_actor_header=False,
+        default_demo_password="BackfillBootstrap!2026",
+        cors_origins="https://tmu-cat-staging-frontend.pages.dev",
+        session_idle_timeout_seconds=12 * 3600,
+        session_activity_touch_interval_seconds=300,
+    )
+    with TestClient(create_app(mig_app_settings)) as mig_client:
+        assert (
+            mig_client.get(
+                "/api/v1/auth/me",
+                headers={"Authorization": f"Bearer {old_valid_raw_tok}"},
+            ).status_code
+            == 200
+        )
+        assert (
+            mig_client.get(
+                "/api/v1/auth/me",
+                headers={"Authorization": f"Bearer {recent_valid_raw_tok}"},
+            ).status_code
+            == 200
+        )
+        assert (
+            mig_client.get(
+                "/api/v1/auth/me",
+                headers={"Authorization": f"Bearer {revoked_raw_tok}"},
+            ).status_code
+            == 401
+        )
+        assert (
+            mig_client.get(
+                "/api/v1/auth/me",
+                headers={"Authorization": f"Bearer {expired_raw_tok}"},
+            ).status_code
+            == 401
+        )
 
-    # 4. Re-upgrade `0008 -> head` (`0009`) cleanly
-    command.upgrade(cfg, "head")
-    engine4 = create_db_engine(db_url)
-    try:
-        with engine4.connect() as conn:
-            tables = set(inspect(conn).get_table_names())
-            assert "auth_security_events" in tables
-            sess_cols = {c["name"] for c in inspect(conn).get_columns("user_sessions")}
-            assert {
-                "last_active_at",
-                "revoked_reason",
-                "revoked_by_user_id",
-                "ip_masked",
-                "user_agent_summary",
-            }.issubset(sess_cols)
-    finally:
-        engine4.dispose()
+        # Post-migration idle timeout remains strictly enforced on newly created sessions
+        _, post_hdr, post_login = _login(
+            mig_client, "backfill@tmu.local", password="BackfillPw!2026"
+        )
+        eng_idle = create_db_engine(db_url)
+        try:
+            with Session(eng_idle) as db_idle:
+                db_idle.execute(
+                    update(UserSession)
+                    .where(UserSession.id == post_login["session_id"])
+                    .values(last_active_at=utcnow() - timedelta(hours=13))
+                )
+                db_idle.commit()
+        finally:
+            eng_idle.dispose()
+        assert mig_client.get("/api/v1/auth/me", headers=post_hdr).status_code == 401
+
+    # 3. Repeated Downgrade -> Re-Upgrade -> Downgrade -> Re-Upgrade (`0009 <-> 0008`)
+    for _cycle in range(2):
+        command.downgrade(cfg, "0008_p0a_platform_admin_role_constraint")
+        engine_down = create_db_engine(db_url)
+        try:
+            with engine_down.connect() as conn:
+                tables = set(inspect(conn).get_table_names())
+                assert "auth_security_events" not in tables
+                sess_cols = {c["name"] for c in inspect(conn).get_columns("user_sessions")}
+                assert "last_active_at" not in sess_cols
+                assert "revoked_reason" not in sess_cols
+                surviving = conn.execute(
+                    text("SELECT COUNT(*) FROM user_sessions WHERE user_id = :uid"),
+                    {"uid": user_id},
+                ).scalar_one()
+                assert int(surviving) == 5
+        finally:
+            engine_down.dispose()
+
+        reup_before = utcnow() - timedelta(seconds=2)
+        command.upgrade(cfg, "head")
+        reup_after = utcnow() + timedelta(seconds=2)
+        engine_up = create_db_engine(db_url)
+        try:
+            with Session(engine_up) as db_up:
+                tables = set(inspect(engine_up).get_table_names())
+                assert "auth_security_events" in tables
+                sess_cols = {c["name"] for c in inspect(engine_up).get_columns("user_sessions")}
+                assert {
+                    "last_active_at",
+                    "revoked_reason",
+                    "revoked_by_user_id",
+                    "ip_masked",
+                    "user_agent_summary",
+                }.issubset(sess_cols)
+                re_old = db_up.get(UserSession, old_valid_sid)
+                re_rev = db_up.get(UserSession, revoked_sid)
+                re_exp = db_up.get(UserSession, expired_sid)
+                assert re_old and re_rev and re_exp
+                assert reup_before <= ensure_utc(re_old.last_active_at) <= reup_after
+                assert ensure_utc(re_old.expires_at) == old_valid_expires
+                assert ensure_utc(re_rev.last_active_at) == revoked_created
+                assert re_rev.revoked_reason == "legacy_revoked"
+                assert ensure_utc(re_exp.last_active_at) == expired_created
+        finally:
+            engine_up.dispose()
 
 
 def test_wp1_sqlite_migration_0009_backfill_downgrade_and_reupgrade(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify WP-1 Requirement #21 on SQLite."""
+    """Verify WP-1 Requirement #21 & WP1-F02 Option B on SQLite."""
     db_url = f"sqlite:///{(tmp_path / 'wp1_mig_sqlite.db').as_posix()}"
-    _run_0008_to_0009_backfill_and_downgrade_assertions(db_url, monkeypatch)
+    _run_0008_to_0009_backfill_and_downgrade_assertions(db_url, tmp_path, monkeypatch)
 
 
 @pytest.fixture(scope="module")
@@ -1283,7 +1435,7 @@ def test_wp1_postgres16_migration_0009_and_concurrent_revocation_safety(
 ) -> None:
     """Verify WP-1 Requirements #14, #19, and #21 against a live PostgreSQL 16 server."""
     mig_pg_url = _create_wp1_pg_db(wp1_pg16_admin_url, "wp1_mig")
-    _run_0008_to_0009_backfill_and_downgrade_assertions(mig_pg_url, monkeypatch)
+    _run_0008_to_0009_backfill_and_downgrade_assertions(mig_pg_url, tmp_path, monkeypatch)
 
     # Also verify live PostgreSQL 16 concurrent touch vs revocation + security audit scoping
     app_pg_url = _create_wp1_pg_db(wp1_pg16_admin_url, "wp1_app")
@@ -1344,3 +1496,645 @@ def test_wp1_postgres16_migration_0009_and_concurrent_revocation_safety(
             )
         finally:
             pg_engine.dispose()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Focused Security Remediation Suite (WP1-F01 through WP1-F05)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_wp1_f01_session_inventory_sql_filtering_not_obscured_by_240_inactive_rows(
+    tmp_path: Path,
+) -> None:
+    """WP1-F01: >200 newer revoked/expired/idle-expired rows must never hide older active sessions."""
+    settings = _make_settings(tmp_path, db_name="wp1_f01_inventory.db")
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        seeded = _seed_second_org_and_platform_admins(settings)
+        _, tr_hdr_current, tr_login_current = _login(client, "translator@tmu.local")
+        _, tr_hdr_older_a, tr_login_older_a = _login(client, "translator@tmu.local")
+        _, tr_hdr_older_b, tr_login_older_b = _login(client, "translator@tmu.local")
+        _, pm_hdr, _ = _login(client, "pm@tmu.local")
+        _, org_b_hdr, _ = _login(client, "translator_b@orgb.local")
+        assert pm_hdr and org_b_hdr and seeded
+
+        now = utcnow()
+        older_a_id = tr_login_older_a["session_id"]
+        older_b_id = tr_login_older_b["session_id"]
+        current_id = tr_login_current["session_id"]
+
+        engine = create_db_engine(settings.database_url)
+        try:
+            with Session(engine) as db:
+                # Backdate the two older active sessions (4h and 6h ago — still active inside 12h idle window)
+                db.execute(
+                    update(UserSession)
+                    .where(UserSession.id == older_a_id)
+                    .values(
+                        created_at=now - timedelta(hours=5),
+                        last_active_at=now - timedelta(hours=4),
+                    )
+                )
+                db.execute(
+                    update(UserSession)
+                    .where(UserSession.id == older_b_id)
+                    .values(
+                        created_at=now - timedelta(hours=7),
+                        last_active_at=now - timedelta(hours=6),
+                    )
+                )
+
+                # Insert 240 NEWER inactive sessions (120 revoked, 60 absolute-expired, 60 idle-expired)
+                # whose `last_active_at` timestamps are more recent than `older_a` / `older_b`
+                bulk_inactive: list[UserSession] = []
+                for i in range(120):
+                    bulk_inactive.append(
+                        UserSession(
+                            id=str(uuid.uuid4()),
+                            organisation_id=settings.default_org_id,
+                            user_id=settings.default_translator_id,
+                            token_hash=f"rev_{i:04d}_" + ("1" * 55),
+                            created_at=now - timedelta(minutes=30),
+                            last_active_at=now - timedelta(seconds=30 + i),
+                            expires_at=now + timedelta(hours=100),
+                            revoked_at=now - timedelta(seconds=10),
+                            revoked_reason="user_logout",
+                        )
+                    )
+                for i in range(60):
+                    bulk_inactive.append(
+                        UserSession(
+                            id=str(uuid.uuid4()),
+                            organisation_id=settings.default_org_id,
+                            user_id=settings.default_translator_id,
+                            token_hash=f"exp_{i:04d}_" + ("2" * 55),
+                            created_at=now - timedelta(days=8),
+                            last_active_at=now - timedelta(minutes=2, seconds=i),
+                            expires_at=now - timedelta(seconds=5 + i),
+                            revoked_at=None,
+                        )
+                    )
+                for i in range(60):
+                    bulk_inactive.append(
+                        UserSession(
+                            id=str(uuid.uuid4()),
+                            organisation_id=settings.default_org_id,
+                            user_id=settings.default_translator_id,
+                            token_hash=f"idl_{i:04d}_" + ("3" * 55),
+                            created_at=now - timedelta(hours=20),
+                            last_active_at=now - timedelta(hours=13, seconds=i),
+                            expires_at=now + timedelta(hours=100),
+                            revoked_at=None,
+                        )
+                    )
+                db.add_all(bulk_inactive)
+                db.commit()
+        finally:
+            engine.dispose()
+
+        # Default `include_inactive=false` must return all 3 active sessions in descending activity order
+        res = client.get("/api/v1/auth/sessions", headers=tr_hdr_current)
+        assert res.status_code == 200
+        body = res.json()
+        assert body["current_session_id"] == current_id
+        assert body["idle_timeout_seconds"] == settings.session_idle_timeout_seconds
+        returned_ids = [item["id"] for item in body["items"]]
+        assert returned_ids == [current_id, older_a_id, older_b_id]
+        assert all(item["status"] == "active" for item in body["items"])
+        assert all(
+            item["user_id"] == settings.default_translator_id
+            and item["organisation_id"] == settings.default_org_id
+            for item in body["items"]
+        )
+
+        # Verify SQL pagination (`limit` + `offset`) over active sessions
+        p1 = client.get("/api/v1/auth/sessions?limit=2&offset=0", headers=tr_hdr_current).json()
+        p2 = client.get("/api/v1/auth/sessions?limit=2&offset=2", headers=tr_hdr_current).json()
+        assert [x["id"] for x in p1["items"]] == [current_id, older_a_id]
+        assert [x["id"] for x in p2["items"]] == [older_b_id]
+
+        # Verify `include_inactive=true` pagination remains bounded and ordered
+        inc1 = client.get(
+            "/api/v1/auth/sessions?include_inactive=true&limit=50&offset=0",
+            headers=tr_hdr_current,
+        ).json()
+        inc2 = client.get(
+            "/api/v1/auth/sessions?include_inactive=true&limit=50&offset=50",
+            headers=tr_hdr_current,
+        ).json()
+        assert len(inc1["items"]) == 50
+        assert len(inc2["items"]) == 50
+        assert set(x["id"] for x in inc1["items"]).isdisjoint(x["id"] for x in inc2["items"])
+        assert tr_hdr_older_a and tr_hdr_older_b
+
+
+def test_wp1_f03_inflight_actor_revalidation_and_dirty_session_touch_safety(
+    tmp_path: Path,
+    wp1_pg16_admin_url: str,
+) -> None:
+    """WP1-F03: Stale actors fail sensitive writes after revocation/deactivation/role-change,
+    activity touches never commit unrelated ORM objects, and P0-A delivery/tenant boundaries hold.
+    """
+    pg_url = _create_wp1_pg_db(wp1_pg16_admin_url, "wp1_f03")
+    for dialect_label, db_url in (
+        ("sqlite", f"sqlite:///{(tmp_path / 'wp1_f03.db').as_posix()}"),
+        ("postgresql", pg_url),
+    ):
+        settings = Settings(
+            environment="staging",
+            database_url=db_url,
+            storage_backend="local",
+            storage_root=tmp_path / f"f03_store_{dialect_label}",
+            session_secret="f03_secret_0123456789abcdef0123456789abcdef0123456789abcdef0123",
+            require_authenticated_session=True,
+            allow_dev_actor_header=False,
+            default_demo_password="Wp1F03Password!2026",
+            cors_origins="https://tmu-cat-staging-frontend.pages.dev",
+            session_idle_timeout_seconds=3600,
+            session_activity_touch_interval_seconds=5,
+        )
+        app = create_app(settings)
+        with TestClient(app) as client:
+            tr_tok, tr_hdr, tr_login = _login(
+                client, "translator@tmu.local", password="Wp1F03Password!2026"
+            )
+            pm_tok, pm_hdr, pm_login = _login(
+                client, "pm@tmu.local", password="Wp1F03Password!2026"
+            )
+            ad_tok, ad_hdr, _ = _login(
+                client, "admin@tmu.local", password="Wp1F03Password!2026"
+            )
+            assert ad_tok and tr_hdr and pm_hdr
+
+            engine = create_db_engine(db_url)
+            try:
+                # 1. Shared-session ORM safety (`5.8`): stage an uncommitted Project on `s_dirty`
+                #    (both unflushed AND pre-flushed), trigger a due `resolve_actor` activity touch,
+                #    then `rollback()` -> uncommitted Project MUST NOT be committed in either case!
+                for pre_flush in (False, True):
+                    with Session(engine) as prep:
+                        prep.execute(
+                            update(UserSession)
+                            .where(UserSession.id == tr_login["session_id"])
+                            .values(last_active_at=utcnow() - timedelta(seconds=60))
+                        )
+                        prep.commit()
+
+                    dirty_proj_id = str(uuid.uuid4())
+                    with Session(engine) as s_dirty:
+                        s_dirty.add(
+                            Project(
+                                id=dirty_proj_id,
+                                organisation_id=settings.default_org_id,
+                                name=f"Uncommitted Staged Project pre_flush={pre_flush}",
+                                source_locale="en-US",
+                                target_locale="fa-AF",
+                            )
+                        )
+                        if pre_flush:
+                            s_dirty.flush()
+                        actor_from_dirty = resolve_actor(
+                            s_dirty,
+                            settings,
+                            authorization_header=f"Bearer {tr_tok}",
+                        )
+                        assert actor_from_dirty.session_id == tr_login["session_id"]
+                        s_dirty.rollback()
+
+                    with Session(engine) as verify_db:
+                        assert verify_db.get(Project, dirty_proj_id) is None
+
+                # 2. Request authenticated BEFORE concurrent session revocation -> sensitive write rejected (`401`)
+                with Session(engine) as req_a:
+                    stale_tr_actor = resolve_actor(
+                        req_a,
+                        settings,
+                        authorization_header=f"Bearer {tr_tok}",
+                    )
+                    # Concurrent admin revokes translator's sessions in separate transaction
+                    rev_res = client.post(
+                        f"/api/v1/admin/users/{settings.default_translator_id}/revoke-sessions",
+                        headers=ad_hdr,
+                    )
+                    assert rev_res.status_code == 200
+
+                    with pytest.raises(CatDomainError) as exc_rev:
+                        revalidate_live_actor(req_a, stale_tr_actor, settings)
+                    assert exc_rev.value.http_status == 401
+
+                # 3. Request authenticated BEFORE concurrent role demotion (`pm -> translator`) -> sensitive write rejected (`403`)
+                with Session(engine) as req_role:
+                    stale_pm_actor = resolve_actor(
+                        req_role,
+                        settings,
+                        authorization_header=f"Bearer {pm_tok}",
+                    )
+                    # Concurrent DB role change (even if session row were still present)
+                    with Session(engine) as role_tx:
+                        role_tx.execute(
+                            update(User)
+                            .where(User.id == settings.default_pm_id)
+                            .values(role="translator")
+                        )
+                        role_tx.commit()
+
+                    with pytest.raises(CatDomainError) as exc_role:
+                        revalidate_live_actor(req_role, stale_pm_actor, settings)
+                    assert exc_role.value.http_status == 403
+                    assert pm_login["session_id"]
+
+                    # Restore PM role for next check
+                    with Session(engine) as restore_tx:
+                        restore_tx.execute(
+                            update(User)
+                            .where(User.id == settings.default_pm_id)
+                            .values(role="pm")
+                        )
+                        restore_tx.commit()
+
+                # 4. Request authenticated BEFORE concurrent account deactivation -> sensitive write rejected (`403`)
+                pm_tok2, _, _ = _login(
+                    client, "pm@tmu.local", password="Wp1F03Password!2026"
+                )
+                with Session(engine) as req_deact:
+                    stale_pm_actor2 = resolve_actor(
+                        req_deact,
+                        settings,
+                        authorization_header=f"Bearer {pm_tok2}",
+                    )
+                    deact_res = client.patch(
+                        f"/api/v1/admin/users/{settings.default_pm_id}",
+                        json={"is_active": False},
+                        headers=ad_hdr,
+                    )
+                    assert deact_res.status_code == 200
+
+                    with pytest.raises(CatDomainError) as exc_deact:
+                        revalidate_live_actor(req_deact, stale_pm_actor2, settings)
+                    assert exc_deact.value.http_status == 403
+
+                # 5. Route-level end-to-end verification via dependency override simulating an actor
+                #    resolved milliseconds before concurrent deactivation/revocation on sensitive writes
+                app.dependency_overrides.clear()
+                # Re-activate PM and issue fresh session, then revoke right after actor snapshot is built
+                assert (
+                    client.patch(
+                        f"/api/v1/admin/users/{settings.default_pm_id}",
+                        json={"is_active": True},
+                        headers=ad_hdr,
+                    ).status_code
+                    == 200
+                )
+                pm_tok3, pm_hdr3, _ = _login(
+                    client, "pm@tmu.local", password="Wp1F03Password!2026"
+                )
+                with Session(engine) as snap_db:
+                    frozen_pm = resolve_actor(
+                        snap_db,
+                        settings,
+                        authorization_header=f"Bearer {pm_tok3}",
+                    )
+
+                # Revoke PM's session while `frozen_pm` is already constructed
+                assert (
+                    client.post(
+                        f"/api/v1/admin/users/{settings.default_pm_id}/revoke-sessions",
+                        headers=ad_hdr,
+                    ).status_code
+                    == 200
+                )
+
+                # Inject `frozen_pm` directly into route handlers via FastAPI `get_actor` override
+                # to prove sensitive write handlers reject stale `ActorContext` (`401`)!
+                get_actor_dep = next(
+                    dep.call
+                    for route in app.routes
+                    if getattr(route, "path", None) == "/api/v1/projects"
+                    for dep in getattr(route, "dependant", ()).dependencies
+                    if getattr(dep.call, "__name__", "") == "get_actor"
+                )
+                app.dependency_overrides[get_actor_dep] = lambda: frozen_pm
+                try:
+                    # Sensitive profile write blocked (`401`)
+                    prof_res = client.patch(
+                        "/api/v1/auth/profile",
+                        json={"display_name": "Should Not Commit"},
+                        headers=pm_hdr3,
+                    )
+                    assert prof_res.status_code == 401
+                    # Sensitive project creation blocked (`401`)
+                    proj_res = client.post(
+                        "/api/v1/projects",
+                        json={
+                            "name": "Stale Actor Project",
+                            "source_locale": "en-US",
+                            "target_locale": "fa-AF",
+                        },
+                        headers=pm_hdr3,
+                    )
+                    assert proj_res.status_code == 401
+                finally:
+                    app.dependency_overrides.clear()
+
+                # Verify PM's display_name did NOT change in DB
+                with Session(engine) as check_db:
+                    pm_row = check_db.get(User, settings.default_pm_id)
+                    assert pm_row is not None and pm_row.display_name != "Should Not Commit"
+            finally:
+                engine.dispose()
+
+
+def test_wp1_f04_trusted_proxy_cidr_startup_and_runtime_validation(
+    tmp_path: Path,
+) -> None:
+    """WP1-F04: Validate IPv4/IPv6 CIDRs, reject malformed/empty hardened configs, preserve origin token."""
+    # 1. Safe default (`trust_proxy_headers=False`, `trusted_proxy_cidrs=""`) passes in staging/production
+    safe_default = _make_settings(
+        tmp_path,
+        db_name="f04_default.db",
+        trust_proxy_headers=False,
+        trusted_proxy_cidrs="",
+    )
+    safe_default.validate_deployment_security()
+    assert safe_default.parsed_trusted_proxy_networks() == ()
+    assert _is_trusted_proxy_peer("10.0.0.1", safe_default) is False
+
+    # 2. Malformed CIDRs & invalid values rejected at startup in ALL environments (even when trust_proxy_headers=False)
+    malformed_samples = [
+        "10.0.0.0/33",
+        "2001:db8::/129",
+        "not-a-cidr",
+        "10.0.0.0/8, ",
+        ",10.0.0.0/8",
+        "10.0.0.0/8,,192.168.0.0/16",
+        "fe80::1%eth0/64",
+        "https://10.0.0.1/24",
+        "999.999.999.999/24",
+    ]
+    for bad_cidr in malformed_samples:
+        for env_name in ("standalone", "staging", "production"):
+            bad_settings = Settings(
+                environment=env_name,
+                database_url=f"sqlite:///{(tmp_path / 'f04_bad.db').as_posix()}",
+                session_secret="a" * 64,
+                default_demo_password="ValidPassword!2026",
+                require_authenticated_session=True,
+                allow_dev_actor_header=False,
+                cors_origins="https://cat.example.org",
+                trust_proxy_headers=False,
+                trusted_proxy_cidrs=bad_cidr,
+            )
+            with pytest.raises(ValueError, match="TMU_CAT_TRUSTED_PROXY_CIDRS"):
+                bad_settings.validate_deployment_security()
+
+    # 3. `trust_proxy_headers=True` with empty `trusted_proxy_cidrs` fails startup in staging/production/vercel-production
+    for hardened_env in ("staging", "production", "vercel-production"):
+        empty_hardened = Settings(
+            environment=hardened_env,
+            database_url=f"sqlite:///{(tmp_path / 'f04_empty.db').as_posix()}",
+            session_secret="b" * 64,
+            default_demo_password="ValidPassword!2026",
+            require_authenticated_session=True,
+            allow_dev_actor_header=False,
+            cors_origins="https://cat.example.org",
+            trust_proxy_headers=True,
+            trusted_proxy_cidrs="",
+        )
+        with pytest.raises(ValueError, match="TMU_CAT_TRUST_PROXY_HEADERS=true"):
+            empty_hardened.validate_deployment_security()
+
+    # And in standalone mode, empty `trusted_proxy_cidrs` still fails closed at runtime (`False`)
+    standalone_empty = Settings(
+        environment="standalone",
+        database_url=f"sqlite:///{(tmp_path / 'f04_standalone.db').as_posix()}",
+        trust_proxy_headers=True,
+        trusted_proxy_cidrs="",
+    )
+    assert _is_trusted_proxy_peer("127.0.0.1", standalone_empty) is False
+    assert _is_trusted_proxy_peer("10.0.0.5", standalone_empty) is False
+
+    # 4. Valid IPv4 + IPv6 CIDRs + Origin Shared Token boundary preserved
+    dual_settings = Settings(
+        environment="production",
+        database_url=f"sqlite:///{(tmp_path / 'f04_dual.db').as_posix()}",
+        storage_backend="local",
+        storage_root=tmp_path / "f04_dual_store",
+        session_secret="c" * 64,
+        security_audit_hmac_secret="d" * 64,
+        default_demo_password="ValidPassword!2026",
+        require_authenticated_session=True,
+        allow_dev_actor_header=False,
+        cors_origins="https://cat.example.org",
+        origin_shared_token="edge_origin_lock_secret_token_123456",
+        trust_proxy_headers=True,
+        trusted_proxy_cidrs="10.40.0.0/16, 2001:db8:cafe::/48",
+    )
+    app_dual = create_app(dual_settings)
+
+    # Without `X-TMU-Origin-Token`, origin lock rejects API traffic (`403`) while `/api/v1/health` stays open
+    with TestClient(app_dual, client=("10.40.1.9", 50000)) as c_no_origin:
+        assert c_no_origin.get("/api/v1/health").status_code == 200
+        blocked = c_no_origin.post(
+            "/api/v1/auth/login",
+            json={"email": "admin@tmu.local", "password": "ValidPassword!2026"},
+        )
+        assert blocked.status_code == 403
+        assert blocked.json()["error_code"] == "ORIGIN_TOKEN_REJECTED"
+
+    # Trusted IPv6 proxy peer (`2001:db8:cafe::77`) forwarding IPv6 client via `X-Forwarded-For`
+    with TestClient(app_dual, client=("2001:db8:cafe::77", 50000)) as c_v6_trusted:
+        _, hdr_v6, _ = _login(
+            c_v6_trusted,
+            "admin@tmu.local",
+            password="ValidPassword!2026",
+            extra_headers={
+                "X-TMU-Origin-Token": "edge_origin_lock_secret_token_123456",
+                "X-Forwarded-For": "2001:db8:9999:1234::abcd, 2001:db8:cafe::77",
+            },
+        )
+        sess_v6 = c_v6_trusted.get(
+            "/api/v1/auth/sessions",
+            headers={**hdr_v6, "X-TMU-Origin-Token": "edge_origin_lock_secret_token_123456"},
+        ).json()["items"][0]
+        assert sess_v6["ip_masked"] == "2001:db8:9999::/48"
+
+    # Untrusted IPv6 peer (`2001:db8:dead::9`) cannot spoof forwarded headers
+    with TestClient(app_dual, client=("2001:db8:dead::9", 50000)) as c_v6_untrusted:
+        _, hdr_v6_u, _ = _login(
+            c_v6_untrusted,
+            "admin@tmu.local",
+            password="ValidPassword!2026",
+            extra_headers={
+                "X-TMU-Origin-Token": "edge_origin_lock_secret_token_123456",
+                "CF-Connecting-IP": "198.51.100.44",
+                "X-Forwarded-For": "198.51.100.44",
+            },
+        )
+        sess_v6_u = c_v6_untrusted.get(
+            "/api/v1/auth/sessions",
+            headers={**hdr_v6_u, "X-TMU-Origin-Token": "edge_origin_lock_secret_token_123456"},
+        ).json()["items"][0]
+        assert sess_v6_u["ip_masked"] == "2001:db8:dead::/48"
+
+
+def test_wp1_f05_adversarial_security_metadata_sanitization(tmp_path: Path) -> None:
+    """WP1-F05: Scrub emails, JWTs, Bearer/Basic, hashes, cookies, MFA/reset secrets, bytes,
+    exceptions, plural/camelCase keys, and custom objects while preserving useful metadata.
+    """
+
+    class LeakySecretObject:
+        def __str__(self) -> str:
+            raise AssertionError("sanitize_security_metadata must NEVER call __str__ on unknown objects")
+
+        def __repr__(self) -> str:
+            raise AssertionError("sanitize_security_metadata must NEVER call __repr__ on unknown objects")
+
+    jwt_sample = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEyMyIsImVtYWlsIjoiYWxpY2VAZXhhbXBsZS5jb20ifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    jws_two_part = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhZG1pbiJ9."
+    argon_hash = "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG"
+    bcrypt_hash = "$2b$12$KIXQ1f9t0y5k8X6v5p9eOeW9uN7xZ1q2w3e4r5t6y7u8i9o0p1q2w"
+    exc_with_secrets = RuntimeError(
+        f"Auth failed for victim.user+tag@sub.example.co.uk via postgresql://dbadmin:Sup3rS3cret!@db.internal:5432/cat "
+        f"with Authorization: Bearer secret_bearer_999 and reset_token=rst_live_888 and jwt={jwt_sample}"
+    )
+
+    adversarial_input: dict[str, object] = {
+        # Legitimate non-sensitive audit fields MUST remain useful and intact
+        "revoked_count": 4,
+        "revoked_sessions_count": 2,
+        "previous_role": "pm",
+        "new_role": "reviewer",
+        "target_session_id": "00000000-0000-4000-8000-000000000999",
+        "preserved_session_id": "00000000-0000-4000-8000-000000000888",
+        "reason": "target_is_platform_admin",
+        "newly_revoked": True,
+        # Singular, plural, and camelCase sensitive field names
+        "passwords": ["pw1", "pw2"],
+        "newPassword": "MyNewPassword!2026",
+        "accessTokens": ["tok_a", "tok_b"],
+        "clientSecrets": {"primary": "sec_1"},
+        "setCookies": "session=xyz; HttpOnly",
+        "authorizationHeaders": "Bearer hidden",
+        "resetTokens": ["rst_123"],
+        "mfaSecrets": "JBSWY3DPEHPK3PXP",
+        "recoveryCodes": ["rec-1111-2222", "rec-3333-4444"],
+        "targetEmails": ["alice@example.org", "bob@example.org"],
+        # Free-form strings under benign key names containing embedded credentials/emails/JWTs
+        "note": (
+            f"Admin reported compromise of secops@tenant.example.org using token {jwt_sample} "
+            f"and unsigned {jws_two_part} plus tmucat_raw_session_secret_abc"
+        ),
+        "header_dump": "Cookie: sid=secretcookie123; Path=/ | Basic dXNlcjpwYXNz",
+        "inline_kv": (
+            f"url=https://cat.example.org/reset?reset_token=rst_secret_777&api_key=ak_live_555 "
+            f"otp=otpauth://totp/TMU:op@example.org?secret=JBSWY3DPEHPK3PXP&issuer=TMU "
+            f"hashes={argon_hash} {bcrypt_hash}"
+        ),
+        # Nested dicts, arrays/sets, bytes, exceptions, and arbitrary objects
+        "raw_bytes": b"\x00\x01super_secret_key_material",
+        "exception_obj": exc_with_secrets,
+        "custom_obj": LeakySecretObject(),
+        "nested_array": [
+            "plain_safe_status",
+            "contact leak@hidden.org immediately",
+            f"embedded bearer SecretTokenXYZ and {jwt_sample}",
+            {"deep_secret_list": ["password=InlinePw999!", b"secret_bytes"]},
+        ],
+        "deep_1": {
+            "deep_2": {
+                "deep_3": {
+                    "deep_4_exceeds_limit": {"secret": "never_reached"},
+                }
+            }
+        },
+    }
+
+    sanitized = sanitize_security_metadata(adversarial_input)
+    serialized_dump = str(sanitized)
+
+    # 1. Verify zero raw secrets, hashes, tokens, JWTs, cookies, or emails survived anywhere
+    forbidden_fragments = [
+        "MyNewPassword!2026",
+        "tok_a",
+        "sec_1",
+        "HttpOnly",
+        "rst_123",
+        "JBSWY3DPEHPK3PXP",
+        "rec-1111-2222",
+        "alice@example.org",
+        "bob@example.org",
+        "secops@tenant.example.org",
+        "victim.user+tag@sub.example.co.uk",
+        "leak@hidden.org",
+        "op@example.org",
+        "eyJhbGci",
+        "tmucat_raw_session_secret_abc",
+        "secretcookie123",
+        "dXNlcjpwYXNz",
+        "rst_secret_777",
+        "ak_live_555",
+        "otpauth://",
+        "$argon2id$",
+        "$2b$12$",
+        "Sup3rS3cret!",
+        "secret_bearer_999",
+        "rst_live_888",
+        "SecretTokenXYZ",
+        "InlinePw999!",
+        "super_secret_key_material",
+        "never_reached",
+    ]
+    for frag in forbidden_fragments:
+        assert frag not in serialized_dump, f"Sensitive fragment leaked in metadata: {frag}"
+
+    # 2. Verify specific redaction markers & depth bounds
+    assert sanitized["passwords"] == "[REDACTED]"
+    assert sanitized["newPassword"] == "[REDACTED]"
+    assert sanitized["accessTokens"] == "[REDACTED]"
+    assert sanitized["clientSecrets"] == "[REDACTED]"
+    assert sanitized["setCookies"] == "[REDACTED]"
+    assert sanitized["authorizationHeaders"] == "[REDACTED]"
+    assert sanitized["resetTokens"] == "[REDACTED]"
+    assert sanitized["mfaSecrets"] == "[REDACTED]"
+    assert sanitized["recoveryCodes"] == "[REDACTED]"
+    assert sanitized["targetEmails"] == "[REDACTED]"
+    assert sanitized["raw_bytes"] == "[REDACTED_BYTES]"
+    assert sanitized["custom_obj"] == "[REDACTED_OBJECT:LeakySecretObject]"
+    assert str(sanitized["exception_obj"]).startswith("RuntimeError:")
+    assert "postgresql://[REDACTED]@db.internal:5432/cat" in str(sanitized["exception_obj"])
+    assert (
+        sanitized["deep_1"]["deep_2"]["deep_3"]["deep_4_exceeds_limit"]
+        == "[MAX_DEPTH_EXCEEDED]"
+    )
+
+    # 3. Verify legitimate non-sensitive audit metadata remains completely intact
+    assert sanitized["revoked_count"] == 4
+    assert sanitized["revoked_sessions_count"] == 2
+    assert sanitized["previous_role"] == "pm"
+    assert sanitized["new_role"] == "reviewer"
+    assert sanitized["target_session_id"] == "00000000-0000-4000-8000-000000000999"
+    assert sanitized["preserved_session_id"] == "00000000-0000-4000-8000-000000000888"
+    assert sanitized["reason"] == "target_is_platform_admin"
+    assert sanitized["newly_revoked"] is True
+    assert sanitized["nested_array"][0] == "plain_safe_status"
+
+    # 4. Verify end-to-end admin session revocation `reason` note scrubs embedded emails & JWTs in DB
+    settings = _make_settings(tmp_path, db_name="f05_e2e.db")
+    with TestClient(create_app(settings)) as client:
+        _, ad_hdr, _ = _login(client, "admin@tmu.local")
+        rev = client.post(
+            f"/api/v1/admin/users/{settings.default_translator_id}/revoke-sessions",
+            json={"reason": f"Compromise reported by cert@agency.org with {jwt_sample}"},
+            headers=ad_hdr,
+        )
+        assert rev.status_code == 200
+        audit_items = client.get("/api/v1/admin/security-audit", headers=ad_hdr).json()["items"]
+        admin_rev_ev = next(
+            ev for ev in audit_items if ev["event_type"] == "auth.session.admin_revoked"
+        )
+        note_stored = admin_rev_ev["metadata"]["note"]
+        assert "cert@agency.org" not in note_stored
+        assert "eyJhbGci" not in note_stored
+        assert "Compromise reported by [REDACTED]" in note_stored
+

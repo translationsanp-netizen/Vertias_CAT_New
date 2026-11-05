@@ -7,8 +7,8 @@ Security invariants enforced by this module:
 2. Never persists raw bearer tokens, passwords, password hashes, reset tokens, cookies,
    MFA/TOTP secrets, recovery codes, or unauthenticated raw email addresses.
 3. Proxy IP headers (`CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`) are ignored
-   unless `settings.trust_proxy_headers` is explicitly enabled (and `request.client.host`
-   matches `settings.trusted_proxy_cidrs` when configured).
+   unless `settings.trust_proxy_headers` is explicitly enabled AND `request.client.host`
+   matches a validated network in `settings.trusted_proxy_cidrs`.
 4. Client IP addresses are masked to `/24` (IPv4) or `/48` (IPv6) for admin display, and
    `User-Agent` headers have all control characters stripped and length bounded to 240 chars.
 5. Admin audit queries enforce `organisation_id IS NOT NULL AND organisation_id == actor.organisation_id`
@@ -26,11 +26,17 @@ Architectural cryptographic constraint for subsequent P0-B work packages (WP-4 M
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import date, datetime
+import enum
 import hashlib
 import hmac
 import ipaddress
+import math
 import re
 from typing import Any
+import uuid
 
 from fastapi import Request
 from sqlalchemy import func, select
@@ -43,46 +49,180 @@ EMAIL_HMAC_DOMAIN = b"veritascat:p0b-wp1:security-audit:email-hmac:v1"
 IP_HMAC_DOMAIN = b"veritascat:p0b-wp1:security-audit:ip-hmac:v1"
 
 MAX_USER_AGENT_SUMMARY_LEN = 240
+MAX_METADATA_DEPTH = 3
 MAX_METADATA_KEYS = 32
+MAX_METADATA_LIST_ITEMS = 25
 MAX_METADATA_STRING_LEN = 512
+MAX_METADATA_SCAN_LEN = 4096
 
 VALID_SECURITY_OUTCOMES = frozenset({"success", "failure", "denied", "revoked"})
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _MULTI_SPACE_RE = re.compile(r"\s+")
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+
+# Credential, token, header, hash, DSN, MFA URI, and email patterns scrubbed from string values
+_OTPAUTH_URI_RE = re.compile(r"(?i)\botpauth://[^\s,;'\"><\])]+")
+_URI_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/\s:@]+:[^@\s/]+@")
+_JWT_LIKE_RE = re.compile(
+    r"\beyJ[A-Za-z0-9_\-=]{4,}\.[A-Za-z0-9_\-=]{4,}(?:\.[A-Za-z0-9_\-=]*)*"
+)
+_TMUCAT_TOKEN_RE = re.compile(r"\btmucat_[A-Za-z0-9_\-]+")
+_PASSWORD_HASH_RE = re.compile(
+    r"(?:\bscrypt\$[^\s,;'\"><\])]+"
+    r"|\$argon2(?:id|i|d)\$[^\s,;'\"><\])]+"
+    r"|\$2[abxy]\$\d{2}\$[./A-Za-z0-9]{20,}"
+    r"|\bpbkdf2_[a-z0-9_]+\$[^\s,;'\"><\])]+)",
+    re.IGNORECASE,
+)
+_INLINE_AUTH_HEADER_RE = re.compile(
+    r"(?i)\b(?:authorization|set-cookie|cookie)\s*[:=]\s*"
+    r"(?:(?:bearer|basic|digest|token)\s+)?[^\s,;'\"><\])]{3,}"
+)
+_BEARER_BASIC_RE = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=\-:]{4,}"
+)
+_INLINE_SECRET_KV_RE = re.compile(
+    r"(?i)\b(?:password|passwords|passwd|pwd|passphrase|current_password|new_password"
+    r"|reset_password|password_hash|reset_token|reset_tokens|access_token|access_tokens"
+    r"|refresh_token|refresh_tokens|session_token|id_token|csrf_token|token|tokens"
+    r"|client_secret|session_secret|mfa_secret|totp_secret|secret|secrets"
+    r"|api_key|api_keys|apikey|private_key|recovery_code|recovery_codes"
+    r"|backup_code|backup_codes|totp|otp)\s*[=:]\s*['\"]?[^\s&;,'\"\])>]+['\"]?"
+)
+_EMAIL_ADDRESS_RE = re.compile(
+    r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,63}"
+)
 
 _SENSITIVE_METADATA_KEYS = frozenset(
     {
         "password",
+        "passwords",
         "passwd",
+        "passwds",
         "pwd",
+        "pwds",
+        "passphrase",
+        "passphrases",
         "current_password",
         "new_password",
         "reset_password",
         "password_hash",
+        "password_hashes",
+        "hash",
+        "hashes",
         "token",
+        "tokens",
         "access_token",
+        "access_tokens",
         "refresh_token",
+        "refresh_tokens",
         "session_token",
+        "session_tokens",
+        "id_token",
+        "id_tokens",
+        "csrf_token",
+        "csrf_tokens",
         "raw_token",
+        "raw_tokens",
         "token_hash",
+        "token_hashes",
         "reset_token",
+        "reset_tokens",
+        "jwt",
+        "jwts",
         "secret",
+        "secrets",
+        "client_secret",
+        "client_secrets",
         "session_secret",
         "security_audit_hmac_secret",
+        "api_key",
+        "api_keys",
+        "apikey",
+        "apikeys",
+        "private_key",
+        "private_keys",
+        "signing_key",
+        "signing_keys",
+        "encryption_key",
+        "encryption_keys",
+        "credential",
+        "credentials",
         "authorization",
+        "authorizations",
+        "authorization_header",
+        "authorization_headers",
+        "auth_header",
+        "auth_headers",
         "bearer",
+        "bearers",
         "cookie",
+        "cookies",
         "set_cookie",
+        "set_cookies",
         "totp",
+        "totps",
+        "otp",
+        "otps",
         "totp_secret",
+        "totp_secrets",
         "mfa_secret",
+        "mfa_secrets",
+        "mfa_code",
+        "mfa_codes",
         "recovery_code",
         "recovery_codes",
+        "backup_code",
+        "backup_codes",
         "raw_email",
+        "raw_emails",
         "unauthenticated_email",
+        "unauthenticated_emails",
         "email",
+        "emails",
+        "user_email",
+        "user_emails",
+        "target_email",
+        "target_emails",
+        "recipient_email",
+        "recipient_emails",
     }
+)
+
+_SENSITIVE_KEY_SUFFIXES = (
+    "_password",
+    "_passwords",
+    "_passwd",
+    "_pwd",
+    "_passphrase",
+    "_secret",
+    "_secrets",
+    "_token",
+    "_tokens",
+    "_jwt",
+    "_jwts",
+    "_cookie",
+    "_cookies",
+    "_apikey",
+    "_api_key",
+    "_api_keys",
+    "_private_key",
+    "_private_keys",
+    "_credential",
+    "_credentials",
+    "_recovery_code",
+    "_recovery_codes",
+    "_backup_code",
+    "_backup_codes",
+    "_totp",
+    "_otp",
+    "_email",
+    "_emails",
+    "_password_hash",
+    "_token_hash",
+    "_auth_header",
+    "_authorization",
 )
 
 
@@ -115,7 +255,7 @@ def _parse_ip(raw_ip: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Addre
     if not raw_ip:
         return None
     candidate = raw_ip.strip()
-    if not candidate:
+    if not candidate or "%" in candidate:
         return None
     # Handle bracketed IPv6 with port `[2001:db8::1]:443`
     if candidate.startswith("[") and "]" in candidate:
@@ -125,6 +265,8 @@ def _parse_ip(raw_ip: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Addre
         host_part, port_part = candidate.rsplit(":", 1)
         if port_part.isdigit():
             candidate = host_part
+    if "%" in candidate:
+        return None
     try:
         return ipaddress.ip_address(candidate)
     except ValueError:
@@ -163,26 +305,28 @@ def sanitize_user_agent(raw_user_agent: str | None) -> str:
     return cleaned
 
 
+def _peer_in_network(
+    peer: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    net: ipaddress.IPv4Network | ipaddress.IPv6Network,
+) -> bool:
+    if peer.version == net.version and peer in net:
+        return True
+    if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped is not None:
+        if net.version == 4 and peer.ipv4_mapped in net:
+            return True
+    return False
+
+
 def _is_trusted_proxy_peer(peer_ip: str | None, settings: Settings) -> bool:
     if not settings.trust_proxy_headers:
         return False
-    cidrs_raw = settings.trusted_proxy_cidrs.strip()
-    if not cidrs_raw:
-        return True
+    networks = settings.parsed_trusted_proxy_networks()
+    if not networks:
+        return False
     parsed_peer = _parse_ip(peer_ip)
     if parsed_peer is None:
         return False
-    for item in cidrs_raw.split(","):
-        cidr = item.strip()
-        if not cidr:
-            continue
-        try:
-            net = ipaddress.ip_network(cidr, strict=False)
-        except ValueError:
-            continue
-        if parsed_peer in net:
-            return True
-    return False
+    return any(_peer_in_network(parsed_peer, net) for net in networks)
 
 
 def extract_client_request_metadata(
@@ -217,69 +361,151 @@ def extract_client_request_metadata(
     )
 
 
-def _looks_like_secret_value(val: str) -> bool:
-    stripped = val.strip()
-    lower = stripped.lower()
-    if stripped.startswith(("tmucat_", "scrypt$")):
-        return True
-    if lower.startswith("bearer "):
-        return True
-    return False
+def _normalize_metadata_key(key: str) -> str:
+    decamel = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", key[:128].strip())
+    return re.sub(r"[^a-z0-9]+", "_", decamel.lower()).strip("_")
 
 
 def _is_sensitive_key(key: str) -> bool:
-    norm = re.sub(r"[^a-z0-9]+", "_", key.strip().lower()).strip("_")
+    norm = _normalize_metadata_key(key)
+    if not norm:
+        return False
     if norm in _SENSITIVE_METADATA_KEYS:
         return True
-    for bad_suffix in ("_password", "_secret", "_token", "_cookie"):
-        if norm.endswith(bad_suffix):
-            return True
+    return any(norm.endswith(sfx) for sfx in _SENSITIVE_KEY_SUFFIXES)
+
+
+def _looks_like_whole_secret_value(val: str) -> bool:
+    stripped = val.strip()
+    if not stripped:
+        return False
+    lower = stripped.lower()
+    if stripped.startswith(("tmucat_", "scrypt$", "$argon2", "$2a$", "$2b$", "$2y$", "pbkdf2_")):
+        return True
+    if lower.startswith(("bearer ", "basic ", "otpauth://")):
+        return True
+    if _JWT_LIKE_RE.fullmatch(stripped):
+        return True
+    if _EMAIL_ADDRESS_RE.fullmatch(stripped):
+        return True
     return False
 
 
+def _sanitize_metadata_string(raw_val: str) -> str:
+    """Scrub secrets, tokens, JWTs, headers, DSN credentials, and raw emails from a bounded string."""
+    bounded = raw_val[:MAX_METADATA_SCAN_LEN]
+    cleaned = _CONTROL_CHARS_RE.sub(" ", bounded)
+    cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip()
+    if not cleaned:
+        return ""
+    if _looks_like_whole_secret_value(cleaned):
+        return "[REDACTED]"
+
+    cleaned = _OTPAUTH_URI_RE.sub("[REDACTED]", cleaned)
+    cleaned = _URI_USERINFO_RE.sub(r"\1[REDACTED]@", cleaned)
+    cleaned = _JWT_LIKE_RE.sub("[REDACTED]", cleaned)
+    cleaned = _TMUCAT_TOKEN_RE.sub("[REDACTED]", cleaned)
+    cleaned = _PASSWORD_HASH_RE.sub("[REDACTED]", cleaned)
+    cleaned = _INLINE_AUTH_HEADER_RE.sub("[REDACTED]", cleaned)
+    cleaned = _BEARER_BASIC_RE.sub("[REDACTED]", cleaned)
+    cleaned = _INLINE_SECRET_KV_RE.sub("[REDACTED]", cleaned)
+    cleaned = _EMAIL_ADDRESS_RE.sub("[REDACTED]", cleaned)
+    return cleaned[:MAX_METADATA_STRING_LEN]
+
+
+def _safe_key_label(raw_key: Any) -> str:
+    if isinstance(raw_key, str):
+        base = raw_key
+    elif isinstance(raw_key, enum.Enum):
+        base = str(raw_key.name)
+    elif isinstance(raw_key, (int, float, bool)) or raw_key is None:
+        base = str(raw_key)
+    elif isinstance(raw_key, uuid.UUID):
+        base = str(raw_key)
+    else:
+        return f"key_{type(raw_key).__name__[:32]}"
+    cleaned = _CONTROL_CHARS_RE.sub(" ", base[:128]).strip()
+    if not cleaned:
+        return "empty_key"
+    return cleaned[:64]
+
+
+def _sanitize_metadata_value(raw_v: Any, *, _depth: int) -> Any:
+    if _depth > MAX_METADATA_DEPTH:
+        return "[MAX_DEPTH_EXCEEDED]"
+    if raw_v is None or isinstance(raw_v, (bool, int)):
+        return raw_v
+    if isinstance(raw_v, float):
+        return raw_v if math.isfinite(raw_v) else None
+    if isinstance(raw_v, str):
+        return _sanitize_metadata_string(raw_v)
+    if isinstance(raw_v, (bytes, bytearray, memoryview)):
+        return "[REDACTED_BYTES]"
+    if isinstance(raw_v, enum.Enum):
+        return _sanitize_metadata_value(raw_v.value, _depth=_depth + 1)
+    if isinstance(raw_v, (datetime, date)):
+        return raw_v.isoformat()
+    if isinstance(
+        raw_v,
+        (
+            uuid.UUID,
+            ipaddress.IPv4Address,
+            ipaddress.IPv6Address,
+            ipaddress.IPv4Network,
+            ipaddress.IPv6Network,
+        ),
+    ):
+        return str(raw_v)
+    if isinstance(raw_v, BaseException):
+        exc_type = type(raw_v).__name__[:64]
+        try:
+            raw_msg = str(raw_v)
+        except Exception:
+            return f"{exc_type}: [UNREPRESENTABLE_EXCEPTION]"
+        safe_msg = _sanitize_metadata_string(raw_msg)
+        combined = f"{exc_type}: {safe_msg}" if safe_msg else exc_type
+        return combined[:MAX_METADATA_STRING_LEN]
+    if isinstance(raw_v, Mapping):
+        if _depth >= MAX_METADATA_DEPTH:
+            return "[MAX_DEPTH_EXCEEDED]"
+        return sanitize_security_metadata(raw_v, _depth=_depth + 1)
+    if isinstance(raw_v, (list, tuple, set, frozenset)):
+        if _depth >= MAX_METADATA_DEPTH:
+            return ["[MAX_DEPTH_EXCEEDED]"]
+        items_iter = (
+            sorted(raw_v, key=lambda x: (type(x).__name__, str(x) if isinstance(x, (str, int, float, bool)) else ""))
+            if isinstance(raw_v, (set, frozenset))
+            else list(raw_v)
+        )
+        return [
+            _sanitize_metadata_value(item, _depth=_depth + 1)
+            for item in items_iter[:MAX_METADATA_LIST_ITEMS]
+        ]
+    # Never call `str()` or `repr()` on arbitrary unknown objects (ORM models, Settings, Request, wrappers).
+    return f"[REDACTED_OBJECT:{type(raw_v).__name__[:64]}]"
+
+
 def sanitize_security_metadata(
-    metadata: dict[str, Any] | None,
+    metadata: Mapping[str, Any] | None,
     *,
     _depth: int = 0,
 ) -> dict[str, Any]:
     """Recursively scrub secrets, credentials, raw tokens, and raw emails from audit metadata."""
-    if not metadata or not isinstance(metadata, dict) or _depth > 3:
+    if not metadata or not isinstance(metadata, Mapping) or _depth > MAX_METADATA_DEPTH:
         return {}
 
     cleaned: dict[str, Any] = {}
     for idx, (raw_k, raw_v) in enumerate(metadata.items()):
         if idx >= MAX_METADATA_KEYS:
             break
-        key = str(raw_k)[:64]
-        if _is_sensitive_key(key):
+        raw_key_for_sensitivity = raw_k if isinstance(raw_k, str) else _safe_key_label(raw_k)
+        key = _safe_key_label(raw_k)
+        if _is_sensitive_key(raw_key_for_sensitivity):
             cleaned[key] = "[REDACTED]"
             continue
-        if raw_v is None or isinstance(raw_v, (bool, int, float)):
-            cleaned[key] = raw_v
-        elif isinstance(raw_v, str):
-            if _looks_like_secret_value(raw_v):
-                cleaned[key] = "[REDACTED]"
-            else:
-                cleaned_str = _CONTROL_CHARS_RE.sub(" ", raw_v).strip()
-                cleaned[key] = cleaned_str[:MAX_METADATA_STRING_LEN]
-        elif isinstance(raw_v, dict):
-            cleaned[key] = sanitize_security_metadata(raw_v, _depth=_depth + 1)
-        elif isinstance(raw_v, (list, tuple)):
-            safe_list: list[Any] = []
-            for item in list(raw_v)[:25]:
-                if item is None or isinstance(item, (bool, int, float)):
-                    safe_list.append(item)
-                elif isinstance(item, str):
-                    safe_list.append(
-                        "[REDACTED]"
-                        if _looks_like_secret_value(item)
-                        else _CONTROL_CHARS_RE.sub(" ", item).strip()[:MAX_METADATA_STRING_LEN]
-                    )
-                elif isinstance(item, dict):
-                    safe_list.append(sanitize_security_metadata(item, _depth=_depth + 1))
-            cleaned[key] = safe_list
-        else:
-            cleaned[key] = str(raw_v)[:MAX_METADATA_STRING_LEN]
+        # Scrub email/token patterns if someone embedded a credential inside the key string itself
+        safe_key = _sanitize_metadata_string(key)[:64] or "redacted_key"
+        cleaned[safe_key] = _sanitize_metadata_value(raw_v, _depth=_depth)
     return cleaned
 
 
