@@ -1016,7 +1016,9 @@ export const ProjectDetailView: React.FC<{
                             <option value="in_review">In Review</option>
                             <option value="qa_check">QA Verification</option>
                             <option value="approved">Approved</option>
-                            <option value="delivered">Delivered</option>
+                            {doc.workflow_status === "delivered" && (
+                              <option value="delivered">Delivered</option>
+                            )}
                             {doc.workflow_status === "acknowledged" && (
                               <option value="acknowledged">Acknowledged</option>
                             )}

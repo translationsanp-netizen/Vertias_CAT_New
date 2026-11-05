@@ -244,6 +244,8 @@ def test_pg16_rbac_assignment_isolation_and_correlated_queries(
     with TestClient(app) as client:
         health = client.get("/api/v1/health").json()
         assert health["database_dialect"] == "postgresql"
+        assert "project_count" not in health
+        assert "artifact_count" not in health
 
         with Session(app.state.db_manager.engine) as db:
             op_user = User(
@@ -393,12 +395,27 @@ def test_pg16_rbac_assignment_isolation_and_correlated_queries(
                 == 403
             )
 
-        # Assignment isolation over PostgreSQL 16 SQL queries:
+        # Assignment isolation over PostgreSQL 16 SQL queries (including M-01 activity, dashboard, and summary counts):
         for hdr in (tr_hdr, rv_hdr):
-            pids = [p["id"] for p in client.get("/api/v1/projects", headers=hdr).json()["items"]]
+            projs_payload = client.get("/api/v1/projects", headers=hdr).json()
+            pids = [p["id"] for p in projs_payload["items"]]
             assert pids == [shared_proj["id"]]
+            assert projs_payload["items"][0]["active_documents_count"] == 1
+            assert projs_payload["items"][0]["total_words"] == doc_a1["total_words"]
+
             detail = client.get(f"/api/v1/projects/{shared_proj['id']}", headers=hdr).json()
             assert [d["id"] for d in detail["documents"]] == [doc_a1["id"]]
+            assert detail["active_documents_count"] == 1
+            assert detail["total_words"] == doc_a1["total_words"]
+            assert "doc_b2.docx" not in str(detail)
+
+            act = client.get("/api/v1/activity", headers=hdr).json()
+            dash = client.get("/api/v1/dashboard", headers=hdr).json()
+            assert "doc_b2.docx" not in str(act) and doc_b2["id"] not in str(act)
+            assert "doc_b2.docx" not in str(dash) and doc_b2["id"] not in str(dash)
+            assert dash["kpis"]["active_documents_count"] == 1
+            assert dash["kpis"]["total_words"] == doc_a1["total_words"]
+
             assert client.get(f"/api/v1/projects/{secret_proj['id']}", headers=hdr).status_code == 404
             assert client.get(f"/api/v1/documents/{secret_doc['id']}/preview", headers=hdr).status_code == 404
             assert client.get(f"/api/v1/documents/{doc_b2['id']}/preview", headers=hdr).status_code == 404
@@ -497,6 +514,28 @@ def test_pg16_cross_tenant_fk_validation_and_notification_scoping(
                 ).status_code
                 == 404
             )
+
+        # M-02 on PostgreSQL 16: Org A platform_admin gets uniform 404 (never 500) on foreign-org document & segments
+        with Session(app.state.db_manager.engine) as db:
+            op_a_user = User(
+                organisation_id=settings.default_org_id,
+                email="operator.a@tmu.local",
+                display_name="Org A Operator",
+                role="platform_admin",
+                password_hash=hash_password(pw),
+                is_active=True,
+            )
+            db.add(op_a_user)
+            db.commit()
+        op_a_hdr = _login(client, "operator.a@tmu.local", pw)
+        proj_b = client.post(
+            "/api/v1/projects",
+            headers=pm_b_hdr,
+            json={"name": "Foreign PG16 Project", "source_locale": "en-US", "target_locale": "fa-AF"},
+        ).json()
+        doc_b = client.post(f"/api/v1/projects/{proj_b['id']}/sample-docx", headers=pm_b_hdr).json()
+        assert client.get(f"/api/v1/documents/{doc_b['id']}", headers=op_a_hdr).status_code == 404
+        assert client.get(f"/api/v1/documents/{doc_b['id']}/segments", headers=op_a_hdr).status_code == 404
 
         proj_a = client.post(
             "/api/v1/projects",
@@ -714,6 +753,24 @@ def test_pg16_transactions_locking_review_governance_and_delivery_immutability(
             ).status_code
             == 200
         )
+        # M-03 on PostgreSQL 16: Direct workflow_status='delivered' blocked (422) even after approval
+        assert (
+            client.patch(
+                f"/api/v1/documents/{doc_id}",
+                headers=pm_hdr,
+                json={"workflow_status": "delivered"},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                f"/api/v1/documents/{doc_id}/workflow",
+                headers=pm_hdr,
+                json={"target_workflow_status": "delivered"},
+            ).status_code
+            == 422
+        )
+
         pkg = client.post(
             f"/api/v1/projects/{pid}/delivery-packages",
             headers=pm_hdr,
@@ -726,6 +783,20 @@ def test_pg16_transactions_locking_review_governance_and_delivery_immutability(
         assert pkg.status_code in (200, 201), pkg.text
         pkg_id = pkg.json()["id"]
 
+        # L-02 on PostgreSQL 16: Attach supporting file, verify immediate POST response consistency & 403 linguist isolation
+        supp_pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n"
+        supp_res = client.post(
+            f"/api/v1/delivery-packages/{pkg_id}/supporting-files",
+            headers=pm_hdr,
+            files={"file": ("pg16_handover_note.pdf", supp_pdf, "application/pdf")},
+        )
+        assert supp_res.status_code in (200, 201), supp_res.text
+        supp_items = [it for it in supp_res.json()["items"] if it["item_kind"] == "supporting"]
+        assert len(supp_items) == 1
+        supp_art_id = supp_items[0]["artifact_id"]
+        assert client.get(f"/api/v1/artifacts/{supp_art_id}/download", headers=tr_hdr).status_code == 403
+        assert client.get(f"/api/v1/artifacts/{supp_art_id}/download", headers=cl_hdr).status_code == 403
+
         assert (
             client.post(
                 f"/api/v1/delivery-packages/{pkg_id}/transition",
@@ -734,6 +805,11 @@ def test_pg16_transactions_locking_review_governance_and_delivery_immutability(
             ).status_code
             == 200
         )
+        assert client.get(f"/api/v1/artifacts/{supp_art_id}/download", headers=cl_hdr).status_code == 200
+
+        # L-01 on PostgreSQL 16: rerun_document_qa blocked (409) on delivered document
+        assert client.post(f"/api/v1/documents/{doc_id}/qa/run", headers=pm_hdr).status_code == 409
+
         assert (
             client.post(
                 f"/api/v1/handover/deliveries/{pkg_id}/acknowledge",
@@ -742,6 +818,7 @@ def test_pg16_transactions_locking_review_governance_and_delivery_immutability(
             ).status_code
             == 200
         )
+        assert client.post(f"/api/v1/documents/{doc_id}/qa/run", headers=ad_hdr).status_code == 409
 
         # Delivered/acknowledged immutability enforced (409) on PostgreSQL 16
         assert (

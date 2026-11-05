@@ -610,8 +610,14 @@ def test_cloudflare_r2_multi_instance_persistence_and_tamper_detection(tmp_path:
         with TestClient(create_app(settings_instance_b)) as client_b:
             health_b = client_b.get("/api/v1/health").json()
             assert health_b["status"] == "healthy"
-            assert health_b["artifact_count"] == 1
+            assert "project_count" not in health_b
+            assert "artifact_count" not in health_b
             assert len(r2_state.requests) == reqs_before_health
+
+            diag_b = client_b.get("/api/v1/admin/diagnostics", headers=hdrs)
+            assert diag_b.status_code == 200
+            assert diag_b.json()["artifact_count"] == 1
+            assert diag_b.json()["artifact_integrity"]["total_registered"] == 1
 
             prev = client_b.get(f"/api/v1/documents/{doc_id}/preview", headers=hdrs)
             assert prev.status_code == 200

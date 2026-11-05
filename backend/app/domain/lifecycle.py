@@ -218,7 +218,7 @@ def invalidate_document_approval_if_needed(
     if prev_state == "approved":
         session.add(
             DeliveryLifecycleEvent(
-                organisation_id=actor.organisation_id,
+                organisation_id=sfv.organisation_id,
                 project_id=sfv.project_id,
                 package_id=None,
                 document_id=document_id,

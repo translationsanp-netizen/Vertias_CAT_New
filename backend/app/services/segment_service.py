@@ -64,7 +64,7 @@ from app.domain.tracked_changes import (
 )
 from app.qa.engine import evaluate_document_inconsistencies, evaluate_segment_qa
 from app.security.auth import ActorContext
-from app.security.permissions import assert_segment_access
+from app.security.permissions import REVIEW_CAPABLE_ROLES, assert_segment_access
 from app.services.audit_service import record_audit_event
 from app.services.document_service import resolve_document_and_version
 from app.services.project_resources import get_project_termbase_cascade, get_project_tm_cascade
@@ -601,14 +601,14 @@ def save_segment_target(
             f"Unsupported segment status '{requested_status}'.",
             stage=ProcessingStage.PERSIST_MODEL,
         )
-    if track_changes and actor.role not in {"reviewer", "pm", "admin"}:
+    if track_changes and actor.role not in REVIEW_CAPABLE_ROLES:
         raise CatDomainError(
             DiagnosticErrorCode.AUTHORIZATION_DENIED,
             f"Role '{actor.role}' cannot record reviewer tracked changes. Reviewer, PM, or Admin role required.",
             stage=ProcessingStage.PERSIST_MODEL,
             http_status=403,
         )
-    if requested_status in {"reviewed", "locked"} and actor.role not in {"reviewer", "pm", "admin"}:
+    if requested_status in {"reviewed", "locked"} and actor.role not in REVIEW_CAPABLE_ROLES:
         raise CatDomainError(
             DiagnosticErrorCode.AUTHORIZATION_DENIED,
             f"Role '{actor.role}' cannot mark segments as '{requested_status}'. Reviewer, PM, or Admin role required.",

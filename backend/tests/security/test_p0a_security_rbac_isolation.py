@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.db.models import (
     Artifact,
+    AuditEvent,
     DeliveryLifecycleEvent,
     Notification,
     Organisation,
@@ -40,6 +41,7 @@ from app.db.models import (
 )
 from app.main import create_app
 from app.security.auth import hash_password
+from app.services.audit_service import record_audit_event
 
 
 def _make_settings(tmp_path: Path, db_name: str, password: str) -> Settings:
@@ -1473,3 +1475,948 @@ def test_p0a_legitimate_pm_translator_reviewer_client_workflow_preserved(tmp_pat
             ).status_code
             == 200
         )
+
+
+def test_m01_shared_project_sibling_document_metadata_and_activity_isolation(
+    tmp_path: Path,
+) -> None:
+    """M-01 regression: Translators/Reviewers in a shared project must never see unassigned sibling
+    document filenames, IDs, word counts, document counts, QA counts, or sibling audit activity."""
+    pw = "P0aM01Isolation!2026"
+    settings = _make_settings(tmp_path, "p0a_m01.db", pw)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        with Session(app.state.db_manager.engine) as db:
+            op_user = User(
+                organisation_id=settings.default_org_id,
+                email="operator.m01@tmu.local",
+                display_name="Platform Operator M01",
+                role="platform_admin",
+                password_hash=hash_password(pw),
+                is_active=True,
+            )
+            tr_b_user = User(
+                organisation_id=settings.default_org_id,
+                email="translator.b.m01@tmu.local",
+                display_name="Translator B M01",
+                role="translator",
+                password_hash=hash_password(pw),
+                is_active=True,
+            )
+            rv_b_user = User(
+                organisation_id=settings.default_org_id,
+                email="reviewer.b.m01@tmu.local",
+                display_name="Reviewer B M01",
+                role="reviewer",
+                password_hash=hash_password(pw),
+                is_active=True,
+            )
+            db.add_all([op_user, tr_b_user, rv_b_user])
+            db.commit()
+            tr_b_id = tr_b_user.id
+            rv_b_id = rv_b_user.id
+
+        op_hdr = _login(client, "operator.m01@tmu.local", pw)
+        ad_hdr = _login(client, "admin@tmu.local", pw)
+        pm_hdr = _login(client, "pm@tmu.local", pw)
+        tr_a_hdr = _login(client, "translator@tmu.local", pw)
+        rv_a_hdr = _login(client, "reviewer@tmu.local", pw)
+        tr_b_hdr = _login(client, "translator.b.m01@tmu.local", pw)
+        rv_b_hdr = _login(client, "reviewer.b.m01@tmu.local", pw)
+
+        proj = client.post(
+            "/api/v1/projects",
+            headers=pm_hdr,
+            json={
+                "name": "Shared M01 Multi-Team Portfolio",
+                "source_locale": "en-US",
+                "target_locale": "fa-AF",
+            },
+        ).json()
+        pid = proj["id"]
+
+        doc_a1 = client.post(
+            f"/api/v1/projects/{pid}/documents",
+            headers=pm_hdr,
+            files={
+                "file": (
+                    "team_a_assigned.docx",
+                    _make_docx("Alpha Header", ["Team alpha assigned sentence."]),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        ).json()
+        doc_b2 = client.post(
+            f"/api/v1/projects/{pid}/documents",
+            headers=pm_hdr,
+            files={
+                "file": (
+                    "secret_sibling_b2.docx",
+                    _make_docx(
+                        "Classified Sibling Header",
+                        [
+                            "Confidential sibling paragraph one with extra words for distinct count.",
+                            "Confidential sibling paragraph two with additional secret terminology.",
+                            "Confidential sibling paragraph three for Team B only.",
+                        ],
+                    ),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        ).json()
+
+        assert (
+            client.patch(
+                f"/api/v1/documents/{doc_a1['id']}",
+                headers=pm_hdr,
+                json={
+                    "assigned_translator_id": settings.default_translator_id,
+                    "assigned_reviewer_id": settings.default_reviewer_id,
+                },
+            ).status_code
+            == 200
+        )
+        assert (
+            client.patch(
+                f"/api/v1/documents/{doc_b2['id']}",
+                headers=pm_hdr,
+                json={
+                    "assigned_translator_id": tr_b_id,
+                    "assigned_reviewer_id": rv_b_id,
+                },
+            ).status_code
+            == 200
+        )
+
+        # Team A translates segment 0 on assigned doc_a1 and posts a comment
+        a1_segs = client.get(f"/api/v1/documents/{doc_a1['id']}/segments", headers=tr_a_hdr).json()["items"]
+        assert (
+            client.put(
+                f"/api/v1/segments/{a1_segs[0]['id']}/target",
+                headers=tr_a_hdr,
+                json={
+                    "target_text": "سرفصل تیم الف",
+                    "status": "confirmed",
+                    "based_on_revision_no": 0,
+                    "idempotency_key": "m01-a1-seg0",
+                },
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/api/v1/segments/{a1_segs[0]['id']}/comments",
+                headers=tr_a_hdr,
+                json={"comment_kind": "comment", "body": "Team A visible note"},
+            ).status_code
+            == 201
+        )
+
+        # Team B translates, comments, creates tracked change, runs QA, exports, approves & packages secret_sibling_b2.docx
+        b2_segs = client.get(f"/api/v1/documents/{doc_b2['id']}/segments", headers=tr_b_hdr).json()["items"]
+        for idx, s in enumerate(b2_segs):
+            assert (
+                client.put(
+                    f"/api/v1/segments/{s['id']}/target",
+                    headers=tr_b_hdr,
+                    json={
+                        "target_text": f"ترجمه محرمانه بخش {idx + 1}",
+                        "status": "confirmed",
+                        "based_on_revision_no": 0,
+                        "idempotency_key": f"m01-b2-{idx}",
+                    },
+                ).status_code
+                == 200
+            )
+        b2_comment = client.post(
+            f"/api/v1/segments/{b2_segs[0]['id']}/comments",
+            headers=tr_b_hdr,
+            json={"comment_kind": "comment", "body": "SECRET_B2_COMMENT_MARKER"},
+        ).json()
+        assert client.post(f"/api/v1/documents/{doc_b2['id']}/qa/run", headers=tr_b_hdr).status_code == 200
+        b2_export = client.post(
+            f"/api/v1/documents/{doc_b2['id']}/export",
+            headers=tr_b_hdr,
+            json={"require_all_confirmed": True},
+        ).json()
+        client.post(
+            f"/api/v1/documents/{doc_b2['id']}/workflow",
+            headers=tr_b_hdr,
+            json={"target_workflow_status": "in_review"},
+        )
+        tc_prop = client.post(
+            f"/api/v1/segments/{b2_segs[0]['id']}/tracked-changes",
+            headers=rv_b_hdr,
+            json={
+                "target_text": "ترجمه محرمانه بازبینی شده ۱",
+                "based_on_revision_no": 1,
+                "idempotency_key": "m01-b2-tc",
+            },
+        )
+        assert tc_prop.status_code in (200, 201), tc_prop.text
+        b2_tc_rev = tc_prop.json()["segment"]["current_revision_no"]
+        b2_tc = client.get(
+            f"/api/v1/segments/{b2_segs[0]['id']}/tracked-changes",
+            headers=rv_b_hdr,
+        ).json()["items"][0]
+        assert (
+            client.post(
+                f"/api/v1/segments/{b2_segs[0]['id']}/tracked-changes/decision-all",
+                headers=rv_b_hdr,
+                json={"decision": "accept", "based_on_revision_no": b2_tc_rev},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/api/v1/documents/{doc_b2['id']}/review-decision",
+                headers=rv_b_hdr,
+                json={"decision": "approved", "reason": "B2 approved"},
+            ).status_code
+            == 200
+        )
+        b2_pkg = client.post(
+            f"/api/v1/projects/{pid}/delivery-packages",
+            headers=pm_hdr,
+            json={"document_ids": [doc_b2["id"]], "title": "SECRET_B2_PACKAGE_TITLE"},
+        )
+        assert b2_pkg.status_code in (200, 201), b2_pkg.text
+
+        a1_detail = client.get(f"/api/v1/documents/{doc_a1['id']}", headers=tr_a_hdr).json()
+        expected_a1_segs = a1_detail["total_segments"]
+        expected_a1_words = a1_detail["total_words"]
+
+        forbidden_markers = [
+            "secret_sibling_b2.docx",
+            doc_b2["id"],
+            b2_segs[0]["id"],
+            b2_comment["id"],
+            b2_tc["id"],
+            b2_export["download_url"].split("/")[4],
+            "SECRET_B2_COMMENT_MARKER",
+            "SECRET_B2_PACKAGE_TITLE",
+            b2_pkg.json()["id"],
+        ]
+
+        # 1. Verify Team A (Translator A & Reviewer A) sees ONLY doc_a1 metadata, counts, and activity
+        for role_label, hdr in [("Translator A", tr_a_hdr), ("Reviewer A", rv_a_hdr)]:
+            act_all = client.get("/api/v1/activity", headers=hdr).json()
+            act_proj = client.get(f"/api/v1/activity?project_id={pid}", headers=hdr).json()
+            dash = client.get("/api/v1/dashboard", headers=hdr).json()
+            projs = client.get("/api/v1/projects", headers=hdr).json()
+            p_detail = client.get(f"/api/v1/projects/{pid}", headers=hdr).json()
+
+            for marker in forbidden_markers:
+                assert marker not in str(act_all), (role_label, "activity", marker)
+                assert marker not in str(act_proj), (role_label, "activity?project_id", marker)
+                assert marker not in str(dash), (role_label, "dashboard", marker)
+                assert marker not in str(projs), (role_label, "projects", marker)
+                assert marker not in str(p_detail), (role_label, "project_detail", marker)
+
+            # Team A's own document & segment events ARE preserved
+            assert any(a["entity_id"] == doc_a1["id"] for a in act_proj["items"]), role_label
+            assert any(a["entity_id"] == a1_segs[0]["id"] for a in act_proj["items"]), role_label
+
+            # Project summary aggregations strictly reflect ONLY assigned doc_a1
+            p_sum = projs["items"][0]
+            assert p_sum["active_documents_count"] == 1
+            assert p_sum["total_versions_count"] == 1
+            assert p_sum["total_segments"] == expected_a1_segs
+            assert p_sum["total_words"] == expected_a1_words
+            assert p_sum["confirmed_segments"] == 1
+
+            assert p_detail["active_documents_count"] == 1
+            assert p_detail["total_segments"] == expected_a1_segs
+            assert p_detail["total_words"] == expected_a1_words
+
+            assert dash["kpis"]["active_documents_count"] == 1
+            assert dash["kpis"]["total_segments"] == expected_a1_segs
+            assert dash["kpis"]["total_words"] == expected_a1_words
+            assert dash["recent_projects"][0]["active_documents_count"] == 1
+            assert dash["recent_projects"][0]["total_words"] == expected_a1_words
+
+        # 2. Verify PM, Admin, and same-org Platform Admin retain complete visibility across BOTH documents
+        combined_segs = expected_a1_segs + doc_b2["total_segments"]
+        combined_words = expected_a1_words + doc_b2["total_words"]
+        for mgr_label, mgr_hdr in [("PM", pm_hdr), ("Admin", ad_hdr), ("Platform Admin", op_hdr)]:
+            mgr_projs = client.get("/api/v1/projects", headers=mgr_hdr).json()["items"]
+            mgr_p = next(x for x in mgr_projs if x["id"] == pid)
+            assert mgr_p["active_documents_count"] == 2, mgr_label
+            assert mgr_p["total_segments"] == combined_segs, mgr_label
+            assert mgr_p["total_words"] == combined_words, mgr_label
+            mgr_act = client.get(f"/api/v1/activity?project_id={pid}", headers=mgr_hdr).json()
+            assert "secret_sibling_b2.docx" in str(mgr_act), mgr_label
+            assert "team_a_assigned.docx" in str(mgr_act), mgr_label
+
+
+def test_m02_platform_admin_org_scoping_no_500_and_project_audit_org_integrity(
+    tmp_path: Path,
+) -> None:
+    """M-02 regression: platform_admin is consistently scoped to its own organisation in P0-A,
+    never triggers 500 on cross-org document/segment routes, and project audit events always use the project's org."""
+    pw = "P0aM02OrgScope!2026"
+    settings = _make_settings(tmp_path, "p0a_m02.db", pw)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        org_b_id = str(uuid.uuid4())
+        with Session(app.state.db_manager.engine) as db:
+            org_b = Organisation(id=org_b_id, slug="org-b-m02", name="Tenant B Isolated Org")
+            op_a = User(
+                organisation_id=settings.default_org_id,
+                email="platform.a@tmu.local",
+                display_name="Platform Admin Org A",
+                role="platform_admin",
+                password_hash=hash_password(pw),
+                is_active=True,
+            )
+            pm_b = User(
+                organisation_id=org_b_id,
+                email="pm@orgb.local",
+                display_name="Org B PM",
+                role="pm",
+                password_hash=hash_password(pw),
+                is_active=True,
+            )
+            db.add_all([org_b, op_a, pm_b])
+            db.commit()
+            op_a_id = op_a.id
+
+        op_a_hdr = _login(client, "platform.a@tmu.local", pw)
+        ad_a_hdr = _login(client, "admin@tmu.local", pw)
+        pm_a_hdr = _login(client, "pm@tmu.local", pw)
+        pm_b_hdr = _login(client, "pm@orgb.local", pw)
+
+        # Create Org A project/doc and Org B project/doc
+        proj_a = client.post(
+            "/api/v1/projects",
+            headers=pm_a_hdr,
+            json={"name": "Org A Project", "source_locale": "en-US", "target_locale": "fa-AF"},
+        ).json()
+        doc_a = client.post(
+            f"/api/v1/projects/{proj_a['id']}/documents",
+            headers=pm_a_hdr,
+            files={
+                "file": (
+                    "org_a.docx",
+                    _make_docx("Org A", ["Org A segment."]),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        ).json()
+
+        proj_b = client.post(
+            "/api/v1/projects",
+            headers=pm_b_hdr,
+            json={"name": "Org B Confidential", "source_locale": "en-US", "target_locale": "fa-AF"},
+        ).json()
+        doc_b = client.post(
+            f"/api/v1/projects/{proj_b['id']}/documents",
+            headers=pm_b_hdr,
+            files={
+                "file": (
+                    "org_b_secret.docx",
+                    _make_docx("Org B Secret", ["Foreign tenant segment."]),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        ).json()
+        seg_b = client.get(f"/api/v1/documents/{doc_b['id']}/segments", headers=pm_b_hdr).json()["items"][0]
+        with Session(app.state.db_manager.engine) as db:
+            art_b_id = db.scalar(
+                select(Artifact.id).where(Artifact.project_id == proj_b["id"], Artifact.kind == "source")
+            )
+            assert art_b_id is not None
+
+        # Same-org platform_admin works seamlessly across reads & mutations in Org A
+        assert client.get(f"/api/v1/documents/{doc_a['id']}", headers=op_a_hdr).status_code == 200
+        assert client.get(f"/api/v1/documents/{doc_a['id']}/segments", headers=op_a_hdr).status_code == 200
+        assert (
+            client.post(
+                f"/api/v1/documents/{doc_a['id']}/workflow",
+                headers=op_a_hdr,
+                json={"target_workflow_status": "in_review"},
+            ).status_code
+            == 200
+        )
+
+        # Cross-org reads & mutations return uniform 404 (NEVER 500!) for BOTH platform_admin_a and admin_a
+        for hdr in (op_a_hdr, ad_a_hdr):
+            assert client.get(f"/api/v1/projects/{proj_b['id']}", headers=hdr).status_code == 404
+            assert client.get(f"/api/v1/documents/{doc_b['id']}", headers=hdr).status_code == 404
+            assert client.get(f"/api/v1/documents/{doc_b['id']}/segments", headers=hdr).status_code == 404
+            assert client.get(f"/api/v1/documents/{doc_b['id']}/lifecycle", headers=hdr).status_code == 404
+            assert (
+                client.patch(
+                    f"/api/v1/documents/{doc_b['id']}",
+                    headers=hdr,
+                    json={"workflow_status": "in_review"},
+                ).status_code
+                == 404
+            )
+            assert (
+                client.post(
+                    f"/api/v1/documents/{doc_b['id']}/workflow",
+                    headers=hdr,
+                    json={"target_workflow_status": "in_review"},
+                ).status_code
+                == 404
+            )
+            assert (
+                client.put(
+                    f"/api/v1/segments/{seg_b['id']}/target",
+                    headers=hdr,
+                    json={
+                        "target_text": "Cross-tenant mutation attempt",
+                        "status": "confirmed",
+                        "based_on_revision_no": 0,
+                        "idempotency_key": "m02-cross-org",
+                    },
+                ).status_code
+                == 404
+            )
+            assert client.get(f"/api/v1/artifacts/{art_b_id}/download", headers=hdr).status_code == 404
+
+        # Tenant admin cannot modify platform_admin or escalate to platform_admin
+        assert (
+            client.patch(
+                f"/api/v1/admin/users/{op_a_id}",
+                headers=ad_a_hdr,
+                json={"display_name": "Unauthorized Touch"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.patch(
+                f"/api/v1/admin/users/{settings.default_pm_id}",
+                headers=ad_a_hdr,
+                json={"role": "platform_admin"},
+            ).status_code
+            == 400
+        )
+
+        # Audit service always resolves organisation_id from the affected Project when project_id is provided
+        with Session(app.state.db_manager.engine) as db:
+            ev = record_audit_event(
+                db,
+                organisation_id=settings.default_org_id,
+                project_id=proj_b["id"],
+                actor_id=op_a_id,
+                action="project.audit_org_check",
+                entity_type="project",
+                entity_id=proj_b["id"],
+                summary="Verify project org takes precedence over caller org.",
+            )
+            db.commit()
+            persisted = db.get(AuditEvent, ev.id)
+            assert persisted is not None
+            assert persisted.organisation_id == org_b_id
+
+
+def test_m03_direct_delivered_workflow_transition_blocked_while_package_and_reopen_preserved(
+    tmp_path: Path,
+) -> None:
+    """M-03 regression: Direct workflow_status='delivered' via PATCH /documents/{id} or POST /documents/{id}/workflow
+    is blocked; 'delivered' is only established via validated Delivery Package release, and reopen-revision still works."""
+    pw = "P0aM03Workflow!2026"
+    settings = _make_settings(tmp_path, "p0a_m03.db", pw)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        ad_hdr = _login(client, "admin@tmu.local", pw)
+        pm_hdr = _login(client, "pm@tmu.local", pw)
+        tr_hdr = _login(client, "translator@tmu.local", pw)
+        rv_hdr = _login(client, "reviewer@tmu.local", pw)
+
+        proj = client.post(
+            "/api/v1/projects",
+            headers=pm_hdr,
+            json={
+                "name": "M03 Delivery Gate Project",
+                "source_locale": "en-US",
+                "target_locale": "fa-AF",
+                "default_translator_id": settings.default_translator_id,
+                "default_reviewer_id": settings.default_reviewer_id,
+            },
+        ).json()
+        doc = client.post(
+            f"/api/v1/projects/{proj['id']}/documents",
+            headers=pm_hdr,
+            files={
+                "file": (
+                    "m03_contract.docx",
+                    _make_docx("Contract", ["Binding delivery governance clause."]),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        ).json()
+        doc_id = doc["id"]
+        segs = client.get(f"/api/v1/documents/{doc_id}/segments", headers=tr_hdr).json()["items"]
+        for idx, s in enumerate(segs):
+            assert (
+                client.put(
+                    f"/api/v1/segments/{s['id']}/target",
+                    headers=tr_hdr,
+                    json={
+                        "target_text": f"بند قرارداد {idx + 1}",
+                        "status": "confirmed",
+                        "based_on_revision_no": 0,
+                        "idempotency_key": f"m03-seg-{idx}",
+                    },
+                ).status_code
+                == 200
+            )
+
+        # Legitimate workflow stages work cleanly
+        assert (
+            client.post(
+                f"/api/v1/documents/{doc_id}/workflow",
+                headers=tr_hdr,
+                json={"target_workflow_status": "in_review"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.patch(
+                f"/api/v1/documents/{doc_id}",
+                headers=pm_hdr,
+                json={"workflow_status": "qa_check"},
+            ).status_code
+            == 200
+        )
+
+        # Direct transition to 'delivered' BEFORE approval is blocked on both endpoints
+        assert (
+            client.patch(
+                f"/api/v1/documents/{doc_id}",
+                headers=rv_hdr,
+                json={"workflow_status": "delivered"},
+            ).status_code
+            == 403
+        )
+        for hdr in (pm_hdr, ad_hdr):
+            r_patch = client.patch(
+                f"/api/v1/documents/{doc_id}",
+                headers=hdr,
+                json={"workflow_status": "delivered"},
+            )
+            assert r_patch.status_code == 422
+            assert r_patch.json()["error_code"] == "DELIVERY_INVALID_TRANSITION"
+
+        for hdr in (pm_hdr, ad_hdr, rv_hdr):
+            r_wf = client.post(
+                f"/api/v1/documents/{doc_id}/workflow",
+                headers=hdr,
+                json={"target_workflow_status": "delivered"},
+            )
+            assert r_wf.status_code == 422
+            assert r_wf.json()["error_code"] == "DELIVERY_INVALID_TRANSITION"
+
+        # Approve legitimately via reviewer decision -> still cannot jump directly to 'delivered' without package!
+        assert (
+            client.post(
+                f"/api/v1/documents/{doc_id}/review-decision",
+                headers=rv_hdr,
+                json={"decision": "approved", "reason": "Approved for packaging"},
+            ).status_code
+            == 200
+        )
+        for hdr in (pm_hdr, ad_hdr):
+            assert (
+                client.patch(
+                    f"/api/v1/documents/{doc_id}",
+                    headers=hdr,
+                    json={"workflow_status": "delivered"},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    f"/api/v1/documents/{doc_id}/workflow",
+                    headers=hdr,
+                    json={"target_workflow_status": "delivered"},
+                ).status_code
+                == 422
+            )
+        assert client.get(f"/api/v1/documents/{doc_id}", headers=pm_hdr).json()["workflow_status"] == "approved"
+
+        # Validated delivery package transition establishes 'delivered', and controlled reopen-revision still works
+        pkg = client.post(
+            f"/api/v1/projects/{proj['id']}/delivery-packages",
+            headers=pm_hdr,
+            json={"document_ids": [doc_id], "recipient_user_id": settings.default_client_id},
+        ).json()
+        assert (
+            client.post(
+                f"/api/v1/delivery-packages/{pkg['id']}/transition",
+                headers=pm_hdr,
+                json={"target_status": "delivered"},
+            ).status_code
+            == 200
+        )
+        assert client.get(f"/api/v1/documents/{doc_id}", headers=pm_hdr).json()["workflow_status"] == "delivered"
+
+        reopen = client.post(
+            f"/api/v1/documents/{doc_id}/reopen-revision",
+            headers=pm_hdr,
+            json={"reason": "Client requested terminology update in clause 1."},
+        )
+        assert reopen.status_code == 200
+        assert reopen.json()["document"]["workflow_status"] == "in_translation"
+
+
+def test_l01_rerun_document_qa_blocked_on_delivered_and_acknowledged_documents(
+    tmp_path: Path,
+) -> None:
+    """L-01 regression: rerun_document_qa cannot mutate QA findings or segment QA flags on delivered
+    or acknowledged documents until controlled reopen-revision."""
+    pw = "P0aL01QaImmut!2026"
+    settings = _make_settings(tmp_path, "p0a_l01.db", pw)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        ad_hdr = _login(client, "admin@tmu.local", pw)
+        pm_hdr = _login(client, "pm@tmu.local", pw)
+        tr_hdr = _login(client, "translator@tmu.local", pw)
+        rv_hdr = _login(client, "reviewer@tmu.local", pw)
+        cl_hdr = _login(client, "client@tmu.local", pw)
+
+        tb = client.post("/api/v1/termbases", headers=pm_hdr, json={"name": "L01 Termbase"}).json()
+        proj = client.post(
+            "/api/v1/projects",
+            headers=pm_hdr,
+            json={
+                "name": "L01 QA Immutability Project",
+                "source_locale": "en-US",
+                "target_locale": "fa-AF",
+                "primary_termbase_id": tb["id"],
+                "default_translator_id": settings.default_translator_id,
+                "default_reviewer_id": settings.default_reviewer_id,
+            },
+        ).json()
+        doc = client.post(
+            f"/api/v1/projects/{proj['id']}/documents",
+            headers=pm_hdr,
+            files={
+                "file": (
+                    "l01_policy.docx",
+                    _make_docx("Policy", ["Standard governance term check."]),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        ).json()
+        doc_id = doc["id"]
+        segs = client.get(f"/api/v1/documents/{doc_id}/segments", headers=tr_hdr).json()["items"]
+        for idx, s in enumerate(segs):
+            client.put(
+                f"/api/v1/segments/{s['id']}/target",
+                headers=tr_hdr,
+                json={
+                    "target_text": f"متن استاندارد {idx + 1}",
+                    "status": "confirmed",
+                    "based_on_revision_no": 0,
+                    "idempotency_key": f"l01-seg-{idx}",
+                },
+            )
+
+        client.post(
+            f"/api/v1/documents/{doc_id}/workflow",
+            headers=tr_hdr,
+            json={"target_workflow_status": "in_review"},
+        )
+        assert (
+            client.post(
+                f"/api/v1/documents/{doc_id}/review-decision",
+                headers=rv_hdr,
+                json={"decision": "approved", "reason": "Clean QA"},
+            ).status_code
+            == 200
+        )
+        pkg = client.post(
+            f"/api/v1/projects/{proj['id']}/delivery-packages",
+            headers=pm_hdr,
+            json={"document_ids": [doc_id], "recipient_user_id": settings.default_client_id},
+        ).json()
+        assert (
+            client.post(
+                f"/api/v1/delivery-packages/{pkg['id']}/transition",
+                headers=pm_hdr,
+                json={"target_status": "delivered"},
+            ).status_code
+            == 200
+        )
+
+        # Add a new preferred glossary term AFTER delivery that would trigger a QA warning if rerun were allowed
+        client.post(
+            f"/api/v1/termbases/{tb['id']}/concepts",
+            headers=pm_hdr,
+            json={
+                "domain": "legal",
+                "terms": [
+                    {"locale": "en-US", "term_text": "governance", "status": "preferred"},
+                    {"locale": "fa-AF", "term_text": "حکمرانی الزامی", "status": "preferred"},
+                ],
+            },
+        )
+
+        with Session(app.state.db_manager.engine) as db:
+            findings_before = [(f.id, f.rule_id) for f in db.scalars(select(QaFinding).where(QaFinding.document_id == doc_id)).all()]
+            flags_before = [
+                (s.id, s.has_blocking_qa, s.qa_warning_count)
+                for s in db.scalars(select(Segment).where(Segment.document_id == doc_id).order_by(Segment.ordinal.asc())).all()
+            ]
+
+        # Delivered state blocks rerun_document_qa with 409 for all roles
+        for hdr in (pm_hdr, ad_hdr, rv_hdr, tr_hdr):
+            r = client.post(f"/api/v1/documents/{doc_id}/qa/run", headers=hdr)
+            assert r.status_code == 409
+            assert r.json()["error_code"] == "DELIVERY_IMMUTABLE_STATE"
+
+        # Client acknowledges -> acknowledged state ALSO blocks rerun_document_qa with 409
+        assert (
+            client.post(
+                f"/api/v1/handover/deliveries/{pkg['id']}/acknowledge",
+                headers=cl_hdr,
+                json={"acknowledgement_note": "Accepted."},
+            ).status_code
+            == 200
+        )
+        r_ack = client.post(f"/api/v1/documents/{doc_id}/qa/run", headers=pm_hdr)
+        assert r_ack.status_code == 409
+        assert r_ack.json()["error_code"] == "DELIVERY_IMMUTABLE_STATE"
+
+        with Session(app.state.db_manager.engine) as db:
+            findings_after = [(f.id, f.rule_id) for f in db.scalars(select(QaFinding).where(QaFinding.document_id == doc_id)).all()]
+            flags_after = [
+                (s.id, s.has_blocking_qa, s.qa_warning_count)
+                for s in db.scalars(select(Segment).where(Segment.document_id == doc_id).order_by(Segment.ordinal.asc())).all()
+            ]
+        assert findings_after == findings_before
+        assert flags_after == flags_before
+
+        # Controlled reopen restores QA rerun mutability
+        assert (
+            client.post(
+                f"/api/v1/documents/{doc_id}/reopen-revision",
+                headers=pm_hdr,
+                json={"reason": "Reopen to re-evaluate updated client terminology."},
+            ).status_code
+            == 200
+        )
+        r_reopened = client.post(f"/api/v1/documents/{doc_id}/qa/run", headers=pm_hdr)
+        assert r_reopened.status_code == 200
+        assert r_reopened.json()["warning_count"] >= 1
+
+
+def test_l02_supporting_file_artifact_authorization_and_immediate_post_response_consistency(
+    tmp_path: Path,
+) -> None:
+    """L-02 regression: Supporting-file attachment returns updated items/events immediately on POST,
+    matches subsequent GET, allows authorized downloads, and returns 403 to unauthorized linguists/clients."""
+    pw = "P0aL02Support!2026"
+    settings = _make_settings(tmp_path, "p0a_l02.db", pw)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        with Session(app.state.db_manager.engine) as db:
+            other_client = User(
+                organisation_id=settings.default_org_id,
+                email="client.other@tmu.local",
+                display_name="Unassigned Client",
+                role="client",
+                password_hash=hash_password(pw),
+                is_active=True,
+            )
+            unassigned_tr = User(
+                organisation_id=settings.default_org_id,
+                email="translator.unassigned@tmu.local",
+                display_name="Unassigned Translator",
+                role="translator",
+                password_hash=hash_password(pw),
+                is_active=True,
+            )
+            db.add_all([other_client, unassigned_tr])
+            db.commit()
+
+        ad_hdr = _login(client, "admin@tmu.local", pw)
+        pm_hdr = _login(client, "pm@tmu.local", pw)
+        tr_hdr = _login(client, "translator@tmu.local", pw)
+        rv_hdr = _login(client, "reviewer@tmu.local", pw)
+        unassigned_tr_hdr = _login(client, "translator.unassigned@tmu.local", pw)
+        cl_hdr = _login(client, "client@tmu.local", pw)
+        other_cl_hdr = _login(client, "client.other@tmu.local", pw)
+
+        proj = client.post(
+            "/api/v1/projects",
+            headers=pm_hdr,
+            json={
+                "name": "L02 Supporting File Handover",
+                "source_locale": "en-US",
+                "target_locale": "fa-AF",
+                "default_translator_id": settings.default_translator_id,
+                "default_reviewer_id": settings.default_reviewer_id,
+            },
+        ).json()
+        doc = client.post(
+            f"/api/v1/projects/{proj['id']}/documents",
+            headers=pm_hdr,
+            files={
+                "file": (
+                    "l02_deliverable.docx",
+                    _make_docx("Deliverable", ["Approved handover text."]),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        ).json()
+        doc_id = doc["id"]
+        segs = client.get(f"/api/v1/documents/{doc_id}/segments", headers=tr_hdr).json()["items"]
+        for idx, s in enumerate(segs):
+            client.put(
+                f"/api/v1/segments/{s['id']}/target",
+                headers=tr_hdr,
+                json={
+                    "target_text": f"متن تحویلی {idx + 1}",
+                    "status": "confirmed",
+                    "based_on_revision_no": 0,
+                    "idempotency_key": f"l02-seg-{idx}",
+                },
+            )
+        client.post(
+            f"/api/v1/documents/{doc_id}/workflow",
+            headers=tr_hdr,
+            json={"target_workflow_status": "in_review"},
+        )
+        client.post(
+            f"/api/v1/documents/{doc_id}/review-decision",
+            headers=rv_hdr,
+            json={"decision": "approved", "reason": "Ready"},
+        )
+
+        pkg = client.post(
+            f"/api/v1/projects/{proj['id']}/delivery-packages",
+            headers=pm_hdr,
+            json={
+                "document_ids": [doc_id],
+                "recipient_user_id": settings.default_client_id,
+                "auto_mark_ready": True,
+            },
+        ).json()
+        pkg_id = pkg["id"]
+
+        pdf_bytes = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n"
+        attach_res = client.post(
+            f"/api/v1/delivery-packages/{pkg_id}/supporting-files",
+            headers=pm_hdr,
+            files={"file": ("client_certificate.pdf", pdf_bytes, "application/pdf")},
+        )
+        assert attach_res.status_code in (200, 201), attach_res.text
+        post_pkg = attach_res.json()
+
+        # Immediate POST response MUST include the newly attached supporting file & event
+        post_supp_items = [it for it in post_pkg["items"] if it["item_kind"] == "supporting"]
+        assert len(post_supp_items) == 1
+        assert post_supp_items[0]["logical_filename"] == "client_certificate.pdf"
+        support_art_id = post_supp_items[0]["artifact_id"]
+        assert support_art_id
+        assert any(ev["event_type"] == "package.supporting_file_attached" for ev in post_pkg["events"])
+
+        # Subsequent GET response MUST match the immediate POST response consistently
+        get_pkg = client.get(f"/api/v1/delivery-packages/{pkg_id}", headers=pm_hdr).json()
+        assert [it["id"] for it in get_pkg["items"]] == [it["id"] for it in post_pkg["items"]]
+        assert [ev["id"] for ev in get_pkg["events"]] == [ev["id"] for ev in post_pkg["events"]]
+        assert get_pkg["package_sha256"] == post_pkg["package_sha256"]
+
+        # Download authorization BEFORE package release ('ready'):
+        assert client.get(f"/api/v1/artifacts/{support_art_id}/download", headers=pm_hdr).status_code == 200
+        assert client.get(f"/api/v1/artifacts/{support_art_id}/download", headers=ad_hdr).status_code == 200
+        assert client.get(f"/api/v1/artifacts/{support_art_id}/download", headers=tr_hdr).status_code == 403
+        assert client.get(f"/api/v1/artifacts/{support_art_id}/download", headers=rv_hdr).status_code == 403
+        assert client.get(f"/api/v1/artifacts/{support_art_id}/download", headers=unassigned_tr_hdr).status_code == 404
+        assert client.get(f"/api/v1/artifacts/{support_art_id}/download", headers=cl_hdr).status_code == 403
+        assert client.get(f"/api/v1/artifacts/{support_art_id}/download", headers=other_cl_hdr).status_code == 403
+
+        # Release package ('delivered') -> authorized client can download supporting file; unauthorized roles still blocked
+        assert (
+            client.post(
+                f"/api/v1/delivery-packages/{pkg_id}/transition",
+                headers=pm_hdr,
+                json={"target_status": "delivered"},
+            ).status_code
+            == 200
+        )
+        dl_cl = client.get(f"/api/v1/artifacts/{support_art_id}/download", headers=cl_hdr)
+        assert dl_cl.status_code == 200
+        assert dl_cl.content == pdf_bytes
+        assert client.get(f"/api/v1/artifacts/{support_art_id}/download", headers=other_cl_hdr).status_code == 403
+        assert client.get(f"/api/v1/artifacts/{support_art_id}/download", headers=tr_hdr).status_code == 403
+        assert client.get(f"/api/v1/artifacts/{support_art_id}/download", headers=rv_hdr).status_code == 403
+
+
+def test_l03_public_health_omits_global_counts_while_admin_diagnostics_preserves_them(
+    tmp_path: Path,
+) -> None:
+    """L-03 regression: Unauthenticated /api/v1/health does not disclose global project_count or artifact_count
+    in production/staging, while protected /api/v1/admin/diagnostics retains org-scoped administrative counts."""
+    pw = "P0aL03HealthProd!2026"
+    prod_settings = Settings(
+        environment="production",
+        database_url=f"sqlite:///{(tmp_path / 'p0a_l03_prod.db').as_posix()}",
+        storage_backend="local",
+        storage_root=tmp_path / "store_l03_prod",
+        session_secret="fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        require_authenticated_session=True,
+        allow_dev_actor_header=False,
+        default_demo_password=pw,
+        cors_origins="https://cat.example.org",
+    )
+    app = create_app(prod_settings)
+
+    with TestClient(app) as client:
+        ad_hdr = _login(client, "admin@tmu.local", pw)
+        pm_hdr = _login(client, "pm@tmu.local", pw)
+
+        proj = client.post(
+            "/api/v1/projects",
+            headers=pm_hdr,
+            json={"name": "Prod Confidential Project", "source_locale": "en-US", "target_locale": "fa-AF"},
+        ).json()
+        assert (
+            client.post(
+                f"/api/v1/projects/{proj['id']}/documents",
+                headers=pm_hdr,
+                files={
+                    "file": (
+                        "prod_doc.docx",
+                        _make_docx("Prod", ["Confidential text."]),
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    )
+                },
+            ).status_code
+            == 201
+        )
+
+        # Unauthenticated /api/v1/health returns liveness/version/limits WITHOUT global counts
+        health_res = client.get("/api/v1/health")
+        assert health_res.status_code == 200
+        health = health_res.json()
+        assert health["status"] == "healthy"
+        assert health["version"] == prod_settings.app_version
+        assert health["environment"] == "production"
+        assert health["database_dialect"] == "sqlite"
+        assert "limits" in health
+        assert "project_count" not in health
+        assert "artifact_count" not in health
+        assert "missing_artifacts_detected" not in health
+
+        # Protected /api/v1/admin/diagnostics requires admin/platform_admin and preserves org-scoped counts
+        assert client.get("/api/v1/admin/diagnostics").status_code == 401
+        assert client.get("/api/v1/admin/diagnostics", headers=pm_hdr).status_code == 403
+
+        diag_res = client.get("/api/v1/admin/diagnostics", headers=ad_hdr)
+        assert diag_res.status_code == 200
+        diag = diag_res.json()
+        assert diag["project_count"] >= 1
+        assert diag["artifact_count"] >= 1
+        assert diag["artifact_integrity"]["total_registered"] == diag["artifact_count"]
+

@@ -19,17 +19,24 @@ Security guarantees:
 
 from __future__ import annotations
 
-from sqlalchemy import exists, or_, select
+from typing import Any
+
+from sqlalchemy import and_, exists, false, or_, select, true
 from sqlalchemy.orm import Session
-from sqlalchemy.sql import Select
+from sqlalchemy.sql import ColumnElement, Select
 
 from app.db.models import (
+    AuditEvent,
     DocumentModel,
+    ExportDelivery,
     Notification,
     Project,
     ProjectTermbaseBinding,
     ProjectTmBinding,
+    QaFinding,
     Segment,
+    SegmentComment,
+    SegmentTrackedChange,
     SourceFileVersion,
     Termbase,
     TranslationMemory,
@@ -60,13 +67,13 @@ INTERNAL_WORKSPACE_ROLES: frozenset[str] = frozenset(
 # Role sets eligible to be assigned to project/document workflow slots
 ELIGIBLE_PM_ROLES: frozenset[str] = frozenset({ROLE_PLATFORM_ADMIN, ROLE_ORG_ADMIN, ROLE_PM})
 ELIGIBLE_TRANSLATOR_ASSIGNEE_ROLES: frozenset[str] = frozenset(
-    {ROLE_TRANSLATOR, ROLE_REVIEWER, ROLE_PM, ROLE_ORG_ADMIN}
+    {ROLE_TRANSLATOR, ROLE_REVIEWER, ROLE_PM, ROLE_ORG_ADMIN, ROLE_PLATFORM_ADMIN}
 )
 ELIGIBLE_REVIEWER_ASSIGNEE_ROLES: frozenset[str] = frozenset(
-    {ROLE_REVIEWER, ROLE_PM, ROLE_ORG_ADMIN}
+    {ROLE_REVIEWER, ROLE_PM, ROLE_ORG_ADMIN, ROLE_PLATFORM_ADMIN}
 )
 ELIGIBLE_DELIVERY_RECIPIENT_ROLES: frozenset[str] = frozenset(
-    {ROLE_CLIENT, ROLE_PM, ROLE_ORG_ADMIN}
+    {ROLE_CLIENT, ROLE_PM, ROLE_ORG_ADMIN, ROLE_PLATFORM_ADMIN}
 )
 
 
@@ -145,7 +152,9 @@ def is_sfv_accessible_to_actor(
     require_reviewer_assignment: bool = False,
 ) -> bool:
     """Evaluate role- and assignment-aware access to a specific SourceFileVersion."""
-    if not is_platform_operator(actor) and sfv.organisation_id != actor.organisation_id:
+    if sfv.organisation_id != actor.organisation_id:
+        return False
+    if project is not None and project.organisation_id != actor.organisation_id:
         return False
     if is_org_manager(actor):
         return True
@@ -160,6 +169,166 @@ def is_sfv_accessible_to_actor(
             sfv, project, actor.user_id
         )
     return False
+
+
+def sfv_assignment_predicate(
+    actor: ActorContext,
+    *,
+    sfv_col: Any = SourceFileVersion,
+    proj_col: Any = Project,
+) -> ColumnElement[bool]:
+    """Build a SQLAlchemy boolean predicate matching `is_sfv_accessible_to_actor` with 0 extra queries."""
+    org_clause = and_(
+        sfv_col.organisation_id == actor.organisation_id,
+        proj_col.organisation_id == actor.organisation_id,
+    )
+    if is_org_manager(actor):
+        return org_clause
+    if actor.role == ROLE_TRANSLATOR:
+        return and_(
+            org_clause,
+            or_(
+                sfv_col.assigned_translator_id == actor.user_id,
+                and_(
+                    sfv_col.assigned_translator_id.is_(None),
+                    proj_col.default_translator_id == actor.user_id,
+                ),
+            ),
+        )
+    if actor.role == ROLE_REVIEWER:
+        return and_(
+            org_clause,
+            or_(
+                sfv_col.assigned_reviewer_id == actor.user_id,
+                and_(
+                    sfv_col.assigned_reviewer_id.is_(None),
+                    proj_col.default_reviewer_id == actor.user_id,
+                ),
+                sfv_col.assigned_translator_id == actor.user_id,
+                and_(
+                    sfv_col.assigned_translator_id.is_(None),
+                    proj_col.default_translator_id == actor.user_id,
+                ),
+            ),
+        )
+    return false()
+
+
+def apply_audit_event_visibility_filter(stmt: Select, actor: ActorContext) -> Select:
+    """Filter `select(AuditEvent)` so linguists never see unassigned sibling document or package metadata."""
+    stmt = stmt.where(AuditEvent.organisation_id == actor.organisation_id)
+    if is_org_manager(actor):
+        return stmt
+    if actor.role not in LINGUIST_ROLES:
+        return stmt.where(false())
+
+    sfv_pred = sfv_assignment_predicate(actor)
+
+    accessible_project_exists = exists(
+        apply_project_assignment_filter(
+            select(1)
+            .select_from(Project)
+            .where(
+                Project.id == AuditEvent.project_id,
+                Project.organisation_id == actor.organisation_id,
+            ),
+            actor,
+        ).correlate(AuditEvent)
+    )
+
+    doc_exists = exists(
+        select(1)
+        .select_from(DocumentModel)
+        .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
+        .join(Project, Project.id == SourceFileVersion.project_id)
+        .where(
+            DocumentModel.id == AuditEvent.entity_id,
+            sfv_pred,
+        )
+        .correlate(AuditEvent)
+    )
+
+    seg_exists = exists(
+        select(1)
+        .select_from(Segment)
+        .join(DocumentModel, DocumentModel.id == Segment.document_id)
+        .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
+        .join(Project, Project.id == SourceFileVersion.project_id)
+        .where(
+            Segment.id == AuditEvent.entity_id,
+            sfv_pred,
+        )
+        .correlate(AuditEvent)
+    )
+
+    tc_exists = exists(
+        select(1)
+        .select_from(SegmentTrackedChange)
+        .join(DocumentModel, DocumentModel.id == SegmentTrackedChange.document_id)
+        .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
+        .join(Project, Project.id == SourceFileVersion.project_id)
+        .where(
+            SegmentTrackedChange.id == AuditEvent.entity_id,
+            sfv_pred,
+        )
+        .correlate(AuditEvent)
+    )
+
+    comment_exists = exists(
+        select(1)
+        .select_from(SegmentComment)
+        .join(DocumentModel, DocumentModel.id == SegmentComment.document_id)
+        .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
+        .join(Project, Project.id == SourceFileVersion.project_id)
+        .where(
+            SegmentComment.id == AuditEvent.entity_id,
+            sfv_pred,
+        )
+        .correlate(AuditEvent)
+    )
+
+    qa_exists = exists(
+        select(1)
+        .select_from(QaFinding)
+        .join(DocumentModel, DocumentModel.id == QaFinding.document_id)
+        .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
+        .join(Project, Project.id == SourceFileVersion.project_id)
+        .where(
+            QaFinding.id == AuditEvent.entity_id,
+            sfv_pred,
+        )
+        .correlate(AuditEvent)
+    )
+
+    export_artifact_exists = exists(
+        select(1)
+        .select_from(ExportDelivery)
+        .join(SourceFileVersion, SourceFileVersion.id == ExportDelivery.source_file_version_id)
+        .join(Project, Project.id == SourceFileVersion.project_id)
+        .where(
+            ExportDelivery.artifact_id == AuditEvent.entity_id,
+            sfv_pred,
+        )
+        .correlate(AuditEvent)
+    )
+
+    return stmt.where(
+        and_(
+            AuditEvent.project_id.is_not(None),
+            accessible_project_exists,
+            or_(
+                AuditEvent.entity_type.in_(
+                    ("project", "tm", "translation_memory", "termbase", "term_concept")
+                ),
+                and_(AuditEvent.entity_type == "document", doc_exists),
+                and_(AuditEvent.entity_type == "segment", seg_exists),
+                and_(AuditEvent.entity_type == "tracked_change", tc_exists),
+                and_(AuditEvent.entity_type == "segment_comment", comment_exists),
+                and_(AuditEvent.entity_type == "qa_finding", qa_exists),
+                and_(AuditEvent.entity_type == "artifact", export_artifact_exists),
+            ),
+        )
+    )
 
 
 def apply_project_assignment_filter(stmt: Select, actor: ActorContext) -> Select:
@@ -204,7 +373,7 @@ def is_project_accessible_to_actor(
     project: Project,
     actor: ActorContext,
 ) -> bool:
-    if not is_platform_operator(actor) and project.organisation_id != actor.organisation_id:
+    if project.organisation_id != actor.organisation_id:
         return False
     if is_org_manager(actor):
         return True
@@ -376,7 +545,7 @@ def assert_segment_access(
     rollback_on_error: bool = False,
 ) -> tuple[DocumentModel, SourceFileVersion, Project]:
     """Verify org + document assignment isolation for a `Segment` (raises 404 without oracle leakage)."""
-    if seg is None or (not is_platform_operator(actor) and seg.organisation_id != actor.organisation_id):
+    if seg is None or seg.organisation_id != actor.organisation_id:
         if rollback_on_error:
             session.rollback()
         raise CatDomainError(

@@ -64,6 +64,7 @@ from app.security.permissions import (
     ELIGIBLE_PM_ROLES,
     ELIGIBLE_REVIEWER_ASSIGNEE_ROLES,
     ELIGIBLE_TRANSLATOR_ASSIGNEE_ROLES,
+    apply_audit_event_visibility_filter,
     apply_project_assignment_filter,
     get_accessible_termbase_ids,
     get_accessible_tm_ids,
@@ -191,8 +192,8 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/v1/health")
     def health_diagnostics(session: Session = Depends(get_db)) -> dict[str, Any]:
-        project_count = session.scalar(select(func.count(Project.id))) or 0
-        artifact_count = session.scalar(select(func.count(Artifact.id))) or 0
+        # Lightweight database liveness probe without disclosing global tenant/artifact counts.
+        session.scalar(select(1))
         missing_artifacts = 0
         if artifact_store.backend_kind == "local":
             artifact_rows = session.scalars(select(Artifact).limit(100)).all()
@@ -207,9 +208,6 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             "environment": settings.environment,
             "database_dialect": db_manager.engine.dialect.name,
             "storage_backend": artifact_store.backend_kind,
-            "project_count": int(project_count),
-            "artifact_count": int(artifact_count),
-            "missing_artifacts_detected": missing_artifacts,
             "supported_formats_v1": {
                 "documents": ["docx"],
                 "interchange": ["tmx (1.4b)", "tbx (ISO 30042)", "csv (glossary)", "xliff (1.2 export)"],
@@ -259,8 +257,12 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
     # ── Projects (DEF-002 Single Authoritative Source of Truth) ──────────────
 
-    def _serialize_project_summary(session: Session, p: Project) -> dict[str, Any]:
-        return serialize_project_summary(session, p)
+    def _serialize_project_summary(
+        session: Session,
+        p: Project,
+        actor: ActorContext | None = None,
+    ) -> dict[str, Any]:
+        return serialize_project_summary(session, p, actor=actor)
 
     def _read_bounded_upload_bytes(upload: UploadFile, max_bytes: int) -> bytes:
         raw = upload.file.read(max_bytes + 1)
@@ -310,7 +312,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             )
 
         projects = session.scalars(stmt.order_by(Project.updated_at.desc())).all()
-        summaries = serialize_project_summaries_batch(session, projects)
+        summaries = serialize_project_summaries_batch(session, projects, actor=actor)
 
         if sort_by == "name_asc":
             summaries.sort(key=lambda x: x["name"].lower())
@@ -472,34 +474,19 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                 jobs_stmt = jobs_stmt.where(ProcessingJob.id == "__none__")
         jobs = session.scalars(jobs_stmt.order_by(ProcessingJob.created_at.desc()).limit(25)).all()
 
-        audits: list[AuditEvent] = []
-        if is_org_manager(actor):
-            audits = list(
-                session.scalars(
-                    select(AuditEvent)
-                    .where(AuditEvent.project_id == proj.id)
-                    .order_by(AuditEvent.created_at.desc())
-                    .limit(30)
-                ).all()
-            )
-        elif visible_doc_ids:
-            audits = list(
-                session.scalars(
-                    select(AuditEvent)
-                    .where(
-                        AuditEvent.project_id == proj.id,
-                        AuditEvent.entity_id.in_(visible_doc_ids),
-                    )
-                    .order_by(AuditEvent.created_at.desc())
-                    .limit(30)
-                ).all()
-            )
+        audit_stmt = apply_audit_event_visibility_filter(
+            select(AuditEvent).where(AuditEvent.project_id == proj.id),
+            actor,
+        )
+        audits = list(
+            session.scalars(audit_stmt.order_by(AuditEvent.created_at.desc()).limit(30)).all()
+        )
 
         resource_bindings = serialize_project_resource_bindings(session, proj)
         total_tm_entries = sum(int(b["entry_count"]) for b in resource_bindings["tm_bindings"])
         total_tb_concepts = sum(int(b["concept_count"]) for b in resource_bindings["termbase_bindings"])
 
-        summary_payload = _serialize_project_summary(session, proj)
+        summary_payload = _serialize_project_summary(session, proj, actor=actor)
         if not is_org_manager(actor):
             summary_payload["active_documents_count"] = len(documents)
             summary_payload["documents_count"] = len(documents)

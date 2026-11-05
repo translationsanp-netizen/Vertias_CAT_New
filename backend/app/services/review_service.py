@@ -54,6 +54,7 @@ from app.domain.tracked_changes import (
 from app.qa.engine import evaluate_document_inconsistencies, evaluate_segment_qa
 from app.security.auth import ActorContext
 from app.security.permissions import (
+    REVIEW_CAPABLE_ROLES,
     assert_segment_access,
     emit_org_notification,
     is_sfv_accessible_to_actor,
@@ -76,7 +77,7 @@ from app.services.tm_service import upsert_tm_entry_from_confirmed_segment
 
 
 def _require_review_role(actor: ActorContext, operation: str) -> None:
-    if actor.role not in {"reviewer", "pm", "admin"}:
+    if actor.role not in REVIEW_CAPABLE_ROLES:
         raise CatDomainError(
             DiagnosticErrorCode.AUTHORIZATION_DENIED,
             f"Role '{actor.role}' is not authorized to {operation}. Reviewer, PM, or Admin role required.",
@@ -1058,7 +1059,7 @@ def restore_segment_revision(
 
     if not restored_target_text.strip():
         requested_status = "untranslated" if restored_status == "untranslated" else "draft"
-    elif restored_status in {"reviewed", "locked"} and actor.role not in {"reviewer", "pm", "admin"}:
+    elif restored_status in {"reviewed", "locked"} and actor.role not in REVIEW_CAPABLE_ROLES:
         requested_status = "confirmed"
     else:
         requested_status = restored_status if restored_status != "locked" else "reviewed"
@@ -1076,7 +1077,7 @@ def restore_segment_revision(
         requested_status=requested_status,
         based_on_revision_no=based_on_revision_no,
         idempotency_key=idem,
-        origin="review_edit" if actor.role in {"reviewer", "pm", "admin"} else "human",
+        origin="review_edit" if actor.role in REVIEW_CAPABLE_ROLES else "human",
         comment=audit_comment,
         propagate_repetitions=False,
         track_changes=False,
@@ -2235,11 +2236,7 @@ def get_reviewer_workspace_overview(
         is_overdue = bool(
             due and due < now and sfv.workflow_status not in {"approved", "delivered"}
         )
-        can_self_approve = sfv.assigned_translator_id != actor.user_id and actor.role in {
-            "reviewer",
-            "pm",
-            "admin",
-        }
+        can_self_approve = sfv.assigned_translator_id != actor.user_id and actor.role in REVIEW_CAPABLE_ROLES
         all_items.append(
             {
                 **det,

@@ -1118,6 +1118,7 @@ def attach_supporting_file_to_package(
         summary=f"Attached supporting file '{safe_name}' to {pkg.delivery_ref}.",
     )
     session.commit()
+    session.expire(pkg, ["items", "events"])
     return get_delivery_package_detail(session, package_id=pkg.id, actor=actor)
 
 
@@ -1512,6 +1513,7 @@ def transition_delivery_package(
         metadata={"delivery_ref": pkg.delivery_ref, "from": prev_status, "to": clean_target},
     )
     session.commit()
+    session.expire(pkg, ["items", "events"])
     return get_delivery_package_detail(session, package_id=pkg.id, actor=actor)
 
 
@@ -1524,7 +1526,7 @@ def is_client_authorized_for_package(
 ) -> bool:
     if pkg.organisation_id != actor.organisation_id:
         return False
-    if actor.role in {"admin", "pm"}:
+    if is_org_manager(actor):
         return True
     if actor.role != "client":
         return False
@@ -1550,7 +1552,7 @@ def authorize_artifact_download(
     artifact: Artifact,
 ) -> None:
     """Enforce role, org, assignment, lifecycle, and project/package download authorization."""
-    if not is_platform_operator(actor) and artifact.organisation_id != actor.organisation_id:
+    if artifact.organisation_id != actor.organisation_id:
         raise CatDomainError(
             DiagnosticErrorCode.RESOURCE_NOT_FOUND,
             f"Artifact '{artifact.id}' not found.",
@@ -1580,7 +1582,7 @@ def authorize_artifact_download(
         return
 
     if actor.role in {"translator", "reviewer"}:
-        if artifact.kind in {"delivery_package", "delivery_manifest", "supporting_file"}:
+        if artifact.kind in {"delivery_package", "delivery_manifest", "delivery_support", "supporting_file"}:
             proj_row = session.get(Project, artifact.project_id) if artifact.project_id else None
             if proj_row is None or not is_project_accessible_to_actor(session, proj_row, actor):
                 raise CatDomainError(
@@ -1721,7 +1723,7 @@ def acknowledge_delivery_package(
                 stage=ProcessingStage.DELIVERY_PACKAGE,
                 http_status=403,
             )
-    elif actor.role not in {"admin", "pm"}:
+    elif not is_org_manager(actor):
         require_roles(actor, {"client", "pm", "admin"}, "acknowledge delivery package")
 
     if pkg.status == "acknowledged":
@@ -2359,6 +2361,7 @@ def get_delivery_package_detail(
             DeliveryPackage.organisation_id == actor.organisation_id,
         )
         .options(selectinload(DeliveryPackage.items), selectinload(DeliveryPackage.events))
+        .execution_options(populate_existing=True)
     )
     if pkg is None:
         raise CatDomainError(
@@ -2598,7 +2601,7 @@ def list_client_handover_deliveries(
     for r in rows:
         can_ack = (
             True
-            if actor.role in {"admin", "pm"}
+            if is_org_manager(actor)
             else (r.recipient_user_id == actor.user_id or ack_by_project.get(r.project_id, False))
         )
         items_out.append(

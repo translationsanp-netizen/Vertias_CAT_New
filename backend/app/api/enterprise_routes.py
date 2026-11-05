@@ -94,6 +94,7 @@ from app.security.permissions import (
     ELIGIBLE_PM_ROLES,
     ELIGIBLE_REVIEWER_ASSIGNEE_ROLES,
     ELIGIBLE_TRANSLATOR_ASSIGNEE_ROLES,
+    apply_audit_event_visibility_filter,
     apply_project_assignment_filter,
     assert_segment_access,
     emit_org_notification,
@@ -348,7 +349,7 @@ def build_enterprise_router(
             actor,
         )
         projects = session.scalars(proj_stmt.order_by(Project.updated_at.desc())).all()
-        project_summaries = serialize_project_summaries_batch(session, projects)
+        project_summaries = serialize_project_summaries_batch(session, projects, actor=actor)
         active_projects = [ps for ps in project_summaries if ps["status"] != "archived"]
 
         ready_sfvs = session.scalars(
@@ -429,7 +430,7 @@ def build_enterprise_router(
         open_qa_warnings = sum(p["qa_open_warnings"] for p in active_projects)
 
         users_by_id = _users_map(session, actor.organisation_id)
-        audit_stmt = select(AuditEvent).where(AuditEvent.organisation_id == actor.organisation_id)
+        audit_stmt = apply_audit_event_visibility_filter(select(AuditEvent), actor)
         if not is_org_manager(actor):
             if projects_by_id:
                 audit_stmt = audit_stmt.where(AuditEvent.project_id.in_(set(projects_by_id.keys())))
@@ -709,7 +710,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        stmt = select(AuditEvent).where(AuditEvent.organisation_id == actor.organisation_id)
+        stmt = apply_audit_event_visibility_filter(select(AuditEvent), actor)
         if project_id:
             require_project_access(session, project_id, actor)
             stmt = stmt.where(AuditEvent.project_id == project_id)
@@ -1192,15 +1193,29 @@ def build_enterprise_router(
             sfv.due_at = parse_iso_datetime(payload.due_at) if payload.due_at != "" else None
 
         if payload.workflow_status is not None:
-            valid_wf = {"in_translation", "in_review", "qa_check", "approved", "delivered"}
+            if payload.workflow_status == "delivered":
+                raise CatDomainError(
+                    DiagnosticErrorCode.DELIVERY_INVALID_TRANSITION,
+                    "Document workflow_status cannot be set directly to 'delivered'. Release a validated Delivery Package instead.",
+                    stage=ProcessingStage.DELIVERY_PACKAGE,
+                    http_status=422,
+                    recovery_hint="Approve the document first, then create and transition a delivery package to 'delivered'.",
+                )
+            valid_wf = {"in_translation", "in_review", "qa_check", "approved"}
             if payload.workflow_status not in valid_wf:
                 raise CatDomainError(DiagnosticErrorCode.TAG_SYNTAX_INVALID, "Invalid workflow status.")
             if payload.workflow_status != sfv.workflow_status:
                 assert_document_mutable_for_edit(session, sfv, document_id=doc.id)
-            if payload.workflow_status in {"approved", "delivered"}:
+            if payload.workflow_status == "approved":
                 require_roles(actor, {"reviewer", "pm", "admin"}, f"mark document as '{payload.workflow_status}'")
+                if not is_sfv_accessible_to_actor(sfv, proj, actor, require_reviewer_assignment=True):
+                    raise CatDomainError(
+                        DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                        "You are not assigned as the reviewer for this document.",
+                        http_status=403,
+                    )
                 approval_stats_patch = validate_document_approval_gates(session, doc=doc, sfv=sfv, actor=actor)
-                if payload.workflow_status == "approved" and sfv.workflow_status != "approved":
+                if sfv.workflow_status != "approved":
                     now_patch = utcnow()
                     digest_patch, _ = compute_document_content_sha256(session, doc.id)
                     next_rev_patch = int(sfv.approved_revision_no or 0) + 1
@@ -1269,7 +1284,15 @@ def build_enterprise_router(
         assert proj is not None
 
         target = payload.target_workflow_status.strip()
-        allowed = {"in_translation", "in_review", "qa_check", "approved", "delivered"}
+        if target == "delivered":
+            raise CatDomainError(
+                DiagnosticErrorCode.DELIVERY_INVALID_TRANSITION,
+                "Document workflow_status cannot be transitioned directly to 'delivered'. Release a validated Delivery Package instead.",
+                stage=ProcessingStage.DELIVERY_PACKAGE,
+                http_status=422,
+                recovery_hint="Approve the document first, then create and transition a delivery package to 'delivered'.",
+            )
+        allowed = {"in_translation", "in_review", "qa_check", "approved"}
         if target not in allowed:
             raise CatDomainError(
                 DiagnosticErrorCode.TAG_SYNTAX_INVALID,
@@ -1280,10 +1303,8 @@ def build_enterprise_router(
         assert_document_mutable_for_edit(session, sfv, document_id=doc.id)
 
         approval_stats: dict[str, int] | None = None
-        if target in {"approved", "delivered"}:
+        if target == "approved":
             require_roles(actor, {"reviewer", "pm", "admin"}, f"mark document as '{target}'")
-            if target == "delivered":
-                require_project_management_permission(actor, "mark document as delivered")
             approval_stats = validate_document_approval_gates(
                 session, doc=doc, sfv=sfv, actor=actor
             )
@@ -2536,9 +2557,12 @@ def build_enterprise_router(
             )
         if payload.role is not None:
             role = payload.role.strip().lower()
-            if role not in {"admin", "pm", "translator", "reviewer", "client"}:
+            allowed_target_roles = {"admin", "pm", "translator", "reviewer", "client"}
+            if actor.role == "platform_admin":
+                allowed_target_roles.add("platform_admin")
+            if role not in allowed_target_roles:
                 raise CatDomainError(DiagnosticErrorCode.TAG_SYNTAX_INVALID, f"Invalid role '{role}'.")
-            if user.id == actor.user_id and role != "admin":
+            if user.id == actor.user_id and role != actor.role:
                 raise CatDomainError(
                     DiagnosticErrorCode.EXPORT_BLOCKED_BY_QA,
                     "Administrators cannot demote their own account.",
@@ -2575,6 +2599,14 @@ def build_enterprise_router(
         require_roles(actor, {"admin"}, "inspect system infrastructure diagnostics")
         dialect = session.get_bind().dialect.name
         serverless = is_serverless_environment()
+        project_count = int(
+            session.scalar(
+                select(func.count(Project.id)).where(
+                    Project.organisation_id == actor.organisation_id
+                )
+            )
+            or 0
+        )
         total_registered = int(
             session.scalar(
                 select(func.count(Artifact.id)).where(
@@ -2653,6 +2685,8 @@ def build_enterprise_router(
             "storage_backend": artifact_store.backend_kind,
             "serverless_ephemeral": serverless,
             "persist_artifacts_in_db": settings.persist_artifacts_in_db,
+            "project_count": project_count,
+            "artifact_count": total_registered,
             "artifact_integrity": {
                 "total_registered": total_registered,
                 "sampled_count": sampled_count,
