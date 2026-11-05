@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { useRouter } from "../router";
+import { isOrgManagerRole } from "../types/cat";
 import type { DocumentSummary, ReviewerQueueSummaryResponse, UserRole } from "../types/cat";
 import { formatWorkflowLabel, workflowBadgeClass } from "./DashboardAndMyWork";
 
@@ -51,7 +52,7 @@ export const ReviewerWorkspaceView: React.FC<ReviewerWorkspaceViewProps> = ({
   const [decisionError, setDecisionError] = useState<string | null>(null);
 
   const canReview =
-    currentRole === "reviewer" || currentRole === "pm" || currentRole === "admin";
+    currentRole === "reviewer" || isOrgManagerRole(currentRole);
 
   const loadQueue = useCallback(async () => {
     setLoading(true);

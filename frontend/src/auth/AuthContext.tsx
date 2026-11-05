@@ -17,7 +17,7 @@ import {
   SESSION_STORAGE_KEY,
 } from "../api/client";
 import { useRouter } from "../router";
-import { ApiClientError } from "../types/cat";
+import { ApiClientError, isOrgManagerRole } from "../types/cat";
 import type { ActorSummary, AuthMeResponse, UserRole } from "../types/cat";
 
 export type AuthStatus = "checking" | "authenticated" | "unauthenticated";
@@ -53,11 +53,20 @@ export function canRoleAccessPath(pathname: string, role: UserRole): boolean {
       pathname === "/settings"
     );
   }
-  if (pathname === "/admin" || pathname.startsWith("/admin/")) {
-    return role === "admin" || role === "pm";
+  if (
+    pathname === "/admin" ||
+    pathname.startsWith("/admin/") ||
+    pathname === "/handover" ||
+    pathname.startsWith("/handover/") ||
+    pathname === "/deliveries" ||
+    pathname.startsWith("/deliveries/") ||
+    pathname === "/reports" ||
+    pathname.startsWith("/reports/")
+  ) {
+    return isOrgManagerRole(role);
   }
-  if (pathname === "/handover" || pathname.startsWith("/handover/")) {
-    return role === "admin" || role === "pm";
+  if (pathname === "/reviews" || pathname.startsWith("/reviews/")) {
+    return isOrgManagerRole(role) || role === "reviewer";
   }
   return true;
 }

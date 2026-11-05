@@ -83,6 +83,13 @@ class UserSession(Base):
     __tablename__ = "user_sessions"
     __table_args__ = (
         Index("ix_user_sessions_user", "user_id", "revoked_at"),
+        Index(
+            "ix_user_sessions_org_user_active",
+            "organisation_id",
+            "user_id",
+            "revoked_at",
+            "last_active_at",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
@@ -93,8 +100,61 @@ class UserSession(Base):
         String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    last_active_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    revoked_by_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    ip_masked: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    user_agent_summary: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class AuthSecurityEvent(Base):
+    """Dedicated authentication and session-security audit ledger (P0-B WP-1).
+
+    Separated from operational `audit_events` (`/api/v1/activity`) so security telemetry,
+    pseudonymous HMAC correlation identifiers, and unauthenticated failed-login events
+    never leak to non-admin project roles or cross-organisation tenants.
+    """
+
+    __tablename__ = "auth_security_events"
+    __table_args__ = (
+        CheckConstraint(
+            "outcome IN ('success','failure','denied','revoked')",
+            name="ck_auth_sec_events_outcome",
+        ),
+        Index("ix_auth_sec_events_org_created", "organisation_id", "created_at"),
+        Index("ix_auth_sec_events_user_created", "user_id", "created_at"),
+        Index("ix_auth_sec_events_type_created", "event_type", "created_at"),
+        Index("ix_auth_sec_events_email_hmac_created", "email_hmac", "created_at"),
+        Index("ix_auth_sec_events_ip_hmac_created", "ip_hmac", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=True
+    )
+    user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    actor_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    session_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("user_sessions.id", ondelete="SET NULL"), nullable=True
+    )
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    email_hmac: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ip_hmac: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ip_masked: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    user_agent_summary: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 

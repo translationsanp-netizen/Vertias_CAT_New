@@ -22,6 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { isOrgManagerRole } from "../types/cat";
 import type {
   ClientHandoverListResponse,
   ClientHandoverPackageDto,
@@ -151,7 +152,7 @@ export const DocumentLifecycleModal: React.FC<{
   }, [load]);
 
   const canGovernLifecycle =
-    currentRole === "admin" || currentRole === "pm" || currentRole === "reviewer";
+    isOrgManagerRole(currentRole) || currentRole === "reviewer";
 
   const handleReopenRevision = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1338,7 +1339,7 @@ export const DeliveryManagementView: React.FC<{ currentRole: UserRole }> = ({ cu
   const [draftInternalNotes, setDraftInternalNotes] = useState("");
   const supportFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const canManage = currentRole === "admin" || currentRole === "pm";
+  const canManage = isOrgManagerRole(currentRole);
 
   const loadPackages = useCallback(
     async (preferredSelectId?: string) => {

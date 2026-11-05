@@ -17,6 +17,7 @@ import {
 import { api } from "../api/client";
 import { useRouter } from "../router";
 import { DeliveryReportingPanel } from "./DeliveryAndHandoverViews";
+import { isOrgAdminRole } from "../types/cat";
 import type {
   AdminDiagnosticsResponse,
   AuditEventItem,
@@ -24,7 +25,9 @@ import type {
   ProjectSummary,
   QaOverviewResponse,
   ReportsSummaryResponse,
+  SecurityAuditEventItem,
   UserProfile,
+  UserSessionItem,
 } from "../types/cat";
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -416,6 +419,23 @@ export const SettingsView: React.FC<{
   const [newPassword, setNewPassword] = useState("");
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [sessions, setSessions] = useState<UserSessionItem[]>([]);
+  const [idleTimeoutSeconds, setIdleTimeoutSeconds] = useState<number>(12 * 3600);
+  const [sessionsBusy, setSessionsBusy] = useState<boolean>(false);
+
+  const loadSessions = useCallback(async () => {
+    try {
+      const res = await api.listMySessions();
+      if (res && Array.isArray(res.items)) {
+        setSessions(res.items);
+        if (typeof res.idle_timeout_seconds === "number" && res.idle_timeout_seconds > 0) {
+          setIdleTimeoutSeconds(res.idle_timeout_seconds);
+        }
+      }
+    } catch {
+      // Non-fatal in standalone/mock environments without session listing
+    }
+  }, []);
 
   useEffect(() => {
     if (auth) {
@@ -425,6 +445,10 @@ export const SettingsView: React.FC<{
       setAutoProp(auth.user.editor_preferences?.auto_propagate_repetitions ?? true);
     }
   }, [auth]);
+
+  useEffect(() => {
+    void loadSessions();
+  }, [loadSessions]);
 
   return (
     <div className="page-container">
@@ -467,6 +491,7 @@ export const SettingsView: React.FC<{
                 setNewPassword("");
                 setSavedMsg("Profile and editor preferences saved.");
                 await onProfileSaved();
+                await loadSessions();
               } catch (err) {
                 setErrMsg(err instanceof Error ? err.message : "Could not update profile.");
               }
@@ -554,19 +579,137 @@ export const SettingsView: React.FC<{
           </div>
         </div>
       </div>
+
+      <div className="card" style={{ marginTop: 16 }} data-testid="settings-active-sessions-card">
+        <div
+          className="card-header"
+          style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}
+        >
+          <div>
+            <h2 className="card-title">Active Authenticated Sessions ({sessions.length})</h2>
+            <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+              Idle sessions expire automatically after {Math.max(1, Math.round(idleTimeoutSeconds / 60))} minutes of inactivity.
+            </div>
+          </div>
+          {sessions.some((s) => !s.is_current) && (
+            <button
+              type="button"
+              className="btn btn-xs"
+              disabled={sessionsBusy}
+              onClick={async () => {
+                setSessionsBusy(true);
+                setErrMsg(null);
+                setSavedMsg(null);
+                try {
+                  const res = await api.revokeOtherSessions();
+                  setSavedMsg(`Revoked ${res.revoked_count} other active session(s).`);
+                  await loadSessions();
+                } catch (err) {
+                  setErrMsg(
+                    err instanceof Error ? err.message : "Could not revoke other sessions."
+                  );
+                } finally {
+                  setSessionsBusy(false);
+                }
+              }}
+            >
+              Sign Out Other Sessions
+            </button>
+          )}
+        </div>
+        <div className="data-table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Session</th>
+                <th>Network</th>
+                <th>Client / Browser</th>
+                <th>Last Active</th>
+                <th>Expires</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sessions.length === 0 ? (
+                <tr>
+                  <td colSpan={6} style={{ color: "var(--text-secondary)", fontSize: 12.5 }}>
+                    No active Bearer sessions recorded for this account.
+                  </td>
+                </tr>
+              ) : (
+                sessions.map((s) => (
+                  <tr key={s.id}>
+                    <td>
+                      <code>{s.id.slice(0, 8)}</code>{" "}
+                      {s.is_current && (
+                        <span className="badge badge-success" style={{ marginLeft: 6 }}>
+                          Current
+                        </span>
+                      )}
+                    </td>
+                    <td>{s.ip_masked || "Local / Unmasked"}</td>
+                    <td style={{ maxWidth: 280, overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {s.user_agent_summary || "—"}
+                    </td>
+                    <td>{s.last_active_at ? new Date(s.last_active_at).toLocaleString() : "—"}</td>
+                    <td>{s.expires_at ? new Date(s.expires_at).toLocaleString() : "—"}</td>
+                    <td>
+                      {s.is_current ? (
+                        <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                          This device
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          disabled={sessionsBusy}
+                          aria-label={`Revoke session ${s.id.slice(0, 8)}`}
+                          onClick={async () => {
+                            setSessionsBusy(true);
+                            setErrMsg(null);
+                            setSavedMsg(null);
+                            try {
+                              await api.revokeMySession(s.id);
+                              setSavedMsg("Selected session revoked.");
+                              await loadSessions();
+                            } catch (err) {
+                              setErrMsg(
+                                err instanceof Error ? err.message : "Session revocation failed."
+                              );
+                            } finally {
+                              setSessionsBusy(false);
+                            }
+                          }}
+                        >
+                          Revoke
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
     </div>
   );
 };
 
 /* ═══════════════════════════════════════════════════════════════════════════
-   ENTERPRISE ADMINISTRATION & SYSTEM DIAGNOSTICS (/admin — DEF-003, Area K, M, O)
+   ENTERPRISE ADMINISTRATION & SYSTEM DIAGNOSTICS (/admin — DEF-003, Area K, M, O, P0-B WP-1)
    ═══════════════════════════════════════════════════════════════════════════ */
 
 export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) => {
-  const [tab, setTab] = useState<"users" | "diagnostics" | "audit" | "integration">("users");
+  const [tab, setTab] = useState<
+    "users" | "diagnostics" | "security_audit" | "audit" | "integration"
+  >("users");
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [diagnostics, setDiagnostics] = useState<AdminDiagnosticsResponse | null>(null);
   const [audits, setAudits] = useState<AuditEventItem[]>([]);
+  const [securityEvents, setSecurityEvents] = useState<SecurityAuditEventItem[]>([]);
+  const [securityOutcomeFilter, setSecurityOutcomeFilter] = useState<string>("");
+  const [adminBanner, setAdminBanner] = useState<string | null>(null);
   const [integration, setIntegration] = useState<{
     isolation_status: string;
     production_tmu_connected: boolean;
@@ -581,7 +724,28 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
   const [uRole, setURole] = useState("translator");
   const [uPassword, setUPassword] = useState("");
 
-  const isAdmin = currentRole === "admin";
+  const isAdmin = isOrgAdminRole(currentRole);
+  const isPlatformOperator = currentRole === "platform_admin";
+
+  const loadSecurityAudit = useCallback(
+    async (outcomeOverride?: string) => {
+      if (!isAdmin) return;
+      try {
+        const effectiveOutcome =
+          outcomeOverride !== undefined ? outcomeOverride : securityOutcomeFilter;
+        const secRes = await api.adminListSecurityAudit({
+          outcome: effectiveOutcome || undefined,
+          limit: 80,
+        });
+        if (secRes && Array.isArray(secRes.items)) {
+          setSecurityEvents(secRes.items);
+        }
+      } catch {
+        // Degrade safely when mocked in non-security-audit tests
+      }
+    },
+    [isAdmin, securityOutcomeFilter]
+  );
 
   const load = useCallback(async () => {
     try {
@@ -590,18 +754,21 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
         api.listActivity({ limit: 80 }),
         api.adminGetIntegrationReadiness(),
       ]);
-      setUsers(uRes.items);
-      setAudits(aRes.items);
+      setUsers(Array.isArray(uRes?.items) ? uRes.items : []);
+      setAudits(Array.isArray(aRes?.items) ? aRes.items : []);
       setIntegration(intRes);
       if (isAdmin) {
-        const diag = await api.adminGetDiagnostics();
+        const [diag] = await Promise.all([
+          api.adminGetDiagnostics(),
+          loadSecurityAudit(),
+        ]);
         setDiagnostics(diag);
       }
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Access restricted.");
     }
-  }, [isAdmin]);
+  }, [isAdmin, loadSecurityAudit]);
 
   useEffect(() => {
     void load();
@@ -618,6 +785,7 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
         </div>
       </div>
 
+      {adminBanner && <div className="banner banner-success">{adminBanner}</div>}
       {error && <div className="banner banner-error">{error}</div>}
 
       <div className="tabs-bar" role="tablist">
@@ -639,6 +807,17 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
             onClick={() => setTab("diagnostics")}
           >
             <Cpu size={14} /> System Diagnostics
+          </button>
+        )}
+        {isAdmin && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "security_audit"}
+            className={`tab-btn ${tab === "security_audit" ? "active" : ""}`}
+            onClick={() => setTab("security_audit")}
+          >
+            <ShieldAlert size={14} /> Security Audit ({securityEvents.length})
           </button>
         )}
         <button
@@ -678,65 +857,104 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
                   </tr>
                 </thead>
                 <tbody>
-                  {users.map((u) => (
-                    <tr key={u.id}>
-                      <td>
-                        <div style={{ fontWeight: 600 }}>{u.display_name}</div>
-                        <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                          {u.email}
-                        </div>
-                      </td>
-                      <td>
-                        {isAdmin ? (
-                          <select
-                            aria-label={`Role for ${u.display_name}`}
-                            className="select"
-                            style={{ width: 140, height: 28 }}
-                            value={u.role}
-                            onChange={async (e) => {
-                              try {
-                                await api.adminUpdateUser(u.id, { role: e.target.value });
-                                await load();
-                              } catch (err) {
-                                setError(err instanceof Error ? err.message : "Update denied.");
-                              }
-                            }}
-                          >
-                            <option value="translator">translator</option>
-                            <option value="reviewer">reviewer</option>
-                            <option value="pm">pm</option>
-                            <option value="admin">admin</option>
-                            <option value="client">client</option>
-                          </select>
-                        ) : (
-                          <span className="badge badge-blue">{u.role}</span>
-                        )}
-                      </td>
-                      <td>
-                        <span className={u.is_active ? "badge badge-success" : "badge badge-danger"}>
-                          {u.is_active ? "Active" : "Deactivated"}
-                        </span>
-                      </td>
-                      {isAdmin && (
+                  {users.map((u) => {
+                    const canGovernTarget =
+                      isAdmin && (u.role !== "platform_admin" || isPlatformOperator);
+                    return (
+                      <tr key={u.id}>
                         <td>
-                          <button
-                            type="button"
-                            className="btn btn-xs"
-                            onClick={async () => {
-                              try {
-                                await api.adminUpdateUser(u.id, { is_active: !u.is_active });
-                                await load();
-                              } catch (err) {
-                                setError(err instanceof Error ? err.message : "Action denied.");
-                              }
-                            }}
-                          >
-                            {u.is_active ? "Deactivate" : "Reactivate"}
-                          </button>
+                          <div style={{ fontWeight: 600 }}>{u.display_name}</div>
+                          <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                            {u.email}
+                          </div>
                         </td>
-                      )}
-                    </tr>
-                  ))}
+                        <td>
+                          {canGovernTarget ? (
+                            <select
+                              aria-label={`Role for ${u.display_name}`}
+                              className="select"
+                              style={{ width: 150, height: 28 }}
+                              value={u.role}
+                              onChange={async (e) => {
+                                setAdminBanner(null);
+                                try {
+                                  await api.adminUpdateUser(u.id, { role: e.target.value });
+                                  await load();
+                                } catch (err) {
+                                  setError(err instanceof Error ? err.message : "Update denied.");
+                                }
+                              }}
+                            >
+                              <option value="translator">translator</option>
+                              <option value="reviewer">reviewer</option>
+                              <option value="pm">pm</option>
+                              <option value="admin">admin</option>
+                              {isPlatformOperator && (
+                                <option value="platform_admin">platform_admin</option>
+                              )}
+                              <option value="client">client</option>
+                            </select>
+                          ) : (
+                            <span className="badge badge-blue">{u.role}</span>
+                          )}
+                        </td>
+                        <td>
+                          <span className={u.is_active ? "badge badge-success" : "badge badge-danger"}>
+                            {u.is_active ? "Active" : "Deactivated"}
+                          </span>
+                        </td>
+                        {isAdmin && (
+                          <td>
+                            {canGovernTarget ? (
+                              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-xs"
+                                  onClick={async () => {
+                                    setAdminBanner(null);
+                                    try {
+                                      await api.adminUpdateUser(u.id, { is_active: !u.is_active });
+                                      await load();
+                                    } catch (err) {
+                                      setError(err instanceof Error ? err.message : "Action denied.");
+                                    }
+                                  }}
+                                >
+                                  {u.is_active ? "Deactivate" : "Reactivate"}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-xs"
+                                  aria-label={`Revoke sessions for ${u.display_name}`}
+                                  onClick={async () => {
+                                    setAdminBanner(null);
+                                    setError(null);
+                                    try {
+                                      const res = await api.adminRevokeUserSessions(u.id);
+                                      setAdminBanner(
+                                        `Revoked ${res.revoked_count} active session(s) for ${u.display_name}.`
+                                      );
+                                      await loadSecurityAudit();
+                                    } catch (err) {
+                                      setError(
+                                        err instanceof Error ? err.message : "Session revocation denied."
+                                      );
+                                    }
+                                  }}
+                                >
+                                  Revoke Sessions
+                                </button>
+                              </div>
+                            ) : (
+                              <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                                Protected operator
+                              </span>
+                            )}
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -799,6 +1017,9 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
                     <option value="reviewer">Reviewer</option>
                     <option value="pm">Project Manager</option>
                     <option value="admin">Administrator</option>
+                    {isPlatformOperator && (
+                      <option value="platform_admin">Platform Operator</option>
+                    )}
                     <option value="client">Client Representative</option>
                   </select>
                 </div>
@@ -872,6 +1093,96 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
                 Max ZIP ratio {diagnostics.security_limits.max_compression_ratio}:1
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {tab === "security_audit" && isAdmin && (
+        <div className="card" data-testid="admin-security-audit-panel">
+          <div
+            className="card-header"
+            style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}
+          >
+            <div>
+              <h2 className="card-title">Authentication & Session Security Audit</h2>
+              <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+                Same-organisation authentication, session revocation, credential, and role governance events (secrets redacted).
+              </div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <select
+                aria-label="Filter security audit outcome"
+                className="select"
+                style={{ width: 150, height: 30 }}
+                value={securityOutcomeFilter}
+                onChange={async (e) => {
+                  const next = e.target.value;
+                  setSecurityOutcomeFilter(next);
+                  await loadSecurityAudit(next);
+                }}
+              >
+                <option value="">All outcomes</option>
+                <option value="success">success</option>
+                <option value="revoked">revoked</option>
+                <option value="failure">failure</option>
+                <option value="denied">denied</option>
+              </select>
+            </div>
+          </div>
+          <div className="data-table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Event</th>
+                  <th>Outcome</th>
+                  <th>Subject</th>
+                  <th>Actor</th>
+                  <th>Masked IP / Client</th>
+                  <th>Timestamp</th>
+                </tr>
+              </thead>
+              <tbody>
+                {securityEvents.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} style={{ color: "var(--text-secondary)", fontSize: 12.5 }}>
+                      No authentication security audit events match the selected filter.
+                    </td>
+                  </tr>
+                ) : (
+                  securityEvents.map((ev) => (
+                    <tr key={ev.id}>
+                      <td>
+                        <code>{ev.event_type}</code>
+                      </td>
+                      <td>
+                        <span
+                          className={
+                            ev.outcome === "success"
+                              ? "badge badge-success"
+                              : ev.outcome === "revoked"
+                                ? "badge badge-blue"
+                                : "badge badge-danger"
+                          }
+                        >
+                          {ev.outcome}
+                        </span>
+                      </td>
+                      <td>{ev.user_display_name || ev.user_email || "Pseudonymous HMAC"}</td>
+                      <td>{ev.actor_display_name || "Self / Unauthenticated"}</td>
+                      <td style={{ fontSize: 12 }}>
+                        <div>{ev.ip_masked || "—"}</div>
+                        {ev.user_agent_summary && (
+                          <div style={{ color: "var(--text-secondary)", fontSize: 11 }}>
+                            {ev.user_agent_summary}
+                          </div>
+                        )}
+                      </td>
+                      <td>{ev.created_at ? new Date(ev.created_at).toLocaleString() : "—"}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
           </div>
         </div>
       )}

@@ -111,9 +111,14 @@ class Settings(BaseSettings):
     # Concurrency & soft lease settings (Report §20.2)
     segment_lease_seconds: int = 120
 
-    # Authentication & security mode (Directive Area N)
+    # Authentication & security mode (Directive Area N & P0-B WP-1)
     session_secret: str = DEFAULT_DEV_SESSION_SECRET
     session_ttl_hours: int = 24 * 7
+    session_idle_timeout_seconds: int = 12 * 3600  # 12 hours server-enforced idle expiry
+    session_activity_touch_interval_seconds: int = 300  # 5-minute write throttle for last_active_at
+    security_audit_hmac_secret: str = ""  # Optional dedicated root key; otherwise domain-derived from session_secret
+    trust_proxy_headers: bool = False  # Only trust X-Forwarded-For / CF-Connecting-IP when behind verified proxy
+    trusted_proxy_cidrs: str = ""  # Optional comma-separated proxy CIDRs allowed to supply forwarded client IPs
     require_authenticated_session: bool = False
     allow_dev_actor_header: bool = True
 
@@ -137,6 +142,12 @@ class Settings(BaseSettings):
     def validate_deployment_security(self) -> None:
         """Fail fast if staging/production boots with insecure dev defaults or incomplete R2 config."""
         env_norm = self.environment.strip().lower()
+        if self.session_ttl_hours < 1:
+            raise ValueError("TMU_CAT_SESSION_TTL_HOURS must be at least 1 hour.")
+        if self.session_idle_timeout_seconds < 1:
+            raise ValueError("TMU_CAT_SESSION_IDLE_TIMEOUT_SECONDS must be positive.")
+        if self.session_activity_touch_interval_seconds < 1:
+            raise ValueError("TMU_CAT_SESSION_ACTIVITY_TOUCH_INTERVAL_SECONDS must be positive.")
         backend_norm = self.storage_backend.strip().lower()
         if backend_norm not in {"local", "r2"}:
             raise ValueError(
@@ -186,6 +197,11 @@ class Settings(BaseSettings):
             if not origins or "*" in origins:
                 raise ValueError(
                     f"Refusing to start in '{self.environment}' with wildcard or empty TMU_CAT_CORS_ORIGINS."
+                )
+            if self.security_audit_hmac_secret and len(self.security_audit_hmac_secret.strip()) < 32:
+                raise ValueError(
+                    f"Refusing to start in '{self.environment}' with short "
+                    "TMU_CAT_SECURITY_AUDIT_HMAC_SECRET (minimum 32 random characters required when set)."
                 )
 
 

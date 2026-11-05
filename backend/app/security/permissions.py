@@ -215,10 +215,19 @@ def sfv_assignment_predicate(
 
 
 def apply_audit_event_visibility_filter(stmt: Select, actor: ActorContext) -> Select:
-    """Filter `select(AuditEvent)` so linguists never see unassigned sibling document or package metadata."""
-    stmt = stmt.where(AuditEvent.organisation_id == actor.organisation_id)
-    if is_org_manager(actor):
+    """Filter `select(AuditEvent)` so operational activity never leaks auth telemetry or unassigned items."""
+    stmt = stmt.where(
+        AuditEvent.organisation_id == actor.organisation_id,
+        ~AuditEvent.action.like("auth.%"),
+    )
+    if actor.role in {"platform_admin", "admin"}:
         return stmt
+    if actor.role == "pm":
+        return stmt.where(
+            ~AuditEvent.action.like("admin.%"),
+            ~AuditEvent.action.like("user.%"),
+            AuditEvent.entity_type != "user",
+        )
     if actor.role not in LINGUIST_ROLES:
         return stmt.where(false())
 
