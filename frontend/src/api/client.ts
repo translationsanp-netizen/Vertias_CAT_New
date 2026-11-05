@@ -34,6 +34,7 @@ import {
   ReportsSummaryResponse,
   ReviewerQueueSummaryResponse,
   SaveSegmentResponse,
+  SecurityAuditListResponse,
   SegmentAssistanceResponse,
   SegmentCommentItem,
   SegmentDto,
@@ -49,6 +50,7 @@ import {
   TmResource,
   TrackedChangeDto,
   UserProfile,
+  UserSessionListResponse,
   VerifiedDocumentPreview,
 } from "../types/cat";
 
@@ -552,6 +554,33 @@ export const api = {
   },
 
   getAuthMe: () => requestJson<AuthMeResponse>("/api/v1/auth/me"),
+
+  listMySessions: (params?: { includeInactive?: boolean; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.includeInactive) qs.set("include_inactive", "true");
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<UserSessionListResponse>(`/api/v1/auth/sessions${suffix}`);
+  },
+
+  revokeMySession: (sessionId: string) =>
+    requestJson<{
+      status: string;
+      session_id: string;
+      session_revoked: boolean;
+      is_current: boolean;
+    }>(`/api/v1/auth/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+    }),
+
+  revokeOtherSessions: () =>
+    requestJson<{
+      status: string;
+      revoked_count: number;
+      current_session_id: string;
+    }>("/api/v1/auth/sessions/revoke-others", {
+      method: "POST",
+    }),
 
   updateProfile: (payload: {
     display_name?: string;
@@ -1643,6 +1672,36 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
+
+  adminRevokeUserSessions: (userId: string, reason = "") =>
+    requestJson<{
+      status: string;
+      user_id: string;
+      revoked_count: number;
+      revoked_reason: string;
+    }>(`/api/v1/admin/users/${encodeURIComponent(userId)}/revoke-sessions`, {
+      method: "POST",
+      body: JSON.stringify(reason ? { reason } : {}),
+    }),
+
+  adminListSecurityAudit: (params?: {
+    eventType?: string;
+    outcome?: string;
+    userId?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.eventType) qs.set("event_type", params.eventType);
+    if (params?.outcome) qs.set("outcome", params.outcome);
+    if (params?.userId) qs.set("user_id", params.userId);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    if (params?.offset) qs.set("offset", String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<SecurityAuditListResponse>(
+      `/api/v1/admin/security-audit${suffix}`
+    );
+  },
 
   adminGetDiagnostics: () => requestJson<AdminDiagnosticsResponse>("/api/v1/admin/diagnostics"),
 

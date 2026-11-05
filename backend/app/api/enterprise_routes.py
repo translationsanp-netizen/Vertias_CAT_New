@@ -16,12 +16,13 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Callable
 
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Body, Depends, Header, Query, Request
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.schemas import (
     AdminCreateUserRequest,
+    AdminRevokeUserSessionsRequest,
     AdminUpdateUserRequest,
     CreateConceptRequest,
     CreateSegmentCommentRequest,
@@ -65,6 +66,7 @@ from app.db.models import (
     TmEntry,
     TranslationMemory,
     User,
+    UserSession,
     ensure_utc,
     utcnow,
 )
@@ -83,12 +85,24 @@ from app.domain.tags import compute_tag_signature, extract_tag_tokens_snapshot, 
 from app.qa.engine import normalize_qa_profile
 from app.security.auth import (
     ActorContext,
+    build_user_sessions_query,
     create_user_session,
+    ensure_sqlite_immediate_write_tx,
     extract_bearer_token,
     hash_password,
     require_roles,
+    revalidate_live_actor,
+    revoke_session_by_id,
     revoke_session_by_token,
+    revoke_user_sessions,
+    serialize_user_session,
+    session_idle_expires_at,
     verify_password,
+)
+from app.services.security_audit_service import (
+    extract_client_request_metadata,
+    query_org_security_audit_events,
+    record_auth_security_event,
 )
 from app.security.permissions import (
     ELIGIBLE_PM_ROLES,
@@ -203,11 +217,25 @@ def build_enterprise_router(
     @router.post("/api/v1/auth/login")
     def auth_login(
         payload: LoginRequest,
+        request: Request,
         session: Session = Depends(get_db),
     ) -> dict[str, Any]:
+        client_meta = extract_client_request_metadata(request, settings)
         email_norm = payload.email.strip().lower()
         user = session.scalar(select(User).where(func.lower(User.email) == email_norm))
         if user is None or not verify_password(payload.password, user.password_hash):
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.login.failed_invalid_credentials",
+                outcome="failure",
+                organisation_id=user.organisation_id if user is not None else None,
+                user_id=user.id if user is not None else None,
+                email_for_hmac=email_norm,
+                client_meta=client_meta,
+                metadata={"reason": "unknown_account" if user is None else "invalid_password"},
+            )
+            session.commit()
             raise CatDomainError(
                 DiagnosticErrorCode.AUTHORIZATION_DENIED,
                 "Invalid email address or password.",
@@ -216,6 +244,17 @@ def build_enterprise_router(
                 recovery_hint="Verify your email and password and try again.",
             )
         if not user.is_active:
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.login.failed_inactive_account",
+                outcome="denied",
+                organisation_id=user.organisation_id,
+                user_id=user.id,
+                email_for_hmac=user.email,
+                client_meta=client_meta,
+            )
+            session.commit()
             raise CatDomainError(
                 DiagnosticErrorCode.AUTHORIZATION_DENIED,
                 "This user account has been deactivated by an administrator.",
@@ -223,27 +262,39 @@ def build_enterprise_router(
                 http_status=403,
             )
 
-        raw_token, sess_row = create_user_session(session, user, settings)
-        record_audit_event(
+        raw_token, sess_row = create_user_session(
             session,
+            user,
+            settings,
+            ip_masked=client_meta.ip_masked,
+            user_agent_summary=client_meta.user_agent_summary,
+        )
+        record_auth_security_event(
+            session,
+            settings,
+            event_type="auth.login.succeeded",
+            outcome="success",
             organisation_id=user.organisation_id,
-            project_id=None,
+            user_id=user.id,
             actor_id=user.id,
-            action="auth.login",
-            entity_type="user",
-            entity_id=user.id,
-            summary=f"User '{user.display_name}' ({user.role}) signed in.",
+            session_id=sess_row.id,
+            email_for_hmac=user.email,
+            client_meta=client_meta,
+            metadata={"role": user.role},
         )
         session.commit()
         return {
             "access_token": raw_token,
             "token_type": "bearer",
+            "session_id": sess_row.id,
             "expires_at": sess_row.expires_at.isoformat(),
+            "idle_expires_at": session_idle_expires_at(sess_row, settings).isoformat(),
             "user": _serialize_user(user),
         }
 
     @router.post("/api/v1/auth/logout")
     def auth_logout(
+        request: Request,
         authorization: str | None = Header(default=None),
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
@@ -251,19 +302,168 @@ def build_enterprise_router(
         bearer = extract_bearer_token(authorization)
         revoked = False
         if bearer:
-            revoked = revoke_session_by_token(session, bearer, settings)
-        record_audit_event(
+            revoked = revoke_session_by_token(
+                session,
+                bearer,
+                settings,
+                reason="user_logout",
+                revoked_by_user_id=actor.user_id,
+            )
+        record_auth_security_event(
             session,
+            settings,
+            event_type="auth.logout",
+            outcome="revoked" if revoked else "success",
             organisation_id=actor.organisation_id,
-            project_id=None,
+            user_id=actor.user_id,
             actor_id=actor.user_id,
-            action="auth.logout",
-            entity_type="user",
-            entity_id=actor.user_id,
-            summary=f"User '{actor.display_name}' signed out.",
+            session_id=actor.session_id,
+            email_for_hmac=actor.email,
+            request=request,
+            metadata={"session_revoked": revoked},
         )
         session.commit()
         return {"status": "signed_out", "session_revoked": revoked}
+
+    @router.get("/api/v1/auth/sessions")
+    def list_own_sessions(
+        include_inactive: bool = Query(default=False),
+        limit: int = Query(default=50, ge=1, le=100),
+        offset: int = Query(default=0, ge=0, le=10000),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        now = utcnow()
+        stmt = build_user_sessions_query(
+            organisation_id=actor.organisation_id,
+            user_id=actor.user_id,
+            include_inactive=include_inactive,
+            now=now,
+            settings=settings,
+            limit=limit,
+            offset=offset,
+        )
+        rows = session.scalars(stmt).all()
+        serialized = [
+            serialize_user_session(
+                r,
+                current_session_id=actor.session_id,
+                now=now,
+                settings=settings,
+            )
+            for r in rows
+        ]
+        return {
+            "items": serialized,
+            "current_session_id": actor.session_id,
+            "idle_timeout_seconds": settings.session_idle_timeout_seconds,
+        }
+
+    @router.delete("/api/v1/auth/sessions/{session_id}")
+    def revoke_own_session(
+        session_id: str,
+        request: Request,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
+        found, newly_revoked = revoke_session_by_id(
+            session,
+            session_id=session_id,
+            user_id=actor.user_id,
+            organisation_id=actor.organisation_id,
+            reason="user_revoked_session",
+            revoked_by_user_id=actor.user_id,
+        )
+        if not found:
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.session.revoke_denied",
+                outcome="denied",
+                organisation_id=actor.organisation_id,
+                user_id=actor.user_id,
+                actor_id=actor.user_id,
+                session_id=actor.session_id,
+                email_for_hmac=actor.email,
+                request=request,
+                metadata={"target_session_id": session_id},
+            )
+            session.commit()
+            raise CatDomainError(
+                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                "Session not found.",
+                http_status=404,
+            )
+        is_current = bool(actor.session_id and session_id == actor.session_id)
+        record_auth_security_event(
+            session,
+            settings,
+            event_type="auth.session.revoked",
+            outcome="revoked",
+            organisation_id=actor.organisation_id,
+            user_id=actor.user_id,
+            actor_id=actor.user_id,
+            session_id=session_id,
+            email_for_hmac=actor.email,
+            request=request,
+            metadata={
+                "revoked_session_id": session_id,
+                "newly_revoked": newly_revoked,
+                "revoked_current_session": is_current,
+            },
+        )
+        session.commit()
+        return {
+            "status": "revoked",
+            "session_id": session_id,
+            "session_revoked": newly_revoked,
+            "is_current": is_current,
+        }
+
+    @router.post("/api/v1/auth/sessions/revoke-others")
+    def revoke_own_other_sessions(
+        request: Request,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
+        if not actor.session_id:
+            raise CatDomainError(
+                DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                "An active Bearer session is required to revoke other sessions.",
+                http_status=400,
+            )
+        revoked_count = revoke_user_sessions(
+            session,
+            user_id=actor.user_id,
+            organisation_id=actor.organisation_id,
+            reason="user_revoked_other_sessions",
+            revoked_by_user_id=actor.user_id,
+            exclude_session_id=actor.session_id,
+        )
+        record_auth_security_event(
+            session,
+            settings,
+            event_type="auth.session.revoked_others",
+            outcome="revoked",
+            organisation_id=actor.organisation_id,
+            user_id=actor.user_id,
+            actor_id=actor.user_id,
+            session_id=actor.session_id,
+            email_for_hmac=actor.email,
+            request=request,
+            metadata={
+                "revoked_count": revoked_count,
+                "preserved_session_id": actor.session_id,
+            },
+        )
+        session.commit()
+        return {
+            "status": "revoked_others",
+            "revoked_count": revoked_count,
+            "current_session_id": actor.session_id,
+        }
 
     @router.get("/api/v1/auth/me")
     def auth_me(
@@ -279,13 +479,11 @@ def build_enterprise_router(
                 Notification.is_read.is_(False),
             )
         ) or 0
-        env_norm = settings.environment.strip().lower()
-        is_hardened = env_norm in {"staging", "production"} or env_norm.startswith(
-            ("prod", "vercel-production")
-        )
+        is_hardened = settings.is_hardened_environment()
         return {
             "user": _serialize_user(user),
             "auth_method": actor.auth_method,
+            "session_id": actor.session_id,
             "unread_notifications_count": int(unread_notifications),
             "security_mode": {
                 "require_authenticated_session": settings.require_authenticated_session,
@@ -300,11 +498,34 @@ def build_enterprise_router(
     @router.patch("/api/v1/auth/profile")
     def update_own_profile(
         payload: UpdateProfileRequest,
+        request: Request,
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         user = session.get(User, actor.user_id)
         assert user is not None
+        if payload.new_password:
+            if not payload.current_password or not verify_password(payload.current_password, user.password_hash):
+                record_auth_security_event(
+                    session,
+                    settings,
+                    event_type="auth.password.change_failed",
+                    outcome="failure",
+                    organisation_id=actor.organisation_id,
+                    user_id=user.id,
+                    actor_id=actor.user_id,
+                    session_id=actor.session_id,
+                    email_for_hmac=user.email,
+                    request=request,
+                )
+                session.commit()
+                raise CatDomainError(
+                    DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                    "Current password is incorrect.",
+                    http_status=400,
+                )
+
         if payload.display_name is not None:
             user.display_name = payload.display_name.strip()
         if payload.job_title is not None:
@@ -315,13 +536,31 @@ def build_enterprise_router(
             merged = {**(user.editor_preferences_json or {}), **payload.editor_preferences}
             user.editor_preferences_json = merged
         if payload.new_password:
-            if not payload.current_password or not verify_password(payload.current_password, user.password_hash):
-                raise CatDomainError(
-                    DiagnosticErrorCode.AUTHORIZATION_DENIED,
-                    "Current password is incorrect.",
-                    http_status=400,
-                )
             user.password_hash = hash_password(payload.new_password)
+            revoked_others = revoke_user_sessions(
+                session,
+                user_id=user.id,
+                organisation_id=user.organisation_id,
+                reason="password_changed",
+                revoked_by_user_id=actor.user_id,
+                exclude_session_id=actor.session_id,
+            )
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.password.changed",
+                outcome="revoked" if revoked_others else "success",
+                organisation_id=user.organisation_id,
+                user_id=user.id,
+                actor_id=actor.user_id,
+                session_id=actor.session_id,
+                email_for_hmac=user.email,
+                request=request,
+                metadata={
+                    "revoked_other_sessions_count": revoked_others,
+                    "preserved_current_session": actor.session_id is not None,
+                },
+            )
 
         record_audit_event(
             session,
@@ -825,6 +1064,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_roles(actor, {"admin", "pm"}, "update project settings")
         proj = session.get(Project, project_id)
         if proj is None or proj.organisation_id != actor.organisation_id:
@@ -929,6 +1169,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_roles(actor, {"admin", "pm"}, "configure project linguistic resource cascade")
         proj = session.get(Project, project_id)
         if proj is None or proj.organisation_id != actor.organisation_id:
@@ -1047,6 +1288,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_roles(actor, {"admin", "pm"}, "archive project")
         proj = session.get(Project, project_id)
         if proj is None or proj.organisation_id != actor.organisation_id:
@@ -1073,6 +1315,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_roles(actor, {"admin", "pm"}, "restore project")
         proj = session.get(Project, project_id)
         if proj is None or proj.organisation_id != actor.organisation_id:
@@ -1100,6 +1343,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_roles(actor, {"admin"}, "permanently delete project")
         proj = session.get(Project, project_id)
         if proj is None or proj.organisation_id != actor.organisation_id:
@@ -1142,6 +1386,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_project_management_permission(actor, "update document assignments")
         doc, sfv = resolve_document_and_version(session, document_id, actor)
         proj = session.get(Project, sfv.project_id)
@@ -1279,6 +1524,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         doc, sfv = resolve_document_and_version(session, document_id, actor)
         proj = session.get(Project, sfv.project_id)
         assert proj is not None
@@ -1598,14 +1844,20 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        return submit_document_review_decision(
-            session,
-            document_id=document_id,
-            decision=payload.decision,
-            reason=payload.reason,
-            mark_confirmed_as_reviewed=payload.mark_confirmed_as_reviewed,
-            actor=actor,
-        )
+        ensure_sqlite_immediate_write_tx(session)
+        actor = revalidate_live_actor(session, actor, settings)
+        try:
+            return submit_document_review_decision(
+                session,
+                document_id=document_id,
+                decision=payload.decision,
+                reason=payload.reason,
+                mark_confirmed_as_reviewed=payload.mark_confirmed_as_reviewed,
+                actor=actor,
+            )
+        except Exception:
+            session.rollback()
+            raise
 
     @router.get("/api/v1/documents/{document_id}/tracked-changes")
     def read_document_tracked_changes(
@@ -1642,6 +1894,8 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        ensure_sqlite_immediate_write_tx(session)
+        actor = revalidate_live_actor(session, actor, settings)
         return propose_segment_tracked_changes(
             session,
             segment_id=segment_id,
@@ -1651,6 +1905,7 @@ def build_enterprise_router(
             comment=payload.comment,
             actor=actor,
             settings=settings,
+            _actor_revalidated=True,
         )
 
     @router.post("/api/v1/tracked-changes/{change_id}/decision")
@@ -1660,6 +1915,8 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        ensure_sqlite_immediate_write_tx(session)
+        actor = revalidate_live_actor(session, actor, settings)
         return decide_tracked_change(
             session,
             change_id=change_id,
@@ -1668,6 +1925,7 @@ def build_enterprise_router(
             note=payload.note,
             actor=actor,
             settings=settings,
+            _actor_revalidated=True,
         )
 
     @router.post("/api/v1/segments/{segment_id}/tracked-changes/decision-all")
@@ -1677,6 +1935,8 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        ensure_sqlite_immediate_write_tx(session)
+        actor = revalidate_live_actor(session, actor, settings)
         return decide_all_segment_tracked_changes(
             session,
             segment_id=segment_id,
@@ -1685,6 +1945,7 @@ def build_enterprise_router(
             note=payload.note,
             actor=actor,
             settings=settings,
+            _actor_revalidated=True,
         )
 
     @router.get("/api/v1/segments/{segment_id}/revisions")
@@ -1719,6 +1980,8 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        ensure_sqlite_immediate_write_tx(session)
+        actor = revalidate_live_actor(session, actor, settings)
         return restore_segment_revision(
             session,
             segment_id=segment_id,
@@ -1728,6 +1991,7 @@ def build_enterprise_router(
             idempotency_key=payload.idempotency_key,
             actor=actor,
             settings=settings,
+            _actor_revalidated=True,
         )
 
     @router.get("/api/v1/documents/{document_id}/revisions")
@@ -1795,6 +2059,10 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        is_return_governance = payload.comment_kind.strip() == "return_for_correction"
+        if is_return_governance:
+            ensure_sqlite_immediate_write_tx(session)
+            actor = revalidate_live_actor(session, actor, settings)
         return create_threaded_segment_comment(
             session,
             segment_id=segment_id,
@@ -1803,6 +2071,8 @@ def build_enterprise_router(
             parent_comment_id=payload.parent_comment_id,
             mentioned_user_ids=payload.mentioned_user_ids,
             actor=actor,
+            settings=settings,
+            _actor_revalidated=is_return_governance,
         )
 
     @router.patch("/api/v1/comments/{comment_id}")
@@ -1827,118 +2097,155 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        require_review_permission(actor, f"segment review action '{payload.action}'")
-        seg = session.get(Segment, segment_id)
-        doc, sfv, proj = assert_segment_access(session, seg, actor)
-        assert seg is not None
+        ensure_sqlite_immediate_write_tx(session)
+        actor = revalidate_live_actor(session, actor, settings)
 
-        action = payload.action.strip()
-        status_map = {
-            "approve": "reviewed",
-            "lock": "locked",
-            "unlock": "confirmed" if seg.current_target_plain.strip() else "untranslated",
-            "return_for_correction": "draft",
-        }
-        if action not in status_map:
-            raise CatDomainError(DiagnosticErrorCode.TAG_SYNTAX_INVALID, f"Unknown review action '{action}'.")
-
-        # Enforce delivered/acknowledged document & active delivery package immutability
-        assert_document_mutable_for_edit(session, sfv, document_id=doc.id)
-
-        if action in {"approve", "lock"} and (not seg.current_target_plain.strip() or seg.has_blocking_qa):
-            raise CatDomainError(
-                DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,
-                "Cannot approve or lock an empty segment or a segment with unresolved blocking QA errors.",
-                http_status=422,
+        try:
+            require_review_permission(actor, f"segment review action '{payload.action}'")
+            seg_stmt = (
+                select(Segment)
+                .where(Segment.id == segment_id)
+                .execution_options(populate_existing=True)
             )
+            if session.get_bind().dialect.name == "postgresql":
+                seg_stmt = seg_stmt.with_for_update()
+            with session.no_autoflush:
+                seg = session.scalar(seg_stmt)
 
-        if action == "approve":
-            enforce_separation_of_duties(
-                session, doc=doc, sfv=sfv, actor=actor, segment=seg
+            doc, sfv, proj = assert_segment_access(
+                session, seg, actor, rollback_on_error=True
             )
+            assert seg is not None
 
-        # Verify actor holds reviewer assignment on this document (not merely translator assignment)
-        assert_segment_access(session, seg, actor, require_reviewer_assignment=True)
-
-        if action in {"approve", "lock"}:
-            pending_tc_cnt = int(
-                session.scalar(
-                    select(func.count(SegmentTrackedChange.id)).where(
-                        SegmentTrackedChange.segment_id == seg.id,
-                        SegmentTrackedChange.status == "pending",
-                    )
+            action = payload.action.strip()
+            status_map = {
+                "approve": "reviewed",
+                "lock": "locked",
+                "unlock": "confirmed" if seg.current_target_plain.strip() else "untranslated",
+                "return_for_correction": "draft",
+            }
+            if action not in status_map:
+                raise CatDomainError(
+                    DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+                    f"Unknown review action '{action}'.",
                 )
-                or 0
+
+            # Enforce delivered/acknowledged document & active delivery package immutability
+            assert_document_mutable_for_edit(
+                session, sfv, document_id=doc.id, rollback_on_error=True
             )
-            if pending_tc_cnt > 0:
+
+            if action in {"approve", "lock"} and (
+                not seg.current_target_plain.strip() or seg.has_blocking_qa
+            ):
                 raise CatDomainError(
                     DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,
-                    f"Cannot {action} segment #{seg.ordinal} while {pending_tc_cnt} tracked change(s) remain pending.",
+                    "Cannot approve or lock an empty segment or a segment with unresolved blocking QA errors.",
                     http_status=422,
-                    recovery_hint="Accept or reject pending tracked changes on this segment first.",
                 )
 
-        next_status = status_map[action]
-        now_ts = utcnow()
-        next_rev = seg.current_revision_no + 1
-        seg.current_revision_no = next_rev
-        seg.status = next_status
-        seg.updated_at = now_ts
-        proj.updated_at = now_ts
+            if action == "approve":
+                enforce_separation_of_duties(
+                    session, doc=doc, sfv=sfv, actor=actor, segment=seg
+                )
 
-        session.add(
-            SegmentRevision(
-                segment_id=seg.id,
-                revision_no=next_rev,
-                based_on_revision_no=next_rev - 1,
-                target_text=seg.current_target_text,
-                target_plain=seg.current_target_plain,
-                tag_snapshot_json=extract_tag_tokens_snapshot(seg.current_target_text),
-                status=next_status,
-                origin="review_edit",
-                author_id=actor.user_id,
-                idempotency_key=f"review:{action}:{seg.id}:r{next_rev}",
-                comment=payload.note.strip() or f"Reviewer action: {action}",
-                created_at=now_ts,
+            # Verify actor holds reviewer assignment on this document (not merely translator assignment)
+            assert_segment_access(
+                session,
+                seg,
+                actor,
+                require_reviewer_assignment=True,
+                rollback_on_error=True,
             )
-        )
-        invalidate_document_approval_if_needed(
-            session,
-            sfv=sfv,
-            document_id=doc.id,
-            segment_ordinal=seg.ordinal,
-            new_revision_no=next_rev,
-            actor=actor,
-            action_description=f"review action '{action}'",
-        )
-        if action in {"approve", "lock"} and not seg.has_blocking_qa:
-            for binding in get_project_tm_cascade(session, proj):
-                if binding.is_writable:
-                    upsert_tm_entry_from_confirmed_segment(
-                        session,
-                        tm=binding.tm,
-                        source_locale=proj.source_locale,
-                        target_locale=proj.target_locale,
-                        source_text=seg.source_text,
-                        target_text=seg.current_target_text,
-                        source_plain=seg.source_plain,
-                        target_plain=seg.current_target_plain,
-                        context_hash=seg.context_hash,
-                        origin="review_edit",
-                        provenance={"project_id": proj.id, "segment_id": seg.id, "revision_no": next_rev},
+
+            if action in {"approve", "lock"}:
+                with session.no_autoflush:
+                    pending_tc_cnt = int(
+                        session.scalar(
+                            select(func.count(SegmentTrackedChange.id)).where(
+                                SegmentTrackedChange.segment_id == seg.id,
+                                SegmentTrackedChange.status == "pending",
+                            )
+                        )
+                        or 0
+                    )
+                if pending_tc_cnt > 0:
+                    raise CatDomainError(
+                        DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,
+                        f"Cannot {action} segment #{seg.ordinal} while {pending_tc_cnt} tracked change(s) remain pending.",
+                        http_status=422,
+                        recovery_hint="Accept or reject pending tracked changes on this segment first.",
                     )
 
-        record_audit_event(
-            session,
-            organisation_id=actor.organisation_id,
-            project_id=seg.project_id,
-            actor_id=actor.user_id,
-            action=f"segment.review_{action}",
-            entity_type="segment",
-            entity_id=seg.id,
-            summary=f"Reviewer '{actor.display_name}' applied '{action}' on segment #{seg.ordinal} (→ {next_status}).",
-        )
-        session.commit()
+            next_status = status_map[action]
+            now_ts = utcnow()
+            next_rev = seg.current_revision_no + 1
+            seg.current_revision_no = next_rev
+            seg.status = next_status
+            seg.updated_at = now_ts
+            proj.updated_at = now_ts
+
+            session.add(
+                SegmentRevision(
+                    segment_id=seg.id,
+                    revision_no=next_rev,
+                    based_on_revision_no=next_rev - 1,
+                    target_text=seg.current_target_text,
+                    target_plain=seg.current_target_plain,
+                    tag_snapshot_json=extract_tag_tokens_snapshot(seg.current_target_text),
+                    status=next_status,
+                    origin="review_edit",
+                    author_id=actor.user_id,
+                    idempotency_key=f"review:{action}:{seg.id}:r{next_rev}",
+                    comment=payload.note.strip() or f"Reviewer action: {action}",
+                    created_at=now_ts,
+                )
+            )
+            invalidate_document_approval_if_needed(
+                session,
+                sfv=sfv,
+                document_id=doc.id,
+                segment_ordinal=seg.ordinal,
+                new_revision_no=next_rev,
+                actor=actor,
+                action_description=f"review action '{action}'",
+            )
+            if action in {"approve", "lock"} and not seg.has_blocking_qa:
+                for binding in get_project_tm_cascade(session, proj):
+                    if binding.is_writable:
+                        upsert_tm_entry_from_confirmed_segment(
+                            session,
+                            tm=binding.tm,
+                            source_locale=proj.source_locale,
+                            target_locale=proj.target_locale,
+                            source_text=seg.source_text,
+                            target_text=seg.current_target_text,
+                            source_plain=seg.source_plain,
+                            target_plain=seg.current_target_plain,
+                            context_hash=seg.context_hash,
+                            origin="review_edit",
+                            provenance={
+                                "project_id": proj.id,
+                                "segment_id": seg.id,
+                                "revision_no": next_rev,
+                            },
+                        )
+
+            record_audit_event(
+                session,
+                organisation_id=actor.organisation_id,
+                project_id=seg.project_id,
+                actor_id=actor.user_id,
+                action=f"segment.review_{action}",
+                entity_type="segment",
+                entity_id=seg.id,
+                summary=f"Reviewer '{actor.display_name}' applied '{action}' on segment #{seg.ordinal} (→ {next_status}).",
+            )
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
+
         return {
             "segment_id": seg.id,
             "status": seg.status,
@@ -1980,6 +2287,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_resource_management_permission(actor, "update translation memory")
         tm = session.get(TranslationMemory, tm_id)
         if tm is None or tm.organisation_id != actor.organisation_id:
@@ -1999,6 +2307,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_resource_management_permission(actor, "delete translation memory")
         tm = session.get(TranslationMemory, tm_id)
         if tm is None or tm.organisation_id != actor.organisation_id:
@@ -2160,6 +2469,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_resource_management_permission(actor, "delete TM entry")
         entry = session.get(TmEntry, entry_id)
         if entry is None or entry.tm_id != tm_id or entry.organisation_id != actor.organisation_id:
@@ -2177,6 +2487,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_resource_management_permission(actor, "update termbase")
         tb = session.get(Termbase, tb_id)
         if tb is None or tb.organisation_id != actor.organisation_id:
@@ -2194,6 +2505,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_resource_management_permission(actor, "delete termbase")
         tb = session.get(Termbase, tb_id)
         if tb is None or tb.organisation_id != actor.organisation_id:
@@ -2210,6 +2522,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_resource_management_permission(actor, "edit terminology concept")
         tb = session.get(Termbase, tb_id)
         concept = session.get(TermConcept, concept_id)
@@ -2251,6 +2564,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_resource_management_permission(actor, "delete terminology concept")
         tb = session.get(Termbase, tb_id)
         concept = session.get(TermConcept, concept_id)
@@ -2492,12 +2806,17 @@ def build_enterprise_router(
     @router.post("/api/v1/admin/users", status_code=201)
     def admin_create_user(
         payload: AdminCreateUserRequest,
+        request: Request,
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_roles(actor, {"admin"}, "create workspace user")
         role = payload.role.strip().lower()
-        if role not in {"admin", "pm", "translator", "reviewer", "client"}:
+        allowed_roles = {"admin", "pm", "translator", "reviewer", "client"}
+        if actor.role == "platform_admin":
+            allowed_roles.add("platform_admin")
+        if role not in allowed_roles:
             raise CatDomainError(DiagnosticErrorCode.TAG_SYNTAX_INVALID, f"Invalid role '{role}'.")
         email_norm = payload.email.strip().lower()
         existing = session.scalar(select(User).where(func.lower(User.email) == email_norm))
@@ -2518,6 +2837,19 @@ def build_enterprise_router(
         )
         session.add(user)
         session.flush()
+        record_auth_security_event(
+            session,
+            settings,
+            event_type="auth.user.created",
+            outcome="success",
+            organisation_id=actor.organisation_id,
+            user_id=user.id,
+            actor_id=actor.user_id,
+            session_id=actor.session_id,
+            email_for_hmac=user.email,
+            request=request,
+            metadata={"assigned_role": user.role},
+        )
         record_audit_event(
             session,
             organisation_id=actor.organisation_id,
@@ -2535,14 +2867,30 @@ def build_enterprise_router(
     def admin_update_user(
         user_id: str,
         payload: AdminUpdateUserRequest,
+        request: Request,
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         require_roles(actor, {"admin"}, "modify user role or status")
         user = session.get(User, user_id)
         if user is None or user.organisation_id != actor.organisation_id:
             raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "User not found.", http_status=404)
         if user.role == "platform_admin" and actor.role != "platform_admin":
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.user.update_denied",
+                outcome="denied",
+                organisation_id=actor.organisation_id,
+                user_id=user.id,
+                actor_id=actor.user_id,
+                session_id=actor.session_id,
+                email_for_hmac=user.email,
+                request=request,
+                metadata={"reason": "target_is_platform_admin"},
+            )
+            session.commit()
             raise CatDomainError(
                 DiagnosticErrorCode.AUTHORIZATION_DENIED,
                 "Only a platform operator can modify a platform_admin account.",
@@ -2555,6 +2903,10 @@ def build_enterprise_router(
                 "Administrators cannot deactivate their own active account.",
                 http_status=422,
             )
+
+        prev_role = user.role
+        prev_active = bool(user.is_active)
+
         if payload.role is not None:
             role = payload.role.strip().lower()
             allowed_target_roles = {"admin", "pm", "translator", "reviewer", "client"}
@@ -2578,6 +2930,93 @@ def build_enterprise_router(
         if payload.reset_password:
             user.password_hash = hash_password(payload.reset_password)
 
+        role_changed = payload.role is not None and user.role != prev_role
+        explicit_deactivate = payload.is_active is False
+        deactivated = prev_active and explicit_deactivate
+        reactivated = (not prev_active) and (payload.is_active is True)
+        password_reset = bool(payload.reset_password)
+
+        revoked_count = 0
+        if explicit_deactivate or password_reset or role_changed:
+            if explicit_deactivate:
+                revocation_reason = "account_deactivated"
+            elif password_reset:
+                revocation_reason = "admin_password_reset"
+            else:
+                revocation_reason = "role_changed"
+            revoked_count = revoke_user_sessions(
+                session,
+                user_id=user.id,
+                organisation_id=user.organisation_id,
+                reason=revocation_reason,
+                revoked_by_user_id=actor.user_id,
+                exclude_session_id=None,
+            )
+
+        if password_reset:
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.password.admin_reset",
+                outcome="revoked" if revoked_count else "success",
+                organisation_id=actor.organisation_id,
+                user_id=user.id,
+                actor_id=actor.user_id,
+                session_id=actor.session_id,
+                email_for_hmac=user.email,
+                request=request,
+                metadata={"revoked_sessions_count": revoked_count},
+            )
+        if role_changed:
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.user.role_changed",
+                outcome="revoked" if revoked_count else "success",
+                organisation_id=actor.organisation_id,
+                user_id=user.id,
+                actor_id=actor.user_id,
+                session_id=actor.session_id,
+                email_for_hmac=user.email,
+                request=request,
+                metadata={
+                    "previous_role": prev_role,
+                    "new_role": user.role,
+                    "revoked_sessions_count": revoked_count,
+                },
+            )
+        if deactivated or (explicit_deactivate and revoked_count > 0):
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.user.deactivated",
+                outcome="revoked" if revoked_count else "success",
+                organisation_id=actor.organisation_id,
+                user_id=user.id,
+                actor_id=actor.user_id,
+                session_id=actor.session_id,
+                email_for_hmac=user.email,
+                request=request,
+                metadata={
+                    "previously_active": prev_active,
+                    "revoked_sessions_count": revoked_count,
+                },
+            )
+        if reactivated:
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.user.reactivated",
+                outcome="success",
+                organisation_id=actor.organisation_id,
+                user_id=user.id,
+                actor_id=actor.user_id,
+                session_id=actor.session_id,
+                email_for_hmac=user.email,
+                request=request,
+                metadata={"previously_active": False},
+            )
+
         record_audit_event(
             session,
             organisation_id=actor.organisation_id,
@@ -2590,6 +3029,110 @@ def build_enterprise_router(
         )
         session.commit()
         return _serialize_user(user)
+
+    @router.post("/api/v1/admin/users/{user_id}/revoke-sessions")
+    def admin_revoke_user_sessions(
+        user_id: str,
+        request: Request,
+        payload: AdminRevokeUserSessionsRequest | None = Body(default=None),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
+        require_roles(actor, {"admin"}, "revoke user sessions")
+        user = session.scalar(
+            select(User).where(
+                User.id == user_id,
+                User.organisation_id == actor.organisation_id,
+            )
+        )
+        if user is None:
+            raise CatDomainError(
+                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                "User not found.",
+                http_status=404,
+            )
+        if user.role == "platform_admin" and actor.role != "platform_admin":
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.session.admin_revoke_denied",
+                outcome="denied",
+                organisation_id=actor.organisation_id,
+                user_id=user.id,
+                actor_id=actor.user_id,
+                session_id=actor.session_id,
+                email_for_hmac=user.email,
+                request=request,
+                metadata={"reason": "target_is_platform_admin"},
+            )
+            session.commit()
+            raise CatDomainError(
+                DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                "Only a platform operator can revoke sessions of a platform_admin account.",
+                http_status=403,
+            )
+
+        revoked_count = revoke_user_sessions(
+            session,
+            user_id=user.id,
+            organisation_id=actor.organisation_id,
+            reason="admin_revoked_sessions",
+            revoked_by_user_id=actor.user_id,
+            exclude_session_id=None,
+        )
+        note = payload.reason.strip() if payload and payload.reason else ""
+        record_auth_security_event(
+            session,
+            settings,
+            event_type="auth.session.admin_revoked",
+            outcome="revoked",
+            organisation_id=actor.organisation_id,
+            user_id=user.id,
+            actor_id=actor.user_id,
+            session_id=actor.session_id,
+            email_for_hmac=user.email,
+            request=request,
+            metadata={"revoked_count": revoked_count, **({"note": note} if note else {})},
+        )
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=None,
+            actor_id=actor.user_id,
+            action="admin.user_sessions_revoked",
+            entity_type="user",
+            entity_id=user.id,
+            summary=f"Revoked {revoked_count} active session(s) for '{user.display_name}'.",
+        )
+        session.commit()
+        return {
+            "status": "revoked",
+            "user_id": user.id,
+            "revoked_count": revoked_count,
+            "revoked_reason": "admin_revoked_sessions",
+        }
+
+    @router.get("/api/v1/admin/security-audit")
+    def admin_list_security_audit(
+        event_type: str | None = Query(default=None, max_length=64),
+        outcome: str | None = Query(default=None, max_length=32),
+        user_id: str | None = Query(default=None, max_length=36),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0, le=10000),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        require_roles(actor, {"admin"}, "inspect authentication security audit events")
+        return query_org_security_audit_events(
+            session,
+            organisation_id=actor.organisation_id,
+            event_type=event_type,
+            outcome=outcome,
+            user_id=user_id,
+            limit=limit,
+            offset=offset,
+        )
 
     @router.get("/api/v1/admin/diagnostics")
     def admin_system_diagnostics(

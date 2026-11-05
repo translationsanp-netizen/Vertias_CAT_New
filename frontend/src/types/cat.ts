@@ -6,6 +6,10 @@ export type UserRole =
   | "reviewer"
   | "client";
 
+export function isOrgAdminRole(role?: UserRole | string | null): boolean {
+  return role === "platform_admin" || role === "admin";
+}
+
 export function isOrgManagerRole(role?: UserRole | string | null): boolean {
   return role === "platform_admin" || role === "admin" || role === "pm";
 }
@@ -56,6 +60,7 @@ export interface ActorSummary {
 export interface AuthMeResponse {
   user: UserProfile;
   auth_method: "session" | "dev_header" | "default_standalone";
+  session_id?: string | null;
   unread_notifications_count: number;
   security_mode: {
     require_authenticated_session: boolean;
@@ -66,8 +71,60 @@ export interface AuthMeResponse {
 export interface LoginResponse {
   access_token: string;
   token_type: "bearer" | string;
+  session_id?: string;
   expires_at: string;
+  idle_expires_at?: string;
   user: UserProfile;
+}
+
+export interface UserSessionItem {
+  id: string;
+  user_id: string;
+  organisation_id: string;
+  is_current: boolean;
+  status: "active" | "revoked" | "expired" | "idle_expired";
+  ip_masked: string;
+  user_agent_summary: string;
+  created_at: string | null;
+  last_active_at: string | null;
+  idle_expires_at: string | null;
+  expires_at: string | null;
+  revoked_at: string | null;
+  revoked_reason: string | null;
+  revoked_by_user_id?: string | null;
+}
+
+export interface UserSessionListResponse {
+  items: UserSessionItem[];
+  current_session_id: string | null;
+  idle_timeout_seconds: number;
+}
+
+export interface SecurityAuditEventItem {
+  id: string;
+  organisation_id: string;
+  event_type: string;
+  outcome: "success" | "failure" | "denied" | "revoked" | string;
+  user_id: string | null;
+  user_display_name: string | null;
+  user_email: string | null;
+  actor_id: string | null;
+  actor_display_name: string | null;
+  actor_role: string | null;
+  session_id: string | null;
+  email_hmac: string | null;
+  ip_hmac: string | null;
+  ip_masked: string;
+  user_agent_summary: string;
+  metadata: Record<string, unknown>;
+  created_at: string | null;
+}
+
+export interface SecurityAuditListResponse {
+  items: SecurityAuditEventItem[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 export function formatUserRoleLabel(role: UserRole | string): string {

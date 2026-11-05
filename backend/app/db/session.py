@@ -13,7 +13,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import DEFAULT_DEV_DEMO_PASSWORD, Settings, get_settings
 from app.db.models import Base, Organisation, User
-from app.security.auth import hash_password, verify_password
+from app.security.auth import hash_password, revoke_user_sessions, verify_password
+from app.services.security_audit_service import record_auth_security_event
 
 
 def normalize_database_url(database_url: str) -> str:
@@ -196,11 +197,29 @@ def seed_default_identities(session: Session, settings: Settings) -> None:
             rotate_default_pw
             and verify_password(DEFAULT_DEV_DEMO_PASSWORD, existing.password_hash)
         ):
+            had_previous_hash = existing.password_hash is not None
             if shared_pw_hash is None:
                 shared_pw_hash = hash_password(settings.default_demo_password)
             existing.password_hash = shared_pw_hash
             if not existing.job_title:
                 existing.job_title = job_title
+            if had_previous_hash:
+                revoked_n = revoke_user_sessions(
+                    session,
+                    user_id=existing.id,
+                    organisation_id=existing.organisation_id,
+                    reason="bootstrap_password_rotated",
+                )
+                record_auth_security_event(
+                    session,
+                    settings,
+                    event_type="auth.password.bootstrap_rotated",
+                    outcome="revoked" if revoked_n else "success",
+                    organisation_id=existing.organisation_id,
+                    user_id=existing.id,
+                    email_for_hmac=existing.email,
+                    metadata={"revoked_sessions_count": revoked_n},
+                )
     session.commit()
 
 

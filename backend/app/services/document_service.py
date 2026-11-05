@@ -47,7 +47,11 @@ from app.filters.docx.exporter import NodeExportInput, reconstruct_docx_package
 from app.filters.docx.parser import parse_docx_package
 from app.interchange.xliff import export_document_xliff12
 from app.qa.engine import evaluate_document_inconsistencies, evaluate_segment_qa, normalize_qa_profile
-from app.security.auth import ActorContext
+from app.security.auth import (
+    ActorContext,
+    ensure_sqlite_immediate_write_tx,
+    revalidate_live_actor,
+)
 from app.security.permissions import (
     assert_segment_access,
     is_org_manager,
@@ -934,69 +938,106 @@ def override_qa_finding(
     finding_id: str,
     reason: str,
     actor: ActorContext,
+    settings: Settings | None = None,
+    _actor_revalidated: bool = False,
 ) -> dict[str, Any]:
     """Allow explicit, audited override of overridable QA warnings/policy findings."""
-    clean_reason = reason.strip()
-    if len(clean_reason) < 3:
-        raise CatDomainError(
-            DiagnosticErrorCode.QA_GATE if hasattr(DiagnosticErrorCode, "QA_GATE") else DiagnosticErrorCode.TAG_SYNTAX_INVALID,
-            "A clear override reason (at least 3 characters) is required for auditability.",
-            stage=ProcessingStage.QA_GATE,
-        )
+    ensure_sqlite_immediate_write_tx(session)
+    if settings is not None and not _actor_revalidated:
+        actor = revalidate_live_actor(session, actor, settings)
 
-    finding = session.get(QaFinding, finding_id)
-    if finding is None:
-        raise CatDomainError(
-            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-            f"QA finding '{finding_id}' not found.",
-            http_status=404,
-        )
-    seg = session.get(Segment, finding.segment_id) if finding.segment_id else None
-    if seg is not None:
-        doc_row, sfv_row, _proj_row = assert_segment_access(session, seg, actor)
-        assert_document_mutable_for_edit(session, sfv_row, document_id=doc_row.id)
-    else:
-        doc_row, sfv_row = resolve_document_and_version(session, finding.document_id, actor)
-        assert_document_mutable_for_edit(session, sfv_row, document_id=doc_row.id)
-
-    if not finding.can_override:
-        raise CatDomainError(
-            DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,
-            f"QA rule '{finding.rule_id}' protects structural/XML integrity and cannot be overridden.",
-            stage=ProcessingStage.QA_GATE,
-            http_status=422,
-            recovery_hint="Fix the broken inline tag, placeholder, or illegal character in the segment.",
-        )
-
-    finding.overridden = True
-    finding.override_reason = clean_reason
-    finding.overridden_by = actor.user_id
-    finding.overridden_at = utcnow()
-    session.flush()
-
-    if seg is not None:
-        active_findings = session.scalars(
-            select(QaFinding).where(
-                QaFinding.segment_id == seg.id,
-                QaFinding.revision_no == seg.current_revision_no,
+    try:
+        clean_reason = reason.strip()
+        if len(clean_reason) < 3:
+            raise CatDomainError(
+                DiagnosticErrorCode.QA_GATE if hasattr(DiagnosticErrorCode, "QA_GATE") else DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+                "A clear override reason (at least 3 characters) is required for auditability.",
+                stage=ProcessingStage.QA_GATE,
             )
-        ).all()
-        seg.has_blocking_qa = any(f.severity == "error" and not f.overridden for f in active_findings)
-        seg.qa_warning_count = sum(1 for f in active_findings if f.severity == "warning" and not f.overridden)
 
-        record_audit_event(
-            session,
-            organisation_id=actor.organisation_id,
-            project_id=seg.project_id,
-            actor_id=actor.user_id,
-            action="qa.finding_overridden",
-            entity_type="qa_finding",
-            entity_id=finding.id,
-            summary=f"Overrode QA rule '{finding.rule_id}' on segment #{seg.ordinal}: {clean_reason}",
-            metadata={"rule_id": finding.rule_id, "segment_id": seg.id, "reason": clean_reason},
+        finding_stmt = (
+            select(QaFinding)
+            .where(QaFinding.id == finding_id)
+            .execution_options(populate_existing=True)
         )
+        if session.get_bind().dialect.name == "postgresql":
+            finding_stmt = finding_stmt.with_for_update()
+        with session.no_autoflush:
+            finding = session.scalar(finding_stmt)
+        if finding is None:
+            raise CatDomainError(
+                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                f"QA finding '{finding_id}' not found.",
+                http_status=404,
+            )
 
-    session.commit()
+        seg: Segment | None = None
+        if finding.segment_id:
+            seg_stmt = (
+                select(Segment)
+                .where(Segment.id == finding.segment_id)
+                .execution_options(populate_existing=True)
+            )
+            if session.get_bind().dialect.name == "postgresql":
+                seg_stmt = seg_stmt.with_for_update()
+            with session.no_autoflush:
+                seg = session.scalar(seg_stmt)
+
+        if seg is not None:
+            doc_row, sfv_row, _proj_row = assert_segment_access(
+                session, seg, actor, rollback_on_error=True
+            )
+            assert_document_mutable_for_edit(
+                session, sfv_row, document_id=doc_row.id, rollback_on_error=True
+            )
+        else:
+            doc_row, sfv_row = resolve_document_and_version(session, finding.document_id, actor)
+            assert_document_mutable_for_edit(
+                session, sfv_row, document_id=doc_row.id, rollback_on_error=True
+            )
+
+        if not finding.can_override:
+            raise CatDomainError(
+                DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,
+                f"QA rule '{finding.rule_id}' protects structural/XML integrity and cannot be overridden.",
+                stage=ProcessingStage.QA_GATE,
+                http_status=422,
+                recovery_hint="Fix the broken inline tag, placeholder, or illegal character in the segment.",
+            )
+
+        finding.overridden = True
+        finding.override_reason = clean_reason
+        finding.overridden_by = actor.user_id
+        finding.overridden_at = utcnow()
+        session.flush()
+
+        if seg is not None:
+            active_findings = session.scalars(
+                select(QaFinding).where(
+                    QaFinding.segment_id == seg.id,
+                    QaFinding.revision_no == seg.current_revision_no,
+                )
+            ).all()
+            seg.has_blocking_qa = any(f.severity == "error" and not f.overridden for f in active_findings)
+            seg.qa_warning_count = sum(1 for f in active_findings if f.severity == "warning" and not f.overridden)
+
+            record_audit_event(
+                session,
+                organisation_id=actor.organisation_id,
+                project_id=seg.project_id,
+                actor_id=actor.user_id,
+                action="qa.finding_overridden",
+                entity_type="qa_finding",
+                entity_id=finding.id,
+                summary=f"Overrode QA rule '{finding.rule_id}' on segment #{seg.ordinal}: {clean_reason}",
+                metadata={"rule_id": finding.rule_id, "segment_id": seg.id, "reason": clean_reason},
+            )
+
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+
     return {
         "finding_id": finding.id,
         "rule_id": finding.rule_id,

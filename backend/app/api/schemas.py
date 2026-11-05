@@ -187,6 +187,10 @@ class AdminUpdateUserRequest(BaseModel):
     reset_password: str | None = Field(default=None, min_length=8, max_length=255)
 
 
+class AdminRevokeUserSessionsRequest(BaseModel):
+    reason: str = Field(default="", max_length=240)
+
+
 class TmBindingItemInput(BaseModel):
     tm_id: str = Field(min_length=1, max_length=64)
     priority: int = Field(default=1, ge=1, le=50)

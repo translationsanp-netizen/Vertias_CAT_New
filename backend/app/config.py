@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import tempfile
 from pathlib import Path
@@ -111,9 +112,14 @@ class Settings(BaseSettings):
     # Concurrency & soft lease settings (Report §20.2)
     segment_lease_seconds: int = 120
 
-    # Authentication & security mode (Directive Area N)
+    # Authentication & security mode (Directive Area N & P0-B WP-1)
     session_secret: str = DEFAULT_DEV_SESSION_SECRET
     session_ttl_hours: int = 24 * 7
+    session_idle_timeout_seconds: int = 12 * 3600  # 12 hours server-enforced idle expiry
+    session_activity_touch_interval_seconds: int = 300  # 5-minute write throttle for last_active_at
+    security_audit_hmac_secret: str = ""  # Optional dedicated root key; otherwise domain-derived from session_secret
+    trust_proxy_headers: bool = False  # Only trust X-Forwarded-For / CF-Connecting-IP when behind verified proxy
+    trusted_proxy_cidrs: str = ""  # Optional comma-separated proxy CIDRs allowed to supply forwarded client IPs
     require_authenticated_session: bool = False
     allow_dev_actor_header: bool = True
 
@@ -128,15 +134,57 @@ class Settings(BaseSettings):
     default_client_id: str = "00000000-0000-4000-8000-000000000014"
     default_demo_password: str = DEFAULT_DEV_DEMO_PASSWORD
 
+    def is_hardened_environment(self) -> bool:
+        env_norm = self.environment.strip().lower()
+        return env_norm in {"staging", "production"} or env_norm.startswith(
+            ("prod", "vercel-production")
+        )
+
     def parsed_cors_origins(self) -> list[str]:
         raw = self.cors_origins.strip()
         if not raw or raw == "*":
             return ["*"]
         return [item.strip().rstrip("/") for item in raw.split(",") if item.strip().rstrip("/")]
 
+    def parsed_trusted_proxy_networks(
+        self,
+    ) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+        """Parse and validate `TMU_CAT_TRUSTED_PROXY_CIDRS` without silently skipping invalid entries."""
+        raw = self.trusted_proxy_cidrs.strip()
+        if not raw:
+            return ()
+        networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+        for token in raw.split(","):
+            entry = token.strip()
+            if not entry:
+                raise ValueError(
+                    "Invalid TMU_CAT_TRUSTED_PROXY_CIDRS: empty CIDR entry in comma-separated list."
+                )
+            if "%" in entry or any(ch.isspace() for ch in entry):
+                raise ValueError(
+                    f"Invalid trusted proxy CIDR '{entry}' in TMU_CAT_TRUSTED_PROXY_CIDRS."
+                )
+            try:
+                net = ipaddress.ip_network(entry, strict=False)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid trusted proxy CIDR '{entry}' in TMU_CAT_TRUSTED_PROXY_CIDRS: {exc}"
+                ) from exc
+            networks.append(net)
+        return tuple(networks)
+
     def validate_deployment_security(self) -> None:
-        """Fail fast if staging/production boots with insecure dev defaults or incomplete R2 config."""
-        env_norm = self.environment.strip().lower()
+        """Fail fast if staging/production boots with insecure dev defaults or invalid proxy/R2 config."""
+        if self.session_ttl_hours < 1:
+            raise ValueError("TMU_CAT_SESSION_TTL_HOURS must be at least 1 hour.")
+        if self.session_idle_timeout_seconds < 1:
+            raise ValueError("TMU_CAT_SESSION_IDLE_TIMEOUT_SECONDS must be positive.")
+        if self.session_activity_touch_interval_seconds < 1:
+            raise ValueError("TMU_CAT_SESSION_ACTIVITY_TOUCH_INTERVAL_SECONDS must be positive.")
+
+        # Validate all configured trusted proxy CIDRs eagerly at startup in every environment.
+        trusted_networks = self.parsed_trusted_proxy_networks()
+
         backend_norm = self.storage_backend.strip().lower()
         if backend_norm not in {"local", "r2"}:
             raise ValueError(
@@ -157,7 +205,7 @@ class Settings(BaseSettings):
                 raise ValueError(
                     f"Cloudflare R2 storage backend requires environment variables: {', '.join(missing)}"
                 )
-        if env_norm in {"staging", "production"}:
+        if self.is_hardened_environment():
             if (
                 self.session_secret == DEFAULT_DEV_SESSION_SECRET
                 or len(self.session_secret.strip()) < 32
@@ -186,6 +234,17 @@ class Settings(BaseSettings):
             if not origins or "*" in origins:
                 raise ValueError(
                     f"Refusing to start in '{self.environment}' with wildcard or empty TMU_CAT_CORS_ORIGINS."
+                )
+            if self.security_audit_hmac_secret and len(self.security_audit_hmac_secret.strip()) < 32:
+                raise ValueError(
+                    f"Refusing to start in '{self.environment}' with short "
+                    "TMU_CAT_SECURITY_AUDIT_HMAC_SECRET (minimum 32 random characters required when set)."
+                )
+            if self.trust_proxy_headers and not trusted_networks:
+                raise ValueError(
+                    f"Refusing to start in '{self.environment}' with TMU_CAT_TRUST_PROXY_HEADERS=true "
+                    "and empty TMU_CAT_TRUSTED_PROXY_CIDRS. Configure explicit proxy CIDR ranges or keep "
+                    "TMU_CAT_TRUST_PROXY_HEADERS=false."
                 )
 
 

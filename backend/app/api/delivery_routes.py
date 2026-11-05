@@ -15,7 +15,7 @@ from starlette.background import BackgroundTask
 from app.config import Settings
 from app.db.models import Artifact, DeliveryPackage
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
-from app.security.auth import ActorContext, require_roles
+from app.security.auth import ActorContext, require_roles, revalidate_live_actor
 from app.services.delivery_service import (
     acknowledge_delivery_package,
     attach_supporting_file_to_package,
@@ -126,6 +126,7 @@ def build_delivery_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         return create_delivery_package(
             session,
             project_id=project_id,
@@ -161,6 +162,7 @@ def build_delivery_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         return update_delivery_package_metadata(
             session,
             package_id=package_id,
@@ -182,6 +184,7 @@ def build_delivery_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         return attach_supporting_file_to_package(
             session,
             package_id=package_id,
@@ -198,6 +201,7 @@ def build_delivery_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         return transition_delivery_package(
             session,
             package_id=package_id,
@@ -214,6 +218,7 @@ def build_delivery_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         return acknowledge_delivery_package(
             session,
             package_id=package_id,
@@ -328,6 +333,7 @@ def build_delivery_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         return update_project_client_access(
             session,
             project_id=project_id,
@@ -368,6 +374,7 @@ def build_delivery_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         return acknowledge_delivery_package(
             session,
             package_id=package_id,
@@ -393,6 +400,7 @@ def build_delivery_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        actor = revalidate_live_actor(session, actor, settings)
         return reopen_document_for_revision(
             session,
             document_id=document_id,

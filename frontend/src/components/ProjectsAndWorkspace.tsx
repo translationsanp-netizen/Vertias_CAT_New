@@ -34,7 +34,7 @@ import {
   formatDeliveryStatusLabel,
   formatLifecycleStageLabel,
 } from "./DeliveryAndHandoverViews";
-import { isOrgManagerRole } from "../types/cat";
+import { isOrgAdminRole, isOrgManagerRole } from "../types/cat";
 import type {
   ActorSummary,
   DeliveryPackageDto,
@@ -2221,7 +2221,7 @@ export const ProjectDetailView: React.FC<{
                   )}
                 </div>
 
-                {currentRole === "admin" && (
+                {isOrgAdminRole(currentRole) && (
                   <div style={{ borderTop: "1px solid var(--border)", paddingTop: 12 }}>
                     <div style={{ fontWeight: 600, color: "var(--danger)", marginBottom: 4 }}>
                       Permanent Deletion (Administrator Only)
