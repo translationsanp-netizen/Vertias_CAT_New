@@ -118,7 +118,12 @@ export const RequireAuth: React.FC<RequireAuthProps> = ({ allowedRoles, children
     return <SessionLoadingScreen message="Redirecting to sign in…" />;
   }
 
-  if (allowedRoles && !allowedRoles.includes(auth.user.role)) {
+  const roleSatisfied =
+    !allowedRoles ||
+    allowedRoles.includes(auth.user.role) ||
+    (auth.user.role === "platform_admin" && allowedRoles.includes("admin"));
+
+  if (!roleSatisfied && allowedRoles) {
     return (
       <div className="page-container" data-testid="role-access-restricted">
         <div

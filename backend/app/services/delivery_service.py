@@ -52,6 +52,18 @@ from app.domain.lifecycle import (
     derive_document_lifecycle_summary,
 )
 from app.security.auth import ActorContext, require_roles
+from app.security.permissions import (
+    ELIGIBLE_DELIVERY_RECIPIENT_ROLES,
+    emit_org_notification,
+    is_org_manager,
+    is_platform_operator,
+    is_project_accessible_to_actor,
+    is_sfv_accessible_to_actor,
+    is_sfv_reviewer_assigned,
+    require_project_management_permission,
+    require_review_permission,
+    validate_org_user_assignment,
+)
 from app.services.audit_service import record_audit_event
 from app.services.document_service import (
     export_document_docx,
@@ -614,13 +626,14 @@ def create_delivery_package(
 
     recipient_user: User | None = None
     if recipient_user_id and recipient_user_id.strip():
-        recipient_user = session.get(User, recipient_user_id.strip())
-        if recipient_user is None or recipient_user.organisation_id != actor.organisation_id:
-            raise CatDomainError(
-                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-                "Selected recipient user account was not found in this organisation.",
-                http_status=404,
-            )
+        recipient_user = validate_org_user_assignment(
+            session,
+            recipient_user_id.strip(),
+            organisation_id=actor.organisation_id,
+            allowed_roles=ELIGIBLE_DELIVERY_RECIPIENT_ROLES,
+            field_label="delivery recipient",
+        )
+        assert recipient_user is not None
         if not recipient_name.strip():
             recipient_name = recipient_user.display_name
         if not recipient_email.strip():
@@ -1105,6 +1118,7 @@ def attach_supporting_file_to_package(
         summary=f"Attached supporting file '{safe_name}' to {pkg.delivery_ref}.",
     )
     session.commit()
+    session.expire(pkg, ["items", "events"])
     return get_delivery_package_detail(session, package_id=pkg.id, actor=actor)
 
 
@@ -1154,13 +1168,14 @@ def update_delivery_package_metadata(
         if recipient_user_id == "":
             pkg.recipient_user_id = None
         else:
-            r_user = session.get(User, recipient_user_id.strip())
-            if r_user is None or r_user.organisation_id != actor.organisation_id:
-                raise CatDomainError(
-                    DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-                    "Recipient user not found in organisation.",
-                    http_status=404,
-                )
+            r_user = validate_org_user_assignment(
+                session,
+                recipient_user_id.strip(),
+                organisation_id=actor.organisation_id,
+                allowed_roles=ELIGIBLE_DELIVERY_RECIPIENT_ROLES,
+                field_label="delivery recipient",
+            )
+            assert r_user is not None
             pkg.recipient_user_id = r_user.id
             if not (recipient_name or pkg.recipient_name):
                 pkg.recipient_name = r_user.display_name
@@ -1455,15 +1470,15 @@ def transition_delivery_package(
             client_user_ids.add(pkg.recipient_user_id)
         for cuid in client_user_ids:
             if cuid != actor.user_id:
-                session.add(
-                    Notification(
-                        organisation_id=actor.organisation_id,
-                        recipient_user_id=cuid,
-                        kind="delivery_released",
-                        title=f"Delivery Ready: {pkg.delivery_ref}",
-                        body=f"'{pkg.title}' ({pkg.document_count} file(s)) has been delivered for handover review and acknowledgement.",
-                        link_path="/handover",
-                    )
+                emit_org_notification(
+                    session,
+                    organisation_id=actor.organisation_id,
+                    recipient_user_id=cuid,
+                    kind="delivery_released",
+                    title=f"Delivery Ready: {pkg.delivery_ref}",
+                    body=f"'{pkg.title}' ({pkg.document_count} file(s)) has been delivered for handover review and acknowledgement.",
+                    link_path="/handover",
+                    allow_client_recipient=True,
                 )
 
     session.add(
@@ -1498,6 +1513,7 @@ def transition_delivery_package(
         metadata={"delivery_ref": pkg.delivery_ref, "from": prev_status, "to": clean_target},
     )
     session.commit()
+    session.expire(pkg, ["items", "events"])
     return get_delivery_package_detail(session, package_id=pkg.id, actor=actor)
 
 
@@ -1510,7 +1526,7 @@ def is_client_authorized_for_package(
 ) -> bool:
     if pkg.organisation_id != actor.organisation_id:
         return False
-    if actor.role in {"admin", "pm"}:
+    if is_org_manager(actor):
         return True
     if actor.role != "client":
         return False
@@ -1535,7 +1551,7 @@ def authorize_artifact_download(
     actor: ActorContext,
     artifact: Artifact,
 ) -> None:
-    """Enforce role, org, lifecycle, and project/package download authorization."""
+    """Enforce role, org, assignment, lifecycle, and project/package download authorization."""
     if artifact.organisation_id != actor.organisation_id:
         raise CatDomainError(
             DiagnosticErrorCode.RESOURCE_NOT_FOUND,
@@ -1543,6 +1559,17 @@ def authorize_artifact_download(
             http_status=404,
         )
     if artifact.lifecycle_state in {"rejected", "quarantined", "archived"}:
+        if not is_org_manager(actor):
+            # Avoid leaking lifecycle state of unassigned artifacts to linguists/clients
+            proj_chk = session.get(Project, artifact.project_id) if artifact.project_id else None
+            if actor.role in {"translator", "reviewer"} and (
+                proj_chk is None or not is_project_accessible_to_actor(session, proj_chk, actor)
+            ):
+                raise CatDomainError(
+                    DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                    f"Artifact '{artifact.id}' not found.",
+                    http_status=404,
+                )
         raise CatDomainError(
             DiagnosticErrorCode.ARTIFACT_MISSING,
             f"Artifact '{artifact.id}' is {artifact.lifecycle_state} and unavailable for download.",
@@ -1551,8 +1578,85 @@ def authorize_artifact_download(
             recovery_hint="Request an active delivery package from your Project Manager.",
         )
 
-    if actor.role != "client":
+    if is_org_manager(actor):
         return
+
+    if actor.role in {"translator", "reviewer"}:
+        if artifact.kind in {"delivery_package", "delivery_manifest", "delivery_support", "supporting_file"}:
+            proj_row = session.get(Project, artifact.project_id) if artifact.project_id else None
+            if proj_row is None or not is_project_accessible_to_actor(session, proj_row, actor):
+                raise CatDomainError(
+                    DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                    f"Artifact '{artifact.id}' not found.",
+                    http_status=404,
+                )
+            raise CatDomainError(
+                DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                "Delivery packages and client handover manifests are restricted to Project Managers and Administrators.",
+                stage=ProcessingStage.ARTIFACT_VERIFY,
+                http_status=403,
+            )
+
+        # Source / skeleton artifacts: allowed only when the SourceFileVersion is assigned to `actor`
+        src_sfvs = list(
+            session.scalars(
+                select(SourceFileVersion).where(
+                    SourceFileVersion.organisation_id == actor.organisation_id,
+                    SourceFileVersion.source_artifact_id == artifact.id,
+                )
+            ).all()
+        )
+        for sfv in src_sfvs:
+            proj = session.get(Project, sfv.project_id)
+            if proj is not None and is_sfv_accessible_to_actor(sfv, proj, actor):
+                return
+
+        # Exported deliverable (.docx / .xliff): allowed only on assigned document AND
+        # either exported by this linguist themselves OR inspected by the assigned reviewer
+        exp_rows = list(
+            session.scalars(
+                select(ExportDelivery).where(
+                    ExportDelivery.organisation_id == actor.organisation_id,
+                    ExportDelivery.artifact_id == artifact.id,
+                )
+            ).all()
+        )
+        saw_assigned_doc_other_author = False
+        for exp in exp_rows:
+            sfv = session.get(SourceFileVersion, exp.source_file_version_id) if exp.source_file_version_id else None
+            if sfv is None and exp.document_id:
+                doc_m = session.get(DocumentModel, exp.document_id)
+                sfv = session.get(SourceFileVersion, doc_m.source_file_version_id) if doc_m else None
+            proj = session.get(Project, exp.project_id) if exp.project_id else None
+            if sfv is not None and proj is not None and is_sfv_accessible_to_actor(sfv, proj, actor):
+                if exp.exported_by == actor.user_id or (
+                    actor.role == "reviewer" and is_sfv_reviewer_assigned(sfv, proj, actor.user_id)
+                ):
+                    return
+                saw_assigned_doc_other_author = True
+
+        if saw_assigned_doc_other_author:
+            raise CatDomainError(
+                DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                "You are not authorized to download an export artifact generated by another user.",
+                stage=ProcessingStage.ARTIFACT_VERIFY,
+                http_status=403,
+                recovery_hint="Generate your own validated export from the CAT Editor or contact your Project Manager.",
+            )
+
+        raise CatDomainError(
+            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+            f"Artifact '{artifact.id}' not found.",
+            http_status=404,
+        )
+
+    if actor.role != "client":
+        raise CatDomainError(
+            DiagnosticErrorCode.AUTHORIZATION_DENIED,
+            "You are not authorized to download this artifact.",
+            stage=ProcessingStage.ARTIFACT_VERIFY,
+            http_status=403,
+        )
 
     # Client accounts may ONLY download artifacts explicitly bound to an authorized delivered/acknowledged/revised package
     pkg_rows = list(
@@ -1619,7 +1723,7 @@ def acknowledge_delivery_package(
                 stage=ProcessingStage.DELIVERY_PACKAGE,
                 http_status=403,
             )
-    elif actor.role not in {"admin", "pm"}:
+    elif not is_org_manager(actor):
         require_roles(actor, {"client", "pm", "admin"}, "acknowledge delivery package")
 
     if pkg.status == "acknowledged":
@@ -1699,15 +1803,14 @@ def acknowledge_delivery_package(
         if uid and uid != actor.user_id
     }
     for iuid in notify_internal_ids:
-        session.add(
-            Notification(
-                organisation_id=actor.organisation_id,
-                recipient_user_id=iuid,
-                kind="delivery_acknowledged",
-                title=f"Acknowledged: {pkg.delivery_ref}",
-                body=f"{signer_name} acknowledged receipt & acceptance of {pkg.delivery_ref}.",
-                link_path=f"/deliveries?package={pkg.id}",
-            )
+        emit_org_notification(
+            session,
+            organisation_id=actor.organisation_id,
+            recipient_user_id=iuid,
+            kind="delivery_acknowledged",
+            title=f"Acknowledged: {pkg.delivery_ref}",
+            body=f"{signer_name} acknowledged receipt & acceptance of {pkg.delivery_ref}.",
+            link_path=f"/deliveries?package={pkg.id}",
         )
 
     session.add(
@@ -1755,7 +1858,7 @@ def reopen_document_for_revision(
     actor: ActorContext,
 ) -> dict[str, Any]:
     """Open an approved, delivered, or acknowledged document for a controlled revision cycle."""
-    require_roles(actor, {"reviewer", "pm", "admin"}, "reopen document for revision")
+    require_review_permission(actor, "reopen document for revision")
     clean_reason = reason.strip()
     if len(clean_reason) < 3:
         raise CatDomainError(
@@ -1767,6 +1870,15 @@ def reopen_document_for_revision(
     doc, sfv = resolve_document_and_version(session, document_id, actor)
     proj = session.get(Project, sfv.project_id)
     assert proj is not None
+
+    if sfv.workflow_status in {"delivered", "acknowledged"}:
+        require_project_management_permission(actor, "reopen delivered document for revision")
+    elif not is_sfv_accessible_to_actor(sfv, proj, actor, require_reviewer_assignment=True):
+        raise CatDomainError(
+            DiagnosticErrorCode.AUTHORIZATION_DENIED,
+            "You are not assigned as the reviewer for this document.",
+            http_status=403,
+        )
 
     if sfv.state == "superseded":
         raise CatDomainError(
@@ -1827,15 +1939,14 @@ def reopen_document_for_revision(
     )
 
     for recipient_uid in {sfv.assigned_translator_id, sfv.assigned_reviewer_id} - {None, actor.user_id}:
-        session.add(
-            Notification(
-                organisation_id=actor.organisation_id,
-                recipient_user_id=str(recipient_uid),
-                kind="revision_opened",
-                title=f"Revision Opened: {sfv.logical_filename}",
-                body=clean_reason,
-                link_path=f"/projects/{proj.id}/documents/{doc.id}/editor",
-            )
+        emit_org_notification(
+            session,
+            organisation_id=actor.organisation_id,
+            recipient_user_id=str(recipient_uid),
+            kind="revision_opened",
+            title=f"Revision Opened: {sfv.logical_filename}",
+            body=clean_reason,
+            link_path=f"/projects/{proj.id}/documents/{doc.id}/editor",
         )
 
     record_audit_event(
@@ -1860,6 +1971,8 @@ def get_document_lifecycle_details(
 ) -> dict[str, Any]:
     """Return complete auditable lifecycle lineage for a document."""
     doc, sfv = resolve_document_and_version(session, document_id, actor)
+    proj = session.get(Project, sfv.project_id)
+    assert proj is not None
     doc_summary = get_document_details(session, doc.id, actor)
     live_digest, seg_snap = compute_document_content_sha256(session, doc.id)
 
@@ -1868,7 +1981,7 @@ def get_document_lifecycle_details(
         and (not sfv.approved_content_sha256 or sfv.approved_content_sha256 == live_digest)
     )
 
-    all_versions = list(
+    raw_versions = list(
         session.scalars(
             select(SourceFileVersion)
             .where(
@@ -1877,6 +1990,11 @@ def get_document_lifecycle_details(
             )
             .order_by(SourceFileVersion.version_number.desc())
         ).all()
+    )
+    all_versions = (
+        raw_versions
+        if is_org_manager(actor)
+        else [v for v in raw_versions if is_sfv_accessible_to_actor(v, proj, actor)]
     )
     version_models = {
         dm.source_file_version_id: dm.id
@@ -2130,7 +2248,7 @@ def list_delivery_packages(
     date_to: str | None = None,
 ) -> dict[str, Any]:
     """List internal delivery packages with batched project/user lookups."""
-    require_roles(actor, {"admin", "pm", "reviewer", "translator"}, "view delivery packages")
+    require_roles(actor, {"admin", "pm"}, "view delivery packages")
 
     stmt = (
         select(DeliveryPackage)
@@ -2235,7 +2353,7 @@ def get_delivery_package_detail(
     package_id: str,
     actor: ActorContext,
 ) -> dict[str, Any]:
-    require_roles(actor, {"admin", "pm", "reviewer", "translator"}, "inspect delivery package")
+    require_roles(actor, {"admin", "pm"}, "inspect delivery package")
     pkg = session.scalar(
         select(DeliveryPackage)
         .where(
@@ -2243,6 +2361,7 @@ def get_delivery_package_detail(
             DeliveryPackage.organisation_id == actor.organisation_id,
         )
         .options(selectinload(DeliveryPackage.items), selectinload(DeliveryPackage.events))
+        .execution_options(populate_existing=True)
     )
     if pkg is None:
         raise CatDomainError(
@@ -2482,7 +2601,7 @@ def list_client_handover_deliveries(
     for r in rows:
         can_ack = (
             True
-            if actor.role in {"admin", "pm"}
+            if is_org_manager(actor)
             else (r.recipient_user_id == actor.user_id or ack_by_project.get(r.project_id, False))
         )
         items_out.append(
@@ -2653,19 +2772,17 @@ def update_project_client_access(
         if uid:
             desired[uid] = bool(g.get("can_acknowledge", True))
 
-    if desired:
-        valid_clients = {
-            u.id
-            for u in session.scalars(
-                select(User).where(
-                    User.id.in_(set(desired.keys())),
-                    User.organisation_id == actor.organisation_id,
-                    User.role == "client",
-                )
-            ).all()
-        }
-    else:
-        valid_clients = set()
+    valid_clients: set[str] = set()
+    for uid in desired:
+        validated_client = validate_org_user_assignment(
+            session,
+            uid,
+            organisation_id=actor.organisation_id,
+            allowed_roles={"client"},
+            field_label="project client member",
+        )
+        assert validated_client is not None
+        valid_clients.add(validated_client.id)
 
     for uid, row in list(existing.items()):
         if uid not in valid_clients:
@@ -2716,7 +2833,7 @@ def build_delivery_operations_report(
     search: str | None = None,
 ) -> dict[str, Any]:
     """Batched operational delivery & handover reporting (strictly <= 7 SQL queries)."""
-    require_roles(actor, {"admin", "pm", "reviewer"}, "view delivery reporting")
+    require_project_management_permission(actor, "view delivery reporting")
 
     # Query 1: All non-archived projects in org
     projects = list(

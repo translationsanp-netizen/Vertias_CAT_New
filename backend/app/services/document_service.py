@@ -32,7 +32,10 @@ from app.db.models import (
 )
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.domain.identifiers import is_rtl_locale
-from app.domain.lifecycle import derive_document_lifecycle_summary
+from app.domain.lifecycle import (
+    assert_document_mutable_for_edit,
+    derive_document_lifecycle_summary,
+)
 from app.domain.tags import (
     TagSpec,
     extract_tag_tokens_snapshot,
@@ -45,6 +48,13 @@ from app.filters.docx.parser import parse_docx_package
 from app.interchange.xliff import export_document_xliff12
 from app.qa.engine import evaluate_document_inconsistencies, evaluate_segment_qa, normalize_qa_profile
 from app.security.auth import ActorContext
+from app.security.permissions import (
+    assert_segment_access,
+    is_org_manager,
+    is_sfv_accessible_to_actor,
+    require_project_management_permission,
+    sfv_assignment_predicate,
+)
 from app.services.audit_service import record_audit_event
 from app.services.project_resources import get_project_termbase_cascade, get_project_tm_cascade
 from app.services.term_service import build_termbase_matcher
@@ -71,17 +81,18 @@ def resolve_document_and_version(
             http_status=404,
         )
     sfv = session.get(SourceFileVersion, doc.source_file_version_id)
-    if sfv is None:
+    if sfv is None or sfv.organisation_id != actor.organisation_id:
         raise CatDomainError(
             DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-            f"Source version for document '{doc.id}' not found.",
+            f"Document '{document_or_version_id}' not found.",
             http_status=404,
         )
-    if sfv.organisation_id != actor.organisation_id:
+    proj = session.get(Project, sfv.project_id)
+    if proj is None or not is_sfv_accessible_to_actor(sfv, proj, actor):
         raise CatDomainError(
-            DiagnosticErrorCode.AUTHORIZATION_DENIED,
-            "Access denied to document.",
-            http_status=403,
+            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+            f"Document '{document_or_version_id}' not found.",
+            http_status=404,
         )
     return doc, sfv
 
@@ -103,6 +114,7 @@ def ingest_docx_into_project(
     If parsing or validation fails at any stage, partial document/segment state is rolled
     back and a structured failed ProcessingJob record is persisted with stage + error_code.
     """
+    require_project_management_permission(actor, "upload or supersede project source document")
     project = session.get(Project, project_id)
     if project is None or project.organisation_id != actor.organisation_id:
         raise CatDomainError(
@@ -432,14 +444,17 @@ def ingest_docx_into_project(
 def serialize_project_summaries_batch(
     session: Session,
     projects: Sequence[Project],
+    *,
+    actor: ActorContext | None = None,
 ) -> list[dict[str, Any]]:
     """Serialize project summaries in O(1) batched SQL queries without N+1 per-project joins."""
     if not projects:
         return []
 
     project_ids = [p.id for p in projects]
+    filter_by_assignment = actor is not None and not is_org_manager(actor)
 
-    sfv_counts_rows = session.execute(
+    sfv_counts_stmt = (
         select(
             SourceFileVersion.project_id,
             SourceFileVersion.state,
@@ -450,7 +465,12 @@ def serialize_project_summaries_batch(
             SourceFileVersion.state.in_(["ready", "superseded"]),
         )
         .group_by(SourceFileVersion.project_id, SourceFileVersion.state)
-    ).all()
+    )
+    if filter_by_assignment and actor is not None:
+        sfv_counts_stmt = sfv_counts_stmt.join(
+            Project, Project.id == SourceFileVersion.project_id
+        ).where(sfv_assignment_predicate(actor))
+    sfv_counts_rows = session.execute(sfv_counts_stmt).all()
     ready_docs_by_proj: dict[str, int] = {}
     superseded_by_proj: dict[str, int] = {}
     for pid, st, cnt in sfv_counts_rows:
@@ -459,20 +479,29 @@ def serialize_project_summaries_batch(
         elif st == "superseded":
             superseded_by_proj[pid] = int(cnt)
 
+    failed_jobs_stmt = (
+        select(ProcessingJob.project_id, func.count(ProcessingJob.id))
+        .where(
+            ProcessingJob.project_id.in_(project_ids),
+            ProcessingJob.state.in_(["failed_retryable", "failed_final"]),
+        )
+        .group_by(ProcessingJob.project_id)
+    )
+    if filter_by_assignment and actor is not None:
+        failed_jobs_stmt = (
+            failed_jobs_stmt.join(
+                SourceFileVersion, SourceFileVersion.id == ProcessingJob.source_file_version_id
+            )
+            .join(Project, Project.id == SourceFileVersion.project_id)
+            .where(sfv_assignment_predicate(actor))
+        )
     failed_jobs_by_proj = {
         pid: int(cnt)
-        for pid, cnt in session.execute(
-            select(ProcessingJob.project_id, func.count(ProcessingJob.id))
-            .where(
-                ProcessingJob.project_id.in_(project_ids),
-                ProcessingJob.state.in_(["failed_retryable", "failed_final"]),
-            )
-            .group_by(ProcessingJob.project_id)
-        ).all()
+        for pid, cnt in session.execute(failed_jobs_stmt).all()
         if pid is not None
     }
 
-    seg_agg_rows = session.execute(
+    seg_agg_stmt = (
         select(
             SourceFileVersion.project_id,
             Segment.status,
@@ -486,7 +515,12 @@ def serialize_project_summaries_batch(
             SourceFileVersion.state == "ready",
         )
         .group_by(SourceFileVersion.project_id, Segment.status)
-    ).all()
+    )
+    if filter_by_assignment and actor is not None:
+        seg_agg_stmt = seg_agg_stmt.join(
+            Project, Project.id == SourceFileVersion.project_id
+        ).where(sfv_assignment_predicate(actor))
+    seg_agg_rows = session.execute(seg_agg_stmt).all()
 
     total_segs_by_proj: dict[str, int] = {}
     confirmed_segs_by_proj: dict[str, int] = {}
@@ -505,7 +539,7 @@ def serialize_project_summaries_batch(
         if st in {"reviewed", "locked"}:
             reviewed_segs_by_proj[pid] = reviewed_segs_by_proj.get(pid, 0) + c
 
-    qa_agg_rows = session.execute(
+    qa_agg_stmt = (
         select(
             SourceFileVersion.project_id,
             QaFinding.severity,
@@ -522,7 +556,12 @@ def serialize_project_summaries_batch(
             QaFinding.severity.in_(["error", "warning"]),
         )
         .group_by(SourceFileVersion.project_id, QaFinding.severity)
-    ).all()
+    )
+    if filter_by_assignment and actor is not None:
+        qa_agg_stmt = qa_agg_stmt.join(
+            Project, Project.id == SourceFileVersion.project_id
+        ).where(sfv_assignment_predicate(actor))
+    qa_agg_rows = session.execute(qa_agg_stmt).all()
 
     qa_errors_by_proj: dict[str, int] = {}
     qa_warnings_by_proj: dict[str, int] = {}
@@ -606,8 +645,13 @@ def serialize_project_summaries_batch(
     return out
 
 
-def serialize_project_summary(session: Session, project: Project) -> dict[str, Any]:
-    return serialize_project_summaries_batch(session, [project])[0]
+def serialize_project_summary(
+    session: Session,
+    project: Project,
+    *,
+    actor: ActorContext | None = None,
+) -> dict[str, Any]:
+    return serialize_project_summaries_batch(session, [project], actor=actor)[0]
 
 
 def get_documents_details_batch(
@@ -869,12 +913,19 @@ def get_documents_details_batch(
 
 def get_document_details(session: Session, document_id: str, actor: ActorContext) -> dict[str, Any]:
     doc, sfv = resolve_document_and_version(session, document_id, actor)
-    return get_documents_details_batch(
+    batch = get_documents_details_batch(
         session,
         [sfv],
         actor,
         docs_by_sfv_id={sfv.id: doc},
-    )[sfv.id]
+    )
+    if sfv.id not in batch:
+        raise CatDomainError(
+            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+            f"Document '{document_id}' not found.",
+            http_status=404,
+        )
+    return batch[sfv.id]
 
 
 def override_qa_finding(
@@ -900,6 +951,14 @@ def override_qa_finding(
             f"QA finding '{finding_id}' not found.",
             http_status=404,
         )
+    seg = session.get(Segment, finding.segment_id) if finding.segment_id else None
+    if seg is not None:
+        doc_row, sfv_row, _proj_row = assert_segment_access(session, seg, actor)
+        assert_document_mutable_for_edit(session, sfv_row, document_id=doc_row.id)
+    else:
+        doc_row, sfv_row = resolve_document_and_version(session, finding.document_id, actor)
+        assert_document_mutable_for_edit(session, sfv_row, document_id=doc_row.id)
+
     if not finding.can_override:
         raise CatDomainError(
             DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,
@@ -907,14 +966,6 @@ def override_qa_finding(
             stage=ProcessingStage.QA_GATE,
             http_status=422,
             recovery_hint="Fix the broken inline tag, placeholder, or illegal character in the segment.",
-        )
-
-    seg = session.get(Segment, finding.segment_id) if finding.segment_id else None
-    if seg is not None and seg.organisation_id != actor.organisation_id:
-        raise CatDomainError(
-            DiagnosticErrorCode.AUTHORIZATION_DENIED,
-            "Access denied.",
-            http_status=403,
         )
 
     finding.overridden = True
@@ -1200,6 +1251,7 @@ def rerun_document_qa(
 ) -> dict[str, Any]:
     """Re-evaluate segment, terminology, and document-level inconsistency QA across all segments."""
     doc, sfv = resolve_document_and_version(session, document_id, actor)
+    assert_document_mutable_for_edit(session, sfv, document_id=doc.id)
     project = session.get(Project, sfv.project_id)
     assert project is not None
 
@@ -1546,6 +1598,7 @@ def pretranslate_document_from_tm(
 ) -> dict[str, Any]:
     """Batch pre-translate eligible segments from the Project TM cascade with inline-tag & QA safety."""
     doc, sfv = resolve_document_and_version(session, document_id, actor)
+    assert_document_mutable_for_edit(session, sfv, document_id=doc.id)
     if sfv.workflow_status == "approved":
         raise CatDomainError(
             DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,

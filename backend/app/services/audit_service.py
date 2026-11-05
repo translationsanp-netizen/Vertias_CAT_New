@@ -6,7 +6,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.db.models import AuditEvent
+from app.db.models import AuditEvent, Project
 
 
 def record_audit_event(
@@ -21,8 +21,14 @@ def record_audit_event(
     summary: str,
     metadata: dict[str, Any] | None = None,
 ) -> AuditEvent:
+    resolved_org_id = organisation_id
+    if project_id:
+        proj = session.get(Project, project_id)
+        if proj is not None:
+            resolved_org_id = proj.organisation_id
+
     ev = AuditEvent(
-        organisation_id=organisation_id,
+        organisation_id=resolved_org_id,
         project_id=project_id,
         actor_id=actor_id,
         action=action,

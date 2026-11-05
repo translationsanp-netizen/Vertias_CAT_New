@@ -1,0 +1,75 @@
+# Copy to .github/workflows/postgresql16-ci.yml using a token with `workflows` scope.
+name: Backend SQLite + PostgreSQL 16 & Frontend Security CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  sqlite-and-postgres16:
+    name: Pytest (SQLite + Live PostgreSQL 16) & Alembic 0001..0008
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres_ci_password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install backend & dev dependencies
+        working-directory: backend
+        run: |
+          python -m venv .venv
+          ./.venv/bin/pip install --upgrade pip
+          ./.venv/bin/pip install -e ".[dev]"
+
+      - name: Run SQLite reversible migration check
+        run: ./scripts/verify_migrations.sh
+
+      - name: Run Live PostgreSQL 16 security & migration verification (with pg_trgm)
+        env:
+          TMU_CAT_TEST_POSTGRES_URL: postgresql://postgres:postgres_ci_password@127.0.0.1:5432/postgres
+        run: ./scripts/verify_postgres16.sh
+
+      - name: Run complete backend suite
+        working-directory: backend
+        env:
+          TMU_CAT_TEST_POSTGRES_URL: postgresql://postgres:postgres_ci_password@127.0.0.1:5432/postgres
+        run: ./.venv/bin/pytest -v
+
+  frontend-build-and-tests:
+    name: Frontend TypeScript, Vite Build & Vitest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install, Typecheck, Test, and Build Frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build

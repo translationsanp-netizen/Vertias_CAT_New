@@ -69,7 +69,11 @@ from app.db.models import (
     utcnow,
 )
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
-from app.domain.lifecycle import compute_document_content_sha256
+from app.domain.lifecycle import (
+    assert_document_mutable_for_edit,
+    compute_document_content_sha256,
+    invalidate_document_approval_if_needed,
+)
 from app.domain.identifiers import (
     canonicalize_bcp47,
     compute_source_hash,
@@ -85,6 +89,28 @@ from app.security.auth import (
     require_roles,
     revoke_session_by_token,
     verify_password,
+)
+from app.security.permissions import (
+    ELIGIBLE_PM_ROLES,
+    ELIGIBLE_REVIEWER_ASSIGNEE_ROLES,
+    ELIGIBLE_TRANSLATOR_ASSIGNEE_ROLES,
+    apply_audit_event_visibility_filter,
+    apply_project_assignment_filter,
+    assert_segment_access,
+    emit_org_notification,
+    get_accessible_project_ids,
+    get_accessible_termbase_ids,
+    get_accessible_tm_ids,
+    is_org_manager,
+    is_sfv_accessible_to_actor,
+    require_project_access,
+    require_project_management_permission,
+    require_resource_management_permission,
+    require_review_permission,
+    require_tm_read_access,
+    validate_org_termbase_reference,
+    validate_org_tm_reference,
+    validate_org_user_assignment,
 )
 from app.services.audit_service import record_audit_event
 from app.services.document_service import (
@@ -248,6 +274,7 @@ def build_enterprise_router(
         assert user is not None
         unread_notifications = session.scalar(
             select(func.count(Notification.id)).where(
+                Notification.organisation_id == actor.organisation_id,
                 Notification.recipient_user_id == user.id,
                 Notification.is_read.is_(False),
             )
@@ -317,12 +344,12 @@ def build_enterprise_router(
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
         now = utcnow()
-        projects = session.scalars(
-            select(Project)
-            .where(Project.organisation_id == actor.organisation_id)
-            .order_by(Project.updated_at.desc())
-        ).all()
-        project_summaries = serialize_project_summaries_batch(session, projects)
+        proj_stmt = apply_project_assignment_filter(
+            select(Project).where(Project.organisation_id == actor.organisation_id),
+            actor,
+        )
+        projects = session.scalars(proj_stmt.order_by(Project.updated_at.desc())).all()
+        project_summaries = serialize_project_summaries_batch(session, projects, actor=actor)
         active_projects = [ps for ps in project_summaries if ps["status"] != "archived"]
 
         ready_sfvs = session.scalars(
@@ -336,8 +363,11 @@ def build_enterprise_router(
 
         projects_by_id = {p.id: p for p in projects}
         candidate_sfvs = [
-            sfv for sfv in ready_sfvs
-            if sfv.project_id in projects_by_id and projects_by_id[sfv.project_id].status != "archived"
+            sfv
+            for sfv in ready_sfvs
+            if sfv.project_id in projects_by_id
+            and projects_by_id[sfv.project_id].status != "archived"
+            and is_sfv_accessible_to_actor(sfv, projects_by_id[sfv.project_id], actor)
         ]
 
         docs_for_candidates = (
@@ -400,12 +430,13 @@ def build_enterprise_router(
         open_qa_warnings = sum(p["qa_open_warnings"] for p in active_projects)
 
         users_by_id = _users_map(session, actor.organisation_id)
-        audits = session.scalars(
-            select(AuditEvent)
-            .where(AuditEvent.organisation_id == actor.organisation_id)
-            .order_by(AuditEvent.created_at.desc())
-            .limit(12)
-        ).all()
+        audit_stmt = apply_audit_event_visibility_filter(select(AuditEvent), actor)
+        if not is_org_manager(actor):
+            if projects_by_id:
+                audit_stmt = audit_stmt.where(AuditEvent.project_id.in_(set(projects_by_id.keys())))
+            else:
+                audit_stmt = audit_stmt.where(AuditEvent.id == "__none__")
+        audits = session.scalars(audit_stmt.order_by(AuditEvent.created_at.desc()).limit(12)).all()
 
         return {
             "kpis": {
@@ -454,9 +485,12 @@ def build_enterprise_router(
         projects = {
             p.id: p
             for p in session.scalars(
-                select(Project).where(
-                    Project.organisation_id == actor.organisation_id,
-                    Project.status != "archived",
+                apply_project_assignment_filter(
+                    select(Project).where(
+                        Project.organisation_id == actor.organisation_id,
+                        Project.status != "archived",
+                    ),
+                    actor,
                 )
             ).all()
         }
@@ -475,17 +509,23 @@ def build_enterprise_router(
             proj = projects.get(sfv.project_id)
             if proj is None:
                 continue
+            if not is_sfv_accessible_to_actor(sfv, proj, actor):
+                continue
             if workflow_status and workflow_status != "all" and sfv.workflow_status != workflow_status:
                 continue
-            is_mine_trans = sfv.assigned_translator_id == actor.user_id
-            is_mine_rev = sfv.assigned_reviewer_id == actor.user_id
+            is_mine_trans = sfv.assigned_translator_id == actor.user_id or (
+                sfv.assigned_translator_id is None and proj.default_translator_id == actor.user_id
+            )
+            is_mine_rev = sfv.assigned_reviewer_id == actor.user_id or (
+                sfv.assigned_reviewer_id is None and proj.default_reviewer_id == actor.user_id
+            )
             is_unassigned = sfv.assigned_translator_id is None and sfv.assigned_reviewer_id is None
 
             if scope == "assigned_to_me" and not (is_mine_trans or is_mine_rev):
                 continue
             if scope == "review_queue" and sfv.workflow_status != "in_review" and not is_mine_rev:
                 continue
-            if scope == "assigned_or_open" and not (is_mine_trans or is_mine_rev or is_unassigned or actor.role in {"admin", "pm"}):
+            if scope == "assigned_or_open" and not (is_mine_trans or is_mine_rev or (is_unassigned and is_org_manager(actor)) or is_org_manager(actor)):
                 continue
 
             if q and q not in sfv.logical_filename.lower() and q not in proj.name.lower():
@@ -525,9 +565,8 @@ def build_enterprise_router(
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
         needle = f"%{q.strip()}%"
-        projects = session.scalars(
-            select(Project)
-            .where(
+        proj_search_stmt = apply_project_assignment_filter(
+            select(Project).where(
                 Project.organisation_id == actor.organisation_id,
                 or_(
                     Project.name.ilike(needle),
@@ -535,9 +574,10 @@ def build_enterprise_router(
                     Project.client_name.ilike(needle),
                     Project.domain.ilike(needle),
                 ),
-            )
-            .limit(8)
-        ).all()
+            ),
+            actor,
+        )
+        projects = session.scalars(proj_search_stmt.limit(8)).all()
 
         sfvs = session.scalars(
             select(SourceFileVersion)
@@ -546,13 +586,15 @@ def build_enterprise_router(
                 SourceFileVersion.state == "ready",
                 SourceFileVersion.logical_filename.ilike(needle),
             )
-            .limit(8)
+            .limit(40)
         ).all()
         doc_hits: list[dict[str, Any]] = []
         for sfv in sfvs:
-            doc = session.scalar(select(DocumentModel).where(DocumentModel.source_file_version_id == sfv.id))
             proj = session.get(Project, sfv.project_id)
-            if doc and proj:
+            if proj is None or not is_sfv_accessible_to_actor(sfv, proj, actor):
+                continue
+            doc = session.scalar(select(DocumentModel).where(DocumentModel.source_file_version_id == sfv.id))
+            if doc:
                 doc_hits.append(
                     {
                         "document_id": doc.id,
@@ -563,9 +605,11 @@ def build_enterprise_router(
                         "locale_pair": f"{sfv.source_locale} → {sfv.target_locale}",
                     }
                 )
+                if len(doc_hits) >= 8:
+                    break
 
-        seg_rows = session.execute(
-            select(Segment, DocumentModel.id, SourceFileVersion.logical_filename, SourceFileVersion.project_id)
+        raw_seg_rows = session.execute(
+            select(Segment, DocumentModel.id, SourceFileVersion)
             .join(DocumentModel, DocumentModel.id == Segment.document_id)
             .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
             .where(
@@ -573,27 +617,44 @@ def build_enterprise_router(
                 SourceFileVersion.state == "ready",
                 or_(Segment.source_plain.ilike(needle), Segment.current_target_plain.ilike(needle)),
             )
-            .limit(10)
+            .limit(50)
         ).all()
+        seg_rows: list[tuple[Segment, str, str, str]] = []
+        for seg, doc_id, sfv_item in raw_seg_rows:
+            proj_item = session.get(Project, sfv_item.project_id)
+            if proj_item is None or not is_sfv_accessible_to_actor(sfv_item, proj_item, actor):
+                continue
+            seg_rows.append((seg, doc_id, sfv_item.logical_filename, sfv_item.project_id))
+            if len(seg_rows) >= 10:
+                break
 
-        tm_hits = session.scalars(
-            select(TmEntry)
-            .where(
+        allowed_tm_ids = get_accessible_tm_ids(session, actor)
+        if allowed_tm_ids is not None and not allowed_tm_ids:
+            tm_hits: list[TmEntry] = []
+        else:
+            tm_stmt = select(TmEntry).where(
                 TmEntry.organisation_id == actor.organisation_id,
                 or_(TmEntry.source_plain.ilike(needle), TmEntry.target_plain.ilike(needle)),
             )
-            .limit(8)
-        ).all()
+            if allowed_tm_ids is not None:
+                tm_stmt = tm_stmt.where(TmEntry.tm_id.in_(allowed_tm_ids))
+            tm_hits = list(session.scalars(tm_stmt.limit(8)).all())
 
-        term_hits = session.scalars(
-            select(Term)
-            .join(Termbase, Termbase.id == Term.termbase_id)
-            .where(
-                Termbase.organisation_id == actor.organisation_id,
-                Term.term_text.ilike(needle),
+        allowed_tb_ids = get_accessible_termbase_ids(session, actor)
+        if allowed_tb_ids is not None and not allowed_tb_ids:
+            term_hits: list[Term] = []
+        else:
+            term_stmt = (
+                select(Term)
+                .join(Termbase, Termbase.id == Term.termbase_id)
+                .where(
+                    Termbase.organisation_id == actor.organisation_id,
+                    Term.term_text.ilike(needle),
+                )
             )
-            .limit(8)
-        ).all()
+            if allowed_tb_ids is not None:
+                term_stmt = term_stmt.where(Termbase.id.in_(allowed_tb_ids))
+            term_hits = list(session.scalars(term_stmt.limit(8)).all())
 
         return {
             "query": q.strip(),
@@ -649,9 +710,15 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        stmt = select(AuditEvent).where(AuditEvent.organisation_id == actor.organisation_id)
+        stmt = apply_audit_event_visibility_filter(select(AuditEvent), actor)
         if project_id:
+            require_project_access(session, project_id, actor)
             stmt = stmt.where(AuditEvent.project_id == project_id)
+        elif not is_org_manager(actor):
+            accessible_pids = get_accessible_project_ids(session, actor)
+            if not accessible_pids:
+                return {"items": []}
+            stmt = stmt.where(AuditEvent.project_id.in_(accessible_pids))
         if action_prefix:
             stmt = stmt.where(AuditEvent.action.like(f"{action_prefix}%"))
         events = session.scalars(stmt.order_by(AuditEvent.created_at.desc()).limit(limit)).all()
@@ -659,7 +726,10 @@ def build_enterprise_router(
         projects_by_id = {
             p.id: p.name
             for p in session.scalars(
-                select(Project).where(Project.organisation_id == actor.organisation_id)
+                apply_project_assignment_filter(
+                    select(Project).where(Project.organisation_id == actor.organisation_id),
+                    actor,
+                )
             ).all()
         }
         return {
@@ -689,7 +759,10 @@ def build_enterprise_router(
     ) -> dict[str, Any]:
         rows = session.scalars(
             select(Notification)
-            .where(Notification.recipient_user_id == actor.user_id)
+            .where(
+                Notification.organisation_id == actor.organisation_id,
+                Notification.recipient_user_id == actor.user_id,
+            )
             .order_by(Notification.created_at.desc())
             .limit(40)
         ).all()
@@ -716,7 +789,11 @@ def build_enterprise_router(
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
         row = session.get(Notification, notification_id)
-        if row is None or row.recipient_user_id != actor.user_id:
+        if (
+            row is None
+            or row.organisation_id != actor.organisation_id
+            or row.recipient_user_id != actor.user_id
+        ):
             raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Notification not found.", http_status=404)
         row.is_read = True
         session.commit()
@@ -729,6 +806,7 @@ def build_enterprise_router(
     ) -> dict[str, Any]:
         rows = session.scalars(
             select(Notification).where(
+                Notification.organisation_id == actor.organisation_id,
                 Notification.recipient_user_id == actor.user_id,
                 Notification.is_read.is_(False),
             )
@@ -769,17 +847,50 @@ def build_enterprise_router(
             elif payload.status != "archived":
                 proj.archived_at = None
         if payload.project_manager_id is not None:
-            proj.project_manager_id = payload.project_manager_id or None
+            validated_pm = validate_org_user_assignment(
+                session,
+                payload.project_manager_id,
+                organisation_id=actor.organisation_id,
+                allowed_roles=ELIGIBLE_PM_ROLES,
+                field_label="project manager",
+            )
+            proj.project_manager_id = validated_pm.id if validated_pm is not None else None
         if payload.default_translator_id is not None:
-            proj.default_translator_id = payload.default_translator_id or None
+            validated_tr = validate_org_user_assignment(
+                session,
+                payload.default_translator_id,
+                organisation_id=actor.organisation_id,
+                allowed_roles=ELIGIBLE_TRANSLATOR_ASSIGNEE_ROLES,
+                field_label="default translator",
+            )
+            proj.default_translator_id = validated_tr.id if validated_tr is not None else None
         if payload.default_reviewer_id is not None:
-            proj.default_reviewer_id = payload.default_reviewer_id or None
+            validated_rv = validate_org_user_assignment(
+                session,
+                payload.default_reviewer_id,
+                organisation_id=actor.organisation_id,
+                allowed_roles=ELIGIBLE_REVIEWER_ASSIGNEE_ROLES,
+                field_label="default reviewer",
+            )
+            proj.default_reviewer_id = validated_rv.id if validated_rv is not None else None
         if payload.due_at is not None:
             proj.due_at = parse_iso_datetime(payload.due_at) if payload.due_at != "" else None
         if payload.primary_tm_id is not None:
-            proj.primary_tm_id = payload.primary_tm_id or None
+            validated_tm = validate_org_tm_reference(
+                session,
+                payload.primary_tm_id,
+                organisation_id=actor.organisation_id,
+                source_locale=proj.source_locale,
+                target_locale=proj.target_locale,
+            )
+            proj.primary_tm_id = validated_tm.id if validated_tm is not None else None
         if payload.primary_termbase_id is not None:
-            proj.primary_termbase_id = payload.primary_termbase_id or None
+            validated_tb = validate_org_termbase_reference(
+                session,
+                payload.primary_termbase_id,
+                organisation_id=actor.organisation_id,
+            )
+            proj.primary_termbase_id = validated_tb.id if validated_tb is not None else None
         if payload.qa_settings is not None:
             proj.qa_settings_json = normalize_qa_profile(payload.qa_settings)
 
@@ -804,9 +915,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        proj = session.get(Project, project_id)
-        if proj is None or proj.organisation_id != actor.organisation_id:
-            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Project not found.", http_status=404)
+        proj = require_project_access(session, project_id, actor)
         return {
             "project_id": proj.id,
             "qa_settings": normalize_qa_profile(proj.qa_settings_json),
@@ -850,20 +959,29 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        proj = session.get(Project, project_id)
-        if proj is None or proj.organisation_id != actor.organisation_id:
-            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Project not found.", http_status=404)
+        proj = require_project_access(session, project_id, actor)
+        tb_cascade = get_project_termbase_cascade(session, proj)
+        bound_tb_ids = {b.termbase.id for b in tb_cascade}
 
         tb: Termbase | None = None
         if payload.termbase_id:
-            tb = session.get(Termbase, payload.termbase_id)
-            if tb is None or tb.organisation_id != actor.organisation_id:
-                raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Termbase not found.", http_status=404)
+            tb = validate_org_termbase_reference(
+                session,
+                payload.termbase_id,
+                organisation_id=actor.organisation_id,
+            )
+            assert tb is not None
+            if not is_org_manager(actor) and tb.id not in bound_tb_ids:
+                raise CatDomainError(
+                    DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                    "Termbase not found.",
+                    http_status=404,
+                )
         else:
-            tb_cascade = get_project_termbase_cascade(session, proj)
             if tb_cascade:
                 tb = tb_cascade[0].termbase
             else:
+                require_resource_management_permission(actor, "create project termbase")
                 tb = Termbase(
                     organisation_id=actor.organisation_id,
                     name=f"{proj.name} — Project Termbase",
@@ -1024,38 +1142,50 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        require_roles(actor, {"admin", "pm", "reviewer"}, "update document assignments")
+        require_project_management_permission(actor, "update document assignments")
         doc, sfv = resolve_document_and_version(session, document_id, actor)
         proj = session.get(Project, sfv.project_id)
         assert proj is not None
 
         if payload.assigned_translator_id is not None:
-            new_t = payload.assigned_translator_id or None
+            validated_tr = validate_org_user_assignment(
+                session,
+                payload.assigned_translator_id,
+                organisation_id=actor.organisation_id,
+                allowed_roles=ELIGIBLE_TRANSLATOR_ASSIGNEE_ROLES,
+                field_label="assigned translator",
+            )
+            new_t = validated_tr.id if validated_tr is not None else None
             if new_t and new_t != sfv.assigned_translator_id and new_t != actor.user_id:
-                session.add(
-                    Notification(
-                        organisation_id=actor.organisation_id,
-                        recipient_user_id=new_t,
-                        kind="assignment",
-                        title=f"Assigned as Translator: {sfv.logical_filename}",
-                        body=f"You have been assigned to translate '{sfv.logical_filename}' in '{proj.name}'.",
-                        link_path=f"/projects/{proj.id}/documents/{doc.id}/editor",
-                    )
+                emit_org_notification(
+                    session,
+                    organisation_id=actor.organisation_id,
+                    recipient_user_id=new_t,
+                    kind="assignment",
+                    title=f"Assigned as Translator: {sfv.logical_filename}",
+                    body=f"You have been assigned to translate '{sfv.logical_filename}' in '{proj.name}'.",
+                    link_path=f"/projects/{proj.id}/documents/{doc.id}/editor",
                 )
             sfv.assigned_translator_id = new_t
 
         if payload.assigned_reviewer_id is not None:
-            new_r = payload.assigned_reviewer_id or None
+            validated_rv = validate_org_user_assignment(
+                session,
+                payload.assigned_reviewer_id,
+                organisation_id=actor.organisation_id,
+                allowed_roles=ELIGIBLE_REVIEWER_ASSIGNEE_ROLES,
+                field_label="assigned reviewer",
+            )
+            new_r = validated_rv.id if validated_rv is not None else None
             if new_r and new_r != sfv.assigned_reviewer_id and new_r != actor.user_id:
-                session.add(
-                    Notification(
-                        organisation_id=actor.organisation_id,
-                        recipient_user_id=new_r,
-                        kind="assignment",
-                        title=f"Assigned as Reviewer: {sfv.logical_filename}",
-                        body=f"You have been assigned to review '{sfv.logical_filename}' in '{proj.name}'.",
-                        link_path=f"/projects/{proj.id}/documents/{doc.id}/editor",
-                    )
+                emit_org_notification(
+                    session,
+                    organisation_id=actor.organisation_id,
+                    recipient_user_id=new_r,
+                    kind="assignment",
+                    title=f"Assigned as Reviewer: {sfv.logical_filename}",
+                    body=f"You have been assigned to review '{sfv.logical_filename}' in '{proj.name}'.",
+                    link_path=f"/projects/{proj.id}/documents/{doc.id}/editor",
                 )
             sfv.assigned_reviewer_id = new_r
 
@@ -1063,13 +1193,29 @@ def build_enterprise_router(
             sfv.due_at = parse_iso_datetime(payload.due_at) if payload.due_at != "" else None
 
         if payload.workflow_status is not None:
-            valid_wf = {"in_translation", "in_review", "qa_check", "approved", "delivered"}
+            if payload.workflow_status == "delivered":
+                raise CatDomainError(
+                    DiagnosticErrorCode.DELIVERY_INVALID_TRANSITION,
+                    "Document workflow_status cannot be set directly to 'delivered'. Release a validated Delivery Package instead.",
+                    stage=ProcessingStage.DELIVERY_PACKAGE,
+                    http_status=422,
+                    recovery_hint="Approve the document first, then create and transition a delivery package to 'delivered'.",
+                )
+            valid_wf = {"in_translation", "in_review", "qa_check", "approved"}
             if payload.workflow_status not in valid_wf:
                 raise CatDomainError(DiagnosticErrorCode.TAG_SYNTAX_INVALID, "Invalid workflow status.")
-            if payload.workflow_status in {"approved", "delivered"}:
+            if payload.workflow_status != sfv.workflow_status:
+                assert_document_mutable_for_edit(session, sfv, document_id=doc.id)
+            if payload.workflow_status == "approved":
                 require_roles(actor, {"reviewer", "pm", "admin"}, f"mark document as '{payload.workflow_status}'")
+                if not is_sfv_accessible_to_actor(sfv, proj, actor, require_reviewer_assignment=True):
+                    raise CatDomainError(
+                        DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                        "You are not assigned as the reviewer for this document.",
+                        http_status=403,
+                    )
                 approval_stats_patch = validate_document_approval_gates(session, doc=doc, sfv=sfv, actor=actor)
-                if payload.workflow_status == "approved" and sfv.workflow_status != "approved":
+                if sfv.workflow_status != "approved":
                     now_patch = utcnow()
                     digest_patch, _ = compute_document_content_sha256(session, doc.id)
                     next_rev_patch = int(sfv.approved_revision_no or 0) + 1
@@ -1138,7 +1284,15 @@ def build_enterprise_router(
         assert proj is not None
 
         target = payload.target_workflow_status.strip()
-        allowed = {"in_translation", "in_review", "qa_check", "approved", "delivered"}
+        if target == "delivered":
+            raise CatDomainError(
+                DiagnosticErrorCode.DELIVERY_INVALID_TRANSITION,
+                "Document workflow_status cannot be transitioned directly to 'delivered'. Release a validated Delivery Package instead.",
+                stage=ProcessingStage.DELIVERY_PACKAGE,
+                http_status=422,
+                recovery_hint="Approve the document first, then create and transition a delivery package to 'delivered'.",
+            )
+        allowed = {"in_translation", "in_review", "qa_check", "approved"}
         if target not in allowed:
             raise CatDomainError(
                 DiagnosticErrorCode.TAG_SYNTAX_INVALID,
@@ -1146,12 +1300,20 @@ def build_enterprise_router(
                 http_status=400,
             )
 
+        assert_document_mutable_for_edit(session, sfv, document_id=doc.id)
+
         approval_stats: dict[str, int] | None = None
-        if target in {"approved", "delivered"}:
+        if target == "approved":
             require_roles(actor, {"reviewer", "pm", "admin"}, f"mark document as '{target}'")
             approval_stats = validate_document_approval_gates(
                 session, doc=doc, sfv=sfv, actor=actor
             )
+            if not is_sfv_accessible_to_actor(sfv, proj, actor, require_reviewer_assignment=True):
+                raise CatDomainError(
+                    DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                    "You are not assigned as the reviewer for this document.",
+                    http_status=403,
+                )
         elif target == "in_translation" and sfv.workflow_status in {
             "in_review",
             "qa_check",
@@ -1160,6 +1322,12 @@ def build_enterprise_router(
             "acknowledged",
         }:
             require_roles(actor, {"reviewer", "pm", "admin"}, "return document to translation")
+            if not is_sfv_accessible_to_actor(sfv, proj, actor, require_reviewer_assignment=True):
+                raise CatDomainError(
+                    DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                    "You are not assigned as the reviewer for this document.",
+                    http_status=403,
+                )
 
         prev = sfv.workflow_status
         now_ts = utcnow()
@@ -1252,26 +1420,24 @@ def build_enterprise_router(
             )
 
         if target == "in_review" and sfv.assigned_reviewer_id and sfv.assigned_reviewer_id != actor.user_id:
-            session.add(
-                Notification(
-                    organisation_id=actor.organisation_id,
-                    recipient_user_id=sfv.assigned_reviewer_id,
-                    kind="review_ready",
-                    title=f"Ready for Review: {sfv.logical_filename}",
-                    body=payload.note.strip() or f"'{sfv.logical_filename}' was submitted for review by {actor.display_name}.",
-                    link_path=f"/projects/{proj.id}/documents/{doc.id}/editor",
-                )
+            emit_org_notification(
+                session,
+                organisation_id=actor.organisation_id,
+                recipient_user_id=sfv.assigned_reviewer_id,
+                kind="review_ready",
+                title=f"Ready for Review: {sfv.logical_filename}",
+                body=payload.note.strip() or f"'{sfv.logical_filename}' was submitted for review by {actor.display_name}.",
+                link_path=f"/projects/{proj.id}/documents/{doc.id}/editor",
             )
         elif target == "in_translation" and prev in {"in_review", "qa_check", "approved"} and sfv.assigned_translator_id:
-            session.add(
-                Notification(
-                    organisation_id=actor.organisation_id,
-                    recipient_user_id=sfv.assigned_translator_id,
-                    kind="returned",
-                    title=f"Returned for Revision: {sfv.logical_filename}",
-                    body=payload.note.strip() or f"Reviewer {actor.display_name} returned '{sfv.logical_filename}' for corrections.",
-                    link_path=f"/projects/{proj.id}/documents/{doc.id}/editor",
-                )
+            emit_org_notification(
+                session,
+                organisation_id=actor.organisation_id,
+                recipient_user_id=sfv.assigned_translator_id,
+                kind="returned",
+                title=f"Returned for Revision: {sfv.logical_filename}",
+                body=payload.note.strip() or f"Reviewer {actor.display_name} returned '{sfv.logical_filename}' for corrections.",
+                link_path=f"/projects/{proj.id}/documents/{doc.id}/editor",
             )
             if payload.note.strip():
                 total_segs = int(
@@ -1360,8 +1526,23 @@ def build_enterprise_router(
     ) -> dict[str, Any]:
         stmt = select(ExportDelivery).where(ExportDelivery.organisation_id == actor.organisation_id)
         if project_id:
+            require_project_access(session, project_id, actor)
             stmt = stmt.where(ExportDelivery.project_id == project_id)
-        rows = session.scalars(stmt.order_by(ExportDelivery.created_at.desc()).limit(60)).all()
+        elif not is_org_manager(actor):
+            accessible_pids = get_accessible_project_ids(session, actor)
+            if not accessible_pids:
+                return {"items": []}
+            stmt = stmt.where(ExportDelivery.project_id.in_(accessible_pids))
+        raw_rows = session.scalars(stmt.order_by(ExportDelivery.created_at.desc()).limit(60)).all()
+        if not is_org_manager(actor):
+            rows: list[ExportDelivery] = []
+            for d in raw_rows:
+                sfv_d = session.get(SourceFileVersion, d.source_file_version_id) if d.source_file_version_id else None
+                proj_d = session.get(Project, d.project_id) if d.project_id else None
+                if sfv_d is not None and proj_d is not None and is_sfv_accessible_to_actor(sfv_d, proj_d, actor):
+                    rows.append(d)
+        else:
+            rows = list(raw_rows)
         users_by_id = _users_map(session, actor.organisation_id)
         return {
             "items": [
@@ -1646,10 +1827,10 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        require_roles(actor, {"reviewer", "pm", "admin"}, f"segment review action '{payload.action}'")
+        require_review_permission(actor, f"segment review action '{payload.action}'")
         seg = session.get(Segment, segment_id)
-        if seg is None or seg.organisation_id != actor.organisation_id:
-            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Segment not found.", http_status=404)
+        doc, sfv, proj = assert_segment_access(session, seg, actor)
+        assert seg is not None
 
         action = payload.action.strip()
         status_map = {
@@ -1661,6 +1842,9 @@ def build_enterprise_router(
         if action not in status_map:
             raise CatDomainError(DiagnosticErrorCode.TAG_SYNTAX_INVALID, f"Unknown review action '{action}'.")
 
+        # Enforce delivered/acknowledged document & active delivery package immutability
+        assert_document_mutable_for_edit(session, sfv, document_id=doc.id)
+
         if action in {"approve", "lock"} and (not seg.current_target_plain.strip() or seg.has_blocking_qa):
             raise CatDomainError(
                 DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,
@@ -1668,14 +1852,15 @@ def build_enterprise_router(
                 http_status=422,
             )
 
-        doc = session.get(DocumentModel, seg.document_id)
-        sfv = session.get(SourceFileVersion, doc.source_file_version_id) if doc else None
+        if action == "approve":
+            enforce_separation_of_duties(
+                session, doc=doc, sfv=sfv, actor=actor, segment=seg
+            )
+
+        # Verify actor holds reviewer assignment on this document (not merely translator assignment)
+        assert_segment_access(session, seg, actor, require_reviewer_assignment=True)
 
         if action in {"approve", "lock"}:
-            if doc is not None and sfv is not None and action == "approve":
-                enforce_separation_of_duties(
-                    session, doc=doc, sfv=sfv, actor=actor, segment=seg
-                )
             pending_tc_cnt = int(
                 session.scalar(
                     select(func.count(SegmentTrackedChange.id)).where(
@@ -1694,10 +1879,12 @@ def build_enterprise_router(
                 )
 
         next_status = status_map[action]
+        now_ts = utcnow()
         next_rev = seg.current_revision_no + 1
         seg.current_revision_no = next_rev
         seg.status = next_status
-        seg.updated_at = utcnow()
+        seg.updated_at = now_ts
+        proj.updated_at = now_ts
 
         session.add(
             SegmentRevision(
@@ -1712,26 +1899,34 @@ def build_enterprise_router(
                 author_id=actor.user_id,
                 idempotency_key=f"review:{action}:{seg.id}:r{next_rev}",
                 comment=payload.note.strip() or f"Reviewer action: {action}",
+                created_at=now_ts,
             )
         )
+        invalidate_document_approval_if_needed(
+            session,
+            sfv=sfv,
+            document_id=doc.id,
+            segment_ordinal=seg.ordinal,
+            new_revision_no=next_rev,
+            actor=actor,
+            action_description=f"review action '{action}'",
+        )
         if action in {"approve", "lock"} and not seg.has_blocking_qa:
-            proj = session.get(Project, seg.project_id)
-            if proj is not None:
-                for binding in get_project_tm_cascade(session, proj):
-                    if binding.is_writable:
-                        upsert_tm_entry_from_confirmed_segment(
-                            session,
-                            tm=binding.tm,
-                            source_locale=proj.source_locale,
-                            target_locale=proj.target_locale,
-                            source_text=seg.source_text,
-                            target_text=seg.current_target_text,
-                            source_plain=seg.source_plain,
-                            target_plain=seg.current_target_plain,
-                            context_hash=seg.context_hash,
-                            origin="review_edit",
-                            provenance={"project_id": proj.id, "segment_id": seg.id, "revision_no": next_rev},
-                        )
+            for binding in get_project_tm_cascade(session, proj):
+                if binding.is_writable:
+                    upsert_tm_entry_from_confirmed_segment(
+                        session,
+                        tm=binding.tm,
+                        source_locale=proj.source_locale,
+                        target_locale=proj.target_locale,
+                        source_text=seg.source_text,
+                        target_text=seg.current_target_text,
+                        source_plain=seg.source_plain,
+                        target_plain=seg.current_target_plain,
+                        context_hash=seg.context_hash,
+                        origin="review_edit",
+                        provenance={"project_id": proj.id, "segment_id": seg.id, "revision_no": next_rev},
+                    )
 
         record_audit_event(
             session,
@@ -1758,12 +1953,13 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        tm = session.get(TranslationMemory, tm_id)
-        if tm is None or tm.organisation_id != actor.organisation_id:
-            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Translation memory not found.", http_status=404)
+        tm = require_tm_read_access(session, tm_id, actor)
         cnt = session.scalar(select(func.count(TmEntry.id)).where(TmEntry.tm_id == tm.id)) or 0
         linked_projects = session.scalars(
-            select(Project).where(Project.primary_tm_id == tm.id, Project.organisation_id == actor.organisation_id)
+            apply_project_assignment_filter(
+                select(Project).where(Project.primary_tm_id == tm.id, Project.organisation_id == actor.organisation_id),
+                actor,
+            )
         ).all()
         return {
             "id": tm.id,
@@ -1784,7 +1980,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        require_roles(actor, {"admin", "pm", "reviewer"}, "update translation memory")
+        require_resource_management_permission(actor, "update translation memory")
         tm = session.get(TranslationMemory, tm_id)
         if tm is None or tm.organisation_id != actor.organisation_id:
             raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Translation memory not found.", http_status=404)
@@ -1803,7 +1999,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        require_roles(actor, {"admin", "pm"}, "delete translation memory")
+        require_resource_management_permission(actor, "delete translation memory")
         tm = session.get(TranslationMemory, tm_id)
         if tm is None or tm.organisation_id != actor.organisation_id:
             raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Translation memory not found.", http_status=404)
@@ -1834,9 +2030,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        tm = session.get(TranslationMemory, tm_id)
-        if tm is None or tm.organisation_id != actor.organisation_id:
-            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Translation memory not found.", http_status=404)
+        tm = require_tm_read_access(session, tm_id, actor)
         stmt = select(TmEntry).where(TmEntry.tm_id == tm.id)
         if search and search.strip():
             q = f"%{search.strip()}%"
@@ -1873,7 +2067,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        require_roles(actor, {"admin", "pm", "reviewer", "translator"}, "add TM entry")
+        require_resource_management_permission(actor, "add TM entry")
         tm = session.get(TranslationMemory, tm_id)
         if tm is None or tm.organisation_id != actor.organisation_id:
             raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Translation memory not found.", http_status=404)
@@ -1926,7 +2120,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        require_roles(actor, {"admin", "pm", "reviewer"}, "edit TM entry")
+        require_resource_management_permission(actor, "edit TM entry")
         entry = session.get(TmEntry, entry_id)
         if entry is None or entry.tm_id != tm_id or entry.organisation_id != actor.organisation_id:
             raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "TM entry not found.", http_status=404)
@@ -1966,7 +2160,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        require_roles(actor, {"admin", "pm", "reviewer"}, "delete TM entry")
+        require_resource_management_permission(actor, "delete TM entry")
         entry = session.get(TmEntry, entry_id)
         if entry is None or entry.tm_id != tm_id or entry.organisation_id != actor.organisation_id:
             raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "TM entry not found.", http_status=404)
@@ -1983,7 +2177,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        require_roles(actor, {"admin", "pm", "reviewer"}, "update termbase")
+        require_resource_management_permission(actor, "update termbase")
         tb = session.get(Termbase, tb_id)
         if tb is None or tb.organisation_id != actor.organisation_id:
             raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Termbase not found.", http_status=404)
@@ -2000,7 +2194,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        require_roles(actor, {"admin", "pm"}, "delete termbase")
+        require_resource_management_permission(actor, "delete termbase")
         tb = session.get(Termbase, tb_id)
         if tb is None or tb.organisation_id != actor.organisation_id:
             raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Termbase not found.", http_status=404)
@@ -2016,7 +2210,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        require_roles(actor, {"admin", "pm", "reviewer"}, "edit terminology concept")
+        require_resource_management_permission(actor, "edit terminology concept")
         tb = session.get(Termbase, tb_id)
         concept = session.get(TermConcept, concept_id)
         if tb is None or tb.organisation_id != actor.organisation_id or concept is None or concept.termbase_id != tb.id:
@@ -2057,7 +2251,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        require_roles(actor, {"admin", "pm", "reviewer"}, "delete terminology concept")
+        require_resource_management_permission(actor, "delete terminology concept")
         tb = session.get(Termbase, tb_id)
         concept = session.get(TermConcept, concept_id)
         if tb is None or tb.organisation_id != actor.organisation_id or concept is None or concept.termbase_id != tb.id:
@@ -2076,12 +2270,17 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        if project_id:
+            require_project_access(session, project_id, actor)
         projects = {
             p.id: p
             for p in session.scalars(
-                select(Project).where(
-                    Project.organisation_id == actor.organisation_id,
-                    Project.status != "archived",
+                apply_project_assignment_filter(
+                    select(Project).where(
+                        Project.organisation_id == actor.organisation_id,
+                        Project.status != "archived",
+                    ),
+                    actor,
                 )
             ).all()
         }
@@ -2101,7 +2300,7 @@ def build_enterprise_router(
 
         for sfv in sfvs:
             proj = projects.get(sfv.project_id)
-            if proj is None:
+            if proj is None or not is_sfv_accessible_to_actor(sfv, proj, actor):
                 continue
             doc = session.scalar(select(DocumentModel).where(DocumentModel.source_file_version_id == sfv.id))
             if doc is None:
@@ -2167,6 +2366,7 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        require_project_management_permission(actor, "view enterprise reports")
         projects = session.scalars(
             select(Project)
             .where(Project.organisation_id == actor.organisation_id)
@@ -2342,6 +2542,12 @@ def build_enterprise_router(
         user = session.get(User, user_id)
         if user is None or user.organisation_id != actor.organisation_id:
             raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "User not found.", http_status=404)
+        if user.role == "platform_admin" and actor.role != "platform_admin":
+            raise CatDomainError(
+                DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                "Only a platform operator can modify a platform_admin account.",
+                http_status=403,
+            )
 
         if user.id == actor.user_id and payload.is_active is False:
             raise CatDomainError(
@@ -2351,9 +2557,12 @@ def build_enterprise_router(
             )
         if payload.role is not None:
             role = payload.role.strip().lower()
-            if role not in {"admin", "pm", "translator", "reviewer", "client"}:
+            allowed_target_roles = {"admin", "pm", "translator", "reviewer", "client"}
+            if actor.role == "platform_admin":
+                allowed_target_roles.add("platform_admin")
+            if role not in allowed_target_roles:
                 raise CatDomainError(DiagnosticErrorCode.TAG_SYNTAX_INVALID, f"Invalid role '{role}'.")
-            if user.id == actor.user_id and role != "admin":
+            if user.id == actor.user_id and role != actor.role:
                 raise CatDomainError(
                     DiagnosticErrorCode.EXPORT_BLOCKED_BY_QA,
                     "Administrators cannot demote their own account.",
@@ -2390,6 +2599,14 @@ def build_enterprise_router(
         require_roles(actor, {"admin"}, "inspect system infrastructure diagnostics")
         dialect = session.get_bind().dialect.name
         serverless = is_serverless_environment()
+        project_count = int(
+            session.scalar(
+                select(func.count(Project.id)).where(
+                    Project.organisation_id == actor.organisation_id
+                )
+            )
+            or 0
+        )
         total_registered = int(
             session.scalar(
                 select(func.count(Artifact.id)).where(
@@ -2468,6 +2685,8 @@ def build_enterprise_router(
             "storage_backend": artifact_store.backend_kind,
             "serverless_ephemeral": serverless,
             "persist_artifacts_in_db": settings.persist_artifacts_in_db,
+            "project_count": project_count,
+            "artifact_count": total_registered,
             "artifact_integrity": {
                 "total_registered": total_registered,
                 "sampled_count": sampled_count,

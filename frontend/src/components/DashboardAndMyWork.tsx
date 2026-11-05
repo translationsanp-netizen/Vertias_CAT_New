@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { useRouter } from "../router";
-import { formatUserRoleLabel } from "../types/cat";
+import { formatUserRoleLabel, isOrgManagerRole } from "../types/cat";
 import type { DashboardData, DocumentSummary, UserProfile } from "../types/cat";
 
 export function formatWorkflowLabel(wf: string): string {
@@ -95,6 +95,7 @@ export const DashboardView: React.FC<{ currentUser?: UserProfile | null }> = ({
   };
 
   const k = data?.kpis;
+  const canCreateProjects = !currentUser || isOrgManagerRole(currentUser.role);
 
   return (
     <div className="page-container">
@@ -116,7 +117,7 @@ export const DashboardView: React.FC<{ currentUser?: UserProfile | null }> = ({
           </p>
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          {(currentUser?.role === "admin" || currentUser?.role === "pm") && (
+          {currentUser && isOrgManagerRole(currentUser.role) && (
             <button type="button" className="btn" onClick={() => navigate("/admin")}>
               <ShieldCheck size={14} /> Administration
             </button>
@@ -129,9 +130,11 @@ export const DashboardView: React.FC<{ currentUser?: UserProfile | null }> = ({
           <button type="button" className="btn" onClick={() => navigate("/my-work")}>
             <Briefcase size={14} /> My Work Queue
           </button>
-          <button type="button" className="btn btn-primary" onClick={() => navigate("/projects?create=1")}>
-            <Plus size={14} /> New Project
-          </button>
+          {canCreateProjects && (
+            <button type="button" className="btn btn-primary" onClick={() => navigate("/projects?create=1")}>
+              <Plus size={14} /> New Project
+            </button>
+          )}
         </div>
       </div>
 
@@ -350,83 +353,85 @@ export const DashboardView: React.FC<{ currentUser?: UserProfile | null }> = ({
           </div>
         </div>
 
-        {/* Right Column: Quick Create Project & Live Audit Stream */}
+        {/* Right Column: Quick Create Project (Managers only) & Live Audit Stream */}
         <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-          <div className="card">
-            <div className="card-header">
-              <h2 className="card-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <FolderPlus size={15} /> Quick Create Project
-              </h2>
+          {canCreateProjects && (
+            <div className="card">
+              <div className="card-header">
+                <h2 className="card-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <FolderPlus size={15} /> Quick Create Project
+                </h2>
+              </div>
+              <form className="card-body" onSubmit={handleQuickCreateProject}>
+                <div style={{ marginBottom: 10 }}>
+                  <label className="field-label" htmlFor="quick-project-name">
+                    Project Name
+                  </label>
+                  <input
+                    id="quick-project-name"
+                    className="input"
+                    placeholder="e.g., Ministry Procurement Agreement"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    required
+                  />
+                </div>
+                <div style={{ marginBottom: 10 }}>
+                  <label className="field-label" htmlFor="quick-client-name">
+                    Client / Department (Optional)
+                  </label>
+                  <input
+                    id="quick-client-name"
+                    className="input"
+                    placeholder="e.g., Legal Affairs Division"
+                    value={clientName}
+                    onChange={(e) => setClientName(e.target.value)}
+                  />
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 12 }}>
+                  <div>
+                    <label className="field-label" htmlFor="quick-src-locale">
+                      Source Locale
+                    </label>
+                    <select
+                      id="quick-src-locale"
+                      className="select"
+                      value={sourceLocale}
+                      onChange={(e) => setSourceLocale(e.target.value)}
+                    >
+                      <option value="en-US">en-US (English)</option>
+                      <option value="fr-FR">fr-FR (French)</option>
+                      <option value="de-DE">de-DE (German)</option>
+                      <option value="ar-SA">ar-SA (Arabic RTL)</option>
+                      <option value="fa-AF">fa-AF (Dari RTL)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="field-label" htmlFor="quick-tgt-locale">
+                      Target Locale
+                    </label>
+                    <select
+                      id="quick-tgt-locale"
+                      className="select"
+                      value={targetLocale}
+                      onChange={(e) => setTargetLocale(e.target.value)}
+                    >
+                      <option value="fa-AF">fa-AF (Dari RTL)</option>
+                      <option value="ps-AF">ps-AF (Pashto RTL)</option>
+                      <option value="ar-SA">ar-SA (Arabic RTL)</option>
+                      <option value="fr-FR">fr-FR (French)</option>
+                      <option value="de-DE">de-DE (German)</option>
+                      <option value="es-ES">es-ES (Spanish)</option>
+                      <option value="en-US">en-US (English)</option>
+                    </select>
+                  </div>
+                </div>
+                <button type="submit" className="btn btn-primary" style={{ width: "100%" }} disabled={creating}>
+                  <Plus size={14} /> {creating ? "Creating…" : "Create Project"}
+                </button>
+              </form>
             </div>
-            <form className="card-body" onSubmit={handleQuickCreateProject}>
-              <div style={{ marginBottom: 10 }}>
-                <label className="field-label" htmlFor="quick-project-name">
-                  Project Name
-                </label>
-                <input
-                  id="quick-project-name"
-                  className="input"
-                  placeholder="e.g., Ministry Procurement Agreement"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  required
-                />
-              </div>
-              <div style={{ marginBottom: 10 }}>
-                <label className="field-label" htmlFor="quick-client-name">
-                  Client / Department (Optional)
-                </label>
-                <input
-                  id="quick-client-name"
-                  className="input"
-                  placeholder="e.g., Legal Affairs Division"
-                  value={clientName}
-                  onChange={(e) => setClientName(e.target.value)}
-                />
-              </div>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 12 }}>
-                <div>
-                  <label className="field-label" htmlFor="quick-src-locale">
-                    Source Locale
-                  </label>
-                  <select
-                    id="quick-src-locale"
-                    className="select"
-                    value={sourceLocale}
-                    onChange={(e) => setSourceLocale(e.target.value)}
-                  >
-                    <option value="en-US">en-US (English)</option>
-                    <option value="fr-FR">fr-FR (French)</option>
-                    <option value="de-DE">de-DE (German)</option>
-                    <option value="ar-SA">ar-SA (Arabic RTL)</option>
-                    <option value="fa-AF">fa-AF (Dari RTL)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="field-label" htmlFor="quick-tgt-locale">
-                    Target Locale
-                  </label>
-                  <select
-                    id="quick-tgt-locale"
-                    className="select"
-                    value={targetLocale}
-                    onChange={(e) => setTargetLocale(e.target.value)}
-                  >
-                    <option value="fa-AF">fa-AF (Dari RTL)</option>
-                    <option value="ps-AF">ps-AF (Pashto RTL)</option>
-                    <option value="ar-SA">ar-SA (Arabic RTL)</option>
-                    <option value="fr-FR">fr-FR (French)</option>
-                    <option value="de-DE">de-DE (German)</option>
-                    <option value="es-ES">es-ES (Spanish)</option>
-                    <option value="en-US">en-US (English)</option>
-                  </select>
-                </div>
-              </div>
-              <button type="submit" className="btn btn-primary" style={{ width: "100%" }} disabled={creating}>
-                <Plus size={14} /> {creating ? "Creating…" : "Create Project"}
-              </button>
-            </form>
-          </div>
+          )}
 
           <div className="card">
             <div className="card-header">

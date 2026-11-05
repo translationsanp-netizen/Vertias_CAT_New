@@ -15,7 +15,7 @@ from starlette.background import BackgroundTask
 from app.config import Settings
 from app.db.models import Artifact, DeliveryPackage
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
-from app.security.auth import ActorContext
+from app.security.auth import ActorContext, require_roles
 from app.services.delivery_service import (
     acknowledge_delivery_package,
     attach_supporting_file_to_package,
@@ -228,6 +228,7 @@ def build_delivery_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> JSONResponse:
+        require_roles(actor, {"admin", "pm", "client"}, "download delivery manifest")
         pkg = session.get(DeliveryPackage, package_id)
         if pkg is None or pkg.organisation_id != actor.organisation_id:
             raise CatDomainError(
@@ -265,6 +266,7 @@ def build_delivery_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> FileResponse:
+        require_roles(actor, {"admin", "pm", "client"}, "download delivery package")
         pkg = session.get(DeliveryPackage, package_id)
         if pkg is None or pkg.organisation_id != actor.organisation_id:
             raise CatDomainError(

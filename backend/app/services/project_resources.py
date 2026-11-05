@@ -120,7 +120,7 @@ def sync_primary_resource_bindings(session: Session, project: Project) -> None:
             )
         )
         tm = session.get(TranslationMemory, project.primary_tm_id)
-        if existing_tm is None and tm is not None:
+        if existing_tm is None and tm is not None and tm.organisation_id == project.organisation_id:
             # Bump other priorities >= 1 if needed
             others = session.scalars(
                 select(ProjectTmBinding)
@@ -147,7 +147,7 @@ def sync_primary_resource_bindings(session: Session, project: Project) -> None:
             )
         )
         tb = session.get(Termbase, project.primary_termbase_id)
-        if existing_tb is None and tb is not None:
+        if existing_tb is None and tb is not None and tb.organisation_id == project.organisation_id:
             others_tb = session.scalars(
                 select(ProjectTermbaseBinding)
                 .where(ProjectTermbaseBinding.project_id == project.id)

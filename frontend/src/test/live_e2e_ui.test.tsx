@@ -48,12 +48,12 @@ describe.runIf(Boolean(liveOrigin && e2ePassword))(
           screen.queryByRole("heading", { name: /Localization Operations Dashboard/i })
         ).not.toBeInTheDocument();
 
-        // 2. Sign in as Translator via real /api/v1/auth/login
+        // 2. Sign in as Translator via real /api/v1/auth/login -> verify P0-A RBAC hides project creation
         await user.type(screen.getByLabelText(/Email Address/i), e2eTranslatorEmail);
         await user.type(screen.getByLabelText(/^Password$/i), e2ePassword);
         await user.click(screen.getByTestId("login-submit-btn"));
 
-        // Reaches Operational Dashboard with authenticated Translator profile & zero DB leakage
+        // Reaches Operational Dashboard with authenticated Translator profile, zero DB leakage, and NO Create Project UI
         await waitFor(() => {
           expect(screen.getByTestId("active-user-profile-btn")).toHaveTextContent(
             /Mariam Karimi/i
@@ -61,16 +61,51 @@ describe.runIf(Boolean(liveOrigin && e2ePassword))(
         });
         expect(window.location.pathname).toBe("/dashboard");
         expect(screen.queryByText(/healthy \(sqlite\)/i)).not.toBeInTheDocument();
+        expect(
+          screen.queryByRole("button", { name: /Create Project/i })
+        ).not.toBeInTheDocument();
 
-        // 3. Create project & upload real multipart .docx with Bearer token
-        const nameInput = screen.getByLabelText(/Project Name/i);
-        await user.type(nameInput, "UI Live E2E Hardened Auth Dari");
-        await user.click(screen.getByRole("button", { name: /Create Project/i }));
+        // 3. Sign out Translator -> Sign in PM -> Create project, assign Translator, & ingest sample .docx
+        await user.click(screen.getByTestId("logout-btn"));
+        await screen.findByTestId("login-page");
+        await user.type(screen.getByLabelText(/Email Address/i), e2ePmEmail);
+        await user.type(screen.getByLabelText(/^Password$/i), e2ePassword);
+        await user.click(screen.getByTestId("login-submit-btn"));
+        await waitFor(() => {
+          expect(screen.getByTestId("active-user-profile-btn")).toHaveTextContent(
+            /Tariq Mansoor/i
+          );
+        });
+
+        await user.click(screen.getByRole("button", { name: /New Project/i }));
+        const modalNameInput = await screen.findByLabelText(/Project Name/i);
+        await user.type(modalNameInput, "UI Live E2E Hardened Auth Dari");
+        const trSelect = screen.getByLabelText(/Default Translator/i) as HTMLSelectElement;
+        const mariamOpt = Array.from(trSelect.options).find((o) =>
+          o.textContent?.includes("Mariam Karimi")
+        );
+        expect(mariamOpt).toBeDefined();
+        await user.selectOptions(trSelect, mariamOpt!.value);
+        await user.click(
+          screen.getAllByRole("button", { name: /^Create Project$/i }).slice(-1)[0]
+        );
 
         const genBtn = await screen.findByRole("button", {
           name: /Generate Rich Sample DOCX/i,
         });
         await user.click(genBtn);
+        await screen.findByLabelText(/Target segment 1/i);
+
+        // Sign out PM -> Sign in assigned Translator to translate & export
+        await user.click(screen.getByTestId("logout-btn"));
+        await screen.findByTestId("login-page");
+        await user.type(screen.getByLabelText(/Email Address/i), e2eTranslatorEmail);
+        await user.type(screen.getByLabelText(/^Password$/i), e2ePassword);
+        await user.click(screen.getByTestId("login-submit-btn"));
+        const trOpenBtns = await screen.findAllByRole("button", {
+          name: /Open in CAT Editor/i,
+        });
+        await user.click(trOpenBtns[0]);
 
         // 4. Translate & confirm in CAT Editor
         const firstTextarea = (await screen.findByLabelText(
@@ -175,7 +210,39 @@ describe.runIf(Boolean(liveOrigin && e2ePassword))(
         const user = userEvent.setup();
         const { unmount } = render(<App />);
 
-        // 1. Translator signs in, creates project & sample DOCX, translates 2 segments (including inline tags), and submits for review
+        // 1. PM signs in, creates project with Translator & Reviewer assignments, generates sample DOCX, then Translator translates & submits for review
+        await screen.findByTestId("login-page");
+        await user.type(screen.getByLabelText(/Email Address/i), e2ePmEmail);
+        await user.type(screen.getByLabelText(/^Password$/i), e2ePassword);
+        await user.click(screen.getByTestId("login-submit-btn"));
+        await waitFor(() => {
+          expect(screen.getByTestId("active-user-profile-btn")).toHaveTextContent(
+            /Tariq Mansoor/i
+          );
+        });
+
+        await user.click(screen.getByRole("button", { name: /New Project/i }));
+        const inc2NameInput = await screen.findByLabelText(/Project Name/i);
+        await user.type(inc2NameInput, "Live Increment 2 Review Governance Dari");
+        const inc2TrSelect = screen.getByLabelText(/Default Translator/i) as HTMLSelectElement;
+        const inc2Mariam = Array.from(inc2TrSelect.options).find((o) =>
+          o.textContent?.includes("Mariam Karimi")
+        );
+        await user.selectOptions(inc2TrSelect, inc2Mariam!.value);
+        const inc2RvSelect = screen.getByLabelText(/Default Reviewer/i) as HTMLSelectElement;
+        const inc2Farhad = Array.from(inc2RvSelect.options).find((o) =>
+          o.textContent?.includes("Dr. Farhad Rahimi")
+        );
+        await user.selectOptions(inc2RvSelect, inc2Farhad!.value);
+        await user.click(
+          screen.getAllByRole("button", { name: /^Create Project$/i }).slice(-1)[0]
+        );
+        await user.click(
+          await screen.findByRole("button", { name: /Generate Rich Sample DOCX/i })
+        );
+        await screen.findByLabelText(/Target segment 1/i);
+
+        await user.click(screen.getByTestId("logout-btn"));
         await screen.findByTestId("login-page");
         await user.type(screen.getByLabelText(/Email Address/i), e2eTranslatorEmail);
         await user.type(screen.getByLabelText(/^Password$/i), e2ePassword);
@@ -185,15 +252,10 @@ describe.runIf(Boolean(liveOrigin && e2ePassword))(
             /Mariam Karimi/i
           );
         });
-
-        await user.type(
-          screen.getByLabelText(/Project Name/i),
-          "Live Increment 2 Review Governance Dari"
-        );
-        await user.click(screen.getByRole("button", { name: /Create Project/i }));
-        await user.click(
-          await screen.findByRole("button", { name: /Generate Rich Sample DOCX/i })
-        );
+        const inc2OpenBtns = await screen.findAllByRole("button", {
+          name: /Open in CAT Editor/i,
+        });
+        await user.click(inc2OpenBtns[0]);
 
         const seg1Input = (await screen.findByLabelText(
           /Target segment 1/i

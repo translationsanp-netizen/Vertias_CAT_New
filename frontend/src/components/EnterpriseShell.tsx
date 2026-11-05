@@ -125,7 +125,8 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
   const role = auth.user.role;
   const isClientPortal = role === "client";
   const homePath = isClientPortal ? "/handover" : "/dashboard";
-  const canAccessAdmin = role === "admin" || role === "pm";
+  const canAccessAdmin = role === "platform_admin" || role === "admin" || role === "pm";
+  const canReview = canAccessAdmin || role === "reviewer";
 
   const navGroups = isClientPortal
     ? [
@@ -143,9 +144,13 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
           items: [
             { label: "Dashboard", path: "/dashboard", icon: LayoutDashboard },
             { label: "My Work", path: "/my-work", icon: Briefcase },
-            { label: "Reviews", path: "/reviews", icon: CheckCheck },
+            ...(canReview
+              ? [{ label: "Reviews", path: "/reviews", icon: CheckCheck }]
+              : []),
             { label: "Projects", path: "/projects", icon: FolderKanban },
-            { label: "Deliveries", path: "/deliveries", icon: PackageCheck },
+            ...(canAccessAdmin
+              ? [{ label: "Deliveries", path: "/deliveries", icon: PackageCheck }]
+              : []),
           ],
         },
         {
@@ -159,7 +164,9 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
           section: "Governance",
           items: [
             { label: "Quality Assurance", path: "/qa", icon: ShieldAlert },
-            { label: "Reports", path: "/reports", icon: BarChart3 },
+            ...(canAccessAdmin
+              ? [{ label: "Reports", path: "/reports", icon: BarChart3 }]
+              : []),
             { label: "Settings", path: "/settings", icon: Settings },
             ...(canAccessAdmin
               ? [

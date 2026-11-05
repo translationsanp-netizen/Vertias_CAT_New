@@ -157,9 +157,9 @@ def resolve_actor(
             recovery_hint="Authenticate via POST /api/v1/auth/login.",
         )
 
-    auth_method = "dev_header" if actor_header else "default_standalone"
+    auth_method = "dev_header" if (actor_header and settings.allow_dev_actor_header) else "default_standalone"
     target_user_id = (
-        actor_header if (actor_header and settings.allow_dev_actor_header) else settings.default_translator_id
+        actor_header if (actor_header and settings.allow_dev_actor_header) else settings.default_admin_id
     )
     user = session.get(User, target_user_id)
     if user is None:
@@ -188,8 +188,15 @@ def resolve_actor(
     )
 
 
-def require_roles(actor: ActorContext, allowed_roles: set[str] | tuple[str, ...], action_label: str) -> None:
-    if actor.role not in allowed_roles:
+def require_roles(
+    actor: ActorContext,
+    allowed_roles: set[str] | frozenset[str] | tuple[str, ...],
+    action_label: str,
+) -> None:
+    effective_allowed = set(allowed_roles)
+    if "admin" in effective_allowed:
+        effective_allowed.add("platform_admin")
+    if actor.role not in effective_allowed:
         allowed_str = ", ".join(sorted(allowed_roles))
         raise CatDomainError(
             DiagnosticErrorCode.AUTHORIZATION_DENIED,

@@ -24,6 +24,8 @@ def test_stale_revision_rejected_with_409_and_idempotency_key_deduplicates(tmp_p
                 "name": "Concurrency Test Project",
                 "source_locale": "en-US",
                 "target_locale": "fr-FR",
+                "default_translator_id": settings.default_translator_id,
+                "default_reviewer_id": settings.default_reviewer_id,
             },
         ).json()
 

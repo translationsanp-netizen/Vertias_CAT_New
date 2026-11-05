@@ -37,6 +37,8 @@ def test_end_to_end_cat_workflow_with_restart_qa_gates_and_verified_docx_export(
                 "description": "Standalone E2E verification",
                 "source_locale": "en-US",
                 "target_locale": "fr-FR",
+                "default_translator_id": settings.default_translator_id,
+                "default_reviewer_id": settings.default_reviewer_id,
             },
         ).json()
         proj_id = proj["id"]

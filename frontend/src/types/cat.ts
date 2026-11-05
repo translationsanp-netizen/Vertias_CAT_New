@@ -1,4 +1,14 @@
-export type UserRole = "admin" | "pm" | "translator" | "reviewer" | "client";
+export type UserRole =
+  | "platform_admin"
+  | "admin"
+  | "pm"
+  | "translator"
+  | "reviewer"
+  | "client";
+
+export function isOrgManagerRole(role?: UserRole | string | null): boolean {
+  return role === "platform_admin" || role === "admin" || role === "pm";
+}
 
 export type SegmentStatus =
   | "untranslated"
@@ -62,6 +72,8 @@ export interface LoginResponse {
 
 export function formatUserRoleLabel(role: UserRole | string): string {
   switch (role) {
+    case "platform_admin":
+      return "Platform Operator";
     case "admin":
       return "Administrator";
     case "pm":

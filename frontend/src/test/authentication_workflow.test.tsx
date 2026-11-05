@@ -23,6 +23,12 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 function makeAuthMe(role: UserRole, overrides: Partial<AuthMeResponse["user"]> = {}): AuthMeResponse {
   const roleProfiles: Record<UserRole, { id: string; email: string; name: string; title: string }> = {
+    platform_admin: {
+      id: "00000000-0000-4000-8000-000000000009",
+      email: "operator@tmu.local",
+      name: "System Operator",
+      title: "Platform Security Operator",
+    },
     admin: {
       id: "00000000-0000-4000-8000-000000000010",
       email: "admin@tmu.local",

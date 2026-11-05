@@ -249,6 +249,8 @@ def test_release2_multi_tm_tb_cascade_leverage_pretranslate_replace_qa_and_confl
                 "source_locale": "en-US",
                 "target_locale": "fa-AF",
                 "domain": "legal",
+                "default_translator_id": settings.default_translator_id,
+                "default_reviewer_id": settings.default_reviewer_id,
             },
         ).json()
         project_id = proj["id"]

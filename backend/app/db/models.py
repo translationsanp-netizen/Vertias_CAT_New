@@ -58,7 +58,10 @@ class Organisation(Base):
 class User(Base):
     __tablename__ = "users"
     __table_args__ = (
-        CheckConstraint("role IN ('admin','pm','translator','reviewer','client')", name="ck_users_role"),
+        CheckConstraint(
+            "role IN ('platform_admin','admin','pm','translator','reviewer','client')",
+            name="ck_users_role",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)

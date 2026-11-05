@@ -106,7 +106,11 @@ const ProtectedWorkspaceShell: React.FC = () => {
       { label: "Workspace", to: "/dashboard" },
       { label: "Delivery Management" },
     ];
-    content = <DeliveryManagementView currentRole={currentRole} />;
+    content = (
+      <RequireAuth allowedRoles={["admin", "pm"]}>
+        <DeliveryManagementView currentRole={currentRole} />
+      </RequireAuth>
+    );
   } else if (editorMatch) {
     noScrollViewport = true;
     breadcrumbs = [
@@ -159,7 +163,11 @@ const ProtectedWorkspaceShell: React.FC = () => {
       { label: "Workspace", to: "/dashboard" },
       { label: "Reviewer Workspace & Governance" },
     ];
-    content = <ReviewerWorkspaceView currentRole={currentRole} />;
+    content = (
+      <RequireAuth allowedRoles={["admin", "pm", "reviewer"]}>
+        <ReviewerWorkspaceView currentRole={currentRole} />
+      </RequireAuth>
+    );
   } else if (pathname === "/resources/tm") {
     breadcrumbs = [
       { label: "Linguistic Assets", to: "/resources/tm" },
@@ -177,7 +185,11 @@ const ProtectedWorkspaceShell: React.FC = () => {
     content = <QaCenterView />;
   } else if (pathname === "/reports") {
     breadcrumbs = [{ label: "Governance", to: "/reports" }, { label: "Reports" }];
-    content = <ReportsView />;
+    content = (
+      <RequireAuth allowedRoles={["admin", "pm"]}>
+        <ReportsView />
+      </RequireAuth>
+    );
   } else if (pathname === "/admin" || pathname.startsWith("/admin/")) {
     breadcrumbs = [
       { label: "Governance", to: "/admin" },
