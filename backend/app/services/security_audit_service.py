@@ -363,13 +363,18 @@ def _is_trusted_proxy_peer(peer_ip: str | None, settings: Settings) -> bool:
     return any(_peer_in_network(parsed_peer, net) for net in networks)
 
 
-def extract_client_request_metadata(
+def resolve_effective_client_ip(
     request: Request | None,
     settings: Settings,
-) -> ClientRequestMetadata:
-    """Extract masked IP, pseudonymous IP HMAC, and sanitized User-Agent from a request."""
+) -> str | None:
+    """Resolve the canonical validated client IP (`compressed` string) using WP-1 proxy-trust rules.
+
+    Forwarded headers (`CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`) are ignored unless
+    `settings.trust_proxy_headers` is enabled AND `request.client.host` matches a validated
+    network in `settings.trusted_proxy_cidrs`. Returns `None` when no valid IPv4/IPv6 peer exists.
+    """
     if request is None:
-        return ClientRequestMetadata(ip_hmac=None, ip_masked="", user_agent_summary="")
+        return None
 
     peer_host = request.client.host if request.client else None
     effective_ip = peer_host
@@ -387,10 +392,23 @@ def extract_client_request_metadata(
         elif _parse_ip(x_real) is not None:
             effective_ip = x_real
 
+    parsed = _parse_ip(effective_ip)
+    return parsed.compressed if parsed is not None else None
+
+
+def extract_client_request_metadata(
+    request: Request | None,
+    settings: Settings,
+) -> ClientRequestMetadata:
+    """Extract masked IP, pseudonymous IP HMAC, and sanitized User-Agent from a request."""
+    if request is None:
+        return ClientRequestMetadata(ip_hmac=None, ip_masked="", user_agent_summary="")
+
+    canonical_ip = resolve_effective_client_ip(request, settings)
     raw_ua = request.headers.get("user-agent", "")
     return ClientRequestMetadata(
-        ip_hmac=compute_ip_hmac(effective_ip, settings),
-        ip_masked=mask_ip_address(effective_ip),
+        ip_hmac=compute_ip_hmac(canonical_ip, settings),
+        ip_masked=mask_ip_address(canonical_ip),
         user_agent_summary=sanitize_user_agent(raw_ua),
     )
 
