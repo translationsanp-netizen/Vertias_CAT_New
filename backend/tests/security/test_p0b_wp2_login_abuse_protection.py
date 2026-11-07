@@ -38,12 +38,16 @@ from alembic.config import Config as AlembicConfig
 from fastapi.testclient import TestClient
 import psycopg
 import pytest
-from sqlalchemy import create_engine, func, inspect, select, text, update
-from sqlalchemy.engine import make_url
+from sqlalchemy import create_engine, event, func, inspect, select, text, update
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
-from app.config import DEFAULT_DEV_SESSION_SECRET, Settings
+from app.config import (
+    DEFAULT_DEV_SESSION_SECRET,
+    MAX_GLOBAL_ACCOUNT_LOCKOUT_SECONDS,
+    Settings,
+)
 from app.db.models import (
     AuditEvent,
     AuthSecurityEvent,
@@ -225,8 +229,14 @@ def test_wp2_configuration_validation_and_hmac_domain_separation(tmp_path: Path)
             "login_account_lockout_base_seconds": 180,
             "login_account_lockout_max_seconds": 60,
         },
-        # Account lockout max capped at <= 3600s to prevent multi-hour target-email DoS
+        # WP2-F06: Global `account` lockout max strictly capped at <= 120s (`MAX_GLOBAL_ACCOUNT_LOCKOUT_SECONDS`)
+        {"login_account_lockout_max_seconds": 121},
+        {"login_account_lockout_max_seconds": 3600},
         {"login_account_lockout_max_seconds": 7200},
+        {
+            "login_account_lockout_base_seconds": 121,
+            "login_account_lockout_max_seconds": 121,
+        },
         # Elevated per-IP attempts cannot exceed standard max attempts
         {
             "login_account_ip_max_attempts": 4,
@@ -1240,11 +1250,50 @@ def test_wp2_security_audit_isolation_flood_bounds_audit_failure_and_db_outage(
                     == 401
                 )
 
+            # Also exercise Phase 3 `account`-only restriction (`translator@tmu.local`) from a clean IP
+            # so Org A receives a tenant-attributed `auth.login.rate_limited` row alongside the
+            # `NULL`-org Phase 1 fast-rejected `auth.login.rate_limited` row (`WP2-F05`), without
+            # disturbing `reviewer@tmu.local` used in section 6C below.
+            now_aud = utcnow()
+            tr_aud_keys = compute_login_bucket_keys(
+                "translator@tmu.local", "203.0.113.202", settings
+            )
+            with Session(engine) as db:
+                db.add(
+                    LoginRateLimitBucket(
+                        scope="account",
+                        bucket_key=tr_aud_keys.account_key,
+                        failure_count=25,
+                        strike_level=1,
+                        in_flight_count=0,
+                        blocked_count=0,
+                        window_started_at=now_aud,
+                        last_failure_at=now_aud,
+                        restricted_until=now_aud + timedelta(seconds=90),
+                        expires_at=now_aud + timedelta(hours=24),
+                        created_at=now_aud,
+                        updated_at=now_aud,
+                    )
+                )
+                db.commit()
+            assert (
+                client.post(
+                    "/api/v1/auth/login",
+                    headers=_ip_headers("203.0.113.202", user_agent=hostile_ua),
+                    json={"email": "translator@tmu.local", "password": TEST_PW},
+                ).status_code
+                == 401
+            )
+
             with Session(engine) as db:
                 # Zero operational `/api/v1/activity` (`audit_events`) rows created by login abuse!
                 assert int(db.scalar(select(func.count(AuditEvent.id))) or 0) == baseline_activity_count
 
                 # Verify bounded write amplification on `pm@tmu.local` during the 35-hit blocked flood:
+                # - Pre-lockout attempts 1..3 emit `lockout_triggered` with `organisation_id == default_org_id`.
+                # - Post-lockout attempts 4..38 fast-reject BEFORE `User` lookup (`WP2-F05`), emitting
+                #   ONLY 1 throttled `auth.login.rate_limited` row with `organisation_id IS NULL` and `user_id IS NULL`!
+                pm_email_hmac = compute_email_hmac("pm@tmu.local", settings)
                 pm_events = list(
                     db.scalars(
                         select(AuthSecurityEvent)
@@ -1252,12 +1301,27 @@ def test_wp2_security_audit_isolation_flood_bounds_audit_failure_and_db_outage(
                         .order_by(AuthSecurityEvent.created_at.asc())
                     ).all()
                 )
-                rl_events = [e for e in pm_events if e.event_type == "auth.login.rate_limited"]
                 lock_events = [e for e in pm_events if e.event_type == "auth.login.lockout_triggered"]
                 assert len(lock_events) == 1
-                assert len(rl_events) == 1, (
-                    f"Expected 1 throttled auth.login.rate_limited row for 35 blocked flood hits, got {len(rl_events)}"
+
+                pm_fast_rl_events = list(
+                    db.scalars(
+                        select(AuthSecurityEvent).where(
+                            AuthSecurityEvent.event_type == "auth.login.rate_limited",
+                            AuthSecurityEvent.email_hmac == pm_email_hmac,
+                        )
+                    ).all()
                 )
+                assert len(pm_fast_rl_events) == 1, (
+                    f"Expected 1 throttled auth.login.rate_limited row for 35 blocked flood hits, got {len(pm_fast_rl_events)}"
+                )
+                assert pm_fast_rl_events[0].organisation_id is None
+                assert pm_fast_rl_events[0].user_id is None
+                assert pm_fast_rl_events[0].metadata_json.get("fast_rejected") is True
+
+                # Phase 3 `account`-only restriction on `reviewer@tmu.local` retains Org A attribution
+                org_rl_events = [e for e in pm_events if e.event_type == "auth.login.rate_limited"]
+                assert len(org_rl_events) == 1
 
                 # Verify ZERO raw emails, raw passwords, raw tokens, or unmasked client IPs anywhere in DB!
                 all_sec_rows = list(db.scalars(select(AuthSecurityEvent)).all())
@@ -2103,6 +2167,7 @@ def test_wp2_f03_reproducible_benchmark_script_contract(pg16_admin_url: str, mon
     for name, summary in result["source_restricted_fast_reject_conditions"].items():
         assert summary["samples"] == 3, name
         assert summary["scrypt_calls"] == 0, name
+        assert summary["user_lookup_queries"] == 0, name
 
 
 def test_wp2_f04_aggregate_account_threshold_math_and_max_cooldown_cap(
@@ -2269,4 +2334,411 @@ def test_wp2_f04_aggregate_account_threshold_math_and_max_cooldown_cap(
             )
     finally:
         engine.dispose()
+
+
+def test_wp2_f05_fast_reject_skips_user_lookup_and_equalizes_existing_unknown_deactivated(
+    pg16_admin_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WP2-F05: Verify zero `User` lookups, zero `scrypt` work, `NULL` user/org audit fields,
+    identical public responses, and timing parity across existing, unknown, and deactivated
+    accounts under active `account_ip` restriction, active `ip` restriction, and concurrent
+    burst overflow on live PostgreSQL 16.
+    """
+    db_url = _create_isolated_pg_database(pg16_admin_url, "wp2_f05_pg16")
+    command.upgrade(_alembic_cfg(db_url, monkeypatch), "head")
+
+    settings = _make_hardened_settings(
+        tmp_path,
+        db_url,
+        login_account_ip_max_attempts=3,
+        login_ip_max_attempts=5,
+        login_blocked_audit_interval_seconds=120,
+    )
+    app = create_app(settings)
+    engine = create_db_engine(db_url)
+
+    real_scrypt = hashlib.scrypt
+    scrypt_calls = [0]
+    user_sql_queries = [0]
+    tracking_enabled = [False]
+
+    def _spy_scrypt(*args: Any, **kwargs: Any) -> bytes:
+        if tracking_enabled[0]:
+            scrypt_calls[0] += 1
+        return real_scrypt(*args, **kwargs)
+
+    def _on_before_cursor_execute(
+        conn: Any,
+        cursor: Any,
+        statement: str,
+        parameters: Any,
+        context: Any,
+        executemany: bool,
+    ) -> None:
+        if tracking_enabled[0]:
+            normalized_sql = " ".join(statement.lower().split())
+            if (
+                " from users " in normalized_sql
+                or ' from "users" ' in normalized_sql
+                or normalized_sql.endswith(" from users")
+                or normalized_sql.endswith(' from "users"')
+            ):
+                user_sql_queries[0] += 1
+
+    event.listen(Engine, "before_cursor_execute", _on_before_cursor_execute)
+
+    try:
+        with _proxy_client(app) as client:
+            now = utcnow()
+            lock_until = now + timedelta(minutes=15)
+            exp_until = now + timedelta(hours=24)
+
+            existing_email = "pm@tmu.local"
+            deactivated_email = "f05_deactivated@tmu.local"
+            unknown_email = "f05_nonexistent@tmu.local"
+
+            acct_ip_source = "198.51.100.51"
+            ip_only_source = "198.51.100.52"
+            burst_acct_ip_source = "198.51.100.53"
+            burst_ip_source = "198.51.100.54"
+
+            with Session(engine) as db:
+                db.add(
+                    User(
+                        organisation_id=settings.default_org_id,
+                        email=deactivated_email,
+                        display_name="F05 Deactivated User",
+                        role="translator",
+                        password_hash=hash_password(TEST_PW),
+                        is_active=False,
+                    )
+                )
+
+                # 1) Seed active `account_ip` restrictions for existing, deactivated, and unknown emails
+                for em in (existing_email, deactivated_email, unknown_email):
+                    k = compute_login_bucket_keys(em, acct_ip_source, settings)
+                    db.add(
+                        LoginRateLimitBucket(
+                            scope="account_ip",
+                            bucket_key=k.account_ip_key,
+                            failure_count=3,
+                            strike_level=1,
+                            in_flight_count=0,
+                            blocked_count=0,
+                            window_started_at=now,
+                            last_failure_at=now,
+                            restricted_until=lock_until,
+                            expires_at=exp_until,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+
+                # 2) Seed active `ip` restriction on `ip_only_source`
+                k_ip = compute_login_bucket_keys("any@tmu.local", ip_only_source, settings)
+                db.add(
+                    LoginRateLimitBucket(
+                        scope="ip",
+                        bucket_key=k_ip.ip_key,
+                        failure_count=5,
+                        strike_level=1,
+                        in_flight_count=0,
+                        blocked_count=0,
+                        window_started_at=now,
+                        last_failure_at=now,
+                        restricted_until=lock_until,
+                        expires_at=exp_until,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+
+                # 3) Seed concurrent `in_flight` burst overflow (`in_flight_count == effective_max`,
+                #    `restricted_until IS NULL`) on both `account_ip` and `ip`
+                for em in (existing_email, deactivated_email, unknown_email):
+                    kb = compute_login_bucket_keys(em, burst_acct_ip_source, settings)
+                    db.add(
+                        LoginRateLimitBucket(
+                            scope="account_ip",
+                            bucket_key=kb.account_ip_key,
+                            failure_count=0,
+                            strike_level=0,
+                            in_flight_count=settings.login_account_ip_max_attempts,
+                            in_flight_until=now + timedelta(seconds=25),
+                            blocked_count=0,
+                            window_started_at=now,
+                            restricted_until=None,
+                            expires_at=exp_until,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                kb_ip = compute_login_bucket_keys("any@tmu.local", burst_ip_source, settings)
+                db.add(
+                    LoginRateLimitBucket(
+                        scope="ip",
+                        bucket_key=kb_ip.ip_key,
+                        failure_count=0,
+                        strike_level=0,
+                        in_flight_count=settings.login_ip_max_attempts,
+                        in_flight_until=now + timedelta(seconds=25),
+                        blocked_count=0,
+                        window_started_at=now,
+                        restricted_until=None,
+                        expires_at=exp_until,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                db.commit()
+
+            hostile_ua = (
+                "Mozilla/5.0 Authorization: Bearer tmucat_f05_secret "
+                "password=PlainSecret123 pm@tmu.local"
+            )
+
+            matrix_cases = [
+                # Active `account_ip` restriction (existing, unknown, deactivated; valid & wrong passwords)
+                ("acct_ip_existing_valid_pw", acct_ip_source, existing_email, TEST_PW),
+                ("acct_ip_existing_wrong_pw", acct_ip_source, existing_email, "Wrong!1"),
+                ("acct_ip_unknown", acct_ip_source, unknown_email, "Wrong!1"),
+                ("acct_ip_deactivated_valid_pw", acct_ip_source, deactivated_email, TEST_PW),
+                ("acct_ip_deactivated_wrong_pw", acct_ip_source, deactivated_email, "Wrong!1"),
+                # Active `ip` restriction (existing, unknown, deactivated)
+                ("ip_existing_valid_pw", ip_only_source, existing_email, TEST_PW),
+                ("ip_unknown", ip_only_source, unknown_email, "Wrong!1"),
+                ("ip_deactivated_valid_pw", ip_only_source, deactivated_email, TEST_PW),
+                # Concurrent `in_flight` burst overflow (`account_ip` and `ip`; existing, unknown, deactivated)
+                ("burst_acct_ip_existing", burst_acct_ip_source, existing_email, TEST_PW),
+                ("burst_acct_ip_unknown", burst_acct_ip_source, unknown_email, "Wrong!1"),
+                ("burst_acct_ip_deactivated", burst_acct_ip_source, deactivated_email, TEST_PW),
+                ("burst_ip_existing", burst_ip_source, existing_email, TEST_PW),
+                ("burst_ip_unknown", burst_ip_source, unknown_email, "Wrong!1"),
+                ("burst_ip_deactivated", burst_ip_source, deactivated_email, TEST_PW),
+            ]
+
+            baseline_body: dict[str, Any] | None = None
+            with patch("app.security.auth.hashlib.scrypt", side_effect=_spy_scrypt):
+                tracking_enabled[0] = True
+                scrypt_calls[0] = 0
+                user_sql_queries[0] = 0
+
+                for label, src_ip, em, pw in matrix_cases:
+                    resp = client.post(
+                        "/api/v1/auth/login",
+                        headers=_ip_headers(src_ip, user_agent=hostile_ua),
+                        json={"email": em, "password": pw},
+                    )
+                    assert resp.status_code == 401, label
+                    assert "retry-after" not in {h.lower() for h in resp.headers.keys()}, label
+                    body = resp.json()
+                    assert body["error_code"] == "AUTHORIZATION_DENIED"
+                    assert body["message"] == UNIFORM_LOGIN_FAILURE_MESSAGE
+                    assert body["recovery_hint"] == UNIFORM_LOGIN_FAILURE_RECOVERY_HINT
+                    if baseline_body is None:
+                        baseline_body = body
+                    else:
+                        assert body == baseline_body, f"Body mismatch on {label}"
+
+                tracking_enabled[0] = False
+
+            # Hard WP2-F05 invariants: ZERO `scrypt` calls AND ZERO `users`-table SQL queries!
+            assert scrypt_calls[0] == 0
+            assert user_sql_queries[0] == 0
+
+            # Verify fast-rejected audit rows carry `organisation_id IS NULL` & `user_id IS NULL`,
+            # preserve throttling (1 row per restricting bucket despite multiple hits), sanitize UA,
+            # and do not leak across tenant `/api/v1/admin/security-audit` endpoints.
+            with Session(engine) as db:
+                fast_events = list(
+                    db.scalars(
+                        select(AuthSecurityEvent).where(
+                            AuthSecurityEvent.event_type == "auth.login.rate_limited"
+                        )
+                    ).all()
+                )
+                # 3 `account_ip` buckets + 1 `ip` bucket + 3 `burst_acct_ip` + 1 `burst_ip` = 8 throttled rows
+                # (14 requests sent; repeated requests on the same restricting bucket were throttled!)
+                assert len(fast_events) == 8
+                for ev in fast_events:
+                    assert ev.organisation_id is None
+                    assert ev.user_id is None
+                    assert ev.metadata_json.get("fast_rejected") is True
+                    serialized = f"{ev.user_agent_summary}|{ev.metadata_json}"
+                    assert "tmucat_f05_secret" not in serialized
+                    assert "PlainSecret123" not in serialized
+                    assert "pm@tmu.local" not in serialized
+
+            admin_login = client.post(
+                "/api/v1/auth/login",
+                headers=_ip_headers("198.51.100.250"),
+                json={"email": "admin@tmu.local", "password": TEST_PW},
+            )
+            assert admin_login.status_code == 200
+            admin_token = admin_login.json()["access_token"]
+            aud_resp = client.get(
+                "/api/v1/admin/security-audit?limit=100",
+                headers={
+                    "Authorization": f"Bearer {admin_token}",
+                    **_ip_headers("198.51.100.250"),
+                },
+            )
+            assert aud_resp.status_code == 200
+            # NULL-org fast-rejected rows never leak into tenant-scoped security-audit results
+            assert all(
+                item["organisation_id"] == settings.default_org_id
+                for item in aud_resp.json()["items"]
+            )
+
+            # Timing parity verification (`WP2-F05` Req #8): 30 interleaved rounds across
+            # existing, unknown, and deactivated accounts under both `account_ip` and `ip`
+            # fast-rejection on live PostgreSQL 16.
+            fast_timing_cases = [
+                ("acct_ip_existing", acct_ip_source, existing_email, TEST_PW),
+                ("acct_ip_unknown", acct_ip_source, unknown_email, TEST_PW),
+                ("acct_ip_deactivated", acct_ip_source, deactivated_email, TEST_PW),
+                ("ip_existing", ip_only_source, existing_email, TEST_PW),
+                ("ip_unknown", ip_only_source, unknown_email, TEST_PW),
+                ("ip_deactivated", ip_only_source, deactivated_email, TEST_PW),
+            ]
+            timing_samples: dict[str, list[float]] = {k: [] for k, *_ in fast_timing_cases}
+
+            # Warmup
+            for _, src_ip, em, pw in fast_timing_cases:
+                assert (
+                    client.post(
+                        "/api/v1/auth/login",
+                        headers=_ip_headers(src_ip),
+                        json={"email": em, "password": pw},
+                    ).status_code
+                    == 401
+                )
+
+            with patch("app.security.auth.hashlib.scrypt", side_effect=_spy_scrypt):
+                tracking_enabled[0] = True
+                scrypt_calls[0] = 0
+                user_sql_queries[0] = 0
+                n_fast_rounds = 30
+                for rnd in range(n_fast_rounds):
+                    off = rnd % len(fast_timing_cases)
+                    rotated = fast_timing_cases[off:] + fast_timing_cases[:off]
+                    for label, src_ip, em, pw in rotated:
+                        t_s = time.perf_counter()
+                        r_t = client.post(
+                            "/api/v1/auth/login",
+                            headers=_ip_headers(src_ip),
+                            json={"email": em, "password": pw},
+                        )
+                        dt_ms = (time.perf_counter() - t_s) * 1000.0
+                        assert r_t.status_code == 401
+                        timing_samples[label].append(dt_ms)
+                tracking_enabled[0] = False
+
+            assert scrypt_calls[0] == 0
+            assert user_sql_queries[0] == 0
+
+            fast_medians = {k: statistics.median(v) for k, v in timing_samples.items()}
+            spread_ms = max(fast_medians.values()) - min(fast_medians.values())
+            assert spread_ms < 5.0, (
+                f"Material fast-reject timing divergence between existing/unknown/deactivated: "
+                f"medians={fast_medians}, spread={spread_ms:.2f}ms"
+            )
+    finally:
+        event.remove(Engine, "before_cursor_execute", _on_before_cursor_execute)
+        engine.dispose()
+
+
+def test_wp2_f06_global_account_lockout_hard_120s_configuration_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WP2-F06: Enforce strict 120s absolute upper bound on global `account` lockout duration
+    while preserving configurability of `account_ip` and `ip` dimensions.
+    """
+    assert MAX_GLOBAL_ACCOUNT_LOCKOUT_SECONDS == 120
+    db_url = f"sqlite:///{(tmp_path / 'wp2_f06.db').as_posix()}"
+
+    # 1) Values up to 120s succeed, and `account_ip` / `ip` remain configurable up to 86,400s
+    valid_max = _make_hardened_settings(
+        tmp_path,
+        db_url,
+        login_account_lockout_base_seconds=120,
+        login_account_lockout_max_seconds=120,
+        login_account_ip_lockout_base_seconds=120,
+        login_account_ip_lockout_max_seconds=3600,
+        login_ip_lockout_base_seconds=180,
+        login_ip_lockout_max_seconds=7200,
+        login_rate_limit_retention_seconds=86400,
+    )
+    valid_max.validate_deployment_security()
+    assert valid_max.login_account_lockout_max_seconds == 120
+    assert valid_max.login_account_ip_lockout_max_seconds == 3600
+    assert valid_max.login_ip_lockout_max_seconds == 7200
+
+    # 2) Any `login_account_lockout_max_seconds` or `login_account_lockout_base_seconds` > 120 fails validation
+    for bad_max in (121, 125, 180, 300, 900, 3600, 86400):
+        with pytest.raises(ValueError, match="TMU_CAT_LOGIN_ACCOUNT_LOCKOUT_MAX_SECONDS"):
+            _make_hardened_settings(
+                tmp_path,
+                db_url,
+                login_account_lockout_base_seconds=30,
+                login_account_lockout_max_seconds=bad_max,
+            )
+
+    for bad_base in (121, 180, 3600):
+        with pytest.raises(ValueError, match="TMU_CAT_LOGIN_ACCOUNT_LOCKOUT_BASE_SECONDS"):
+            _make_hardened_settings(
+                tmp_path,
+                db_url,
+                login_account_lockout_base_seconds=bad_base,
+                login_account_lockout_max_seconds=120,
+            )
+
+    # Also verify environment-variable ingestion fails fast when > 120s
+    monkeypatch.setenv("TMU_CAT_LOGIN_ACCOUNT_LOCKOUT_MAX_SECONDS", "121")
+    with pytest.raises(ValueError, match="TMU_CAT_LOGIN_ACCOUNT_LOCKOUT_MAX_SECONDS"):
+        Settings(database_url=db_url, storage_root=tmp_path / "env_s")
+    monkeypatch.delenv("TMU_CAT_LOGIN_ACCOUNT_LOCKOUT_MAX_SECONDS", raising=False)
+
+    # 3) Defense-in-depth strike calculation: even at high strike levels or if a Settings
+    #    attribute were mutated post-construction, `_record_failure_on_buckets` cannot exceed 120s!
+    from app.services.login_abuse_service import _record_failure_on_buckets
+
+    tampered_settings = _make_hardened_settings(
+        tmp_path,
+        db_url,
+        login_account_max_attempts=1,
+        login_account_elevated_threshold=1,
+        login_account_lockout_base_seconds=60,
+        login_account_lockout_max_seconds=120,
+    )
+    object.__setattr__(tampered_settings, "login_account_lockout_max_seconds", 3600)
+    object.__setattr__(tampered_settings, "login_account_lockout_base_seconds", 600)
+
+    now = utcnow()
+    for strike in (0, 1, 2, 5, 20):
+        buckets = {
+            scope: LoginRateLimitBucket(
+                scope=scope,
+                bucket_key=scope[0] * 64,
+                failure_count=0,
+                strike_level=strike,
+                in_flight_count=0,
+                blocked_count=0,
+                window_started_at=now,
+                expires_at=now + timedelta(hours=24),
+                created_at=now,
+                updated_at=now,
+            )
+            for scope in ("account", "ip", "account_ip")
+        }
+        triggered, _, _ = _record_failure_on_buckets(buckets, tampered_settings, now)
+        assert "account" in triggered
+        acct_until = ensure_utc(buckets["account"].restricted_until)
+        assert acct_until is not None
+        acct_seconds = int(round((acct_until - now).total_seconds()))
+        assert 1 <= acct_seconds <= MAX_GLOBAL_ACCOUNT_LOCKOUT_SECONDS
+
 

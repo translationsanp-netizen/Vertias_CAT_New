@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Reproducible P0-B WP-2 login timing & `scrypt` invocation benchmark (`WP2-F03`).
+"""Reproducible P0-B WP-2 login timing, `scrypt` & `User`-lookup benchmark (`WP2-F03`, `WP2-F05`).
 
-Measures interleaved `POST /api/v1/auth/login` response latencies and exact `hashlib.scrypt`
-call counts across:
+Measures interleaved `POST /api/v1/auth/login` response latencies, exact `hashlib.scrypt`
+call counts, and exact `users`-table SQL query counts across:
   A) Externally timing-equalized failure conditions (where third-party enumeration / status
      oracles must be prevented):
        1. `unknown_account`
@@ -13,9 +13,13 @@ call counts across:
        6. `out_of_policy_excessive_hash` (`WP2-F02`: `N=1048576` rejected -> dummy `scrypt`)
        7. `account_only_restricted_clean_ip` (`WP2-F01`: global `account` cooldown probed once
           per clean observer IP -> `1` `scrypt` call, zero cross-IP status timing leak)
-  B) Caller-scoped (`ip` / `account_ip`) already-restricted traffic (`WP2-F01` fast-reject):
-       8. `account_ip_restricted_fast_reject` (`0` `scrypt` calls)
-       9. `ip_restricted_fast_reject` (`0` `scrypt` calls)
+  B) Caller-scoped (`ip` / `account_ip`) already-restricted traffic (`WP2-F01`, `WP2-F05`):
+       8. `account_ip_restricted_existing` (`0` `scrypt` calls, `0` `users` SQL lookups)
+       9. `account_ip_restricted_deactivated` (`0` `scrypt` calls, `0` `users` SQL lookups)
+      10. `account_ip_restricted_unknown` (`0` `scrypt` calls, `0` `users` SQL lookups)
+      11. `ip_restricted_existing` (`0` `scrypt` calls, `0` `users` SQL lookups)
+      12. `ip_restricted_deactivated` (`0` `scrypt` calls, `0` `users` SQL lookups)
+      13. `ip_restricted_unknown` (`0` `scrypt` calls, `0` `users` SQL lookups)
 
 Reproducible CLI commands (run from repository root):
   ./backend/.venv/bin/python scripts/benchmark_wp2_login_timing.py --engine postgres16 --rounds 40
@@ -47,8 +51,8 @@ if str(BACKEND_DIR) not in sys.path:
 from alembic import command  # noqa: E402
 from alembic.config import Config  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
-from sqlalchemy import create_engine, text  # noqa: E402
-from sqlalchemy.engine import make_url  # noqa: E402
+from sqlalchemy import create_engine, event, text  # noqa: E402
+from sqlalchemy.engine import Engine, make_url  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
 from app.config import Settings  # noqa: E402
@@ -161,7 +165,8 @@ def run_benchmark(*, engine_kind: str, rounds: int, warmup_rounds: int) -> dict[
         excessive_hash = f"scrypt$1048576$8$1${'ab' * 16}${'cd' * 32}"
 
         locked_acct_only_email = "account_only_locked@tmu.local"
-        locked_acct_ip_email = "acct_ip_locked@tmu.local"
+        locked_acct_ip_existing_email = "acct_ip_locked@tmu.local"
+        locked_acct_ip_unknown_email = "acct_ip_nonexistent@tmu.local"
         locked_acct_ip_source = "198.51.100.201"
         locked_ip_source = "198.51.100.202"
 
@@ -175,13 +180,18 @@ def run_benchmark(*, engine_kind: str, rounds: int, warmup_rounds: int) -> dict[
             "account_only_restricted_clean_ip",
         ]
         fast_reject_names = [
-            "account_ip_restricted_fast_reject",
-            "ip_restricted_fast_reject",
+            "account_ip_restricted_existing",
+            "account_ip_restricted_deactivated",
+            "account_ip_restricted_unknown",
+            "ip_restricted_existing",
+            "ip_restricted_deactivated",
+            "ip_restricted_unknown",
         ]
         all_names = equalized_names + fast_reject_names
 
         samples_ms: dict[str, list[float]] = {k: [] for k in all_names}
         scrypt_calls: dict[str, int] = {k: 0 for k in all_names}
+        user_lookup_queries: dict[str, int] = {k: 0 for k in all_names}
         real_scrypt = hashlib.scrypt
         active_label = ""
 
@@ -189,6 +199,21 @@ def run_benchmark(*, engine_kind: str, rounds: int, warmup_rounds: int) -> dict[
             if active_label:
                 scrypt_calls[active_label] += 1
             return real_scrypt(*args, **kwargs)
+
+        def _on_before_cursor_execute(
+            conn: Any,
+            cursor: Any,
+            statement: str,
+            parameters: Any,
+            context: Any,
+            executemany: bool,
+        ) -> None:
+            if active_label:
+                normalized_sql = " ".join(statement.lower().split())
+                if " from users " in normalized_sql or " from \"users\" " in normalized_sql:
+                    user_lookup_queries[active_label] += 1
+
+        event.listen(Engine, "before_cursor_execute", _on_before_cursor_execute)
 
         def build_round_cases(r_idx: int) -> list[tuple[str, str, str, str]]:
             clean_observer_ip = f"198.18.{r_idx // 250}.{(r_idx % 250) + 1}"
@@ -211,14 +236,38 @@ def run_benchmark(*, engine_kind: str, rounds: int, warmup_rounds: int) -> dict[
                     clean_observer_ip,
                 ),
                 (
-                    "account_ip_restricted_fast_reject",
-                    locked_acct_ip_email,
+                    "account_ip_restricted_existing",
+                    locked_acct_ip_existing_email,
                     BENCH_PW,
                     locked_acct_ip_source,
                 ),
                 (
-                    "ip_restricted_fast_reject",
+                    "account_ip_restricted_deactivated",
+                    "deactivated_bench@tmu.local",
+                    BENCH_PW,
+                    locked_acct_ip_source,
+                ),
+                (
+                    "account_ip_restricted_unknown",
+                    locked_acct_ip_unknown_email,
+                    BENCH_PW,
+                    locked_acct_ip_source,
+                ),
+                (
+                    "ip_restricted_existing",
                     "active_bench@tmu.local",
+                    BENCH_PW,
+                    locked_ip_source,
+                ),
+                (
+                    "ip_restricted_deactivated",
+                    "deactivated_bench@tmu.local",
+                    BENCH_PW,
+                    locked_ip_source,
+                ),
+                (
+                    "ip_restricted_unknown",
+                    "ip_nonexistent@tmu.local",
                     BENCH_PW,
                     locked_ip_source,
                 ),
@@ -283,7 +332,7 @@ def run_benchmark(*, engine_kind: str, rounds: int, warmup_rounds: int) -> dict[
                             ),
                             User(
                                 organisation_id=settings.default_org_id,
-                                email=locked_acct_ip_email,
+                                email=locked_acct_ip_existing_email,
                                 display_name="Account IP Restricted Bench",
                                 role="translator",
                                 password_hash=canonical_hash,
@@ -295,8 +344,14 @@ def run_benchmark(*, engine_kind: str, rounds: int, warmup_rounds: int) -> dict[
                     acct_only_keys = compute_login_bucket_keys(
                         locked_acct_only_email, "203.0.113.1", settings
                     )
-                    acct_ip_keys = compute_login_bucket_keys(
-                        locked_acct_ip_email, locked_acct_ip_source, settings
+                    acct_ip_existing_keys = compute_login_bucket_keys(
+                        locked_acct_ip_existing_email, locked_acct_ip_source, settings
+                    )
+                    acct_ip_deact_keys = compute_login_bucket_keys(
+                        "deactivated_bench@tmu.local", locked_acct_ip_source, settings
+                    )
+                    acct_ip_unk_keys = compute_login_bucket_keys(
+                        locked_acct_ip_unknown_email, locked_acct_ip_source, settings
                     )
                     ip_only_keys = compute_login_bucket_keys(
                         "any@tmu.local", locked_ip_source, settings
@@ -320,7 +375,35 @@ def run_benchmark(*, engine_kind: str, rounds: int, warmup_rounds: int) -> dict[
                             ),
                             LoginRateLimitBucket(
                                 scope="account_ip",
-                                bucket_key=acct_ip_keys.account_ip_key,
+                                bucket_key=acct_ip_existing_keys.account_ip_key,
+                                failure_count=5,
+                                strike_level=1,
+                                in_flight_count=0,
+                                blocked_count=0,
+                                window_started_at=now,
+                                last_failure_at=now,
+                                restricted_until=lock_until,
+                                expires_at=exp_until,
+                                created_at=now,
+                                updated_at=now,
+                            ),
+                            LoginRateLimitBucket(
+                                scope="account_ip",
+                                bucket_key=acct_ip_deact_keys.account_ip_key,
+                                failure_count=5,
+                                strike_level=1,
+                                in_flight_count=0,
+                                blocked_count=0,
+                                window_started_at=now,
+                                last_failure_at=now,
+                                restricted_until=lock_until,
+                                expires_at=exp_until,
+                                created_at=now,
+                                updated_at=now,
+                            ),
+                            LoginRateLimitBucket(
+                                scope="account_ip",
+                                bucket_key=acct_ip_unk_keys.account_ip_key,
                                 failure_count=5,
                                 strike_level=1,
                                 in_flight_count=0,
@@ -381,6 +464,7 @@ def run_benchmark(*, engine_kind: str, rounds: int, warmup_rounds: int) -> dict[
                                 )
                             samples_ms[label].append(elapsed_ms)
         finally:
+            event.remove(Engine, "before_cursor_execute", _on_before_cursor_execute)
             engine.dispose()
 
         def summarize(label: str) -> dict[str, Any]:
@@ -388,6 +472,7 @@ def run_benchmark(*, engine_kind: str, rounds: int, warmup_rounds: int) -> dict[
             return {
                 "samples": len(vals),
                 "scrypt_calls": scrypt_calls[label],
+                "user_lookup_queries": user_lookup_queries[label],
                 "min_ms": round(vals[0], 2),
                 "median_ms": round(statistics.median(vals), 2),
                 "mean_ms": round(statistics.mean(vals), 2),
@@ -399,6 +484,8 @@ def run_benchmark(*, engine_kind: str, rounds: int, warmup_rounds: int) -> dict[
         fast_summary = {k: summarize(k) for k in fast_reject_names}
         eq_medians = [eq_summary[k]["median_ms"] for k in equalized_names]
         median_spread_ms = round(max(eq_medians) - min(eq_medians), 2)
+        fast_medians = [fast_summary[k]["median_ms"] for k in fast_reject_names]
+        fast_median_spread_ms = round(max(fast_medians) - min(fast_medians), 2)
 
         return {
             "engine": engine_kind,
@@ -408,6 +495,7 @@ def run_benchmark(*, engine_kind: str, rounds: int, warmup_rounds: int) -> dict[
             "timing_equalized_conditions": eq_summary,
             "equalized_median_spread_ms": median_spread_ms,
             "source_restricted_fast_reject_conditions": fast_summary,
+            "fast_reject_median_spread_ms": fast_median_spread_ms,
         }
     finally:
         if admin_engine is not None and pg_db_name is not None:
@@ -441,12 +529,12 @@ def _print_markdown_report(result: dict[str, Any]) -> None:
     print()
     print("## A. Timing-Equalized Conditions (Enumeration / Status Oracle Protection)")
     print(
-        "| Condition | N | `scrypt` Calls | Min (ms) | Median (ms) | Mean (ms) | P95 (ms) | Stdev (ms) |"
+        "| Condition | N | `scrypt` Calls | `users` Queries | Min (ms) | Median (ms) | Mean (ms) | P95 (ms) | Stdev (ms) |"
     )
-    print("|---|---:|---:|---:|---:|---:|---:|---:|")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for name, s in result["timing_equalized_conditions"].items():
         print(
-            f"| `{name}` | {s['samples']} | {s['scrypt_calls']} | "
+            f"| `{name}` | {s['samples']} | {s['scrypt_calls']} | {s['user_lookup_queries']} | "
             f"{s['min_ms']:.2f} | {s['median_ms']:.2f} | {s['mean_ms']:.2f} | "
             f"{s['p95_ms']:.2f} | {s['stdev_ms']:.2f} |"
         )
@@ -455,22 +543,26 @@ def _print_markdown_report(result: dict[str, Any]) -> None:
         f"conditions: **{result['equalized_median_spread_ms']:.2f} ms**"
     )
     print()
-    print("## B. Caller-Scoped Already-Restricted Fast-Reject Conditions (`WP2-F01`)")
+    print("## B. Caller-Scoped Already-Restricted Fast-Reject Conditions (`WP2-F01`, `WP2-F05`)")
     print(
-        "| Condition | N | `scrypt` Calls | Min (ms) | Median (ms) | Mean (ms) | P95 (ms) | Stdev (ms) |"
+        "| Condition | N | `scrypt` Calls | `users` Queries | Min (ms) | Median (ms) | Mean (ms) | P95 (ms) | Stdev (ms) |"
     )
-    print("|---|---:|---:|---:|---:|---:|---:|---:|")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for name, s in result["source_restricted_fast_reject_conditions"].items():
         print(
-            f"| `{name}` | {s['samples']} | {s['scrypt_calls']} | "
+            f"| `{name}` | {s['samples']} | {s['scrypt_calls']} | {s['user_lookup_queries']} | "
             f"{s['min_ms']:.2f} | {s['median_ms']:.2f} | {s['mean_ms']:.2f} | "
             f"{s['p95_ms']:.2f} | {s['stdev_ms']:.2f} |"
         )
+    print(
+        f"\nFast-reject median spread across existing / deactivated / unknown accounts: "
+        f"**{result['fast_reject_median_spread_ms']:.2f} ms**"
+    )
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Reproducible WP-2 login timing & scrypt invocation benchmark."
+        description="Reproducible WP-2 login timing, scrypt & user-lookup benchmark."
     )
     parser.add_argument(
         "--engine",
@@ -512,6 +604,10 @@ def main() -> int:
         if s["scrypt_calls"] != 0:
             raise AssertionError(
                 f"Expected 0 scrypt calls for fast-rejected {name}, got {s['scrypt_calls']}"
+            )
+        if s["user_lookup_queries"] != 0:
+            raise AssertionError(
+                f"Expected 0 User-table lookups for fast-rejected {name}, got {s['user_lookup_queries']}"
             )
 
     if args.json:

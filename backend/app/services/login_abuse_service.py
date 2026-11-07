@@ -24,7 +24,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.config import Settings
+from app.config import MAX_GLOBAL_ACCOUNT_LOCKOUT_SECONDS, Settings
 from app.db.models import LoginRateLimitBucket, User, UserSession, ensure_utc, utcnow
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.security.auth import (
@@ -190,10 +190,12 @@ def _scope_lockout_bounds(scope: str, settings: Settings) -> tuple[int, int]:
             settings.login_ip_lockout_base_seconds,
             settings.login_ip_lockout_max_seconds,
         )
-    return (
-        settings.login_account_lockout_base_seconds,
+    capped_max = min(
         settings.login_account_lockout_max_seconds,
+        MAX_GLOBAL_ACCOUNT_LOCKOUT_SECONDS,
     )
+    capped_base = min(settings.login_account_lockout_base_seconds, capped_max)
+    return (capped_base, capped_max)
 
 
 def _effective_max_attempts(
@@ -591,7 +593,6 @@ def authenticate_with_login_abuse_protection(
     admitted = False
     reserved_scopes: tuple[str, ...] = ()
     candidate_user_id: str | None = None
-    candidate_org_id: str | None = None
     candidate_pw_hash: str | None = None
 
     try:
@@ -636,17 +637,9 @@ def authenticate_with_login_abuse_protection(
             )
         )
 
-        with session.no_autoflush:
-            user_row = session.scalar(
-                select(User).where(func.lower(User.email) == normalized_email)
-            )
-            if user_row is not None:
-                candidate_user_id = user_row.id
-                candidate_org_id = user_row.organisation_id
-                candidate_pw_hash = user_row.password_hash
-
-        # 1A. Caller-scoped (`ip` / `account_ip`) active restriction or burst overflow:
-        # settle atomically in Phase 1 and reject immediately with ZERO `scrypt` CPU work.
+        # 1A. Caller-scoped (`ip` / `account_ip`) active restriction or burst overflow (`WP2-F01`, `WP2-F05`):
+        # Evaluate and reject BEFORE any `User` table lookup so existing, deactivated, and
+        # nonexistent accounts follow the exact same SQL path (`0` `users` queries, `0` `scrypt` calls).
         if source_restricted or source_in_flight_overflow:
             if source_restricted:
                 all_active_restricted = (
@@ -681,8 +674,8 @@ def authenticate_with_login_abuse_protection(
                     settings,
                     event_type="auth.login.rate_limited",
                     outcome="denied",
-                    organisation_id=candidate_org_id,
-                    user_id=candidate_user_id,
+                    organisation_id=None,
+                    user_id=None,
                     email_for_hmac=normalized_email,
                     client_meta=req_meta,
                     metadata={
@@ -696,7 +689,16 @@ def authenticate_with_login_abuse_protection(
             session.commit()
             raise_uniform_login_failure()
 
-        # 1B / 1C. Caller's `ip` and `account_ip` are clean.
+        # 1B / 1C. Caller's `ip` and `account_ip` are clean -> safe to load `User` candidate
+        # before releasing locks for Phase 2 `scrypt`.
+        with session.no_autoflush:
+            user_row = session.scalar(
+                select(User).where(func.lower(User.email) == normalized_email)
+            )
+            if user_row is not None:
+                candidate_user_id = user_row.id
+                candidate_pw_hash = user_row.password_hash
+
         # - If `account` is also unrestricted: admit across all 3 scopes (`admitted = True`).
         # - If `account` alone is restricted / overflowed: keep `admitted = False` so even valid
         #   credentials cannot bypass the restriction, reserve `in_flight` on `("ip", "account_ip")`

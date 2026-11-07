@@ -26,6 +26,9 @@ def _resolve_repo_root() -> Path:
 REPO_ROOT = _resolve_repo_root()
 DEFAULT_DEV_SESSION_SECRET = "tmu-cat-standalone-dev-hmac-secret-change-in-prod"
 DEFAULT_DEV_DEMO_PASSWORD = "TmuCat!2026"
+# WP2-F06: Enforceable upper bound on global cross-IP `account` restrictions (2 minutes max)
+# so targeted distributed floods can never impose prolonged legitimate-user account DoS.
+MAX_GLOBAL_ACCOUNT_LOCKOUT_SECONDS = 120
 
 
 def is_serverless_environment() -> bool:
@@ -250,13 +253,13 @@ class Settings(BaseSettings):
                 "TMU_CAT_LOGIN_ACCOUNT_LOCKOUT_BASE_SECONDS",
                 self.login_account_lockout_base_seconds,
                 1,
-                3_600,
+                MAX_GLOBAL_ACCOUNT_LOCKOUT_SECONDS,
             ),
             (
                 "TMU_CAT_LOGIN_ACCOUNT_LOCKOUT_MAX_SECONDS",
                 self.login_account_lockout_max_seconds,
                 1,
-                3_600,
+                MAX_GLOBAL_ACCOUNT_LOCKOUT_SECONDS,
             ),
             ("TMU_CAT_LOGIN_ESCALATION_WINDOW_SECONDS", self.login_escalation_window_seconds, 10, 604_800),
             (
