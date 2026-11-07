@@ -35,6 +35,9 @@ from app.security.auth import (
     SCRYPT_SALT_BYTES,
     create_user_session,
     ensure_sqlite_immediate_write_tx,
+    hash_password,
+    needs_scrypt_rehash,
+    parse_approved_scrypt_hash,
     verify_password,
 )
 from app.services.security_audit_service import (
@@ -109,21 +112,8 @@ def compute_login_bucket_keys(
 
 
 def is_valid_configured_scrypt_hash(stored_hash: str | None) -> bool:
-    """Return True iff `stored_hash` is a parseable `scrypt$n$r$p$salt_hex$digest_hex` string."""
-    if not stored_hash or type(stored_hash) is not str:
-        return False
-    parts = stored_hash.split("$")
-    if len(parts) != 6 or parts[0] != "scrypt":
-        return False
-    try:
-        n = int(parts[1])
-        r = int(parts[2])
-        p = int(parts[3])
-        salt = bytes.fromhex(parts[4])
-        digest = bytes.fromhex(parts[5])
-    except Exception:
-        return False
-    return n > 1 and r >= 1 and p >= 1 and len(salt) >= 8 and len(digest) == SCRYPT_DKLEN
+    """Return True iff `stored_hash` satisfies the approved WP-2 `scrypt` work-factor & memory policy."""
+    return parse_approved_scrypt_hash(stored_hash) is not None
 
 
 def build_dummy_password_hash(normalized_email: str, settings: Settings) -> str:
@@ -441,7 +431,6 @@ def _record_failure_on_buckets(
             exponent = max(0, min(b.strike_level - 1, MAX_STRIKE_EXPONENT))
             duration_s = min(base_s * (1 << exponent), max_s)
             b.restricted_until = now + timedelta(seconds=duration_s)
-            b.blocked_count = 0
             b.last_blocked_audit_at = None
             newly_triggered.append(scope)
             max_strike = max(max_strike, b.strike_level)
@@ -582,11 +571,16 @@ def authenticate_with_login_abuse_protection(
 
     Guarantees:
     1. Multi-worker atomic `account`, `ip`, and `account_ip` rate limiting & progressive lockouts.
-    2. Three-phase execution releasing all DB locks before `~20 ms` `scrypt` password verification
+    2. Safe source-scoped (`ip` / `account_ip`) Phase 1 fast rejection (`0` `scrypt` calls) for
+       already-restricted or burst-overflowed caller traffic while preserving `scrypt` timing
+       equalization on `account`-only cross-IP restrictions so third-party clean observers cannot
+       infer account existence or restriction status (`WP2-F01`).
+    3. Three-phase execution releasing all DB locks before `~20 ms` `scrypt` password verification
        while reserving in-flight slots so concurrent bursts cannot bypass attempt thresholds.
-    3. Identical external `401` response and identical `scrypt` cost across unknown email,
-       wrong password, deactivated account, ineligible account, and restricted account states.
-    4. Fail-closed `503` behavior if database operations fail (never bypassing rate limits).
+    4. Policy-bounded `scrypt` verification (`WP2-F02`) with identical external `401` response across
+       unknown email, wrong password, deactivated account, ineligible/out-of-policy hash, and
+       restricted account states, plus transparent canonical rehash on valid login when needed.
+    5. Fail-closed `503` behavior if database operations fail (never bypassing rate limits).
     """
     normalized_email = normalize_login_email(raw_email)
     canonical_ip = resolve_effective_client_ip(request, settings)
@@ -595,6 +589,7 @@ def authenticate_with_login_abuse_protection(
 
     # ── Phase 1: Atomic Pre-Check & In-Flight Reservation (< 1 ms, commits before scrypt) ──
     admitted = False
+    reserved_scopes: tuple[str, ...] = ()
     candidate_user_id: str | None = None
     candidate_org_id: str | None = None
     candidate_pw_hash: str | None = None
@@ -604,31 +599,42 @@ def authenticate_with_login_abuse_protection(
         buckets = _lock_and_load_buckets(session, keys, settings, phase1_now)
         _refresh_all_three_buckets(buckets, settings, phase1_now)
 
-        currently_restricted = [
-            b
-            for scope in ("account", "ip", "account_ip")
-            if (b := buckets[scope]).restricted_until is not None
-            and ensure_utc(b.restricted_until) > phase1_now
-        ]
-        in_flight_overflow = [
+        # WP2-F01: Distinguish caller-scoped (`ip`, `account_ip`) restrictions from cross-IP
+        # `account`-only restrictions.
+        # - `ip` depends solely on the caller's IP address.
+        # - `account_ip` depends solely on the caller's own prior `(email, ip)` attempts, which
+        #   transition identically for unknown emails, active users, and deactivated users.
+        # Therefore fast-rejecting `ip` / `account_ip` restrictions in Phase 1 leaks zero bits
+        # about account existence, status, or password validity while eliminating `scrypt` CPU
+        # work during sustained blocked floods.
+        source_restricted = [
             buckets[scope]
-            for scope in ("account", "ip", "account_ip")
-            if buckets[scope] not in currently_restricted
+            for scope in ("ip", "account_ip")
+            if buckets[scope].restricted_until is not None
+            and ensure_utc(buckets[scope].restricted_until) > phase1_now
+        ]
+        source_in_flight_overflow = [
+            buckets[scope]
+            for scope in ("ip", "account_ip")
+            if buckets[scope] not in source_restricted
             and (
                 buckets[scope].failure_count + buckets[scope].in_flight_count
                 >= _effective_max_attempts(scope, buckets["account"], settings)
             )
         ]
 
-        if not currently_restricted and not in_flight_overflow:
-            admitted = True
-            inf_until = phase1_now + timedelta(seconds=settings.login_in_flight_ttl_seconds)
-            for scope in ("account", "ip", "account_ip"):
-                b = buckets[scope]
-                b.in_flight_count += 1
-                b.in_flight_until = inf_until
-                b.updated_at = phase1_now
-                b.expires_at = _compute_bucket_expiry(settings, phase1_now, b.restricted_until)
+        account_bucket = buckets["account"]
+        account_currently_restricted = (
+            account_bucket.restricted_until is not None
+            and ensure_utc(account_bucket.restricted_until) > phase1_now
+        )
+        account_in_flight_overflow = (
+            not account_currently_restricted
+            and (
+                account_bucket.failure_count + account_bucket.in_flight_count
+                >= _effective_max_attempts("account", account_bucket, settings)
+            )
+        )
 
         with session.no_autoflush:
             user_row = session.scalar(
@@ -638,6 +644,78 @@ def authenticate_with_login_abuse_protection(
                 candidate_user_id = user_row.id
                 candidate_org_id = user_row.organisation_id
                 candidate_pw_hash = user_row.password_hash
+
+        # 1A. Caller-scoped (`ip` / `account_ip`) active restriction or burst overflow:
+        # settle atomically in Phase 1 and reject immediately with ZERO `scrypt` CPU work.
+        if source_restricted or source_in_flight_overflow:
+            if source_restricted:
+                all_active_restricted = (
+                    [account_bucket, *source_restricted]
+                    if account_currently_restricted
+                    else list(source_restricted)
+                )
+                for b in all_active_restricted:
+                    b.blocked_count += 1
+                    b.updated_at = phase1_now
+                    b.expires_at = _compute_bucket_expiry(
+                        settings, phase1_now, b.restricted_until
+                    )
+                audit_targets = all_active_restricted
+                restricted_scope_names = [b.scope for b in all_active_restricted]
+            else:
+                for b in source_in_flight_overflow:
+                    b.blocked_count += 1
+                    b.updated_at = phase1_now
+                    b.expires_at = _compute_bucket_expiry(
+                        settings, phase1_now, b.restricted_until
+                    )
+                audit_targets = source_in_flight_overflow
+                restricted_scope_names = ["concurrent_burst"]
+
+            should_emit, total_blocked = _should_emit_rate_limited_audit(
+                audit_targets, settings, phase1_now
+            )
+            if should_emit:
+                _safe_record_denied_audit_event(
+                    session,
+                    settings,
+                    event_type="auth.login.rate_limited",
+                    outcome="denied",
+                    organisation_id=candidate_org_id,
+                    user_id=candidate_user_id,
+                    email_for_hmac=normalized_email,
+                    client_meta=req_meta,
+                    metadata={
+                        "restricted_scopes": restricted_scope_names,
+                        "total_blocked_in_restriction": total_blocked,
+                        "fast_rejected": True,
+                    },
+                )
+
+            _maybe_opportunistic_cleanup(session, settings, phase1_now)
+            session.commit()
+            raise_uniform_login_failure()
+
+        # 1B / 1C. Caller's `ip` and `account_ip` are clean.
+        # - If `account` is also unrestricted: admit across all 3 scopes (`admitted = True`).
+        # - If `account` alone is restricted / overflowed: keep `admitted = False` so even valid
+        #   credentials cannot bypass the restriction, reserve `in_flight` on `("ip", "account_ip")`
+        #   to bound concurrent probes from this IP, and still execute Phase 2 `scrypt` so a clean
+        #   third-party observer IP cannot detect `account`-wide restriction via response timing.
+        if not account_currently_restricted and not account_in_flight_overflow:
+            admitted = True
+            reserved_scopes = ("account", "ip", "account_ip")
+        else:
+            admitted = False
+            reserved_scopes = ("ip", "account_ip")
+
+        inf_until = phase1_now + timedelta(seconds=settings.login_in_flight_ttl_seconds)
+        for scope in reserved_scopes:
+            b = buckets[scope]
+            b.in_flight_count += 1
+            b.in_flight_until = inf_until
+            b.updated_at = phase1_now
+            b.expires_at = _compute_bucket_expiry(settings, phase1_now, b.restricted_until)
 
         session.commit()
     except CatDomainError:
@@ -665,13 +743,12 @@ def authenticate_with_login_abuse_protection(
         phase3_now = ensure_utc(now_override) or utcnow()
         buckets = _lock_and_load_buckets(session, keys, settings, phase3_now)
 
-        if admitted:
-            for scope in ("account", "ip", "account_ip"):
-                b = buckets[scope]
-                if b.in_flight_count > 0:
-                    b.in_flight_count -= 1
-                    if b.in_flight_count == 0:
-                        b.in_flight_until = None
+        for scope in reserved_scopes:
+            b = buckets[scope]
+            if b.in_flight_count > 0:
+                b.in_flight_count -= 1
+                if b.in_flight_count == 0:
+                    b.in_flight_until = None
 
         _refresh_all_three_buckets(buckets, settings, phase3_now)
 
@@ -684,7 +761,10 @@ def authenticate_with_login_abuse_protection(
                     .execution_options(populate_existing=True)
                 )
                 if session.get_bind().dialect.name == "postgresql":
-                    user_stmt = user_stmt.with_for_update(read=True)
+                    if needs_scrypt_rehash(candidate_pw_hash):
+                        user_stmt = user_stmt.with_for_update()
+                    else:
+                        user_stmt = user_stmt.with_for_update(read=True)
                 live_user = session.scalar(user_stmt)
 
         # Re-verify hash equivalence if user rotated password concurrently during Phase 2
@@ -718,17 +798,22 @@ def authenticate_with_login_abuse_protection(
             if buckets[scope].restricted_until is not None
             and ensure_utc(buckets[scope].restricted_until) > phase3_now
         ]
+        source_active_restricted = [
+            buckets[scope]
+            for scope in ("ip", "account_ip")
+            if buckets[scope].restricted_until is not None
+            and ensure_utc(buckets[scope].restricted_until) > phase3_now
+        ]
 
-        # 3A. Blocked by active restriction OR concurrent burst reservation denial
+        # 3A. Blocked by active restriction OR concurrent `account` burst reservation denial
         if active_restricted_buckets or not admitted:
             newly_triggered: list[str] = []
             max_strike = 0
             max_lock_s = 0
 
-            if active_restricted_buckets:
-                # Source IP or bucket is ALREADY restricted: increment `blocked_count` ONLY on
-                # the restricting bucket(s). Never let blocked flood traffic from a single
-                # already-locked IP escalate into the global `account` counter (anti-DoS invariant).
+            if source_active_restricted:
+                # Concurrent sibling request restricted `ip` or `account_ip` during Phase 2:
+                # increment `blocked_count` only on restricting bucket(s) without escalating `account`.
                 for b in active_restricted_buckets:
                     b.blocked_count += 1
                     b.updated_at = phase3_now
@@ -736,10 +821,24 @@ def authenticate_with_login_abuse_protection(
                         settings, phase3_now, b.restricted_until
                     )
             elif not credentials_valid_and_active:
-                # `not admitted` due to concurrent in-flight burst before `restricted_until` was set
+                # `account`-only restriction or `account` burst overflow from a clean IP with
+                # invalid credentials: `_record_failure_on_buckets` increments `blocked_count`
+                # on already-restricted `account` (without re-extending `account.restricted_until`)
+                # AND increments `ip` / `account_ip` so repeated probes from this IP trigger
+                # `account_ip` restriction after `login_account_ip_elevated_max_attempts` (`2`)
+                # and fast-reject with `0` `scrypt` calls thereafter.
                 newly_triggered, max_strike, max_lock_s = _record_failure_on_buckets(
                     buckets, settings, phase3_now
                 )
+            elif active_restricted_buckets:
+                # Valid credentials arriving during active `account` restriction: deny (`401`)
+                # without poisoning the legitimate caller's clean `ip` / `account_ip` counters.
+                for b in active_restricted_buckets:
+                    b.blocked_count += 1
+                    b.updated_at = phase3_now
+                    b.expires_at = _compute_bucket_expiry(
+                        settings, phase3_now, b.restricted_until
+                    )
 
             if newly_triggered:
                 _safe_record_denied_audit_event(
@@ -897,6 +996,11 @@ def authenticate_with_login_abuse_protection(
                 settings, phase3_now, b_other.restricted_until
             )
 
+        rehashed_to_canonical = False
+        if needs_scrypt_rehash(live_user.password_hash):
+            live_user.password_hash = hash_password(raw_password)
+            rehashed_to_canonical = True
+
         raw_token, sess_row = create_user_session(
             session,
             live_user,
@@ -908,6 +1012,8 @@ def authenticate_with_login_abuse_protection(
         if prior_failures > 0 or prior_strikes > 0:
             success_meta["recovered_prior_failures"] = prior_failures
             success_meta["recovered_prior_strikes"] = prior_strikes
+        if rehashed_to_canonical:
+            success_meta["password_hash_rehashed"] = True
 
         record_auth_security_event(
             session,

@@ -65,6 +65,9 @@ from app.security.auth import (
     _hash_session_token,
     create_user_session,
     hash_password,
+    needs_scrypt_rehash,
+    parse_approved_scrypt_hash,
+    verify_password,
 )
 from app.services.login_abuse_service import (
     UNIFORM_AUTH_UNAVAILABLE_MESSAGE,
@@ -73,6 +76,7 @@ from app.services.login_abuse_service import (
     authenticate_with_login_abuse_protection,
     build_dummy_password_hash,
     compute_login_bucket_keys,
+    is_valid_configured_scrypt_hash,
     purge_expired_login_rate_limit_buckets,
 )
 from app.services.security_audit_service import (
@@ -967,7 +971,12 @@ def test_wp2_enumeration_uniformity_dummy_scrypt_and_statistical_timing(
             # 1) Active user (`pm@tmu.local`)
             # 2) Deactivated user (`deactivated@tmu.local`) with known valid password
             # 3) Ineligible user (`ineligible@tmu.local`) with non-scrypt / empty password_hash
-            # 4) Restricted active user (`locked@tmu.local`) locked out on IP `203.0.113.80`
+            # 4) Caller-scoped restricted user (`locked@tmu.local`) locked on `account_ip` (`203.0.113.80`)
+            # 5) Cross-IP `account`-only restricted user (`acct_locked@tmu.local`) probed from clean IPs
+            now_seed = utcnow()
+            acct_locked_keys = compute_login_bucket_keys(
+                "acct_locked@tmu.local", "203.0.113.1", settings
+            )
             with Session(engine) as db:
                 deact_u = User(
                     organisation_id=settings.default_org_id,
@@ -993,10 +1002,32 @@ def test_wp2_enumeration_uniformity_dummy_scrypt_and_statistical_timing(
                     password_hash=hash_password(TEST_PW),
                     is_active=True,
                 )
-                db.add_all([deact_u, inelig_u, locked_u])
+                acct_locked_u = User(
+                    organisation_id=settings.default_org_id,
+                    email="acct_locked@tmu.local",
+                    display_name="Globally Restricted User",
+                    role="reviewer",
+                    password_hash=hash_password(TEST_PW),
+                    is_active=True,
+                )
+                acct_only_bucket = LoginRateLimitBucket(
+                    scope="account",
+                    bucket_key=acct_locked_keys.account_key,
+                    failure_count=25,
+                    strike_level=1,
+                    in_flight_count=0,
+                    blocked_count=0,
+                    window_started_at=now_seed,
+                    last_failure_at=now_seed,
+                    restricted_until=now_seed + timedelta(minutes=15),
+                    expires_at=now_seed + timedelta(hours=24),
+                    created_at=now_seed,
+                    updated_at=now_seed,
+                )
+                db.add_all([deact_u, inelig_u, locked_u, acct_locked_u, acct_only_bucket])
                 db.commit()
 
-            # Trigger lockout for `locked@tmu.local` from `203.0.113.80` (3 wrong tries)
+            # Trigger `account_ip` lockout for `locked@tmu.local` from `203.0.113.80` (3 wrong tries)
             for _ in range(3):
                 assert (
                     client.post(
@@ -1007,16 +1038,23 @@ def test_wp2_enumeration_uniformity_dummy_scrypt_and_statistical_timing(
                     == 401
                 )
 
-            # 5A. Spy on `hashlib.scrypt` across ALL 7 authentication-failure states:
-            # Every single case MUST return identical `401` body & headers AND execute exactly 1 `scrypt(8192,8,1,32)`!
-            failure_cases = [
+            # 5A. Spy on `hashlib.scrypt`:
+            # - All 7 externally timing-equalized states (including `account`-only restriction probed
+            #   from clean observer IPs) MUST return identical `401` JSON AND execute 1 `scrypt(8192,8,1,32)`.
+            # - Caller-scoped `account_ip` restricted requests (`203.0.113.80` -> `locked@tmu.local`)
+            #   MUST return the exact same `401` JSON while executing `0` `scrypt` calls (`WP2-F01`).
+            equalized_failure_cases = [
                 ("unknown_email", "203.0.113.81", "nobody.exists@tmu.local", "AnyPassword!1"),
                 ("active_wrong_pw", "203.0.113.82", "pm@tmu.local", "WrongPassword!1"),
                 ("deactivated_wrong_pw", "203.0.113.83", "deactivated@tmu.local", "WrongPassword!1"),
                 ("deactivated_valid_pw", "203.0.113.84", "deactivated@tmu.local", TEST_PW),
                 ("ineligible_empty_hash", "203.0.113.85", "ineligible@tmu.local", TEST_PW),
-                ("restricted_wrong_pw", "203.0.113.80", "locked@tmu.local", "WrongPassword!1"),
-                ("restricted_valid_pw", "203.0.113.80", "locked@tmu.local", TEST_PW),
+                ("acct_only_restricted_wrong_pw", "203.0.113.86", "acct_locked@tmu.local", "WrongPassword!1"),
+                ("acct_only_restricted_valid_pw", "203.0.113.87", "acct_locked@tmu.local", TEST_PW),
+            ]
+            fast_reject_cases = [
+                ("source_restricted_wrong_pw", "203.0.113.80", "locked@tmu.local", "WrongPassword!1"),
+                ("source_restricted_valid_pw", "203.0.113.80", "locked@tmu.local", TEST_PW),
             ]
 
             real_scrypt = hashlib.scrypt
@@ -1028,7 +1066,7 @@ def test_wp2_enumeration_uniformity_dummy_scrypt_and_statistical_timing(
 
             baseline_json: dict[str, Any] | None = None
             with patch("app.security.auth.hashlib.scrypt", side_effect=_spy_scrypt):
-                for label, ip_addr, email_addr, pw_val in failure_cases:
+                for label, ip_addr, email_addr, pw_val in equalized_failure_cases:
                     before_len = len(scrypt_calls)
                     resp = client.post(
                         "/api/v1/auth/login",
@@ -1051,16 +1089,30 @@ def test_wp2_enumeration_uniformity_dummy_scrypt_and_statistical_timing(
                     else:
                         assert body == baseline_json, f"Response body mismatch on {label}: {body}"
 
-            # 5B. Statistical timing review (interleaved warmed-up rounds across 4 key states):
-            # Methodology: interleave 20 rounds across (unknown, wrong_pw, deactivated_valid_pw, restricted_valid_pw)
-            # using fresh per-round IPs on the first 3 states and locked IP on the 4th state to cancel CPU drift.
+                for label, ip_addr, email_addr, pw_val in fast_reject_cases:
+                    before_len = len(scrypt_calls)
+                    resp = client.post(
+                        "/api/v1/auth/login",
+                        headers=_ip_headers(ip_addr),
+                        json={"email": email_addr, "password": pw_val},
+                    )
+                    assert resp.status_code == 401, f"Non-401 status for {label}: {resp.status_code}"
+                    assert "retry-after" not in {k.lower() for k in resp.headers.keys()}
+                    assert len(scrypt_calls) == before_len, (
+                        f"Expected 0 scrypt calls for source-restricted {label}"
+                    )
+                    assert resp.json() == baseline_json
+
+            # 5B. Fast SQLite pytest timing gate (`n_rounds = 20` per condition; for the full `N = 40`
+            # live PostgreSQL 16.2 statistical benchmark see `scripts/benchmark_wp2_login_timing.py`
+            # per `WP2-F03`): interleave 20 rounds across all 4 equalized probe classes using fresh
+            # per-round clean observer IPs to cancel CPU scheduling drift.
             samples_ms: dict[str, list[float]] = {
                 "unknown_account": [],
                 "wrong_password": [],
                 "deactivated_valid_pw": [],
-                "restricted_valid_pw": [],
+                "acct_only_restricted_clean_ip": [],
             }
-            # Warmup
             for w in range(3):
                 client.post(
                     "/api/v1/auth/login",
@@ -1074,7 +1126,12 @@ def test_wp2_enumeration_uniformity_dummy_scrypt_and_statistical_timing(
                     ("unknown_account", f"198.18.1.{rnd + 1}", f"unk-{rnd}@tmu.local", "ProbePass!2026"),
                     ("wrong_password", f"198.18.2.{rnd + 1}", "pm@tmu.local", "ProbePass!2026"),
                     ("deactivated_valid_pw", f"198.18.3.{rnd + 1}", "deactivated@tmu.local", TEST_PW),
-                    ("restricted_valid_pw", "203.0.113.80", "locked@tmu.local", TEST_PW),
+                    (
+                        "acct_only_restricted_clean_ip",
+                        f"198.18.4.{rnd + 1}",
+                        "acct_locked@tmu.local",
+                        TEST_PW,
+                    ),
                 ]
                 for key_name, ip_s, em_s, pw_s in round_probes:
                     t_start = time.perf_counter()
@@ -1088,8 +1145,6 @@ def test_wp2_enumeration_uniformity_dummy_scrypt_and_statistical_timing(
                     samples_ms[key_name].append(elapsed_ms)
 
             medians = {k: statistics.median(v) for k, v in samples_ms.items()}
-            # Every state MUST reflect real scrypt work (median >= 8 ms; never a <2 ms fast-fail leak)
-            # and highest-to-lowest median ratio must stay well within practical OS scheduling bounds (< 2.0x).
             for k, med in medians.items():
                 assert med >= 8.0, f"Fast-path timing leak suspected for {k}: median={med:.2f}ms"
             ratio = max(medians.values()) / min(medians.values())
@@ -1572,3 +1627,646 @@ def test_wp2_postgres16_retention_skip_locked_and_migration_0010_roundtrip(
             assert verify_db.get(LoginRateLimitBucket, locked_id) is not None
     finally:
         engine.dispose()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 8. WP-2 Independent Security Review Remediation Regressions (WP2-F01..WP2-F04)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_wp2_f01_restricted_flood_zero_scrypt_and_mixed_concurrent_postgres16(
+    pg16_admin_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WP2-F01: Verify zero scrypt work on source-restricted floods & mixed concurrent requests."""
+    db_url = _create_isolated_pg_database(pg16_admin_url, "wp2_f01_pg16")
+    command.upgrade(_alembic_cfg(db_url, monkeypatch), "head")
+
+    settings = _make_hardened_settings(
+        tmp_path,
+        db_url,
+        login_account_ip_max_attempts=3,
+        login_account_ip_elevated_max_attempts=2,
+        login_ip_max_attempts=6,
+        login_account_elevated_threshold=10,
+        login_account_max_attempts=25,
+        login_account_lockout_base_seconds=30,
+        login_account_lockout_max_seconds=120,
+    )
+    app = create_app(settings)
+    engine = create_db_engine(db_url)
+
+    real_scrypt = hashlib.scrypt
+    scrypt_lock = threading.Lock()
+    scrypt_counter = [0]
+
+    def _counting_scrypt(*args: Any, **kwargs: Any) -> bytes:
+        with scrypt_lock:
+            scrypt_counter[0] += 1
+        return real_scrypt(*args, **kwargs)
+
+    try:
+        with _proxy_client(app) as client:
+            # 1) Trigger `account_ip` restriction on `pm@tmu.local` from `198.51.100.11` (3 failures)
+            with patch("app.security.auth.hashlib.scrypt", side_effect=_counting_scrypt):
+                scrypt_counter[0] = 0
+                for _ in range(3):
+                    r = client.post(
+                        "/api/v1/auth/login",
+                        headers=_ip_headers("198.51.100.11"),
+                        json={"email": "pm@tmu.local", "password": "WrongPassword!1"},
+                    )
+                    assert r.status_code == 401
+                assert scrypt_counter[0] == 3
+
+                # Sustained 50-request blocked flood on `account_ip` (including valid password attempts!):
+                # MUST execute ZERO `scrypt` calls and never bypass restriction!
+                scrypt_counter[0] = 0
+                for idx in range(50):
+                    pw = TEST_PW if idx % 5 == 0 else f"FloodGuess!{idx}"
+                    r = client.post(
+                        "/api/v1/auth/login",
+                        headers=_ip_headers("198.51.100.11"),
+                        json={"email": "pm@tmu.local", "password": pw},
+                    )
+                    assert r.status_code == 401
+                assert scrypt_counter[0] == 0
+
+                # 2) Trigger `ip`-wide restriction on `198.51.100.12` (6 spray failures across unknown emails)
+                scrypt_counter[0] = 0
+                for idx in range(6):
+                    r = client.post(
+                        "/api/v1/auth/login",
+                        headers=_ip_headers("198.51.100.12"),
+                        json={"email": f"spray-{idx}@tmu.local", "password": "SprayGuess!1"},
+                    )
+                    assert r.status_code == 401
+                assert scrypt_counter[0] == 6
+
+                # Sustained 50-request blocked flood from `ip`-restricted `198.51.100.12` across
+                # existing, unknown, and valid-credential accounts -> ZERO `scrypt` calls!
+                scrypt_counter[0] = 0
+                for idx in range(50):
+                    target_em = "admin@tmu.local" if idx % 2 == 0 else f"rand-{idx}@tmu.local"
+                    pw = TEST_PW if idx % 4 == 0 else "WrongPass!1"
+                    r = client.post(
+                        "/api/v1/auth/login",
+                        headers=_ip_headers("198.51.100.12"),
+                        json={"email": target_em, "password": pw},
+                    )
+                    assert r.status_code == 401
+                assert scrypt_counter[0] == 0
+
+                # 3) Mixed concurrent burst on live PostgreSQL 16 during active `account_ip` restriction:
+                #    - 8 threads from restricted `198.51.100.11` with wrong passwords
+                #    - 2 threads from restricted `198.51.100.11` with VALID password (`TEST_PW`)
+                #    - 2 threads from clean `198.51.100.222` with VALID password (`TEST_PW`)
+                #    Expected: all 10 restricted-IP threads -> 401 & 0 scrypt calls;
+                #              both clean-IP threads -> 200 OK & 2 scrypt calls total!
+                scrypt_counter[0] = 0
+                barrier = threading.Barrier(12)
+                results: list[tuple[str, int]] = []
+                res_lock = threading.Lock()
+
+                def _mixed_worker(tag: str, ip_addr: str, pw_val: str) -> None:
+                    w_client = TestClient(app, client=("10.10.0.5", 50000))
+                    barrier.wait(timeout=15)
+                    resp = w_client.post(
+                        "/api/v1/auth/login",
+                        headers=_ip_headers(ip_addr),
+                        json={"email": "pm@tmu.local", "password": pw_val},
+                    )
+                    with res_lock:
+                        results.append((tag, resp.status_code))
+
+                threads: list[threading.Thread] = []
+                for i in range(8):
+                    threads.append(
+                        threading.Thread(
+                            target=_mixed_worker,
+                            args=("restricted_wrong", "198.51.100.11", f"Bad!{i}"),
+                        )
+                    )
+                for _ in range(2):
+                    threads.append(
+                        threading.Thread(
+                            target=_mixed_worker,
+                            args=("restricted_valid", "198.51.100.11", TEST_PW),
+                        )
+                    )
+                for i in range(2):
+                    threads.append(
+                        threading.Thread(
+                            target=_mixed_worker,
+                            args=("clean_valid", f"198.51.100.{220 + i}", TEST_PW),
+                        )
+                    )
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=30)
+
+                assert len(results) == 12
+                for tag, code in results:
+                    if tag == "clean_valid":
+                        assert code == 200
+                    else:
+                        assert code == 401
+                assert scrypt_counter[0] == 2
+
+                # 4) Cross-IP `account`-only restriction behavior (`WP2-F01` distinction):
+                #    Seed active `account`-only restriction on `reviewer@tmu.local` (`failure_count=25`).
+                #    - Clean attacker IP `198.51.100.99` probing repeatedly executes `scrypt` on
+                #      attempts #1 and #2 (`elevated_max = 2`), locks `account_ip` on attempt #2,
+                #      and executes `0` `scrypt` calls on attempts #3..#15!
+                #    - Concurrent valid-credential requests from clean IPs during active `account`
+                #      restriction ALL fail closed (`401`) without poisoning clean `account_ip` buckets,
+                #      then succeed (`200`) once `account.restricted_until` expires!
+                now_t = utcnow()
+                rev_keys = compute_login_bucket_keys(
+                    "reviewer@tmu.local", "198.51.100.99", settings
+                )
+                with Session(engine) as db:
+                    db.add(
+                        LoginRateLimitBucket(
+                            scope="account",
+                            bucket_key=rev_keys.account_key,
+                            failure_count=25,
+                            strike_level=1,
+                            in_flight_count=0,
+                            blocked_count=0,
+                            window_started_at=now_t,
+                            last_failure_at=now_t,
+                            restricted_until=now_t + timedelta(seconds=60),
+                            expires_at=now_t + timedelta(hours=24),
+                            created_at=now_t,
+                            updated_at=now_t,
+                        )
+                    )
+                    db.commit()
+
+                scrypt_counter[0] = 0
+                for attempt in range(15):
+                    r = client.post(
+                        "/api/v1/auth/login",
+                        headers=_ip_headers("198.51.100.99"),
+                        json={"email": "reviewer@tmu.local", "password": "BadProbe!1"},
+                    )
+                    assert r.status_code == 401
+                # Exactly 2 scrypt calls before `account_ip` locked; 0 scrypt on attempts 3..15!
+                assert scrypt_counter[0] == 2
+
+                # Concurrent valid + invalid requests from clean IPs during active `account` restriction
+                acct_barrier = threading.Barrier(6)
+                acct_codes: list[int] = []
+
+                def _acct_worker(idx: int) -> None:
+                    w_client = TestClient(app, client=("10.10.0.5", 50000))
+                    acct_barrier.wait(timeout=15)
+                    pw = TEST_PW if idx % 2 == 0 else "Wrong!1"
+                    resp = w_client.post(
+                        "/api/v1/auth/login",
+                        headers=_ip_headers(f"203.0.113.{150 + idx}"),
+                        json={"email": "reviewer@tmu.local", "password": pw},
+                    )
+                    with res_lock:
+                        acct_codes.append(resp.status_code)
+
+                acct_threads = [threading.Thread(target=_acct_worker, args=(i,)) for i in range(6)]
+                for t in acct_threads:
+                    t.start()
+                for t in acct_threads:
+                    t.join(timeout=30)
+                assert acct_codes == [401] * 6
+
+                # Expire `account.restricted_until`: clean valid-credential IP `203.0.113.150`
+                # was NOT poisoned during the cooldown and immediately logs in `200 OK`!
+                with Session(engine) as db:
+                    acct_row = db.scalar(
+                        select(LoginRateLimitBucket).where(
+                            LoginRateLimitBucket.scope == "account",
+                            LoginRateLimitBucket.bucket_key == rev_keys.account_key,
+                        )
+                    )
+                    assert acct_row is not None
+                    acct_row.restricted_until = now_t - timedelta(seconds=1)
+                    db.commit()
+
+                r_ok = client.post(
+                    "/api/v1/auth/login",
+                    headers=_ip_headers("203.0.113.150"),
+                    json={"email": "reviewer@tmu.local", "password": TEST_PW},
+                )
+                assert r_ok.status_code == 200
+    finally:
+        engine.dispose()
+
+
+def test_wp2_f02_scrypt_parameter_policy_bounds_and_controlled_rehash(
+    tmp_path: Path,
+) -> None:
+    """WP2-F02: Verify approved scrypt bounds, weak/excessive/malformed rejection, and rehash."""
+    # 1) Canonical approved hash generated by `hash_password()`
+    canonical = hash_password(TEST_PW)
+    parsed_canon = parse_approved_scrypt_hash(canonical)
+    assert parsed_canon is not None
+    assert parsed_canon.is_canonical is True
+    assert is_valid_configured_scrypt_hash(canonical) is True
+    assert needs_scrypt_rehash(canonical) is False
+    assert verify_password(TEST_PW, canonical) is True
+    assert verify_password("WrongPass!", canonical) is False
+
+    # 2) Lower-than-approved work factors (`N < 8192`, non-power-of-two `N`, `r < 8`, `p < 1`, short salt)
+    salt16 = b"0123456789abcdef"
+    weak_n16_digest = hashlib.scrypt(TEST_PW.encode(), salt=salt16, n=16, r=8, p=1, dklen=32)
+    weak_n4096_digest = hashlib.scrypt(TEST_PW.encode(), salt=salt16, n=4096, r=8, p=1, dklen=32)
+    weak_r4_digest = hashlib.scrypt(TEST_PW.encode(), salt=salt16, n=8192, r=4, p=1, dklen=32)
+    short_salt_digest = hashlib.scrypt(
+        TEST_PW.encode(), salt=b"12345678", n=8192, r=8, p=1, dklen=32
+    )
+    weak_hashes = [
+        f"scrypt$2$8$1${salt16.hex()}${weak_n16_digest.hex()}",
+        f"scrypt$16$8$1${salt16.hex()}${weak_n16_digest.hex()}",
+        f"scrypt$1024$8$1${salt16.hex()}${weak_n16_digest.hex()}",
+        f"scrypt$4096$8$1${salt16.hex()}${weak_n4096_digest.hex()}",
+        f"scrypt$8193$8$1${salt16.hex()}${weak_n4096_digest.hex()}",  # non-power-of-two N
+        f"scrypt$8192$4$1${salt16.hex()}${weak_r4_digest.hex()}",
+        f"scrypt$8192$8$0${salt16.hex()}${weak_n16_digest.hex()}",
+        f"scrypt$8192$8$1${b'12345678'.hex()}${short_salt_digest.hex()}",  # 8B < 16B salt
+    ]
+
+    # 3) Excessively high N, r, and p values (CPU / memory DoS bombs)
+    excessive_hashes = [
+        f"scrypt$32768$8$1${salt16.hex()}${'aa' * 32}",
+        f"scrypt$65536$8$1${salt16.hex()}${'aa' * 32}",
+        f"scrypt$1048576$8$1${salt16.hex()}${'aa' * 32}",
+        f"scrypt$8192$16$1${salt16.hex()}${'aa' * 32}",
+        f"scrypt$8192$64$1${salt16.hex()}${'aa' * 32}",
+        f"scrypt$8192$8$3${salt16.hex()}${'aa' * 32}",
+        f"scrypt$8192$8$16${salt16.hex()}${'aa' * 32}",
+        f"scrypt$16384$8$3${salt16.hex()}${'aa' * 32}",
+        f"scrypt$8192$8$1${'ab' * 40}${'aa' * 32}",  # 40B > 32B salt
+    ]
+
+    # 4) Malformed, truncated, signed/leading-zero, non-hex, wrong-dklen, and oversized strings
+    malformed_hashes: list[Any] = [
+        None,
+        "",
+        "pbkdf2_sha256$260000$salt$digest",
+        "scrypt$8192$8$1$onlyfiveparts",
+        "scrypt$8192$8$1$aa$bb$extra",
+        f"scrypt$08192$8$1${salt16.hex()}${'aa' * 32}",
+        f"scrypt$+8192$8$1${salt16.hex()}${'aa' * 32}",
+        f"scrypt$8192$8$1$zzzz{'00' * 14}${'aa' * 32}",
+        f"scrypt$8192$8$1${salt16.hex()}${'aa' * 16}",  # truncated 16B digest
+        f"scrypt$8192$8$1${salt16.hex()}${'aa' * 31}a",  # odd-length hex
+        "scrypt$8192$8$1$" + ("ab" * 200) + "$" + ("cd" * 32),  # > 256 chars
+    ]
+
+    # Direct `verify_password()` MUST reject every weak, excessive, and malformed hash with ZERO `scrypt` calls!
+    with patch("app.security.auth.hashlib.scrypt") as mock_scrypt:
+        for bad_h in [*weak_hashes, *excessive_hashes, *malformed_hashes]:
+            assert parse_approved_scrypt_hash(bad_h) is None
+            assert is_valid_configured_scrypt_hash(bad_h) is False
+            assert needs_scrypt_rehash(bad_h) is False
+            assert verify_password(TEST_PW, bad_h) is False
+        assert mock_scrypt.call_count == 0
+
+    # 5) End-to-end `/api/v1/auth/login` behavior:
+    #    - Weak & excessive stored hashes execute canonical `(8192, 8, 1, 32)` dummy `scrypt`
+    #      and fail closed (`401`, `reason="ineligible_account"`) with zero DoS & zero timing leak.
+    #    - Bounded legacy hash (`scrypt$16384$8$1$<16B-salt>$<32B-digest>` and 24B-salt hash)
+    #      authenticates valid password (`200 OK`), preserves hash on wrong password (`401`),
+    #      and atomically upgrades `user.password_hash` to canonical `(8192, 8, 1, 16B)` on valid login!
+    db_url = f"sqlite:///{(tmp_path / 'wp2_f02.db').as_posix()}"
+    settings = _make_hardened_settings(tmp_path, db_url)
+    app = create_app(settings)
+    engine = create_db_engine(db_url)
+
+    legacy_n16384_digest = hashlib.scrypt(
+        TEST_PW.encode(), salt=salt16, n=16384, r=8, p=1, maxmem=36 * 1024 * 1024, dklen=32
+    )
+    legacy_n16384_hash = f"scrypt$16384$8$1${salt16.hex()}${legacy_n16384_digest.hex()}"
+    assert is_valid_configured_scrypt_hash(legacy_n16384_hash) is True
+    assert needs_scrypt_rehash(legacy_n16384_hash) is True
+
+    salt24 = b"0123456789abcdef01234567"
+    legacy_salt24_digest = hashlib.scrypt(
+        TEST_PW.encode(), salt=salt24, n=8192, r=8, p=1, dklen=32
+    )
+    legacy_salt24_hash = f"scrypt$8192$8$1${salt24.hex()}${legacy_salt24_digest.hex()}"
+    assert is_valid_configured_scrypt_hash(legacy_salt24_hash) is True
+    assert needs_scrypt_rehash(legacy_salt24_hash) is True
+
+    try:
+        with _proxy_client(app) as client:
+            with Session(engine) as db:
+                db.add_all(
+                    [
+                        User(
+                            organisation_id=settings.default_org_id,
+                            email="weak_user@tmu.local",
+                            display_name="Weak Hash User",
+                            role="translator",
+                            password_hash=weak_hashes[1],  # N=16 even with matching password!
+                            is_active=True,
+                        ),
+                        User(
+                            organisation_id=settings.default_org_id,
+                            email="bomb_user@tmu.local",
+                            display_name="Excessive Hash User",
+                            role="translator",
+                            password_hash=excessive_hashes[2],  # N=1048576
+                            is_active=True,
+                        ),
+                        User(
+                            organisation_id=settings.default_org_id,
+                            email="legacy16k@tmu.local",
+                            display_name="Legacy 16k User",
+                            role="translator",
+                            password_hash=legacy_n16384_hash,
+                            is_active=True,
+                        ),
+                        User(
+                            organisation_id=settings.default_org_id,
+                            email="legacysalt24@tmu.local",
+                            display_name="Legacy 24B Salt User",
+                            role="reviewer",
+                            password_hash=legacy_salt24_hash,
+                            is_active=True,
+                        ),
+                    ]
+                )
+                db.commit()
+
+            real_scrypt = hashlib.scrypt
+            recorded_params: list[tuple[int, int, int, int]] = []
+
+            def _record_scrypt(password: bytes, *, salt: bytes, n: int, r: int, p: int, dklen: int = 64, **kw: Any) -> bytes:
+                recorded_params.append((n, r, p, dklen))
+                return real_scrypt(password, salt=salt, n=n, r=r, p=p, dklen=dklen, **kw)
+
+            with patch("app.security.auth.hashlib.scrypt", side_effect=_record_scrypt):
+                # Weak hash (even with correct password!) -> runs canonical (8192, 8, 1, 32) dummy & returns 401
+                recorded_params.clear()
+                r_weak = client.post(
+                    "/api/v1/auth/login",
+                    headers=_ip_headers("203.0.113.201"),
+                    json={"email": "weak_user@tmu.local", "password": TEST_PW},
+                )
+                assert r_weak.status_code == 401
+                assert recorded_params == [(SCRYPT_N, SCRYPT_R, SCRYPT_P, SCRYPT_DKLEN)]
+
+                # Excessive N=1048576 hash -> runs canonical (8192, 8, 1, 32) dummy & returns 401
+                recorded_params.clear()
+                r_bomb = client.post(
+                    "/api/v1/auth/login",
+                    headers=_ip_headers("203.0.113.202"),
+                    json={"email": "bomb_user@tmu.local", "password": TEST_PW},
+                )
+                assert r_bomb.status_code == 401
+                assert recorded_params == [(SCRYPT_N, SCRYPT_R, SCRYPT_P, SCRYPT_DKLEN)]
+
+                # Wrong password on bounded legacy hash -> 401 and does NOT overwrite stored hash
+                r_leg_bad = client.post(
+                    "/api/v1/auth/login",
+                    headers=_ip_headers("203.0.113.203"),
+                    json={"email": "legacy16k@tmu.local", "password": "WrongPassword!1"},
+                )
+                assert r_leg_bad.status_code == 401
+                with Session(engine) as db:
+                    u16 = db.scalar(select(User).where(User.email == "legacy16k@tmu.local"))
+                    assert u16 is not None
+                    assert u16.password_hash == legacy_n16384_hash
+
+                # Valid password on bounded legacy hashes -> 200 OK AND transparent atomic rehash to canonical!
+                for legacy_email, ip_s in [
+                    ("legacy16k@tmu.local", "203.0.113.204"),
+                    ("legacysalt24@tmu.local", "203.0.113.205"),
+                ]:
+                    r_leg_ok = client.post(
+                        "/api/v1/auth/login",
+                        headers=_ip_headers(ip_s),
+                        json={"email": legacy_email, "password": TEST_PW},
+                    )
+                    assert r_leg_ok.status_code == 200
+                    with Session(engine) as db:
+                        u_row = db.scalar(select(User).where(User.email == legacy_email))
+                        assert u_row is not None
+                        assert u_row.password_hash.startswith(
+                            f"scrypt${SCRYPT_N}${SCRYPT_R}${SCRYPT_P}$"
+                        )
+                        assert needs_scrypt_rehash(u_row.password_hash) is False
+                        assert verify_password(TEST_PW, u_row.password_hash) is True
+                        ev = db.scalar(
+                            select(AuthSecurityEvent)
+                            .where(
+                                AuthSecurityEvent.user_id == u_row.id,
+                                AuthSecurityEvent.event_type == "auth.login.succeeded",
+                            )
+                            .order_by(AuthSecurityEvent.created_at.desc())
+                        )
+                        assert ev is not None
+                        assert ev.metadata_json.get("password_hash_rehashed") is True
+
+                    # Subsequent login with the newly canonicalized hash succeeds without rehash
+                    r_again = client.post(
+                        "/api/v1/auth/login",
+                        headers=_ip_headers(ip_s),
+                        json={"email": legacy_email, "password": TEST_PW},
+                    )
+                    assert r_again.status_code == 200
+    finally:
+        engine.dispose()
+
+
+def test_wp2_f03_reproducible_benchmark_script_contract(pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """WP2-F03: Ensure committed `scripts/benchmark_wp2_login_timing.py` runs cleanly on PostgreSQL 16."""
+    import importlib.util
+
+    script_path = BACKEND_DIR.parent / "scripts" / "benchmark_wp2_login_timing.py"
+    assert script_path.is_file(), f"Missing reproducible benchmark script: {script_path}"
+
+    spec = importlib.util.spec_from_file_location("benchmark_wp2_login_timing", script_path)
+    assert spec is not None and spec.loader is not None
+    bench_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench_mod)
+
+    monkeypatch.setenv("TMU_CAT_TEST_POSTGRES_URL", pg16_admin_url)
+    result = bench_mod.run_benchmark(engine_kind="postgres16", rounds=3, warmup_rounds=1)
+    assert result["engine"] == "postgres16"
+    assert "16." in result["server_version"]
+    for name, summary in result["timing_equalized_conditions"].items():
+        assert summary["samples"] == 3, name
+        assert summary["scrypt_calls"] == 3, name
+    for name, summary in result["source_restricted_fast_reject_conditions"].items():
+        assert summary["samples"] == 3, name
+        assert summary["scrypt_calls"] == 0, name
+
+
+def test_wp2_f04_aggregate_account_threshold_math_and_max_cooldown_cap(
+    tmp_path: Path,
+) -> None:
+    """WP2-F04: Verify exact default piecewise aggregate-counter math (10-IP burst) & 120s cap."""
+    db_url = f"sqlite:///{(tmp_path / 'wp2_f04.db').as_posix()}"
+    # Use exact production/staging default thresholds (`5, 2, 10, 25, 300s, 30s..120s`)
+    settings = _make_hardened_settings(tmp_path, db_url)
+    app = create_app(settings)
+    engine = create_db_engine(db_url)
+    t0 = utcnow()
+
+    from starlette.requests import Request as StarletteRequest
+
+    def _attempt(ip_addr: str, email_addr: str, pw_val: str, at_time: datetime) -> bool:
+        req = StarletteRequest(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/v1/auth/login",
+                "client": ("10.10.0.5", 50000),
+                "headers": [
+                    (b"cf-connecting-ip", ip_addr.encode("ascii")),
+                    (b"user-agent", b"VeritasCAT-WP2-F04-Test/1.0"),
+                ],
+            }
+        )
+        with Session(engine) as db:
+            try:
+                authenticate_with_login_abuse_protection(
+                    db,
+                    settings,
+                    raw_email=email_addr,
+                    raw_password=pw_val,
+                    request=req,
+                    now_override=at_time,
+                )
+                return True
+            except CatDomainError as exc:
+                assert exc.http_status == 401
+                return False
+
+    try:
+        with _proxy_client(app):
+            # 1) Single-IP attacker hammering `pm@tmu.local` across the full 300s window
+            #    (including waiting out the 60s and 120s progressive `account_ip` lockouts!)
+            #    can contribute AT MOST `5 + 1 + 1 = 7 < 25` failures -> NEVER triggers `account` lockout!
+            for _ in range(10):
+                assert _attempt("198.51.100.1", "pm@tmu.local", "Wrong!1", t0) is False
+            # At t0 + 61s (`account_ip` Strike 1 expired): 1 failure -> locks for 120s (`t0 + 181s`)
+            for _ in range(4):
+                assert (
+                    _attempt("198.51.100.1", "pm@tmu.local", "Wrong!1", t0 + timedelta(seconds=61))
+                    is False
+                )
+            # At t0 + 182s (`account_ip` Strike 2 expired): 1 failure -> locks for 240s (`t0 + 422s > 300s`)
+            for _ in range(4):
+                assert (
+                    _attempt("198.51.100.1", "pm@tmu.local", "Wrong!1", t0 + timedelta(seconds=182))
+                    is False
+                )
+
+            pm_keys = compute_login_bucket_keys("pm@tmu.local", "198.51.100.1", settings)
+            with Session(engine) as db:
+                pm_acct = db.scalar(
+                    select(LoginRateLimitBucket).where(
+                        LoginRateLimitBucket.scope == "account",
+                        LoginRateLimitBucket.bucket_key == pm_keys.account_key,
+                    )
+                )
+                assert pm_acct is not None
+                assert pm_acct.failure_count == 7
+                assert pm_acct.restricted_until is None
+
+            # Legitimate user signing into `pm@tmu.local` from clean IP succeeds immediately!
+            assert (
+                _attempt("198.51.100.250", "pm@tmu.local", TEST_PW, t0 + timedelta(seconds=183))
+                is True
+            )
+
+            # 2) Exact immediate multi-IP burst math on `admin@tmu.local`:
+            #    - IP #1: 5 failures (+2 blocked) -> `account.failure_count == 5`
+            #    - IP #2: 5 failures (+2 blocked) -> `account.failure_count == 10` (elevated!)
+            #    - IPs #3..#9 (7 IPs): 2 failures each (+2 blocked) -> `10 + 14 = 24` (`restricted_until` STILL None!)
+            #    - IP #10: 1st failure -> `25 >= 25` -> triggers Strike 1 `30s` global cooldown!
+            adm_keys = compute_login_bucket_keys("admin@tmu.local", "203.0.113.1", settings)
+            for ip_idx in (1, 2):
+                for _ in range(7):
+                    assert (
+                        _attempt(f"203.0.113.{ip_idx}", "admin@tmu.local", "Wrong!1", t0)
+                        is False
+                    )
+            for ip_idx in range(3, 10):
+                for _ in range(4):
+                    assert (
+                        _attempt(f"203.0.113.{ip_idx}", "admin@tmu.local", "Wrong!1", t0)
+                        is False
+                    )
+
+            with Session(engine) as db:
+                adm_acct = db.scalar(
+                    select(LoginRateLimitBucket).where(
+                        LoginRateLimitBucket.scope == "account",
+                        LoginRateLimitBucket.bucket_key == adm_keys.account_key,
+                    )
+                )
+                assert adm_acct is not None
+                assert adm_acct.failure_count == 24
+                assert adm_acct.restricted_until is None
+
+            # 10th distinct IP sends 1 failure -> hits 25 -> triggers 30s Strike 1 `account` cooldown!
+            assert _attempt("203.0.113.10", "admin@tmu.local", "Wrong!1", t0) is False
+            with Session(engine) as db:
+                adm_acct = db.scalar(
+                    select(LoginRateLimitBucket).where(
+                        LoginRateLimitBucket.scope == "account",
+                        LoginRateLimitBucket.bucket_key == adm_keys.account_key,
+                    )
+                )
+                assert adm_acct is not None
+                assert adm_acct.failure_count == 25
+                assert adm_acct.strike_level == 1
+                assert ensure_utc(adm_acct.restricted_until) == ensure_utc(
+                    t0 + timedelta(seconds=30)
+                )
+
+            # 3) Progressive global `account` cooldown schedule: `30s -> 60s -> 120s -> 120s (hard cap)`
+            # Strike 2 at `t0 + 31s` -> `60s`
+            assert (
+                _attempt("203.0.113.11", "admin@tmu.local", "Wrong!1", t0 + timedelta(seconds=31))
+                is False
+            )
+            # Strike 3 at `t0 + 92s` -> `120s`
+            assert (
+                _attempt("203.0.113.12", "admin@tmu.local", "Wrong!1", t0 + timedelta(seconds=92))
+                is False
+            )
+            # Strike 4 at `t0 + 213s` -> strictly capped at `120s` (`t0 + 333s`), never 240s!
+            t_s4 = t0 + timedelta(seconds=213)
+            assert _attempt("203.0.113.13", "admin@tmu.local", "Wrong!1", t_s4) is False
+            with Session(engine) as db:
+                adm_acct = db.scalar(
+                    select(LoginRateLimitBucket).where(
+                        LoginRateLimitBucket.scope == "account",
+                        LoginRateLimitBucket.bucket_key == adm_keys.account_key,
+                    )
+                )
+                assert adm_acct is not None
+                assert adm_acct.strike_level == 4
+                assert ensure_utc(adm_acct.restricted_until) == ensure_utc(
+                    t_s4 + timedelta(seconds=120)
+                )
+
+            # During the 120s global cooldown (`t_s4 + 60s`), clean-IP valid login is denied (`401`),
+            # and immediately after the 120s cap expires (`t_s4 + 121s`), clean-IP valid login succeeds!
+            assert (
+                _attempt("203.0.113.250", "admin@tmu.local", TEST_PW, t_s4 + timedelta(seconds=60))
+                is False
+            )
+            assert (
+                _attempt("203.0.113.250", "admin@tmu.local", TEST_PW, t_s4 + timedelta(seconds=121))
+                is True
+            )
+    finally:
+        engine.dispose()
+

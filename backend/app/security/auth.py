@@ -35,6 +35,125 @@ SCRYPT_P = 1
 SCRYPT_DKLEN = 32
 SCRYPT_SALT_BYTES = 16
 
+# WP-2 / WP2-F02 approved `scrypt` verification policy bounds:
+# - Minimum bounds equal canonical `(8192, 8, 1, 16-byte salt)` so weak-cost stored hashes
+#   are rejected before `hashlib.scrypt` and can never undermine login timing equalization.
+# - Upper bounds permit a tightly bounded controlled migration envelope (`N <= 16384`, `r == 8`,
+#   `p <= 2`, `salt <= 32B`, `128*N*r*p <= 32 MiB`) and transparently rehash non-canonical
+#   bounded hashes to canonical `(8192, 8, 1)` upon successful authentication.
+SCRYPT_MIN_N = SCRYPT_N
+SCRYPT_MAX_N = 2**14
+SCRYPT_MIN_R = SCRYPT_R
+SCRYPT_MAX_R = SCRYPT_R
+SCRYPT_MIN_P = SCRYPT_P
+SCRYPT_MAX_P = 2
+SCRYPT_MIN_SALT_BYTES = SCRYPT_SALT_BYTES
+SCRYPT_MAX_SALT_BYTES = 32
+SCRYPT_MAX_HASH_LENGTH = 256
+SCRYPT_MAX_WORK_MEMORY_BYTES = 32 * 1024 * 1024
+SCRYPT_OPENSSL_MAXMEM_BYTES = 36 * 1024 * 1024
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+@dataclass(frozen=True)
+class ParsedScryptHash:
+    """Validated, policy-bounded `scrypt` password hash representation."""
+
+    n: int
+    r: int
+    p: int
+    salt: bytes
+    digest: bytes
+    is_canonical: bool
+
+
+def _parse_canonical_uint(raw: str) -> int | None:
+    if not (1 <= len(raw) <= 8) or not raw.isascii() or not raw.isdigit():
+        return None
+    if len(raw) > 1 and raw.startswith("0"):
+        return None
+    return int(raw)
+
+
+def _decode_strict_hex(raw: str, *, min_bytes: int, max_bytes: int) -> bytes | None:
+    if len(raw) % 2 != 0:
+        return None
+    byte_len = len(raw) // 2
+    if not (min_bytes <= byte_len <= max_bytes):
+        return None
+    if not all(ch in _HEX_CHARS for ch in raw):
+        return None
+    try:
+        return bytes.fromhex(raw)
+    except ValueError:
+        return None
+
+
+def parse_approved_scrypt_hash(stored_hash: str | None) -> ParsedScryptHash | None:
+    """Validate `stored_hash` against the approved WP-2 `scrypt` parameter & memory policy.
+
+    Rejects malformed/truncated strings, weak sub-cost parameters (`N < 8192`, non-power-of-two
+    `N`, `r < 8`, `p < 1`, `< 16B` salt), and excessive CPU/memory parameters (`N > 16384`,
+    `r > 8`, `p > 2`, `> 32B` salt, or `128 * N * r * p > 32 MiB`) before `hashlib.scrypt` runs.
+    """
+    if not stored_hash or type(stored_hash) is not str:
+        return None
+    if len(stored_hash) > SCRYPT_MAX_HASH_LENGTH or not stored_hash.startswith("scrypt$"):
+        return None
+    parts = stored_hash.split("$")
+    if len(parts) != 6 or parts[0] != "scrypt":
+        return None
+
+    n = _parse_canonical_uint(parts[1])
+    r = _parse_canonical_uint(parts[2])
+    p = _parse_canonical_uint(parts[3])
+    if n is None or r is None or p is None:
+        return None
+
+    # `n` must be an exact power of two within `[SCRYPT_MIN_N, SCRYPT_MAX_N]`
+    if n < SCRYPT_MIN_N or n > SCRYPT_MAX_N or (n & (n - 1)) != 0:
+        return None
+    if r < SCRYPT_MIN_R or r > SCRYPT_MAX_R:
+        return None
+    if p < SCRYPT_MIN_P or p > SCRYPT_MAX_P:
+        return None
+    if (128 * n * r * p) > SCRYPT_MAX_WORK_MEMORY_BYTES:
+        return None
+
+    salt = _decode_strict_hex(
+        parts[4], min_bytes=SCRYPT_MIN_SALT_BYTES, max_bytes=SCRYPT_MAX_SALT_BYTES
+    )
+    digest = _decode_strict_hex(
+        parts[5], min_bytes=SCRYPT_DKLEN, max_bytes=SCRYPT_DKLEN
+    )
+    if salt is None or digest is None:
+        return None
+
+    canonical_repr = (
+        f"scrypt${SCRYPT_N}${SCRYPT_R}${SCRYPT_P}${salt.hex()}${digest.hex()}"
+    )
+    is_canonical = (
+        n == SCRYPT_N
+        and r == SCRYPT_R
+        and p == SCRYPT_P
+        and len(salt) == SCRYPT_SALT_BYTES
+        and stored_hash == canonical_repr
+    )
+    return ParsedScryptHash(
+        n=n,
+        r=r,
+        p=p,
+        salt=salt,
+        digest=digest,
+        is_canonical=is_canonical,
+    )
+
+
+def needs_scrypt_rehash(stored_hash: str | None) -> bool:
+    """Return True iff `stored_hash` is valid within safe legacy bounds but non-canonical."""
+    parsed = parse_approved_scrypt_hash(stored_hash)
+    return bool(parsed is not None and not parsed.is_canonical)
+
 
 def hash_password(password: str) -> str:
     salt = secrets.token_hex(SCRYPT_SALT_BYTES)
@@ -44,25 +163,27 @@ def hash_password(password: str) -> str:
         n=SCRYPT_N,
         r=SCRYPT_R,
         p=SCRYPT_P,
+        maxmem=SCRYPT_OPENSSL_MAXMEM_BYTES,
         dklen=SCRYPT_DKLEN,
     )
     return f"scrypt${SCRYPT_N}${SCRYPT_R}${SCRYPT_P}${salt}${derived.hex()}"
 
 
 def verify_password(password: str, stored_hash: str | None) -> bool:
-    if not stored_hash or not stored_hash.startswith("scrypt$"):
+    parsed = parse_approved_scrypt_hash(stored_hash)
+    if parsed is None:
         return False
     try:
-        _, n_s, r_s, p_s, salt_hex, expected_hex = stored_hash.split("$", 5)
         derived = hashlib.scrypt(
             password.encode("utf-8"),
-            salt=bytes.fromhex(salt_hex),
-            n=int(n_s),
-            r=int(r_s),
-            p=int(p_s),
-            dklen=32,
+            salt=parsed.salt,
+            n=parsed.n,
+            r=parsed.r,
+            p=parsed.p,
+            maxmem=SCRYPT_OPENSSL_MAXMEM_BYTES,
+            dklen=SCRYPT_DKLEN,
         )
-        return hmac.compare_digest(derived.hex(), expected_hex)
+        return hmac.compare_digest(derived, parsed.digest)
     except Exception:
         return False
 
