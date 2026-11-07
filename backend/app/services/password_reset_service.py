@@ -1,0 +1,1301 @@
+"""Enterprise password change & single-use password reset service (P0-B WP-3).
+
+Implements:
+1. `change_authenticated_user_password`:
+   - Live WP-1 session revalidation + row-locked `User` & conditional `password_hash` update
+     preventing concurrent password-change races.
+   - Bounded `verify_password`, centralized `validate_password_policy`, current-password
+     reuse rejection, canonical `hash_password`, full session revocation INCLUDING the
+     performing session, sibling reset-token revocation, and `auth_security_events` logging.
+2. `request_password_reset`:
+   - Fail-closed delivery availability check in hardened environments before user lookup.
+   - Database-backed pseudonymous HMAC rate limiting (`email`, `ip`, `email_ip`) isolated
+     from WP-2 login buckets so WP-2 login algorithms/thresholds remain untouched.
+   - Enumeration-safe uniform HTTP response and equivalent CSPRNG/HMAC execution across
+     existing active, inactive, unknown, and globally email-throttled accounts.
+   - Bounded active tokens per account (`password_reset_max_active_tokens_per_user`) with
+     automatic superseding of older tokens, zero email dispatch for inactive/unknown accounts,
+     and safe revocation of undelivered tokens if runtime outbound transport fails.
+3. `confirm_password_reset`:
+   - Centralized password-policy validation that NEVER consumes a valid reset token when the
+     submitted `new_password` fails policy checks (including account-identifier checks).
+   - Single-use HMAC token verification bound to `(organisation_id, user_id)` with row locking
+     and conditional SQL `UPDATE ... WHERE consumed_at IS NULL AND revoked_at IS NULL` to
+     prevent replay and concurrent double-redemption on both SQLite and PostgreSQL 16.
+   - Atomic token consumption + canonical `scrypt` password update + full user session
+     revocation + sibling reset-token revocation + `auth_security_events` audit record.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+import hashlib
+import hmac
+import re
+import secrets
+import threading
+import time
+from typing import Any
+import uuid
+
+from fastapi import Request
+from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.config import Settings
+from app.db.models import (
+    Organisation,
+    PasswordResetRateLimitBucket,
+    PasswordResetToken,
+    User,
+    UserSession,
+    ensure_utc,
+    utcnow,
+)
+from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
+from app.security.auth import (
+    ActorContext,
+    ensure_sqlite_immediate_write_tx,
+    hash_password,
+    is_session_idle_expired,
+    revalidate_live_actor,
+    revoke_user_sessions,
+    verify_password,
+)
+from app.services.login_abuse_service import (
+    UNKNOWN_PEER_SENTINEL,
+    raise_auth_service_unavailable,
+)
+from app.services.password_policy_service import (
+    AccountPasswordContext,
+    PasswordPolicyViolationError,
+    validate_password_policy,
+)
+from app.services.password_reset_delivery import (
+    PasswordResetDeliveryAdapter,
+    PasswordResetDeliveryError,
+    PasswordResetDeliveryRequest,
+    build_password_reset_url,
+)
+from app.services.security_audit_service import (
+    record_auth_security_event,
+    resolve_effective_client_ip,
+)
+
+PW_RESET_TOKEN_HMAC_DOMAIN = b"veritascat:p0b-wp3:password-reset:token-hmac:v1"
+PW_RESET_RL_EMAIL_DOMAIN = b"veritascat:p0b-wp3:password-reset:rl-email:v1"
+PW_RESET_RL_IP_DOMAIN = b"veritascat:p0b-wp3:password-reset:rl-ip:v1"
+PW_RESET_RL_EMAIL_IP_DOMAIN = b"veritascat:p0b-wp3:password-reset:rl-email-ip:v1"
+PW_RESET_RL_CONFIRM_IP_DOMAIN = b"veritascat:p0b-wp3:password-reset:rl-confirm-ip:v1"
+PW_RESET_IP_CORRELATION_DOMAIN = b"veritascat:p0b-wp3:password-reset:ip-correlation:v1"
+
+RESET_TOKEN_PREFIX = "tmucat_pwr_"
+RESET_TOKEN_ENTROPY_BYTES = 32  # 256 bits of CSPRNG entropy
+
+UNIFORM_RESET_REQUEST_MESSAGE = (
+    "If an eligible account exists for that email address, password reset instructions have been sent."
+)
+UNIFORM_RESET_INVALID_MESSAGE = "Password reset link is invalid or has expired."
+UNIFORM_RESET_INVALID_RECOVERY_HINT = (
+    "Request a new password reset link and complete the reset before it expires."
+)
+UNIFORM_RESET_RATE_LIMIT_MESSAGE = (
+    "Too many password reset attempts. Please wait before trying again."
+)
+
+_BASIC_EMAIL_SYNTAX_RE = re.compile(
+    r"^[^\s@\x00-\x1f\x7f-\x9f]{1,64}@[^\s@\x00-\x1f\x7f-\x9f]{1,190}$"
+)
+_PLAUSIBLE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-]{20,200}$")
+
+_reset_cleanup_lock = threading.Lock()
+_last_reset_cleanup_mono: float = 0.0
+
+
+@dataclass(frozen=True)
+class PasswordResetBucketKeys:
+    email_key: str
+    email_ip_key: str
+    ip_key: str
+
+
+def _derive_reset_subkey(settings: Settings, domain_label: bytes) -> bytes:
+    """Derive a dedicated 256-bit HMAC subkey isolated from session, audit, and login-RL keys."""
+    configured = settings.password_reset_hmac_secret.strip()
+    root_secret = (configured if configured else settings.session_secret).encode("utf-8")
+    return hmac.new(root_secret, domain_label, hashlib.sha256).digest()
+
+
+def generate_raw_reset_token() -> str:
+    """Generate a high-entropy URL-safe single-use password reset token via `secrets` CSPRNG."""
+    return f"{RESET_TOKEN_PREFIX}{secrets.token_urlsafe(RESET_TOKEN_ENTROPY_BYTES)}"
+
+
+def compute_reset_token_hmac(raw_token: str, settings: Settings) -> str:
+    """Compute domain-separated 64-character hex HMAC-SHA256 digest of `raw_token`."""
+    subkey = _derive_reset_subkey(settings, PW_RESET_TOKEN_HMAC_DOMAIN)
+    return hmac.new(subkey, raw_token.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def compute_reset_ip_correlation_hmac(
+    canonical_ip: str | None,
+    settings: Settings,
+) -> str | None:
+    if not canonical_ip:
+        return None
+    subkey = _derive_reset_subkey(settings, PW_RESET_IP_CORRELATION_DOMAIN)
+    return hmac.new(subkey, canonical_ip.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+def compute_reset_request_bucket_keys(
+    normalized_email: str,
+    canonical_ip: str | None,
+    settings: Settings,
+) -> PasswordResetBucketKeys:
+    email_bytes = normalized_email.encode("utf-8")
+    ip_bytes = canonical_ip.encode("ascii") if canonical_ip else UNKNOWN_PEER_SENTINEL
+    framed_email_ip = f"{len(email_bytes)}:".encode("ascii") + email_bytes + b"|" + ip_bytes
+
+    email_subkey = _derive_reset_subkey(settings, PW_RESET_RL_EMAIL_DOMAIN)
+    ip_subkey = _derive_reset_subkey(settings, PW_RESET_RL_IP_DOMAIN)
+    email_ip_subkey = _derive_reset_subkey(settings, PW_RESET_RL_EMAIL_IP_DOMAIN)
+
+    return PasswordResetBucketKeys(
+        email_key=hmac.new(email_subkey, email_bytes, hashlib.sha256).hexdigest(),
+        email_ip_key=hmac.new(email_ip_subkey, framed_email_ip, hashlib.sha256).hexdigest(),
+        ip_key=hmac.new(ip_subkey, ip_bytes, hashlib.sha256).hexdigest(),
+    )
+
+
+def compute_reset_confirm_ip_bucket_key(
+    canonical_ip: str | None,
+    settings: Settings,
+) -> str:
+    ip_bytes = canonical_ip.encode("ascii") if canonical_ip else UNKNOWN_PEER_SENTINEL
+    subkey = _derive_reset_subkey(settings, PW_RESET_RL_CONFIRM_IP_DOMAIN)
+    return hmac.new(subkey, ip_bytes, hashlib.sha256).hexdigest()
+
+
+def normalize_and_validate_reset_email(raw_email: object) -> str:
+    if type(raw_email) is not str:
+        raise CatDomainError(
+            DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+            "Enter a valid email address.",
+            http_status=422,
+        )
+    normalized = raw_email.strip().lower()
+    if (
+        len(normalized) < 3
+        or len(normalized) > 254
+        or not _BASIC_EMAIL_SYNTAX_RE.match(normalized)
+        or "." not in normalized.partition("@")[2]
+    ):
+        raise CatDomainError(
+            DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+            "Enter a valid email address.",
+            http_status=422,
+        )
+    return normalized
+
+
+def raise_uniform_reset_invalid() -> None:
+    """Raise the identical external error for invalid, expired, consumed, revoked, or malformed tokens."""
+    raise CatDomainError(
+        DiagnosticErrorCode.PASSWORD_RESET_INVALID,
+        UNIFORM_RESET_INVALID_MESSAGE,
+        stage=ProcessingStage.UPLOAD_STREAM,
+        http_status=400,
+        recovery_hint=UNIFORM_RESET_INVALID_RECOVERY_HINT,
+    )
+
+
+def raise_reset_rate_limited(retry_after_seconds: int) -> None:
+    raise CatDomainError(
+        DiagnosticErrorCode.RATE_LIMIT_EXCEEDED,
+        UNIFORM_RESET_RATE_LIMIT_MESSAGE,
+        stage=ProcessingStage.UPLOAD_STREAM,
+        http_status=429,
+        retryable=True,
+        recovery_hint="Wait a few minutes before submitting another password reset request.",
+        diagnostics={"retry_after_seconds": max(1, int(retry_after_seconds))},
+    )
+
+
+def revoke_outstanding_reset_tokens_for_user(
+    session: Session,
+    *,
+    user_id: str,
+    organisation_id: str,
+    reason: str,
+    now: datetime | None = None,
+    exclude_token_id: str | None = None,
+) -> int:
+    """Revoke all unconsumed, unrevoked password reset tokens for `(organisation_id, user_id)`."""
+    effective_now = now or utcnow()
+    safe_reason = (reason or "revoked").strip()[:64] or "revoked"
+    stmt = update(PasswordResetToken).where(
+        PasswordResetToken.organisation_id == organisation_id,
+        PasswordResetToken.user_id == user_id,
+        PasswordResetToken.consumed_at.is_(None),
+        PasswordResetToken.revoked_at.is_(None),
+    )
+    if exclude_token_id:
+        stmt = stmt.where(PasswordResetToken.id != exclude_token_id)
+    res = session.execute(
+        stmt.values(
+            revoked_at=effective_now,
+            revoked_reason=safe_reason,
+        ).execution_options(synchronize_session=False)
+    )
+    return int(res.rowcount or 0)
+
+
+def purge_expired_password_reset_records(
+    session: Session,
+    settings: Settings,
+    *,
+    now: datetime | None = None,
+    force: bool = False,
+) -> dict[str, int]:
+    """Bounded retention cleanup for expired/terminal reset tokens and expired rate-limit buckets."""
+    global _last_reset_cleanup_mono
+    mono_now = time.monotonic()
+    if not force:
+        with _reset_cleanup_lock:
+            if (mono_now - _last_reset_cleanup_mono) < settings.password_reset_cleanup_interval_seconds:
+                return {"purged_tokens": 0, "purged_buckets": 0}
+            _last_reset_cleanup_mono = mono_now
+
+    effective_now = now or utcnow()
+    retention_cutoff = effective_now - timedelta(seconds=settings.password_reset_retention_seconds)
+    batch_size = settings.password_reset_cleanup_batch_size
+
+    stale_token_ids = list(
+        session.scalars(
+            select(PasswordResetToken.id)
+            .where(
+                or_(
+                    PasswordResetToken.expires_at <= retention_cutoff,
+                    and_(
+                        PasswordResetToken.consumed_at.is_not(None),
+                        PasswordResetToken.consumed_at <= retention_cutoff,
+                    ),
+                    and_(
+                        PasswordResetToken.revoked_at.is_not(None),
+                        PasswordResetToken.revoked_at <= retention_cutoff,
+                    ),
+                )
+            )
+            .order_by(PasswordResetToken.expires_at.asc())
+            .limit(batch_size)
+        ).all()
+    )
+    purged_tokens = 0
+    if stale_token_ids:
+        del_tok = session.execute(
+            delete(PasswordResetToken).where(PasswordResetToken.id.in_(stale_token_ids))
+        )
+        purged_tokens = int(del_tok.rowcount or 0)
+
+    stale_bucket_ids = list(
+        session.scalars(
+            select(PasswordResetRateLimitBucket.id)
+            .where(PasswordResetRateLimitBucket.expires_at <= effective_now)
+            .order_by(PasswordResetRateLimitBucket.expires_at.asc())
+            .limit(batch_size)
+        ).all()
+    )
+    purged_buckets = 0
+    if stale_bucket_ids:
+        del_bkt = session.execute(
+            delete(PasswordResetRateLimitBucket).where(
+                PasswordResetRateLimitBucket.id.in_(stale_bucket_ids)
+            )
+        )
+        purged_buckets = int(del_bkt.rowcount or 0)
+
+    return {"purged_tokens": purged_tokens, "purged_buckets": purged_buckets}
+
+
+def _upsert_and_lock_reset_buckets(
+    session: Session,
+    bucket_specs: list[tuple[str, str]],
+    *,
+    now: datetime,
+    initial_expires_at: datetime,
+) -> dict[str, PasswordResetRateLimitBucket]:
+    """Ensure `(scope, bucket_key)` rows exist and lock them in deterministic order."""
+    ordered = sorted(set(bucket_specs))
+    dialect_name = session.get_bind().dialect.name
+    values = [
+        {
+            "id": str(uuid.uuid4()),
+            "scope": scope,
+            "bucket_key": bkey,
+            "attempt_count": 0,
+            "blocked_count": 0,
+            "window_started_at": now,
+            "last_attempt_at": None,
+            "cooldown_until": None,
+            "last_blocked_audit_at": None,
+            "expires_at": initial_expires_at,
+            "created_at": now,
+            "updated_at": now,
+        }
+        for scope, bkey in ordered
+    ]
+    if dialect_name == "postgresql":
+        ins = pg_insert(PasswordResetRateLimitBucket).values(values).on_conflict_do_nothing(
+            index_elements=["scope", "bucket_key"]
+        )
+        session.execute(ins)
+    elif dialect_name == "sqlite":
+        ins = sqlite_insert(PasswordResetRateLimitBucket).values(values).on_conflict_do_nothing(
+            index_elements=["scope", "bucket_key"]
+        )
+        session.execute(ins)
+    else:
+        for row_val in values:
+            existing = session.scalar(
+                select(PasswordResetRateLimitBucket).where(
+                    PasswordResetRateLimitBucket.scope == row_val["scope"],
+                    PasswordResetRateLimitBucket.bucket_key == row_val["bucket_key"],
+                )
+            )
+            if existing is None:
+                session.add(PasswordResetRateLimitBucket(**row_val))
+        session.flush()
+
+    conds = [
+        and_(
+            PasswordResetRateLimitBucket.scope == scope,
+            PasswordResetRateLimitBucket.bucket_key == bkey,
+        )
+        for scope, bkey in ordered
+    ]
+    stmt = (
+        select(PasswordResetRateLimitBucket)
+        .where(or_(*conds))
+        .order_by(
+            PasswordResetRateLimitBucket.scope.asc(),
+            PasswordResetRateLimitBucket.bucket_key.asc(),
+        )
+        .execution_options(populate_existing=True)
+    )
+    if dialect_name == "postgresql":
+        stmt = stmt.with_for_update()
+    rows = session.scalars(stmt).all()
+    return {r.scope: r for r in rows}
+
+
+def _evaluate_and_advance_bucket(
+    bucket: PasswordResetRateLimitBucket,
+    *,
+    now: datetime,
+    window_seconds: int,
+    max_attempts: int,
+    cooldown_seconds: int,
+    retention_seconds: int,
+) -> tuple[bool, int]:
+    """Advance a single locked reset rate-limit bucket; returns `(allowed, retry_after_seconds)`."""
+    cooldown_exp = ensure_utc(bucket.cooldown_until)
+    if cooldown_exp is not None and cooldown_exp > now:
+        bucket.blocked_count = int(bucket.blocked_count or 0) + 1
+        bucket.updated_at = now
+        bucket.expires_at = max(
+            ensure_utc(bucket.expires_at) or now,
+            cooldown_exp + timedelta(seconds=retention_seconds),
+        )
+        retry_s = max(1, int((cooldown_exp - now).total_seconds()))
+        return False, retry_s
+
+    # Clear expired cooldown and roll window if window has elapsed
+    if cooldown_exp is not None and cooldown_exp <= now:
+        bucket.cooldown_until = None
+        bucket.attempt_count = 0
+        bucket.blocked_count = 0
+        bucket.window_started_at = now
+
+    win_start = ensure_utc(bucket.window_started_at) or now
+    if (now - win_start).total_seconds() >= window_seconds:
+        bucket.attempt_count = 0
+        bucket.blocked_count = 0
+        bucket.window_started_at = now
+
+    if int(bucket.attempt_count or 0) >= max_attempts:
+        new_cooldown = now + timedelta(seconds=cooldown_seconds)
+        bucket.cooldown_until = new_cooldown
+        bucket.blocked_count = int(bucket.blocked_count or 0) + 1
+        bucket.updated_at = now
+        bucket.expires_at = new_cooldown + timedelta(seconds=retention_seconds)
+        return False, cooldown_seconds
+
+    bucket.attempt_count = int(bucket.attempt_count or 0) + 1
+    bucket.last_attempt_at = now
+    bucket.updated_at = now
+    bucket.expires_at = now + timedelta(seconds=max(window_seconds, retention_seconds))
+    return True, 0
+
+
+def _should_emit_throttled_block_audit(
+    bucket: PasswordResetRateLimitBucket,
+    *,
+    now: datetime,
+    interval_seconds: int,
+) -> bool:
+    last_aud = ensure_utc(bucket.last_blocked_audit_at)
+    if last_aud is None or (now - last_aud).total_seconds() >= interval_seconds:
+        bucket.last_blocked_audit_at = now
+        return True
+    return False
+
+
+# ── 1. Authenticated Password Change (`POST /api/v1/auth/password/change`) ────
+
+
+def change_authenticated_user_password(
+    session: Session,
+    settings: Settings,
+    *,
+    actor: ActorContext,
+    raw_current_password: object,
+    raw_new_password: object,
+    request: Request | None = None,
+) -> dict[str, Any]:
+    """Atomically verify current password, enforce WP-3 policy, update hash, and revoke ALL sessions."""
+    try:
+        live_actor = revalidate_live_actor(session, actor, settings)
+        # Release read-only `FOR SHARE` locks acquired by `revalidate_live_actor` on PostgreSQL
+        # before acquiring exclusive `FOR UPDATE` below, eliminating `FOR SHARE -> FOR UPDATE`
+        # lock-upgrade deadlocks under concurrent password-change bursts.
+        session.rollback()
+    except SQLAlchemyError:
+        session.rollback()
+        raise_auth_service_unavailable()
+
+    if live_actor.auth_method != "session" or not live_actor.session_id:
+        raise CatDomainError(
+            DiagnosticErrorCode.AUTHORIZATION_DENIED,
+            "Authentication required. Provide a valid Bearer session token.",
+            stage=ProcessingStage.UPLOAD_STREAM,
+            http_status=401,
+            recovery_hint="Sign in via POST /api/v1/auth/login and retry with a live Bearer session.",
+        )
+
+    try:
+        ensure_sqlite_immediate_write_tx(session)
+        dialect_name = session.get_bind().dialect.name
+        now = utcnow()
+
+        user_stmt = (
+            select(User)
+            .where(
+                User.id == live_actor.user_id,
+                User.organisation_id == live_actor.organisation_id,
+            )
+            .execution_options(populate_existing=True)
+        )
+        if dialect_name == "postgresql":
+            user_stmt = user_stmt.with_for_update()
+        with session.no_autoflush:
+            locked_user = session.scalar(user_stmt)
+            org = (
+                session.get(Organisation, locked_user.organisation_id)
+                if locked_user is not None
+                else None
+            )
+
+        if locked_user is None or not locked_user.is_active:
+            session.rollback()
+            raise CatDomainError(
+                DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                "Account is inactive or no longer exists.",
+                stage=ProcessingStage.UPLOAD_STREAM,
+                http_status=403,
+            )
+
+        # Re-verify that the performing Bearer session is still active after acquiring the
+        # exclusive `User` row lock (catches sessions revoked by a concurrent winner).
+        sess_stmt = (
+            select(UserSession)
+            .where(
+                UserSession.id == live_actor.session_id,
+                UserSession.user_id == locked_user.id,
+                UserSession.organisation_id == locked_user.organisation_id,
+            )
+            .execution_options(populate_existing=True)
+        )
+        if dialect_name == "postgresql":
+            sess_stmt = sess_stmt.with_for_update()
+        with session.no_autoflush:
+            locked_sess = session.scalar(sess_stmt)
+        sess_exp = ensure_utc(locked_sess.expires_at) if locked_sess is not None else None
+        if (
+            locked_sess is None
+            or locked_sess.revoked_at is not None
+            or sess_exp is None
+            or sess_exp <= now
+            or is_session_idle_expired(locked_sess, now, settings)
+        ):
+            session.rollback()
+            raise CatDomainError(
+                DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                "Session token is invalid, expired, or revoked. Please sign in again.",
+                stage=ProcessingStage.UPLOAD_STREAM,
+                http_status=401,
+                recovery_hint="Sign in with valid workspace credentials to obtain a fresh session.",
+            )
+
+        prior_hash = locked_user.password_hash
+        if (
+            type(raw_current_password) is not str
+            or not raw_current_password
+            or not prior_hash
+            or not verify_password(raw_current_password, prior_hash)
+        ):
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.password.change_failed",
+                outcome="failure",
+                organisation_id=locked_user.organisation_id,
+                user_id=locked_user.id,
+                actor_id=live_actor.user_id,
+                session_id=live_actor.session_id,
+                email_for_hmac=locked_user.email,
+                request=request,
+                metadata={"reason": "invalid_current_password"},
+            )
+            session.commit()
+            raise CatDomainError(
+                DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                "Current password is incorrect.",
+                stage=ProcessingStage.UPLOAD_STREAM,
+                http_status=400,
+                recovery_hint="Verify your current password and try again.",
+            )
+
+        account_ctx = AccountPasswordContext.from_user(locked_user, org)
+        try:
+            validate_password_policy(raw_new_password, account_context=account_ctx)
+        except PasswordPolicyViolationError as pol_exc:
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.password.change_failed",
+                outcome="failure",
+                organisation_id=locked_user.organisation_id,
+                user_id=locked_user.id,
+                actor_id=live_actor.user_id,
+                session_id=live_actor.session_id,
+                email_for_hmac=locked_user.email,
+                request=request,
+                metadata={"reason": "policy_violation", "policy_rule": pol_exc.rule},
+            )
+            session.commit()
+            raise pol_exc.to_domain_error(http_status=422) from None
+
+        assert type(raw_new_password) is str
+        if raw_new_password == raw_current_password or verify_password(raw_new_password, prior_hash):
+            reuse_err = PasswordPolicyViolationError(
+                rule="password_reuse",
+                message="New password must differ from your current password.",
+                recovery_hint="Choose a new passphrase that is different from your existing password.",
+            )
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.password.change_failed",
+                outcome="failure",
+                organisation_id=locked_user.organisation_id,
+                user_id=locked_user.id,
+                actor_id=live_actor.user_id,
+                session_id=live_actor.session_id,
+                email_for_hmac=locked_user.email,
+                request=request,
+                metadata={"reason": "password_reuse", "policy_rule": "password_reuse"},
+            )
+            session.commit()
+            raise reuse_err.to_domain_error(http_status=422)
+
+        new_hash = hash_password(raw_new_password)
+        upd_res = session.execute(
+            update(User)
+            .where(
+                User.id == locked_user.id,
+                User.organisation_id == locked_user.organisation_id,
+                User.is_active.is_(True),
+                User.password_hash == prior_hash,
+            )
+            .values(password_hash=new_hash)
+            .execution_options(synchronize_session=False)
+        )
+        if int(upd_res.rowcount or 0) != 1:
+            session.rollback()
+            raise CatDomainError(
+                DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                "Current password is incorrect.",
+                stage=ProcessingStage.UPLOAD_STREAM,
+                http_status=400,
+                recovery_hint="Verify your current password and try again.",
+            )
+
+        # Revoke ALL active sessions for the user INCLUDING the session performing the change
+        revoked_sessions_count = revoke_user_sessions(
+            session,
+            user_id=locked_user.id,
+            organisation_id=locked_user.organisation_id,
+            reason="password_changed",
+            revoked_by_user_id=live_actor.user_id,
+            exclude_session_id=None,
+        )
+        revoked_reset_tokens_count = revoke_outstanding_reset_tokens_for_user(
+            session,
+            user_id=locked_user.id,
+            organisation_id=locked_user.organisation_id,
+            reason="password_changed",
+            now=now,
+        )
+        record_auth_security_event(
+            session,
+            settings,
+            event_type="auth.password.changed",
+            outcome="revoked" if revoked_sessions_count else "success",
+            organisation_id=locked_user.organisation_id,
+            user_id=locked_user.id,
+            actor_id=live_actor.user_id,
+            session_id=live_actor.session_id,
+            email_for_hmac=locked_user.email,
+            request=request,
+            metadata={
+                "revoked_sessions_count": revoked_sessions_count,
+                "revoked_current_session": True,
+                "revoked_reset_tokens_count": revoked_reset_tokens_count,
+                "reauthentication_required": True,
+            },
+        )
+        session.commit()
+        return {
+            "status": "password_changed",
+            "reauthentication_required": True,
+            "session_revoked": True,
+            "revoked_sessions_count": revoked_sessions_count,
+            "message": "Password updated. All active sessions have been revoked; please sign in again.",
+        }
+    except CatDomainError:
+        raise
+    except SQLAlchemyError:
+        session.rollback()
+        raise_auth_service_unavailable()
+
+
+# ── 2. Password Reset Request (`POST /api/v1/auth/password-reset/request`) ────
+
+
+def request_password_reset(
+    session: Session,
+    settings: Settings,
+    *,
+    raw_email: object,
+    delivery_adapter: PasswordResetDeliveryAdapter,
+    request: Request | None = None,
+) -> dict[str, Any]:
+    """Process a password reset request with DB-backed abuse protection and zero enumeration."""
+    normalized_email = normalize_and_validate_reset_email(raw_email)
+
+    # Fail safely and clearly BEFORE any user lookup if outbound reset delivery is unconfigured
+    if not delivery_adapter.is_available():
+        try:
+            ensure_sqlite_immediate_write_tx(session)
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.password_reset.delivery_unavailable",
+                outcome="denied",
+                organisation_id=None,
+                user_id=None,
+                email_for_hmac=normalized_email,
+                request=request,
+                metadata={"delivery_backend": delivery_adapter.backend_name},
+            )
+            session.commit()
+        except SQLAlchemyError:
+            session.rollback()
+            raise_auth_service_unavailable()
+
+        raise CatDomainError(
+            DiagnosticErrorCode.PASSWORD_RESET_DELIVERY_UNAVAILABLE,
+            "Password reset email delivery is not configured in this environment.",
+            stage=ProcessingStage.UPLOAD_STREAM,
+            http_status=503,
+            retryable=False,
+            recovery_hint="Contact a workspace administrator to reset your password.",
+        )
+
+    canonical_ip = resolve_effective_client_ip(request, settings)
+    bkeys = compute_reset_request_bucket_keys(normalized_email, canonical_ip, settings)
+    ip_corr_hmac = compute_reset_ip_correlation_hmac(canonical_ip, settings)
+
+    # Always generate CSPRNG token + HMAC upfront so every branch performs equivalent crypto work
+    candidate_raw_token = generate_raw_reset_token()
+    candidate_token_hmac = compute_reset_token_hmac(candidate_raw_token, settings)
+
+    delivery_payload: PasswordResetDeliveryRequest | None = None
+    minted_token_id: str | None = None
+    minted_user_id: str | None = None
+    minted_org_id: str | None = None
+
+    try:
+        ensure_sqlite_immediate_write_tx(session)
+        dialect_name = session.get_bind().dialect.name
+        now = utcnow()
+        purge_expired_password_reset_records(session, settings, now=now)
+
+        initial_exp = now + timedelta(
+            seconds=max(
+                settings.password_reset_request_window_seconds,
+                settings.password_reset_retention_seconds,
+            )
+        )
+        buckets = _upsert_and_lock_reset_buckets(
+            session,
+            [
+                ("email", bkeys.email_key),
+                ("email_ip", bkeys.email_ip_key),
+                ("ip", bkeys.ip_key),
+            ],
+            now=now,
+            initial_expires_at=initial_exp,
+        )
+
+        ip_ok, ip_retry = _evaluate_and_advance_bucket(
+            buckets["ip"],
+            now=now,
+            window_seconds=settings.password_reset_request_window_seconds,
+            max_attempts=settings.password_reset_max_requests_per_ip,
+            cooldown_seconds=settings.password_reset_cooldown_seconds,
+            retention_seconds=settings.password_reset_retention_seconds,
+        )
+        email_ip_ok, email_ip_retry = _evaluate_and_advance_bucket(
+            buckets["email_ip"],
+            now=now,
+            window_seconds=settings.password_reset_request_window_seconds,
+            max_attempts=settings.password_reset_max_requests_per_email_ip,
+            cooldown_seconds=settings.password_reset_cooldown_seconds,
+            retention_seconds=settings.password_reset_retention_seconds,
+        )
+
+        if not ip_ok or not email_ip_ok:
+            blocking_scope = "email_ip" if not email_ip_ok else "ip"
+            blocking_bucket = buckets[blocking_scope]
+            if _should_emit_throttled_block_audit(
+                blocking_bucket,
+                now=now,
+                interval_seconds=settings.password_reset_blocked_audit_interval_seconds,
+            ):
+                record_auth_security_event(
+                    session,
+                    settings,
+                    event_type="auth.password_reset.rate_limited",
+                    outcome="denied",
+                    organisation_id=None,
+                    user_id=None,
+                    email_for_hmac=normalized_email,
+                    request=request,
+                    metadata={
+                        "scope": blocking_scope,
+                        "blocked_count": int(blocking_bucket.blocked_count or 0),
+                    },
+                )
+            session.commit()
+            raise_reset_rate_limited(max(ip_retry, email_ip_retry))
+
+        email_ok, _ = _evaluate_and_advance_bucket(
+            buckets["email"],
+            now=now,
+            window_seconds=settings.password_reset_request_window_seconds,
+            max_attempts=settings.password_reset_max_requests_per_email,
+            cooldown_seconds=settings.password_reset_cooldown_seconds,
+            retention_seconds=settings.password_reset_retention_seconds,
+        )
+
+        user_stmt = select(User).where(func.lower(User.email) == normalized_email)
+        if dialect_name == "postgresql":
+            user_stmt = user_stmt.with_for_update()
+        with session.no_autoflush:
+            target_user = session.scalar(user_stmt)
+
+        if not email_ok:
+            # Suppress token minting/superseding & email sending while returning the identical
+            # generic 200 response so cross-IP observers cannot probe recent reset activity
+            # and botnets cannot supersede a victim's valid pending reset token.
+            if _should_emit_throttled_block_audit(
+                buckets["email"],
+                now=now,
+                interval_seconds=settings.password_reset_blocked_audit_interval_seconds,
+            ):
+                record_auth_security_event(
+                    session,
+                    settings,
+                    event_type="auth.password_reset.rate_limited",
+                    outcome="denied",
+                    organisation_id=target_user.organisation_id if target_user is not None else None,
+                    user_id=target_user.id if target_user is not None else None,
+                    email_for_hmac=normalized_email,
+                    request=request,
+                    metadata={
+                        "scope": "email",
+                        "suppressed_delivery": True,
+                        "blocked_count": int(buckets["email"].blocked_count or 0),
+                    },
+                )
+            session.commit()
+            return {
+                "status": "accepted",
+                "message": UNIFORM_RESET_REQUEST_MESSAGE,
+            }
+
+        if target_user is None:
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.password_reset.requested",
+                outcome="failure",
+                organisation_id=None,
+                user_id=None,
+                email_for_hmac=normalized_email,
+                request=request,
+                metadata={"reason": "unknown_account", "dispatched": False},
+            )
+            session.commit()
+            return {
+                "status": "accepted",
+                "message": UNIFORM_RESET_REQUEST_MESSAGE,
+            }
+
+        if not target_user.is_active:
+            # Never issue tokens or send reset messages for inactive accounts; also ensure
+            # any residual active tokens for the deactivated account are revoked.
+            revoke_outstanding_reset_tokens_for_user(
+                session,
+                user_id=target_user.id,
+                organisation_id=target_user.organisation_id,
+                reason="account_deactivated",
+                now=now,
+            )
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.password_reset.requested",
+                outcome="denied",
+                organisation_id=target_user.organisation_id,
+                user_id=target_user.id,
+                email_for_hmac=normalized_email,
+                request=request,
+                metadata={"reason": "account_inactive", "dispatched": False},
+            )
+            session.commit()
+            return {
+                "status": "accepted",
+                "message": UNIFORM_RESET_REQUEST_MESSAGE,
+            }
+
+        # Enforce maximum active tokens per account by superseding oldest active tokens
+        active_tokens = list(
+            session.scalars(
+                select(PasswordResetToken)
+                .where(
+                    PasswordResetToken.organisation_id == target_user.organisation_id,
+                    PasswordResetToken.user_id == target_user.id,
+                    PasswordResetToken.consumed_at.is_(None),
+                    PasswordResetToken.revoked_at.is_(None),
+                    PasswordResetToken.expires_at > now,
+                )
+                .order_by(PasswordResetToken.created_at.asc())
+            ).all()
+        )
+        max_keep_prior = max(0, settings.password_reset_max_active_tokens_per_user - 1)
+        tokens_to_supersede = (
+            active_tokens[: len(active_tokens) - max_keep_prior]
+            if len(active_tokens) > max_keep_prior
+            else []
+        )
+        superseded_count = 0
+        for old_tok in tokens_to_supersede:
+            old_tok.revoked_at = now
+            old_tok.revoked_reason = "superseded"
+            superseded_count += 1
+
+        expires_at = now + timedelta(seconds=settings.password_reset_token_ttl_seconds)
+        expires_in_minutes = max(1, (settings.password_reset_token_ttl_seconds + 59) // 60)
+        new_tok = PasswordResetToken(
+            organisation_id=target_user.organisation_id,
+            user_id=target_user.id,
+            token_hmac=candidate_token_hmac,
+            expires_at=expires_at,
+            requested_ip_hmac=ip_corr_hmac,
+            created_at=now,
+        )
+        session.add(new_tok)
+        session.flush()
+
+        minted_token_id = new_tok.id
+        minted_user_id = target_user.id
+        minted_org_id = target_user.organisation_id
+        reset_url = build_password_reset_url(
+            settings.password_reset_url_template, candidate_raw_token
+        )
+        delivery_payload = PasswordResetDeliveryRequest(
+            organisation_id=target_user.organisation_id,
+            user_id=target_user.id,
+            recipient_email=target_user.email,
+            recipient_display_name=target_user.display_name,
+            raw_token=candidate_raw_token,
+            reset_url=reset_url,
+            expires_at=expires_at,
+            expires_in_minutes=expires_in_minutes,
+            app_name=settings.app_name,
+        )
+
+        record_auth_security_event(
+            session,
+            settings,
+            event_type="auth.password_reset.requested",
+            outcome="success",
+            organisation_id=target_user.organisation_id,
+            user_id=target_user.id,
+            email_for_hmac=normalized_email,
+            request=request,
+            metadata={
+                "delivery_backend": delivery_adapter.backend_name,
+                "superseded_tokens_count": superseded_count,
+                "expires_in_seconds": settings.password_reset_token_ttl_seconds,
+            },
+        )
+        session.commit()
+    except CatDomainError:
+        raise
+    except SQLAlchemyError:
+        session.rollback()
+        raise_auth_service_unavailable()
+
+    assert delivery_payload is not None and minted_token_id is not None
+    try:
+        delivery_adapter.deliver_reset_instructions(delivery_payload)
+    except PasswordResetDeliveryError:
+        # Revoke the undelivered token and audit the transport failure without leaking
+        # account existence to the unauthenticated HTTP caller.
+        try:
+            ensure_sqlite_immediate_write_tx(session)
+            fail_now = utcnow()
+            session.execute(
+                update(PasswordResetToken)
+                .where(
+                    PasswordResetToken.id == minted_token_id,
+                    PasswordResetToken.consumed_at.is_(None),
+                    PasswordResetToken.revoked_at.is_(None),
+                )
+                .values(revoked_at=fail_now, revoked_reason="delivery_failed")
+                .execution_options(synchronize_session=False)
+            )
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.password_reset.delivery_failed",
+                outcome="failure",
+                organisation_id=minted_org_id,
+                user_id=minted_user_id,
+                email_for_hmac=normalized_email,
+                request=request,
+                metadata={"delivery_backend": delivery_adapter.backend_name},
+            )
+            session.commit()
+        except SQLAlchemyError:
+            session.rollback()
+            raise_auth_service_unavailable()
+
+    return {
+        "status": "accepted",
+        "message": UNIFORM_RESET_REQUEST_MESSAGE,
+    }
+
+
+# ── 3. Password Reset Confirmation (`POST /api/v1/auth/password-reset/confirm`) ─
+
+
+def confirm_password_reset(
+    session: Session,
+    settings: Settings,
+    *,
+    raw_token: object,
+    raw_new_password: object,
+    request: Request | None = None,
+) -> dict[str, Any]:
+    """Validate new password & reset token, then atomically consume token, update hash, and revoke sessions."""
+    canonical_ip = resolve_effective_client_ip(request, settings)
+    confirm_ip_key = compute_reset_confirm_ip_bucket_key(canonical_ip, settings)
+    ip_corr_hmac = compute_reset_ip_correlation_hmac(canonical_ip, settings)
+
+    # Step 1: Enforce DB-backed per-IP confirmation rate limit
+    try:
+        ensure_sqlite_immediate_write_tx(session)
+        now = utcnow()
+        initial_exp = now + timedelta(
+            seconds=max(
+                settings.password_reset_request_window_seconds,
+                settings.password_reset_retention_seconds,
+            )
+        )
+        confirm_buckets = _upsert_and_lock_reset_buckets(
+            session,
+            [("confirm_ip", confirm_ip_key)],
+            now=now,
+            initial_expires_at=initial_exp,
+        )
+        confirm_ok, confirm_retry = _evaluate_and_advance_bucket(
+            confirm_buckets["confirm_ip"],
+            now=now,
+            window_seconds=settings.password_reset_request_window_seconds,
+            max_attempts=settings.password_reset_confirm_max_attempts_per_ip,
+            cooldown_seconds=settings.password_reset_cooldown_seconds,
+            retention_seconds=settings.password_reset_retention_seconds,
+        )
+        if not confirm_ok:
+            if _should_emit_throttled_block_audit(
+                confirm_buckets["confirm_ip"],
+                now=now,
+                interval_seconds=settings.password_reset_blocked_audit_interval_seconds,
+            ):
+                record_auth_security_event(
+                    session,
+                    settings,
+                    event_type="auth.password_reset.confirm_rate_limited",
+                    outcome="denied",
+                    organisation_id=None,
+                    user_id=None,
+                    request=request,
+                    metadata={
+                        "scope": "confirm_ip",
+                        "blocked_count": int(confirm_buckets["confirm_ip"].blocked_count or 0),
+                    },
+                )
+            session.commit()
+            raise_reset_rate_limited(confirm_retry)
+        session.commit()
+    except CatDomainError:
+        raise
+    except SQLAlchemyError:
+        session.rollback()
+        raise_auth_service_unavailable()
+
+    # Step 2: Validate account-independent password policy BEFORE touching any reset token
+    # so policy failures NEVER consume a valid reset token!
+    try:
+        validate_password_policy(raw_new_password, account_context=None)
+    except PasswordPolicyViolationError as pol_exc:
+        raise pol_exc.to_domain_error(http_status=422) from None
+
+    # Step 3: Validate token structural plausibility and compute HMAC digest
+    token_plausible = (
+        type(raw_token) is str
+        and raw_token.startswith(RESET_TOKEN_PREFIX)
+        and bool(_PLAUSIBLE_TOKEN_RE.match(raw_token))
+    )
+    token_for_hmac = raw_token if token_plausible else f"{RESET_TOKEN_PREFIX}{'0' * 43}"
+    assert type(token_for_hmac) is str
+    token_hmac = compute_reset_token_hmac(token_for_hmac, settings)
+
+    # Step 4: Atomically lock token & user, verify state, validate account-contextual policy,
+    # consume single-use token, update password hash, revoke all sessions & sibling tokens.
+    try:
+        ensure_sqlite_immediate_write_tx(session)
+        dialect_name = session.get_bind().dialect.name
+        now = utcnow()
+
+        if not token_plausible:
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.password_reset.confirm_failed",
+                outcome="failure",
+                organisation_id=None,
+                user_id=None,
+                request=request,
+                metadata={"reason": "malformed_token"},
+            )
+            session.commit()
+            raise_uniform_reset_invalid()
+
+        tok_stmt = (
+            select(PasswordResetToken)
+            .where(PasswordResetToken.token_hmac == token_hmac)
+            .execution_options(populate_existing=True)
+        )
+        if dialect_name == "postgresql":
+            tok_stmt = tok_stmt.with_for_update()
+        with session.no_autoflush:
+            tok_row = session.scalar(tok_stmt)
+
+        if tok_row is None:
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.password_reset.confirm_failed",
+                outcome="failure",
+                organisation_id=None,
+                user_id=None,
+                request=request,
+                metadata={"reason": "unknown_token"},
+            )
+            session.commit()
+            raise_uniform_reset_invalid()
+
+        tok_exp = ensure_utc(tok_row.expires_at)
+        if tok_row.consumed_at is not None or tok_row.revoked_at is not None or tok_exp is None or tok_exp <= now:
+            fail_reason = (
+                "already_consumed"
+                if tok_row.consumed_at is not None
+                else ("revoked" if tok_row.revoked_at is not None else "expired")
+            )
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.password_reset.confirm_failed",
+                outcome="failure",
+                organisation_id=tok_row.organisation_id,
+                user_id=tok_row.user_id,
+                request=request,
+                metadata={"reason": fail_reason},
+            )
+            session.commit()
+            raise_uniform_reset_invalid()
+
+        user_stmt = (
+            select(User)
+            .where(
+                User.id == tok_row.user_id,
+                User.organisation_id == tok_row.organisation_id,
+            )
+            .execution_options(populate_existing=True)
+        )
+        if dialect_name == "postgresql":
+            user_stmt = user_stmt.with_for_update()
+        with session.no_autoflush:
+            target_user = session.scalar(user_stmt)
+            org = (
+                session.get(Organisation, target_user.organisation_id)
+                if target_user is not None
+                else None
+            )
+
+        if target_user is None or not target_user.is_active:
+            tok_row.revoked_at = now
+            tok_row.revoked_reason = "ineligible_account"
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.password_reset.confirm_failed",
+                outcome="denied",
+                organisation_id=tok_row.organisation_id,
+                user_id=tok_row.user_id,
+                email_for_hmac=target_user.email if target_user is not None else None,
+                request=request,
+                metadata={"reason": "ineligible_account"},
+            )
+            session.commit()
+            raise_uniform_reset_invalid()
+
+        # Account-contextual password-policy validation (email / display_name / org).
+        # CRITICAL: Do NOT consume or revoke `tok_row` if policy fails!
+        account_ctx = AccountPasswordContext.from_user(target_user, org)
+        try:
+            validate_password_policy(raw_new_password, account_context=account_ctx)
+        except PasswordPolicyViolationError as pol_exc:
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.password_reset.confirm_policy_rejected",
+                outcome="failure",
+                organisation_id=target_user.organisation_id,
+                user_id=target_user.id,
+                email_for_hmac=target_user.email,
+                request=request,
+                metadata={"policy_rule": pol_exc.rule},
+            )
+            session.commit()
+            raise pol_exc.to_domain_error(http_status=422) from None
+
+        assert type(raw_new_password) is str
+
+        # Conditional single-use token consumption guarding against any concurrent race
+        consume_res = session.execute(
+            update(PasswordResetToken)
+            .where(
+                PasswordResetToken.id == tok_row.id,
+                PasswordResetToken.organisation_id == target_user.organisation_id,
+                PasswordResetToken.user_id == target_user.id,
+                PasswordResetToken.consumed_at.is_(None),
+                PasswordResetToken.revoked_at.is_(None),
+                PasswordResetToken.expires_at > now,
+            )
+            .values(
+                consumed_at=now,
+                consumed_ip_hmac=ip_corr_hmac,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if int(consume_res.rowcount or 0) != 1:
+            session.rollback()
+            raise_uniform_reset_invalid()
+
+        new_pw_hash = hash_password(raw_new_password)
+        target_user.password_hash = new_pw_hash
+
+        revoked_sessions_count = revoke_user_sessions(
+            session,
+            user_id=target_user.id,
+            organisation_id=target_user.organisation_id,
+            reason="password_reset",
+            revoked_by_user_id=target_user.id,
+            exclude_session_id=None,
+        )
+        revoked_other_tokens_count = revoke_outstanding_reset_tokens_for_user(
+            session,
+            user_id=target_user.id,
+            organisation_id=target_user.organisation_id,
+            reason="password_reset_completed",
+            now=now,
+            exclude_token_id=tok_row.id,
+        )
+        record_auth_security_event(
+            session,
+            settings,
+            event_type="auth.password_reset.completed",
+            outcome="revoked" if revoked_sessions_count else "success",
+            organisation_id=target_user.organisation_id,
+            user_id=target_user.id,
+            actor_id=target_user.id,
+            email_for_hmac=target_user.email,
+            request=request,
+            metadata={
+                "revoked_sessions_count": revoked_sessions_count,
+                "revoked_other_tokens_count": revoked_other_tokens_count,
+                "reauthentication_required": True,
+            },
+        )
+        session.commit()
+        return {
+            "status": "password_reset_completed",
+            "reauthentication_required": True,
+            "revoked_sessions_count": revoked_sessions_count,
+            "message": "Password has been reset. All prior sessions have been revoked; please sign in with your new password.",
+        }
+    except CatDomainError:
+        raise
+    except SQLAlchemyError:
+        session.rollback()
+        raise_auth_service_unavailable()

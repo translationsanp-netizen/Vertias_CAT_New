@@ -74,6 +74,9 @@ _PEM_PRIVATE_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 _OTPAUTH_URI_RE = re.compile(r"(?i)\botpauth://[^\s,;'\"><\])]+")
+_RESET_PASSWORD_URL_RE = re.compile(
+    r"(?i)\bhttps?://[^\s,;'\"><\])]*(?:reset-password|password-reset)[^\s,;'\"><\])]*"
+)
 _QUOTED_URI_USERINFO_RE = re.compile(
     r'(["\'])([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/"\'@:]*:[^@/"\']+@([^"\']*)\1'
 )
@@ -145,8 +148,18 @@ _SENSITIVE_METADATA_KEYS = frozenset(
         "raw_tokens",
         "token_hash",
         "token_hashes",
+        "token_hmac",
+        "token_hmacs",
+        "token_digest",
+        "token_digests",
         "reset_token",
         "reset_tokens",
+        "reset_url",
+        "reset_urls",
+        "reset_link",
+        "reset_links",
+        "smtp_password",
+        "password_reset_hmac_secret",
         "jwt",
         "jwts",
         "secret",
@@ -239,6 +252,10 @@ _SENSITIVE_KEY_SUFFIXES = (
     "_emails",
     "_password_hash",
     "_token_hash",
+    "_token_hmac",
+    "_token_digest",
+    "_reset_url",
+    "_reset_link",
     "_auth_header",
     "_authorization",
 )
@@ -459,6 +476,7 @@ def _sanitize_metadata_string(
         return "[REDACTED]"
 
     cleaned = _OTPAUTH_URI_RE.sub("[REDACTED]", cleaned)
+    cleaned = _RESET_PASSWORD_URL_RE.sub("[REDACTED]", cleaned)
     cleaned = _QUOTED_URI_USERINFO_RE.sub(r"\1\2[REDACTED]@\3\1", cleaned)
     cleaned = _URI_USERINFO_RE.sub(r"\1[REDACTED]@", cleaned)
     cleaned = _JWT_LIKE_RE.sub("[REDACTED]", cleaned)

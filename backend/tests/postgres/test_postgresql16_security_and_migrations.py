@@ -179,16 +179,18 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0010_p0b_wp2_login_abuse_protection"
+            assert rev == "0011_p0b_wp3_password_reset"
 
             tables = set(inspect(conn).get_table_names())
-            assert len(tables - {"alembic_version"}) == 32
+            assert len(tables - {"alembic_version"}) == 34
             assert {
                 "organisations",
                 "users",
                 "user_sessions",
                 "auth_security_events",
                 "login_rate_limit_buckets",
+                "password_reset_tokens",
+                "password_reset_rate_limit_buckets",
                 "projects",
                 "source_file_versions",
                 "document_models",
@@ -260,8 +262,8 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0010_p0b_wp2_login_abuse_protection"
-            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 32
+            assert rev2 == "0011_p0b_wp3_password_reset"
+            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 34
     finally:
         engine3.dispose()
 
@@ -1732,4 +1734,106 @@ def test_wp1_f03b_sqlite_immediate_write_tx_parity_and_serialization(
             assert _sqlite_counts() == baseline_counts
         finally:
             engine.dispose()
+
+
+def test_pg16_wp3_password_policy_reset_constraints_and_concurrent_redemption(
+    pg16_admin_url: str,
+    tmp_path: Path,
+) -> None:
+    """Verify WP-3 PostgreSQL 16 FK/CHECK constraints, single-use FOR UPDATE reset redemption, and session revocation."""
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import timedelta
+
+    from app.db.models import PasswordResetRateLimitBucket, PasswordResetToken, utcnow
+    from app.services.password_reset_delivery import InMemoryTestPasswordResetDeliveryAdapter
+
+    pg_url = _create_isolated_pg_database(pg16_admin_url, "p0b_wp3_reset")
+    bootstrap_pw = "Pg16Wp3BootstrapPassphrase#2026"
+    settings = _make_pg_settings(tmp_path, pg_url, bootstrap_pw)
+    adapter = InMemoryTestPasswordResetDeliveryAdapter()
+    app = create_app(settings, password_reset_delivery_adapter=adapter)
+
+    with TestClient(app) as client:
+        tr_hdr_1 = _login(client, "translator@tmu.local", bootstrap_pw)
+        tr_hdr_2 = _login(client, "translator@tmu.local", bootstrap_pw)
+
+        # Native PostgreSQL 16 FK + CHECK constraints on `password_reset_tokens` & `password_reset_rate_limit_buckets`
+        engine = create_db_engine(settings.database_url)
+        try:
+            with Session(engine) as db:
+                now = utcnow()
+                # Orphan user_id FK rejected by PostgreSQL 16
+                db.add(
+                    PasswordResetToken(
+                        organisation_id=settings.default_org_id,
+                        user_id=str(uuid.uuid4()),
+                        token_hmac="c" * 64,
+                        created_at=now,
+                        expires_at=now + timedelta(minutes=30),
+                    )
+                )
+                with pytest.raises(IntegrityError):
+                    db.commit()
+                db.rollback()
+
+                # Negative counter rejected by PostgreSQL 16 `ck_pw_reset_rl_buckets_non_negative`
+                db.add(
+                    PasswordResetRateLimitBucket(
+                        scope="ip",
+                        bucket_key="d" * 64,
+                        attempt_count=-1,
+                        window_started_at=now,
+                        expires_at=now + timedelta(minutes=30),
+                    )
+                )
+                with pytest.raises(IntegrityError):
+                    db.commit()
+                db.rollback()
+        finally:
+            engine.dispose()
+
+        # Concurrent single-use redemption on live PostgreSQL 16 (`SELECT ... FOR UPDATE` + conditional UPDATE)
+        req = client.post(
+            "/api/v1/auth/password-reset/request",
+            json={"email": "translator@tmu.local"},
+        )
+        assert req.status_code == 200
+        tok = adapter.outbox[-1].raw_token
+        barrier = threading.Barrier(6)
+
+        def _redeem(i: int) -> tuple[int, str]:
+            new_pw = f"Pg16ConcurrentWinnerPass#{i:02d}_Aurora!"
+            tc = TestClient(app, raise_server_exceptions=False)
+            barrier.wait(timeout=10)
+            r = tc.post(
+                "/api/v1/auth/password-reset/confirm",
+                json={"token": tok, "new_password": new_pw},
+            )
+            return r.status_code, new_pw
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            outcomes = list(pool.map(_redeem, range(6)))
+
+        winners = [pw for status, pw in outcomes if status == 200]
+        assert len(winners) == 1
+        assert all(status == 400 for status, _ in outcomes if status != 200)
+
+        # Both pre-reset sessions are immediately 401 on PostgreSQL 16
+        assert client.get("/api/v1/auth/me", headers=tr_hdr_1).status_code == 401
+        assert client.get("/api/v1/auth/me", headers=tr_hdr_2).status_code == 401
+
+        # Authenticated password change revokes the session performing the change too
+        fresh_hdr = _login(client, "translator@tmu.local", winners[0])
+        chg = client.post(
+            "/api/v1/auth/password/change",
+            headers=fresh_hdr,
+            json={
+                "current_password": winners[0],
+                "new_password": "Pg16PostResetChangedPassphrase#2026!",
+            },
+        )
+        assert chg.status_code == 200
+        assert chg.json()["reauthentication_required"] is True
+        assert client.get("/api/v1/auth/me", headers=fresh_hdr).status_code == 401
+
 

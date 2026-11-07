@@ -11,9 +11,16 @@ from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.config import DEFAULT_DEV_DEMO_PASSWORD, Settings, get_settings
+from app.config import (
+    DEFAULT_DEV_DEMO_PASSWORD,
+    LEGACY_DEV_DEMO_PASSWORD,
+    Settings,
+    get_settings,
+)
 from app.db.models import Base, Organisation, User
 from app.security.auth import hash_password, revoke_user_sessions, verify_password
+from app.services.password_policy_service import validate_password_policy
+from app.services.password_reset_service import revoke_outstanding_reset_tokens_for_user
 from app.services.security_audit_service import record_auth_security_event
 
 
@@ -174,7 +181,18 @@ def seed_default_identities(session: Session, settings: Settings) -> None:
             "External Client Representative",
         ),
     ]
-    rotate_default_pw = settings.default_demo_password != DEFAULT_DEV_DEMO_PASSWORD
+    # Hardened-environment rejection of `DEFAULT_DEV_DEMO_PASSWORD` is enforced at app
+    # boot (`Settings.validate_deployment_security()`); `seed_default_identities` enforces
+    # the centralized WP-3 policy on any configured bootstrap password.
+    validate_password_policy(
+        settings.default_demo_password,
+        allow_dev_bootstrap_default=True,
+        dev_bootstrap_default_value=DEFAULT_DEV_DEMO_PASSWORD,
+    )
+    rotate_default_pw = settings.default_demo_password not in {
+        DEFAULT_DEV_DEMO_PASSWORD,
+        LEGACY_DEV_DEMO_PASSWORD,
+    }
     shared_pw_hash: str | None = None
     for uid, email, display_name, role, job_title in default_users:
         existing = session.get(User, uid)
@@ -195,7 +213,10 @@ def seed_default_identities(session: Session, settings: Settings) -> None:
             )
         elif existing.password_hash is None or (
             rotate_default_pw
-            and verify_password(DEFAULT_DEV_DEMO_PASSWORD, existing.password_hash)
+            and (
+                verify_password(DEFAULT_DEV_DEMO_PASSWORD, existing.password_hash)
+                or verify_password(LEGACY_DEV_DEMO_PASSWORD, existing.password_hash)
+            )
         ):
             had_previous_hash = existing.password_hash is not None
             if shared_pw_hash is None:
@@ -210,6 +231,12 @@ def seed_default_identities(session: Session, settings: Settings) -> None:
                     organisation_id=existing.organisation_id,
                     reason="bootstrap_password_rotated",
                 )
+                revoked_reset_n = revoke_outstanding_reset_tokens_for_user(
+                    session,
+                    user_id=existing.id,
+                    organisation_id=existing.organisation_id,
+                    reason="bootstrap_password_rotated",
+                )
                 record_auth_security_event(
                     session,
                     settings,
@@ -218,7 +245,10 @@ def seed_default_identities(session: Session, settings: Settings) -> None:
                     organisation_id=existing.organisation_id,
                     user_id=existing.id,
                     email_for_hmac=existing.email,
-                    metadata={"revoked_sessions_count": revoked_n},
+                    metadata={
+                        "revoked_sessions_count": revoked_n,
+                        "revoked_reset_tokens_count": revoked_reset_n,
+                    },
                 )
     session.commit()
 

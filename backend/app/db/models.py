@@ -215,6 +215,112 @@ class LoginRateLimitBucket(Base):
     )
 
 
+class PasswordResetToken(Base):
+    """Single-use, short-lived, tenant/user-bound password reset token ledger (P0-B WP-3).
+
+    Stores ONLY domain-separated 64-character hex HMAC-SHA256 digests (`token_hmac`);
+    raw reset tokens and reset URLs are never persisted anywhere in the database.
+    """
+
+    __tablename__ = "password_reset_tokens"
+    __table_args__ = (
+        UniqueConstraint("token_hmac", name="uq_pw_reset_tokens_token_hmac"),
+        CheckConstraint(
+            "length(token_hmac) = 64",
+            name="ck_pw_reset_tokens_hmac_len",
+        ),
+        CheckConstraint(
+            "(requested_ip_hmac IS NULL OR length(requested_ip_hmac) = 64) "
+            "AND (consumed_ip_hmac IS NULL OR length(consumed_ip_hmac) = 64)",
+            name="ck_pw_reset_tokens_ip_hmac_len",
+        ),
+        CheckConstraint(
+            "expires_at > created_at",
+            name="ck_pw_reset_tokens_expiry_order",
+        ),
+        Index(
+            "ix_pw_reset_tokens_org_user_active",
+            "organisation_id",
+            "user_id",
+            "consumed_at",
+            "revoked_at",
+            "expires_at",
+        ),
+        Index("ix_pw_reset_tokens_expires_at", "expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    token_hmac: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    requested_ip_hmac: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    consumed_ip_hmac: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class PasswordResetRateLimitBucket(Base):
+    """Database-backed atomic password-reset rate-limit & cooldown buckets (P0-B WP-3).
+
+    Separated from WP-2 `login_rate_limit_buckets` so WP-2 login abuse algorithms and
+    thresholds remain untouched, and keyed strictly by domain-separated 64-character
+    hex HMAC-SHA256 digests so raw emails and raw IPs are never stored.
+    """
+
+    __tablename__ = "password_reset_rate_limit_buckets"
+    __table_args__ = (
+        UniqueConstraint("scope", "bucket_key", name="uq_pw_reset_rl_buckets_scope_key"),
+        CheckConstraint(
+            "scope IN ('email', 'ip', 'email_ip', 'confirm_ip')",
+            name="ck_pw_reset_rl_buckets_scope",
+        ),
+        CheckConstraint(
+            "length(bucket_key) = 64",
+            name="ck_pw_reset_rl_buckets_key_len",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0 AND blocked_count >= 0",
+            name="ck_pw_reset_rl_buckets_non_negative",
+        ),
+        Index("ix_pw_reset_rl_buckets_expires_at", "expires_at"),
+        Index("ix_pw_reset_rl_buckets_cooldown_until", "cooldown_until"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    scope: Mapped[str] = mapped_column(String(24), nullable=False)
+    bucket_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    blocked_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    window_started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    last_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    cooldown_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_blocked_audit_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
 class TranslationMemory(Base):
     __tablename__ = "translation_memories"
 

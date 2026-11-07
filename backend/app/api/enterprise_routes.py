@@ -24,11 +24,14 @@ from app.api.schemas import (
     AdminCreateUserRequest,
     AdminRevokeUserSessionsRequest,
     AdminUpdateUserRequest,
+    ChangePasswordRequest,
     CreateConceptRequest,
     CreateSegmentCommentRequest,
     DocumentReviewDecisionRequest,
     DocumentWorkflowTransitionRequest,
     LoginRequest,
+    PasswordResetConfirmPayload,
+    PasswordResetRequestPayload,
     ProposeTrackedChangesRequest,
     QuickAddProjectTermRequest,
     ResolveSegmentCommentRequest,
@@ -52,6 +55,7 @@ from app.db.models import (
     DocumentReviewDecision,
     ExportDelivery,
     Notification,
+    Organisation,
     ProcessingJob,
     Project,
     QaFinding,
@@ -169,6 +173,22 @@ from app.services.tm_service import (
     update_manual_tm_entry,
     upsert_tm_entry_from_confirmed_segment,
 )
+from app.services.password_policy_service import (
+    AccountPasswordContext,
+    PasswordPolicyViolationError,
+    ensure_password_policy,
+    validate_password_policy,
+)
+from app.services.password_reset_delivery import (
+    PasswordResetDeliveryAdapter,
+    create_password_reset_delivery_adapter,
+)
+from app.services.password_reset_service import (
+    change_authenticated_user_password,
+    confirm_password_reset,
+    request_password_reset,
+    revoke_outstanding_reset_tokens_for_user,
+)
 from app.storage.artifacts import ArtifactStore
 
 
@@ -196,8 +216,19 @@ def build_enterprise_router(
     get_db: Callable[..., Any],
     get_actor: Callable[..., ActorContext],
     serialize_project_summary: Callable[[Session, Project], dict[str, Any]],
+    default_password_reset_delivery_adapter: PasswordResetDeliveryAdapter | None = None,
 ) -> APIRouter:
     router = APIRouter()
+    fallback_reset_adapter = (
+        default_password_reset_delivery_adapter
+        or create_password_reset_delivery_adapter(settings)
+    )
+
+    def _resolve_reset_delivery_adapter(request: Request) -> PasswordResetDeliveryAdapter:
+        app_obj = getattr(request, "app", None)
+        state_obj = getattr(app_obj, "state", None) if app_obj is not None else None
+        adapter = getattr(state_obj, "password_reset_delivery_adapter", None)
+        return adapter if adapter is not None else fallback_reset_adapter
 
     def _users_map(session: Session, org_id: str) -> dict[str, User]:
         users = session.scalars(select(User).where(User.organisation_id == org_id)).all()
@@ -274,6 +305,51 @@ def build_enterprise_router(
         )
         session.commit()
         return {"status": "signed_out", "session_revoked": revoked}
+
+    @router.post("/api/v1/auth/password/change")
+    def auth_change_password(
+        payload: ChangePasswordRequest,
+        request: Request,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return change_authenticated_user_password(
+            session,
+            settings,
+            actor=actor,
+            raw_current_password=payload.current_password,
+            raw_new_password=payload.new_password,
+            request=request,
+        )
+
+    @router.post("/api/v1/auth/password-reset/request")
+    def auth_request_password_reset(
+        payload: PasswordResetRequestPayload,
+        request: Request,
+        session: Session = Depends(get_db),
+    ) -> dict[str, Any]:
+        delivery_adapter = _resolve_reset_delivery_adapter(request)
+        return request_password_reset(
+            session,
+            settings,
+            raw_email=payload.email,
+            delivery_adapter=delivery_adapter,
+            request=request,
+        )
+
+    @router.post("/api/v1/auth/password-reset/confirm")
+    def auth_confirm_password_reset(
+        payload: PasswordResetConfirmPayload,
+        request: Request,
+        session: Session = Depends(get_db),
+    ) -> dict[str, Any]:
+        return confirm_password_reset(
+            session,
+            settings,
+            raw_token=payload.token,
+            raw_new_password=payload.new_password,
+            request=request,
+        )
 
     @router.get("/api/v1/auth/sessions")
     def list_own_sessions(
@@ -455,7 +531,12 @@ def build_enterprise_router(
         actor = revalidate_live_actor(session, actor, settings)
         user = session.get(User, actor.user_id)
         assert user is not None
-        if payload.new_password:
+        effective_display_name = (
+            payload.display_name.strip()
+            if payload.display_name is not None
+            else user.display_name
+        )
+        if payload.new_password is not None:
             if not payload.current_password or not verify_password(payload.current_password, user.password_hash):
                 record_auth_security_event(
                     session,
@@ -468,6 +549,7 @@ def build_enterprise_router(
                     session_id=actor.session_id,
                     email_for_hmac=user.email,
                     request=request,
+                    metadata={"reason": "invalid_current_password"},
                 )
                 session.commit()
                 raise CatDomainError(
@@ -475,9 +557,58 @@ def build_enterprise_router(
                     "Current password is incorrect.",
                     http_status=400,
                 )
+            org = session.get(Organisation, user.organisation_id)
+            prof_ctx = AccountPasswordContext(
+                email=user.email,
+                display_name=effective_display_name,
+                organisation_slug=org.slug if org is not None else "",
+                organisation_name=org.name if org is not None else "",
+                role=user.role,
+            )
+            try:
+                validate_password_policy(payload.new_password, account_context=prof_ctx)
+            except PasswordPolicyViolationError as pol_exc:
+                record_auth_security_event(
+                    session,
+                    settings,
+                    event_type="auth.password.change_failed",
+                    outcome="failure",
+                    organisation_id=actor.organisation_id,
+                    user_id=user.id,
+                    actor_id=actor.user_id,
+                    session_id=actor.session_id,
+                    email_for_hmac=user.email,
+                    request=request,
+                    metadata={"reason": "policy_violation", "policy_rule": pol_exc.rule},
+                )
+                session.commit()
+                raise pol_exc.to_domain_error(http_status=422) from None
+            if payload.new_password == payload.current_password or verify_password(
+                payload.new_password, user.password_hash
+            ):
+                reuse_err = PasswordPolicyViolationError(
+                    rule="password_reuse",
+                    message="New password must differ from your current password.",
+                    recovery_hint="Choose a new passphrase that is different from your existing password.",
+                )
+                record_auth_security_event(
+                    session,
+                    settings,
+                    event_type="auth.password.change_failed",
+                    outcome="failure",
+                    organisation_id=actor.organisation_id,
+                    user_id=user.id,
+                    actor_id=actor.user_id,
+                    session_id=actor.session_id,
+                    email_for_hmac=user.email,
+                    request=request,
+                    metadata={"reason": "password_reuse", "policy_rule": "password_reuse"},
+                )
+                session.commit()
+                raise reuse_err.to_domain_error(http_status=422)
 
         if payload.display_name is not None:
-            user.display_name = payload.display_name.strip()
+            user.display_name = effective_display_name
         if payload.job_title is not None:
             user.job_title = payload.job_title.strip()
         if payload.locale_preference is not None:
@@ -485,7 +616,7 @@ def build_enterprise_router(
         if payload.editor_preferences is not None:
             merged = {**(user.editor_preferences_json or {}), **payload.editor_preferences}
             user.editor_preferences_json = merged
-        if payload.new_password:
+        if payload.new_password is not None:
             user.password_hash = hash_password(payload.new_password)
             revoked_others = revoke_user_sessions(
                 session,
@@ -494,6 +625,12 @@ def build_enterprise_router(
                 reason="password_changed",
                 revoked_by_user_id=actor.user_id,
                 exclude_session_id=actor.session_id,
+            )
+            revoked_reset_tokens = revoke_outstanding_reset_tokens_for_user(
+                session,
+                user_id=user.id,
+                organisation_id=user.organisation_id,
+                reason="password_changed",
             )
             record_auth_security_event(
                 session,
@@ -508,6 +645,7 @@ def build_enterprise_router(
                 request=request,
                 metadata={
                     "revoked_other_sessions_count": revoked_others,
+                    "revoked_reset_tokens_count": revoked_reset_tokens,
                     "preserved_current_session": actor.session_id is not None,
                 },
             )
@@ -2661,10 +2799,23 @@ def build_enterprise_router(
                 f"A user with email '{email_norm}' already exists.",
                 http_status=409,
             )
+        clean_display_name = payload.display_name.strip()
+        org = session.get(Organisation, actor.organisation_id)
+        ensure_password_policy(
+            payload.password,
+            account_context=AccountPasswordContext(
+                email=email_norm,
+                display_name=clean_display_name,
+                organisation_slug=org.slug if org is not None else "",
+                organisation_name=org.name if org is not None else "",
+                role=role,
+            ),
+            http_status=422,
+        )
         user = User(
             organisation_id=actor.organisation_id,
             email=email_norm,
-            display_name=payload.display_name.strip(),
+            display_name=clean_display_name,
             role=role,
             job_title=payload.job_title.strip(),
             is_active=True,
@@ -2762,16 +2913,23 @@ def build_enterprise_router(
             user.job_title = payload.job_title.strip()
         if payload.is_active is not None:
             user.is_active = payload.is_active
-        if payload.reset_password:
+        if payload.reset_password is not None:
+            org = session.get(Organisation, user.organisation_id)
+            ensure_password_policy(
+                payload.reset_password,
+                account_context=AccountPasswordContext.from_user(user, org),
+                http_status=422,
+            )
             user.password_hash = hash_password(payload.reset_password)
 
         role_changed = payload.role is not None and user.role != prev_role
         explicit_deactivate = payload.is_active is False
         deactivated = prev_active and explicit_deactivate
         reactivated = (not prev_active) and (payload.is_active is True)
-        password_reset = bool(payload.reset_password)
+        password_reset = payload.reset_password is not None
 
         revoked_count = 0
+        revoked_reset_tokens_count = 0
         if explicit_deactivate or password_reset or role_changed:
             if explicit_deactivate:
                 revocation_reason = "account_deactivated"
@@ -2787,6 +2945,13 @@ def build_enterprise_router(
                 revoked_by_user_id=actor.user_id,
                 exclude_session_id=None,
             )
+        if explicit_deactivate or password_reset:
+            revoked_reset_tokens_count = revoke_outstanding_reset_tokens_for_user(
+                session,
+                user_id=user.id,
+                organisation_id=user.organisation_id,
+                reason="account_deactivated" if explicit_deactivate else "admin_password_reset",
+            )
 
         if password_reset:
             record_auth_security_event(
@@ -2800,7 +2965,10 @@ def build_enterprise_router(
                 session_id=actor.session_id,
                 email_for_hmac=user.email,
                 request=request,
-                metadata={"revoked_sessions_count": revoked_count},
+                metadata={
+                    "revoked_sessions_count": revoked_count,
+                    "revoked_reset_tokens_count": revoked_reset_tokens_count,
+                },
             )
         if role_changed:
             record_auth_security_event(

@@ -4,12 +4,26 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictStr
 
 
 class LoginRequest(BaseModel):
     email: str = Field(min_length=3, max_length=255)
-    password: str = Field(min_length=1, max_length=255)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: StrictStr = Field(max_length=4096)
+    new_password: StrictStr = Field(max_length=4096)
+
+
+class PasswordResetRequestPayload(BaseModel):
+    email: StrictStr = Field(max_length=320)
+
+
+class PasswordResetConfirmPayload(BaseModel):
+    token: StrictStr = Field(max_length=512)
+    new_password: StrictStr = Field(max_length=4096)
 
 
 class UpdateProfileRequest(BaseModel):
@@ -17,8 +31,8 @@ class UpdateProfileRequest(BaseModel):
     job_title: str | None = Field(default=None, max_length=128)
     locale_preference: str | None = Field(default=None, max_length=32)
     editor_preferences: dict[str, Any] | None = None
-    current_password: str | None = Field(default=None, max_length=255)
-    new_password: str | None = Field(default=None, min_length=8, max_length=255)
+    current_password: StrictStr | None = Field(default=None, max_length=4096)
+    new_password: StrictStr | None = Field(default=None, max_length=4096)
 
 
 class CreateProjectRequest(BaseModel):
@@ -176,7 +190,7 @@ class AdminCreateUserRequest(BaseModel):
     display_name: str = Field(min_length=1, max_length=255)
     role: str = Field(default="translator", max_length=32)
     job_title: str = Field(default="", max_length=128)
-    password: str = Field(min_length=8, max_length=255)
+    password: StrictStr = Field(max_length=4096)
 
 
 class AdminUpdateUserRequest(BaseModel):
@@ -184,7 +198,7 @@ class AdminUpdateUserRequest(BaseModel):
     role: str | None = Field(default=None, max_length=32)
     job_title: str | None = Field(default=None, max_length=128)
     is_active: bool | None = None
-    reset_password: str | None = Field(default=None, min_length=8, max_length=255)
+    reset_password: StrictStr | None = Field(default=None, max_length=4096)
 
 
 class AdminRevokeUserSessionsRequest(BaseModel):

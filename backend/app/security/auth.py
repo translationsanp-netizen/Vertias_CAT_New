@@ -156,9 +156,17 @@ def needs_scrypt_rehash(stored_hash: str | None) -> bool:
 
 
 def hash_password(password: str) -> str:
+    if type(password) is not str or not password or len(password) > 256:
+        raise ValueError("Password input failed structural bounds check.")
+    try:
+        pw_bytes = password.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise ValueError("Password input failed UTF-8 encoding check.") from None
+    if len(pw_bytes) > 1024:
+        raise ValueError("Password input exceeded maximum UTF-8 byte bound.")
     salt = secrets.token_hex(SCRYPT_SALT_BYTES)
     derived = hashlib.scrypt(
-        password.encode("utf-8"),
+        pw_bytes,
         salt=bytes.fromhex(salt),
         n=SCRYPT_N,
         r=SCRYPT_R,
@@ -170,12 +178,17 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(password: str, stored_hash: str | None) -> bool:
+    if type(password) is not str or not password or len(password) > 1024:
+        return False
     parsed = parse_approved_scrypt_hash(stored_hash)
     if parsed is None:
         return False
     try:
+        pw_bytes = password.encode("utf-8", errors="strict")
+        if len(pw_bytes) > 4096:
+            return False
         derived = hashlib.scrypt(
-            password.encode("utf-8"),
+            pw_bytes,
             salt=parsed.salt,
             n=parsed.n,
             r=parsed.r,
@@ -508,6 +521,8 @@ def resolve_actor(
     )
     bearer = extract_bearer_token(authorization_header)
     if bearer:
+        if bearer.startswith("tmucat_pwr_"):
+            _raise_invalid_session_401()
         token_hash = _hash_session_token(bearer, settings.session_secret)
         with session.no_autoflush:
             sess_row = session.scalar(

@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, Header, Query, Request, UploadFile
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -115,14 +117,25 @@ from app.services.segment_service import (
 )
 from app.services.term_service import add_concept_with_terms, list_termbase_concepts
 from app.services.tm_service import search_cascade_concordance, search_concordance
+from app.services.password_reset_delivery import (
+    PasswordResetDeliveryAdapter,
+    create_password_reset_delivery_adapter,
+)
 from app.storage.artifacts import create_artifact_store
 
 
-def create_app(custom_settings: Settings | None = None) -> FastAPI:
+def create_app(
+    custom_settings: Settings | None = None,
+    *,
+    password_reset_delivery_adapter: PasswordResetDeliveryAdapter | None = None,
+) -> FastAPI:
     settings = custom_settings or get_settings()
     settings.validate_deployment_security()
     db_manager = DatabaseManager(settings)
     artifact_store = create_artifact_store(settings)
+    reset_delivery_adapter = (
+        password_reset_delivery_adapter or create_password_reset_delivery_adapter(settings)
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
@@ -141,6 +154,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.db_manager = db_manager
     app.state.artifact_store = artifact_store
+    app.state.password_reset_delivery_adapter = reset_delivery_adapter
 
     app.add_middleware(
         CORSMiddleware,
@@ -172,9 +186,52 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                     )
             return await call_next(request)
 
+    _SENSITIVE_VALIDATION_FIELDS = frozenset(
+        {
+            "password",
+            "current_password",
+            "new_password",
+            "reset_password",
+            "token",
+            "reset_token",
+            "access_token",
+            "secret",
+        }
+    )
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_validation_error(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        sanitized_errors: list[dict[str, Any]] = []
+        for err in exc.errors():
+            item = dict(err)
+            loc = item.get("loc") or ()
+            if any(str(part).lower() in _SENSITIVE_VALIDATION_FIELDS for part in loc):
+                if "input" in item:
+                    item["input"] = "[REDACTED]"
+                if "ctx" in item and isinstance(item["ctx"], dict):
+                    item["ctx"] = {
+                        k: ("[REDACTED]" if isinstance(v, str) else v)
+                        for k, v in item["ctx"].items()
+                    }
+            sanitized_errors.append(item)
+        return JSONResponse(
+            status_code=422,
+            content={"detail": jsonable_encoder(sanitized_errors)},
+        )
+
     @app.exception_handler(CatDomainError)
     async def _handle_domain_error(_request: Request, exc: CatDomainError) -> JSONResponse:
-        return JSONResponse(status_code=exc.http_status, content=exc.to_payload())
+        headers: dict[str, str] | None = None
+        retry_s = (exc.diagnostics or {}).get("retry_after_seconds")
+        if exc.http_status == 429 and retry_s is not None:
+            headers = {"Retry-After": str(max(1, int(retry_s)))}
+        return JSONResponse(
+            status_code=exc.http_status,
+            content=exc.to_payload(),
+            headers=headers,
+        )
 
     def get_db() -> Any:
         yield from db_manager.get_session()
@@ -1271,6 +1328,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             get_db=get_db,
             get_actor=get_actor,
             serialize_project_summary=_serialize_project_summary,
+            default_password_reset_delivery_adapter=reset_delivery_adapter,
         )
     )
     app.include_router(
