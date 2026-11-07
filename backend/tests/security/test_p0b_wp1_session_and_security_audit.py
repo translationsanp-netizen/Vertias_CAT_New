@@ -55,6 +55,12 @@ from app.db.models import (
     Segment,
     SegmentRevision,
     SegmentTrackedChange,
+    SourceFileVersion,
+    Term,
+    TermConcept,
+    Termbase,
+    TmEntry,
+    TranslationMemory,
     User,
     UserSession,
     ensure_utc,
@@ -65,21 +71,29 @@ from app.domain.diagnostics import CatDomainError
 from app.main import create_app
 from app.security.auth import (
     _hash_session_token,
+    ensure_sqlite_immediate_write_tx,
     hash_password,
     resolve_actor,
     revalidate_live_actor,
     revoke_user_sessions,
     touch_session_activity_if_due,
 )
+from app.services.document_service import pretranslate_document_from_tm
 from app.services.review_service import decide_tracked_change, restore_segment_revision
+import app.services.security_audit_service as security_audit_mod
 from app.services.security_audit_service import (
+    ClientRequestMetadata,
     _is_trusted_proxy_peer,
     compute_email_hmac,
     compute_ip_hmac,
     mask_ip_address,
+    record_auth_security_event,
     sanitize_security_metadata,
     sanitize_user_agent,
 )
+from app.services.segment_service import find_and_replace_in_document
+from app.services.term_service import quick_add_term_to_project
+from app.services.tm_service import create_manual_tm_entry, update_manual_tm_entry
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 
@@ -2988,5 +3002,837 @@ def test_wp1_f05_exception_sanitizer_never_invokes_hostile_str_or_repr() -> None
     failed_out = sanitize_security_metadata(ExplodingMapping())
     assert failed_out == {"sanitizer_status": "[REDACTED_SANITIZER_ERROR]"}
     assert "ExplodingMappingSecret" not in repr(failed_out)
+
+
+def test_wp1_f05a_user_agent_sanitization_and_security_audit_persistence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """WP1-F05-A: Verify User-Agent sanitization redacts emails, Bearer/Basic credentials,
+    JWTs, tmucat_ tokens, embedded passwords/keys/hashes/MFA URIs, and DSNs while preserving
+    legitimate browser/client product tokens, bounding length <= 240, and failing closed
+    without storing or logging raw User-Agent values.
+    """
+    import logging
+
+    caplog.set_level(logging.DEBUG)
+
+    jwt_sample = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJzdWIiOiJ1c2VyLTQyIiwicm9sZSI6ImFkbWluIn0."
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+
+    cases: list[tuple[str, list[str], list[str]]] = [
+        # 1. Embedded email in realistic browser UA
+        (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; contact=sec.lead@corp.example.org) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            ["sec.lead@corp.example.org", "@corp.example.org"],
+            ["Mozilla/5.0", "Windows NT 10.0; Win64; x64", "Chrome/131.0.0.0", "Safari/537.36"],
+        ),
+        # 2. Bearer & Basic credentials + Cookie/Authorization headers
+        (
+            "VeritasDesktop/2.4.1 (Macintosh; Intel Mac OS X 14_6) "
+            "Authorization: Bearer live_secret_bearer_token_991122 "
+            "Proxy-Auth: Basic dXNlcjpVbHRyYVNlY3JldFBhc3N3b3JkIQ== "
+            "Cookie: sid=cookie_secret_abc123",
+            [
+                "live_secret_bearer_token_991122",
+                "dXNlcjpVbHRyYVNlY3JldFBhc3N3b3JkIQ==",
+                "cookie_secret_abc123",
+            ],
+            ["VeritasDesktop/2.4.1", "Macintosh; Intel Mac OS X 14_6"],
+        ),
+        # 3. Standalone JWT & tmucat_ session token
+        (
+            f"Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/132.0 "
+            f"trace={jwt_sample} upstream=tmucat_live_session_secret_887766",
+            [
+                "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+                "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+                "tmucat_live_session_secret_887766",
+            ],
+            ["Mozilla/5.0", "Firefox/132.0"],
+        ),
+        # 4. Embedded passwords, inline camelCase secret KVs, password hashes, and otpauth URI
+        (
+            "VeritasCLI/1.8.0\r\npassword=InlinePass!2026\tclientSecret:MyClientSecret99 "
+            "apiKey=sk_prod_554433 hash=scrypt$16384$8$1$saltsalt$deadbeefcafebabe "
+            "otpauth://totp/Veritas:ops@example.org?secret=JBSWY3DPEHPK3PXP",
+            [
+                "InlinePass!2026",
+                "MyClientSecret99",
+                "sk_prod_554433",
+                "deadbeefcafebabe",
+                "JBSWY3DPEHPK3PXP",
+                "ops@example.org",
+                "\r",
+                "\n",
+                "\t",
+            ],
+            ["VeritasCLI/1.8.0"],
+        ),
+        # 5. PostgreSQL & password-only Redis DSN connection strings
+        (
+            "Mozilla/5.0 Chrome/131.0.0.0 "
+            "postgresql+psycopg://veritas_app:PgProdPass!7788@db.internal:5432/veritas "
+            "redis://:RedisCacheSecret!4455@cache.internal:6379/0",
+            ["PgProdPass!7788", "veritas_app:PgProdPass!7788", "RedisCacheSecret!4455"],
+            ["Mozilla/5.0", "Chrome/131.0.0.0"],
+        ),
+    ]
+
+    for raw_ua, forbidden_tokens, expected_retained in cases:
+        cleaned = sanitize_user_agent(raw_ua)
+        assert isinstance(cleaned, str)
+        assert len(cleaned) <= 240
+        for bad in forbidden_tokens:
+            assert bad not in cleaned, f"User-Agent leaked {bad!r}: {cleaned!r}"
+        for retained in expected_retained:
+            assert retained in cleaned, f"User-Agent stripped safe browser token {retained!r}: {cleaned!r}"
+
+    # Pure legitimate browser UA passes through completely unchanged
+    pure_ua = (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    assert sanitize_user_agent(pure_ua) == pure_ua
+    assert sanitize_user_agent(None) == ""
+    assert sanitize_user_agent("") == ""
+    assert sanitize_user_agent("   \r\n\t  ") == ""
+
+    # Oversized UA (10,000 chars) with secrets is scanned and strictly bounded to 240 chars
+    oversized_ua = (
+        "Mozilla/5.0 Chrome/131.0.0.0 user=giant.leak@example.org "
+        "token=tmucat_giant_ua_secret_token_123456 "
+        + ("X" * 10_000)
+    )
+    cleaned_oversized = sanitize_user_agent(oversized_ua)
+    assert len(cleaned_oversized) == 240
+    assert "giant.leak@example.org" not in cleaned_oversized
+    assert "tmucat_giant_ua_secret_token_123456" not in cleaned_oversized
+    assert "Mozilla/5.0 Chrome/131.0.0.0" in cleaned_oversized
+
+    # Fail-closed checks: non-str / hostile objects / internal sanitizer exception
+    hostile_calls = {"called": 0}
+
+    class HostileUserAgent:
+        def __str__(self) -> str:
+            hostile_calls["called"] += 1
+            return "tmucat_hostile_ua_str_leak"
+
+        def __repr__(self) -> str:
+            hostile_calls["called"] += 1
+            return "tmucat_hostile_ua_repr_leak"
+
+    class HostileUaSubclass(str):
+        def __str__(self) -> str:
+            hostile_calls["called"] += 1
+            return "tmucat_hostile_subclass_leak"
+
+    assert sanitize_user_agent(HostileUserAgent()) == "[REDACTED_USER_AGENT]"
+    assert sanitize_user_agent(HostileUaSubclass("raw_subclass_secret_value")) == "[REDACTED_USER_AGENT]"
+    assert sanitize_user_agent(b"Bearer raw_bytes_ua_secret") == "[REDACTED_USER_AGENT]"
+    assert hostile_calls["called"] == 0
+
+    def _boom_sanitizer(*_args: object, **_kwargs: object) -> str:
+        raise RuntimeError("boom_internal_error")
+
+    monkeypatch.setattr(security_audit_mod, "_sanitize_metadata_string", _boom_sanitizer)
+    caplog.clear()
+    raw_secret_ua = "Mozilla/5.0 Bearer ultra_sensitive_unlogged_ua_secret_999"
+    assert sanitize_user_agent(raw_secret_ua) == "[REDACTED_USER_AGENT]"
+    assert "ultra_sensitive_unlogged_ua_secret_999" not in caplog.text
+    monkeypatch.undo()
+
+    # End-to-end HTTP login (both failed and succeeded) + direct `record_auth_security_event` persistence
+    settings = _make_settings(tmp_path, db_name="wp1_f05a_ua.db")
+    combined_ua = (
+        f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 "
+        f"leaked_user=alice.sec@corp.example.org Authorization: Bearer http_ua_bearer_777 "
+        f"jwt={jwt_sample} sess=tmucat_http_ua_sess_888 password=HttpUaPassword!99 "
+        f"postgresql://u:HttpDbPass!11@db.local:5432/cat"
+    )
+    with TestClient(create_app(settings)) as client:
+        # Failed login with secret-laden User-Agent
+        fail_res = client.post(
+            "/api/v1/auth/login",
+            json={"email": "translator@tmu.local", "password": "WrongPassword!000"},
+            headers={"User-Agent": combined_ua},
+        )
+        assert fail_res.status_code == 401
+
+        # Successful login with secret-laden User-Agent
+        tok, tr_hdr, login_body = _login(
+            client,
+            "translator@tmu.local",
+            user_agent=combined_ua,
+        )
+        assert tok
+        _, ad_hdr, _ = _login(client, "admin@tmu.local", user_agent=pure_ua)
+
+        # Verify self-service session list returns sanitized UA with browser prefix preserved
+        own_sessions = client.get("/api/v1/auth/sessions", headers=tr_hdr)
+        assert own_sessions.status_code == 200
+        sess_items = own_sessions.json()["items"]
+        matched_sess = next(s for s in sess_items if s["id"] == login_body["session_id"])
+        assert "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0" in matched_sess["user_agent_summary"]
+
+        # Verify admin security-audit endpoint & raw SQLite rows contain ZERO secrets
+        audit_res = client.get("/api/v1/admin/security-audit", headers=ad_hdr)
+        assert audit_res.status_code == 200
+        audit_dump = repr(audit_res.json())
+
+        engine = create_db_engine(settings.database_url)
+        try:
+            with Session(engine) as db:
+                direct_ev = record_auth_security_event(
+                    db,
+                    settings=settings,
+                    event_type="auth.session.revoked",
+                    outcome="success",
+                    organisation_id=settings.default_org_id,
+                    user_id=settings.default_translator_id,
+                    actor_id=settings.default_admin_id,
+                    client_meta=ClientRequestMetadata(
+                        ip_masked="",
+                        ip_hmac=None,
+                        user_agent_summary=combined_ua,
+                    ),
+                )
+                db.commit()
+                assert len(direct_ev.user_agent_summary) <= 240
+                all_events = db.scalars(select(AuthSecurityEvent)).all()
+                all_sessions = db.scalars(select(UserSession)).all()
+                raw_db_dump = repr(
+                    [(e.user_agent_summary, e.metadata_json) for e in all_events]
+                    + [s.user_agent_summary for s in all_sessions]
+                )
+        finally:
+            engine.dispose()
+
+        for forbidden in (
+            "alice.sec@corp.example.org",
+            "http_ua_bearer_777",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "tmucat_http_ua_sess_888",
+            "HttpUaPassword!99",
+            "HttpDbPass!11",
+        ):
+            assert forbidden not in audit_dump
+            assert forbidden not in raw_db_dump
+
+
+def test_wp1_f03a_bulk_and_resource_write_endpoints_revalidation_and_rollback(
+    tmp_path: Path,
+    wp1_pg16_admin_url: str,
+) -> None:
+    """WP1-F03-A: Verify transaction-boundary `revalidate_live_actor` + `ensure_sqlite_immediate_write_tx`,
+    refreshed ActorContext propagation, role-demotion/revocation/deactivation rejection, dirty-ORM
+    rollback safety (both unflushed and pre-flushed), and cross-table atomicity across all 5 endpoints:
+      1. POST /api/v1/documents/{document_id}/pretranslate
+      2. POST /api/v1/documents/{document_id}/replace
+      3. POST /api/v1/projects/{project_id}/quick-term
+      4. POST /api/v1/tms/{tm_id}/entries
+      5. PATCH /api/v1/tms/{tm_id}/entries/{entry_id}
+    while preserving documented exclusions (`PUT /segments/{id}/target`, `POST /segments/{id}/lease`,
+    and ordinary non-governance comments).
+    """
+    pg_db_url = _create_wp1_pg_db(wp1_pg16_admin_url, "wp1_f03a")
+    sqlite_db_url = f"sqlite:///{(tmp_path / 'wp1_f03a.db').as_posix()}"
+
+    for dialect_label, db_url in (("sqlite", sqlite_db_url), ("postgresql", pg_db_url)):
+        settings = Settings(
+            environment="staging",
+            database_url=db_url,
+            storage_backend="local",
+            storage_root=tmp_path / f"f03a_store_{dialect_label}",
+            session_secret="f03a_secret_0123456789abcdef0123456789abcdef0123456789abcdef0123",
+            security_audit_hmac_secret="f03a_hmac_fedcba9876543210fedcba9876543210fedcba9876543210fedcba",
+            require_authenticated_session=True,
+            allow_dev_actor_header=False,
+            default_demo_password="Wp1F03aPassword!2026",
+            cors_origins="https://tmu-cat-staging-frontend.pages.dev",
+            session_idle_timeout_seconds=1800,
+            session_activity_touch_interval_seconds=300,
+        )
+        app = create_app(settings)
+        with TestClient(app) as client:
+            seeded = _seed_second_org_and_platform_admins(settings)
+            engine = create_db_engine(db_url)
+            try:
+                _, ad_hdr, _ = _login(client, "admin@tmu.local", password="Wp1F03aPassword!2026")
+                pm_tok, pm_hdr, pm_login = _login(client, "pm@tmu.local", password="Wp1F03aPassword!2026")
+                _, tr_hdr, _ = _login(client, "translator@tmu.local", password="Wp1F03aPassword!2026")
+                _, org_b_ad_hdr, _ = _login(
+                    client, "admin_b@orgb.local", password="Wp1F03aPassword!2026"
+                )
+
+                # Seed an unassigned same-org translator to verify assignment isolation (`404`)
+                unassigned_tr_res = client.post(
+                    "/api/v1/admin/users",
+                    json={
+                        "email": f"unassigned_f03a_{dialect_label}@tmu.local",
+                        "display_name": "Unassigned Translator",
+                        "role": "translator",
+                        "password": "Wp1F03aPassword!2026",
+                    },
+                    headers=ad_hdr,
+                )
+                assert unassigned_tr_res.status_code in (200, 201)
+                _, untr_hdr, _ = _login(
+                    client,
+                    f"unassigned_f03a_{dialect_label}@tmu.local",
+                    password="Wp1F03aPassword!2026",
+                )
+
+                # Create TM, Termbase, Project (with bound TM+TB), and a second Project WITHOUT a bound TB
+                tm_res = client.post(
+                    "/api/v1/tms",
+                    json={
+                        "name": f"F03A TM {dialect_label}",
+                        "source_locale": "en-US",
+                        "target_locale": "fa-AF",
+                    },
+                    headers=pm_hdr,
+                )
+                assert tm_res.status_code in (200, 201)
+                tm_id = tm_res.json()["id"]
+
+                tb_res = client.post(
+                    "/api/v1/termbases",
+                    json={"name": f"F03A TB {dialect_label}", "description": "Bound glossary"},
+                    headers=pm_hdr,
+                )
+                assert tb_res.status_code in (200, 201)
+                tb_id = tb_res.json()["id"]
+
+                proj_res = client.post(
+                    "/api/v1/projects",
+                    json={
+                        "name": f"F03A Project {dialect_label}",
+                        "source_locale": "en-US",
+                        "target_locale": "fa-AF",
+                        "domain": "legal",
+                        "primary_tm_id": tm_id,
+                        "primary_termbase_id": tb_id,
+                    },
+                    headers=pm_hdr,
+                )
+                assert proj_res.status_code in (200, 201)
+                proj_id = proj_res.json()["id"]
+
+                proj_notb_res = client.post(
+                    "/api/v1/projects",
+                    json={
+                        "name": f"F03A NoTB Project {dialect_label}",
+                        "source_locale": "en-US",
+                        "target_locale": "fa-AF",
+                        "domain": "legal",
+                    },
+                    headers=pm_hdr,
+                )
+                assert proj_notb_res.status_code in (200, 201)
+                proj_notb_id = proj_notb_res.json()["id"]
+
+                # Upload a 3-segment DOCX and assign `translator@tmu.local` + `reviewer@tmu.local`
+                docx_bytes = _make_docx(
+                    "Ministry Circular",
+                    [
+                        "Exact pretranslate source sentence.",
+                        "Draft sentence with oldword token.",
+                    ],
+                )
+                up_res = client.post(
+                    f"/api/v1/projects/{proj_id}/documents",
+                    files={
+                        "file": (
+                            "f03a_circular.docx",
+                            docx_bytes,
+                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        )
+                    },
+                    headers=pm_hdr,
+                )
+                assert up_res.status_code in (200, 201)
+                doc_id = up_res.json()["id"]
+                assert (
+                    client.patch(
+                        f"/api/v1/documents/{doc_id}",
+                        json={
+                            "assigned_translator_id": settings.default_translator_id,
+                            "assigned_reviewer_id": settings.default_reviewer_id,
+                        },
+                        headers=pm_hdr,
+                    ).status_code
+                    == 200
+                )
+
+                segs = client.get(
+                    f"/api/v1/documents/{doc_id}/segments", headers=pm_hdr
+                ).json()["items"]
+                assert len(segs) >= 3
+                pretrans_seg = next(
+                    s for s in segs if s["source_plain"] == "Exact pretranslate source sentence."
+                )
+                replace_seg = next(
+                    s for s in segs if s["source_plain"] == "Draft sentence with oldword token."
+                )
+
+                # Verify documented exclusions remain operational without regression:
+                # 1) PUT /segments/{id}/target, 2) POST /segments/{id}/lease, 3) ordinary comment
+                put_res = client.put(
+                    f"/api/v1/segments/{replace_seg['id']}/target",
+                    json={
+                        "target_text": "جمله پیش‌نویس با واژه قدیم.",
+                        "status": "draft",
+                        "based_on_revision_no": replace_seg["current_revision_no"],
+                        "idempotency_key": f"f03a-init-draft-{dialect_label}",
+                    },
+                    headers=tr_hdr,
+                )
+                assert put_res.status_code == 200
+                assert (
+                    client.post(
+                        f"/api/v1/segments/{replace_seg['id']}/lease",
+                        headers=tr_hdr,
+                    ).status_code
+                    == 200
+                )
+                assert (
+                    client.post(
+                        f"/api/v1/segments/{replace_seg['id']}/comments",
+                        json={"body": "Ordinary translator note", "comment_kind": "comment"},
+                        headers=tr_hdr,
+                    ).status_code
+                    in (200, 201)
+                )
+
+                # Seed initial TM entry via Endpoint 4 (`POST /api/v1/tms/{tm_id}/entries`) while verifying
+                # refreshed `ActorContext` propagation (display_name updated in DB after `resolve_actor`)!
+                get_actor_dep = next(
+                    dep.call
+                    for route in app.routes
+                    if getattr(route, "path", None) == "/api/v1/projects"
+                    for dep in getattr(route, "dependant", ()).dependencies
+                    if getattr(dep.call, "__name__", "") == "get_actor"
+                )
+                get_db_dep = next(
+                    dep.call
+                    for route in app.routes
+                    if getattr(route, "path", None) == "/api/v1/projects"
+                    for dep in getattr(route, "dependant", ()).dependencies
+                    if getattr(dep.call, "__name__", "") == "get_db"
+                )
+
+                with Session(engine) as stale_name_db:
+                    stale_pm_actor = resolve_actor(
+                        stale_name_db,
+                        settings,
+                        authorization_header=f"Bearer {pm_tok}",
+                    )
+                assert (
+                    client.patch(
+                        f"/api/v1/admin/users/{settings.default_pm_id}",
+                        json={"display_name": "Live Revalidated PM"},
+                        headers=ad_hdr,
+                    ).status_code
+                    == 200
+                )
+
+                app.dependency_overrides[get_actor_dep] = lambda: stale_pm_actor
+                try:
+                    add_e_res = client.post(
+                        f"/api/v1/tms/{tm_id}/entries",
+                        json={
+                            "source_text": "Exact pretranslate source sentence.",
+                            "target_text": "جمله دقیق پیش‌ترجمه اولیه.",
+                            "status": "approved",
+                        },
+                        headers=pm_hdr,
+                    )
+                    assert add_e_res.status_code == 201, add_e_res.text
+                    entry_id = add_e_res.json()["id"]
+
+                    upd_e_res = client.patch(
+                        f"/api/v1/tms/{tm_id}/entries/{entry_id}",
+                        json={
+                            "source_text": "Exact pretranslate source sentence.",
+                            "target_text": "جمله دقیق پیش‌ترجمه نهایی.",
+                            "status": "approved",
+                        },
+                        headers=pm_hdr,
+                    )
+                    assert upd_e_res.status_code == 200, upd_e_res.text
+
+                    qt_ok = client.post(
+                        f"/api/v1/projects/{proj_id}/quick-term",
+                        json={
+                            "source_term": "Ministry",
+                            "target_term": "وزارت",
+                            "target_status": "preferred",
+                        },
+                        headers=pm_hdr,
+                    )
+                    assert qt_ok.status_code == 201, qt_ok.text
+                finally:
+                    app.dependency_overrides.clear()
+
+                # Prove refreshed `ActorContext` ("Live Revalidated PM") was persisted in provenance & audit!
+                with Session(engine) as verify_live_db:
+                    e_row = verify_live_db.get(TmEntry, entry_id)
+                    assert e_row is not None
+                    assert e_row.provenance_json.get("added_by_name") == "Live Revalidated PM"
+                    assert e_row.provenance_json.get("updated_by_name") == "Live Revalidated PM"
+                    tm_audits = verify_live_db.scalars(
+                        select(AuditEvent).where(
+                            AuditEvent.entity_id == tm_id,
+                            AuditEvent.action.in_(("tm.entry_added", "tm.entry_updated")),
+                        )
+                    ).all()
+                    assert len(tm_audits) == 2
+                    assert all("Live Revalidated PM" in a.summary for a in tm_audits)
+
+                # Verify cross-org (`404`) and unassigned linguist (`404` / `403`) isolation on the 5 endpoints
+                for hdr_unauth, exp_doc, exp_tm in (
+                    (org_b_ad_hdr, 404, 404),
+                    (untr_hdr, 404, 403),
+                ):
+                    assert (
+                        client.post(
+                            f"/api/v1/documents/{doc_id}/pretranslate",
+                            json={"min_score": 100, "confirm_exact": False},
+                            headers=hdr_unauth,
+                        ).status_code
+                        == exp_doc
+                    )
+                    assert (
+                        client.post(
+                            f"/api/v1/documents/{doc_id}/replace",
+                            json={"find_text": "قدیم", "replace_text": "جدید", "preview_only": False},
+                            headers=hdr_unauth,
+                        ).status_code
+                        == exp_doc
+                    )
+                    assert (
+                        client.post(
+                            f"/api/v1/projects/{proj_id}/quick-term",
+                            json={"source_term": "Circular", "target_term": "متحدالمال"},
+                            headers=hdr_unauth,
+                        ).status_code
+                        == 404
+                    )
+                    assert (
+                        client.post(
+                            f"/api/v1/tms/{tm_id}/entries",
+                            json={"source_text": "Unauthorized", "target_text": "غیرمجاز"},
+                            headers=hdr_unauth,
+                        ).status_code
+                        == exp_tm
+                    )
+                    assert (
+                        client.patch(
+                            f"/api/v1/tms/{tm_id}/entries/{entry_id}",
+                            json={"source_text": "Unauthorized", "target_text": "غیرمجاز"},
+                            headers=hdr_unauth,
+                        ).status_code
+                        == exp_tm
+                    )
+
+                # Snapshot all primary, revision, audit, TM, termbase, and QA tables before rejection matrix
+                def _snapshot_all_tables() -> dict[str, object]:
+                    with Session(engine) as sdb:
+                        s_pre = sdb.get(Segment, pretrans_seg["id"])
+                        s_rep = sdb.get(Segment, replace_seg["id"])
+                        sfv = sdb.scalar(
+                            select(SourceFileVersion).where(
+                                SourceFileVersion.project_id == proj_id
+                            )
+                        )
+                        e_curr = sdb.get(TmEntry, entry_id)
+                        proj_notb = sdb.get(Project, proj_notb_id)
+                        assert s_pre and s_rep and sfv and e_curr and proj_notb
+                        return {
+                            "pre_text": s_pre.current_target_text,
+                            "pre_status": s_pre.status,
+                            "pre_rev": s_pre.current_revision_no,
+                            "rep_text": s_rep.current_target_text,
+                            "rep_status": s_rep.status,
+                            "rep_rev": s_rep.current_revision_no,
+                            "Notb_primary_tb": proj_notb.primary_termbase_id,
+                            "entry_target": e_curr.target_text,
+                            "entry_status": e_curr.status,
+                            "rev_count": int(sdb.scalar(select(func.count(SegmentRevision.id))) or 0),
+                            "audit_count": int(sdb.scalar(select(func.count(AuditEvent.id))) or 0),
+                            "tm_entry_count": int(
+                                sdb.scalar(
+                                    select(func.count(TmEntry.id)).where(TmEntry.tm_id == tm_id)
+                                )
+                                or 0
+                            ),
+                            "concept_count": int(sdb.scalar(select(func.count(TermConcept.id))) or 0),
+                            "term_count": int(sdb.scalar(select(func.count(Term.id))) or 0),
+                            "qa_count": int(sdb.scalar(select(func.count(QaFinding.id))) or 0),
+                        }
+
+                baseline_snap = _snapshot_all_tables()
+
+                def _assert_all_five_rejected_with_dirty_orm_rollback(
+                    frozen_actor_obj: object,
+                    expected_status: int,
+                ) -> None:
+                    calls = [
+                        (
+                            "pretranslate",
+                            lambda: client.post(
+                                f"/api/v1/documents/{doc_id}/pretranslate",
+                                json={"min_score": 75, "confirm_exact": True, "overwrite_drafts": False},
+                                headers=pm_hdr,
+                            ),
+                        ),
+                        (
+                            "replace_write",
+                            lambda: client.post(
+                                f"/api/v1/documents/{doc_id}/replace",
+                                json={
+                                    "find_text": "قدیم",
+                                    "replace_text": "جدید",
+                                    "search_in": "target",
+                                    "preview_only": False,
+                                },
+                                headers=pm_hdr,
+                            ),
+                        ),
+                        (
+                            "replace_preview",
+                            lambda: client.post(
+                                f"/api/v1/documents/{doc_id}/replace",
+                                json={
+                                    "find_text": "قدیم",
+                                    "replace_text": "جدید",
+                                    "search_in": "target",
+                                    "preview_only": True,
+                                },
+                                headers=pm_hdr,
+                            ),
+                        ),
+                        (
+                            "quick_term_bound",
+                            lambda: client.post(
+                                f"/api/v1/projects/{proj_id}/quick-term",
+                                json={"source_term": "StaleTerm", "target_term": "اصطلاح‌باطل"},
+                                headers=pm_hdr,
+                            ),
+                        ),
+                        (
+                            "quick_term_unbound",
+                            lambda: client.post(
+                                f"/api/v1/projects/{proj_notb_id}/quick-term",
+                                json={"source_term": "UnboundTerm", "target_term": "اصطلاح‌جدید"},
+                                headers=pm_hdr,
+                            ),
+                        ),
+                        (
+                            "tm_entry_create",
+                            lambda: client.post(
+                                f"/api/v1/tms/{tm_id}/entries",
+                                json={"source_text": "Stale TM add", "target_text": "افزودن باطل"},
+                                headers=pm_hdr,
+                            ),
+                        ),
+                        (
+                            "tm_entry_update",
+                            lambda: client.patch(
+                                f"/api/v1/tms/{tm_id}/entries/{entry_id}",
+                                json={"source_text": "Exact pretranslate source sentence.", "target_text": "ویرایش باطل"},
+                                headers=pm_hdr,
+                            ),
+                        ),
+                    ]
+                    for pre_flush in (False, True):
+                        for label, invoke_fn in calls:
+                            dirty_proj_id = str(uuid.uuid4())
+                            shared_sess = Session(engine)
+                            try:
+                                # Warm stale ORM identity map on `shared_sess` before adding dirty state
+                                _ = shared_sess.get(User, settings.default_pm_id)
+                                _ = shared_sess.get(UserSession, pm_login["session_id"])
+                                shared_sess.add(
+                                    Project(
+                                        id=dirty_proj_id,
+                                        organisation_id=settings.default_org_id,
+                                        name=f"Dirty {label} flush={pre_flush}",
+                                        source_locale="en-US",
+                                        target_locale="fa-AF",
+                                    )
+                                )
+                                if pre_flush:
+                                    shared_sess.flush()
+
+                                def _override_db() -> Generator[Session, None, None]:
+                                    yield shared_sess
+
+                                app.dependency_overrides[get_actor_dep] = lambda: frozen_actor_obj
+                                app.dependency_overrides[get_db_dep] = _override_db
+                                resp = invoke_fn()
+                                assert resp.status_code == expected_status, (
+                                    f"{dialect_label} {label} flush={pre_flush}: "
+                                    f"expected {expected_status}, got {resp.status_code} ({resp.text})"
+                                )
+                                shared_sess.rollback()
+                            finally:
+                                app.dependency_overrides.clear()
+                                shared_sess.close()
+
+                            with Session(engine) as vdb:
+                                assert vdb.get(Project, dirty_proj_id) is None
+                            assert _snapshot_all_tables() == baseline_snap
+
+                # Capture fresh valid PM `ActorContext` BEFORE concurrent revocation/demotion/deactivation
+                with Session(engine) as snap_pm_db:
+                    frozen_pm_actor = resolve_actor(
+                        snap_pm_db,
+                        settings,
+                        authorization_header=f"Bearer {pm_tok}",
+                    )
+                    assert frozen_pm_actor.role == "pm"
+
+                # ── 1. Concurrent session revocation (`401`) across all 5 endpoints ──
+                assert (
+                    client.post(
+                        f"/api/v1/admin/users/{settings.default_pm_id}/revoke-sessions",
+                        headers=ad_hdr,
+                    ).status_code
+                    == 200
+                )
+                baseline_snap = _snapshot_all_tables()
+                _assert_all_five_rejected_with_dirty_orm_rollback(frozen_pm_actor, 401)
+
+                # ── 2. Concurrent role demotion (`pm -> translator` => `403` on stale actor;
+                #       and `403`/`404` even after fresh translator login for unauthorized ops) ──
+                pm_tok2, _, _ = _login(client, "pm@tmu.local", password="Wp1F03aPassword!2026")
+                with Session(engine) as cache_db:
+                    cached_pm_actor = resolve_actor(
+                        cache_db,
+                        settings,
+                        authorization_header=f"Bearer {pm_tok2}",
+                    )
+                    # Out-of-band role demotion while `cache_db` holds stale `User(role="pm")` in identity map
+                    with Session(engine) as demote_db:
+                        demote_db.execute(
+                            update(User)
+                            .where(User.id == settings.default_pm_id)
+                            .values(role="translator")
+                        )
+                        demote_db.commit()
+                    baseline_snap = _snapshot_all_tables()
+
+                    # Direct service calls on `cache_db` MUST bypass identity-map cache via `populate_existing=True`!
+                    for direct_call in (
+                        lambda: pretranslate_document_from_tm(
+                            cache_db,
+                            document_id=doc_id,
+                            actor=cached_pm_actor,
+                            settings=settings,
+                        ),
+                        lambda: find_and_replace_in_document(
+                            cache_db,
+                            document_id=doc_id,
+                            find_text="قدیم",
+                            replace_text="جدید",
+                            actor=cached_pm_actor,
+                            settings=settings,
+                        ),
+                        lambda: quick_add_term_to_project(
+                            cache_db,
+                            project_id=proj_notb_id,
+                            source_term="DemotedTerm",
+                            target_term="اصطلاح",
+                            actor=cached_pm_actor,
+                            settings=settings,
+                        ),
+                        lambda: create_manual_tm_entry(
+                            cache_db,
+                            tm_id=tm_id,
+                            source_text="Demoted src",
+                            target_text="ترجمه",
+                            actor=cached_pm_actor,
+                            settings=settings,
+                        ),
+                        lambda: update_manual_tm_entry(
+                            cache_db,
+                            tm_id=tm_id,
+                            entry_id=entry_id,
+                            source_text="Exact pretranslate source sentence.",
+                            target_text="ترجمه",
+                            actor=cached_pm_actor,
+                            settings=settings,
+                        ),
+                    ):
+                        with pytest.raises(CatDomainError) as exc_dem:
+                            direct_call()
+                        assert exc_dem.value.http_status == 403
+                    assert _snapshot_all_tables() == baseline_snap
+
+                _assert_all_five_rejected_with_dirty_orm_rollback(cached_pm_actor, 403)
+
+                # Restore `pm` role, then test concurrent account deactivation (`is_active=False` => `403`)
+                with Session(engine) as restore_pm_db:
+                    restore_pm_db.execute(
+                        update(User)
+                        .where(User.id == settings.default_pm_id)
+                        .values(role="pm")
+                    )
+                    restore_pm_db.commit()
+
+                # ── 3. Concurrent account deactivation (`is_active=False` => `403`) across all 5 endpoints ──
+                assert (
+                    client.patch(
+                        f"/api/v1/admin/users/{settings.default_pm_id}",
+                        json={"is_active": False},
+                        headers=ad_hdr,
+                    ).status_code
+                    == 200
+                )
+                baseline_snap = _snapshot_all_tables()
+                _assert_all_five_rejected_with_dirty_orm_rollback(cached_pm_actor, 403)
+
+                # ── 4. Reactivate PM and verify positive end-to-end execution of `pretranslate` and `replace` ──
+                assert (
+                    client.patch(
+                        f"/api/v1/admin/users/{settings.default_pm_id}",
+                        json={"is_active": True},
+                        headers=ad_hdr,
+                    ).status_code
+                    == 200
+                )
+                _, pm_live_hdr, _ = _login(client, "pm@tmu.local", password="Wp1F03aPassword!2026")
+                ok_pre = client.post(
+                    f"/api/v1/documents/{doc_id}/pretranslate",
+                    json={"min_score": 100, "confirm_exact": True, "overwrite_drafts": False},
+                    headers=pm_live_hdr,
+                )
+                assert ok_pre.status_code == 200, ok_pre.text
+                assert ok_pre.json()["segments_pretranslated"] >= 1
+
+                ok_rep = client.post(
+                    f"/api/v1/documents/{doc_id}/replace",
+                    json={
+                        "find_text": "قدیم",
+                        "replace_text": "جدید",
+                        "search_in": "target",
+                        "preview_only": False,
+                    },
+                    headers=pm_live_hdr,
+                )
+                assert ok_rep.status_code == 200, ok_rep.text
+                assert ok_rep.json()["replacements_made"] == 1
+                assert seeded["org_b_id"]
+            finally:
+                engine.dispose()
+
 
 

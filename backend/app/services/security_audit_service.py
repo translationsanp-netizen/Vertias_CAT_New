@@ -67,7 +67,7 @@ _PEM_PRIVATE_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 _OTPAUTH_URI_RE = re.compile(r"(?i)\botpauth://[^\s,;'\"><\])]+")
-_URI_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/\s:@]+:[^@\s/]+@")
+_URI_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/\s:@]*:[^@\s/]+@")
 _JWT_LIKE_RE = re.compile(
     r"\beyJ[A-Za-z0-9_\-=]{4,}\.[A-Za-z0-9_\-=]{4,}(?:\.[A-Za-z0-9_\-=]*)*"
 )
@@ -88,11 +88,13 @@ _BEARER_BASIC_RE = re.compile(
 )
 _INLINE_SECRET_KV_RE = re.compile(
     r"(?i)\b(?:password|passwords|passwd|pwd|passphrase|current_password|new_password"
-    r"|reset_password|password_hash|reset_token|reset_tokens|access_token|access_tokens"
-    r"|refresh_token|refresh_tokens|session_token|id_token|csrf_token|token|tokens"
-    r"|client_secret|session_secret|mfa_secret|totp_secret|secret|secrets"
-    r"|api_key|api_keys|apikey|private_key|recovery_code|recovery_codes"
-    r"|backup_code|backup_codes|totp|otp)\s*[=:]\s*['\"]?[^\s&;,'\"\])>]+['\"]?"
+    r"|reset_password|password_hash|passwordhash|reset_token|reset_tokens|resettoken"
+    r"|access_token|access_tokens|accesstoken|refresh_token|refresh_tokens|refreshtoken"
+    r"|session_token|sessiontoken|id_token|idtoken|csrf_token|csrftoken|auth_token|authtoken"
+    r"|bearer_token|bearertoken|token|tokens|client_secret|clientsecret|session_secret|sessionsecret"
+    r"|mfa_secret|mfasecret|totp_secret|totpsecret|secret|secrets|api_key|api_keys|apikey"
+    r"|private_key|privatekey|recovery_code|recovery_codes|recoverycode|backup_code|backup_codes"
+    r"|backupcode|credentials?|dsn|database_url|db_url|totp|otp)\s*[=:]\s*['\"]?[^\s&;,'\"\])>]+['\"]?"
 )
 _EMAIL_ADDRESS_RE = re.compile(
     r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,63}"
@@ -298,15 +300,31 @@ def mask_ip_address(raw_ip: str | None) -> str:
     return str(net6)
 
 
-def sanitize_user_agent(raw_user_agent: str | None) -> str:
-    """Strip control characters and bound User-Agent summary length."""
-    if not raw_user_agent:
-        return ""
-    cleaned = _CONTROL_CHARS_RE.sub(" ", raw_user_agent)
-    cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip()
-    if len(cleaned) > MAX_USER_AGENT_SUMMARY_LEN:
+def sanitize_user_agent(raw_user_agent: Any) -> str:
+    """Sanitize, redact embedded secrets/PII, strip control chars, and bound User-Agent summary.
+
+    Reuses `_sanitize_metadata_string` (`WP1-F05-A`) so emails, Bearer/Basic authorization
+    credentials, JWTs, `tmucat_` session tokens, password hashes, inline secret key/value
+    pairs, MFA `otpauth://` URIs, PEM blocks, and DSN credentials are scrubbed consistently
+    while retaining non-sensitive browser/client identification and enforcing `<= 240` chars.
+    Fails closed (`"[REDACTED_USER_AGENT]"`) without logging or invoking custom formatting on
+    unexpected types or internal errors.
+    """
+    try:
+        if raw_user_agent is None:
+            return ""
+        if type(raw_user_agent) is not str:
+            return "[REDACTED_USER_AGENT]"
+        if not raw_user_agent:
+            return ""
+        cleaned = _sanitize_metadata_string(
+            raw_user_agent,
+            max_output_len=MAX_USER_AGENT_SUMMARY_LEN,
+        )
         return cleaned[:MAX_USER_AGENT_SUMMARY_LEN].rstrip()
-    return cleaned
+    except BaseException:
+        # Fail closed: never propagate, log, or store raw unsanitized User-Agent input.
+        return "[REDACTED_USER_AGENT]"
 
 
 def _peer_in_network(
@@ -395,7 +413,11 @@ def _looks_like_whole_secret_value(val: str) -> bool:
     return False
 
 
-def _sanitize_metadata_string(raw_val: str) -> str:
+def _sanitize_metadata_string(
+    raw_val: str,
+    *,
+    max_output_len: int = MAX_METADATA_STRING_LEN,
+) -> str:
     """Scrub secrets, PEM keys, tokens, JWTs, headers, DSN credentials, and raw emails."""
     bounded = raw_val[:MAX_METADATA_SCAN_LEN]
     bounded = _PEM_PRIVATE_KEY_RE.sub("[REDACTED]", bounded)
@@ -415,7 +437,7 @@ def _sanitize_metadata_string(raw_val: str) -> str:
     cleaned = _BEARER_BASIC_RE.sub("[REDACTED]", cleaned)
     cleaned = _INLINE_SECRET_KV_RE.sub("[REDACTED]", cleaned)
     cleaned = _EMAIL_ADDRESS_RE.sub("[REDACTED]", cleaned)
-    return cleaned[:MAX_METADATA_STRING_LEN]
+    return cleaned[:max_output_len]
 
 
 def _safe_type_identifier(obj: Any, *, fallback: str = "Object") -> str:
@@ -594,7 +616,7 @@ def record_auth_security_event(
         email_hmac=compute_email_hmac(email_for_hmac, settings),
         ip_hmac=resolved_meta.ip_hmac,
         ip_masked=resolved_meta.ip_masked,
-        user_agent_summary=resolved_meta.user_agent_summary,
+        user_agent_summary=sanitize_user_agent(resolved_meta.user_agent_summary),
         metadata_json=sanitize_security_metadata(metadata),
         created_at=utcnow(),
     )

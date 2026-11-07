@@ -24,15 +24,24 @@ from rapidfuzz.distance import Levenshtein
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
+from app.config import Settings
 from app.db.models import TmEntry, TranslationMemory, utcnow
+from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode
 from app.domain.identifiers import (
     canonicalize_bcp47,
     compute_source_hash,
     locales_compatible,
     normalize_for_matching,
 )
-from app.domain.tags import compute_tag_signature
+from app.domain.tags import compute_tag_signature, render_plain_text
 from app.qa.engine import extract_canonical_numbers
+from app.security.auth import (
+    ActorContext,
+    ensure_sqlite_immediate_write_tx,
+    revalidate_live_actor,
+)
+from app.security.permissions import require_resource_management_permission
+from app.services.audit_service import record_audit_event
 
 if TYPE_CHECKING:
     from app.services.project_resources import ResolvedTmBinding
@@ -703,3 +712,194 @@ def search_cascade_concordance(
                 if len(combined) >= limit:
                     return combined
     return combined
+
+
+def create_manual_tm_entry(
+    session: Session,
+    *,
+    tm_id: str,
+    source_text: str,
+    target_text: str,
+    status: str = "approved",
+    actor: ActorContext,
+    settings: Settings | None = None,
+    _actor_revalidated: bool = False,
+) -> dict[str, Any]:
+    """Transactionally add a manual TM entry with live actor revalidation and FTS sync."""
+    ensure_sqlite_immediate_write_tx(session)
+    if settings is not None and not _actor_revalidated:
+        actor = revalidate_live_actor(session, actor, settings)
+
+    try:
+        require_resource_management_permission(actor, "add TM entry")
+        clean_src = source_text.strip()
+        clean_tgt = target_text.strip()
+        if not clean_src or not clean_tgt:
+            raise CatDomainError(
+                DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+                "Both `source_text` and `target_text` are required.",
+                http_status=422,
+            )
+
+        is_pg = session.get_bind().dialect.name == "postgresql"
+        tm_stmt = (
+            select(TranslationMemory)
+            .where(TranslationMemory.id == tm_id)
+            .execution_options(populate_existing=True)
+        )
+        if is_pg:
+            tm_stmt = tm_stmt.with_for_update()
+        with session.no_autoflush:
+            tm = session.scalar(tm_stmt)
+        if tm is None or tm.organisation_id != actor.organisation_id:
+            raise CatDomainError(
+                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                "Translation memory not found.",
+                http_status=404,
+            )
+
+        src_plain = render_plain_text(clean_src)
+        tgt_plain = render_plain_text(clean_tgt)
+        src_norm = normalize_for_matching(src_plain, tm.source_locale)
+        eff_status = status if status in {"approved", "unapproved", "deprecated"} else "approved"
+        entry = TmEntry(
+            tm_id=tm.id,
+            organisation_id=actor.organisation_id,
+            source_locale=tm.source_locale,
+            target_locale=tm.target_locale,
+            source_text=clean_src,
+            target_text=clean_tgt,
+            source_plain=src_plain,
+            target_plain=tgt_plain,
+            source_norm=src_norm,
+            source_hash=compute_source_hash(src_norm),
+            context_hash=None,
+            tag_signature=compute_tag_signature(clean_src),
+            status=eff_status,
+            origin="human",
+            provenance_json={
+                "added_by": actor.user_id,
+                "added_by_name": actor.display_name,
+            },
+            usage_count=1,
+        )
+        session.add(entry)
+        session.flush()
+        sync_fts_entry(session, entry)
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=None,
+            actor_id=actor.user_id,
+            action="tm.entry_added",
+            entity_type="translation_memory",
+            entity_id=tm.id,
+            summary=f"Added manual TM entry to '{tm.name}' by '{actor.display_name}'.",
+            metadata={
+                "entry_id": entry.id,
+                "actor_name": actor.display_name,
+                "actor_role": actor.role,
+            },
+        )
+        session.commit()
+        return {"id": entry.id, "status": entry.status}
+    except Exception:
+        session.rollback()
+        raise
+
+
+def update_manual_tm_entry(
+    session: Session,
+    *,
+    tm_id: str,
+    entry_id: str,
+    source_text: str,
+    target_text: str,
+    status: str | None = None,
+    actor: ActorContext,
+    settings: Settings | None = None,
+    _actor_revalidated: bool = False,
+) -> dict[str, Any]:
+    """Transactionally edit an existing TM entry with live actor revalidation and FTS sync."""
+    ensure_sqlite_immediate_write_tx(session)
+    if settings is not None and not _actor_revalidated:
+        actor = revalidate_live_actor(session, actor, settings)
+
+    try:
+        require_resource_management_permission(actor, "edit TM entry")
+        clean_src = source_text.strip()
+        clean_tgt = target_text.strip()
+        if not clean_src or not clean_tgt:
+            raise CatDomainError(
+                DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+                "Both `source_text` and `target_text` are required.",
+                http_status=422,
+            )
+
+        is_pg = session.get_bind().dialect.name == "postgresql"
+        tm_stmt = (
+            select(TranslationMemory)
+            .where(TranslationMemory.id == tm_id)
+            .execution_options(populate_existing=True)
+        )
+        entry_stmt = (
+            select(TmEntry)
+            .where(TmEntry.id == entry_id)
+            .execution_options(populate_existing=True)
+        )
+        if is_pg:
+            tm_stmt = tm_stmt.with_for_update()
+            entry_stmt = entry_stmt.with_for_update()
+        with session.no_autoflush:
+            tm = session.scalar(tm_stmt)
+            if tm is None or tm.organisation_id != actor.organisation_id:
+                raise CatDomainError(
+                    DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                    "TM entry not found.",
+                    http_status=404,
+                )
+            entry = session.scalar(entry_stmt)
+        if entry is None or entry.tm_id != tm.id or entry.organisation_id != actor.organisation_id:
+            raise CatDomainError(
+                DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                "TM entry not found.",
+                http_status=404,
+            )
+
+        entry.source_text = clean_src
+        entry.target_text = clean_tgt
+        entry.source_plain = render_plain_text(clean_src)
+        entry.target_plain = render_plain_text(clean_tgt)
+        entry.source_norm = normalize_for_matching(entry.source_plain, entry.source_locale)
+        entry.source_hash = compute_source_hash(entry.source_norm)
+        entry.tag_signature = compute_tag_signature(clean_src)
+        if status in {"approved", "unapproved", "deprecated"}:
+            entry.status = status
+        entry.provenance_json = {
+            **(entry.provenance_json or {}),
+            "updated_by": actor.user_id,
+            "updated_by_name": actor.display_name,
+        }
+        entry.updated_at = utcnow()
+        session.flush()
+        sync_fts_entry(session, entry)
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=None,
+            actor_id=actor.user_id,
+            action="tm.entry_updated",
+            entity_type="translation_memory",
+            entity_id=tm.id,
+            summary=f"Updated TM entry in '{tm.name}' by '{actor.display_name}'.",
+            metadata={
+                "entry_id": entry.id,
+                "actor_name": actor.display_name,
+                "actor_role": actor.role,
+            },
+        )
+        session.commit()
+        return {"id": entry.id, "status": entry.status}
+    except Exception:
+        session.rollback()
+        raise

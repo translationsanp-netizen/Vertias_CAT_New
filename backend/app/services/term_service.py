@@ -18,9 +18,26 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from app.db.models import Term, TermConcept, Termbase
+from app.config import Settings
+from app.db.models import Project, Term, TermConcept, Termbase
+from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode
 from app.domain.identifiers import canonicalize_bcp47, locales_compatible, normalize_for_matching
 from app.qa.engine import RecognizedConceptHit
+from app.security.auth import (
+    ActorContext,
+    ensure_sqlite_immediate_write_tx,
+    revalidate_live_actor,
+)
+from app.security.permissions import (
+    is_org_manager,
+    is_project_accessible_to_actor,
+    require_resource_management_permission,
+)
+from app.services.audit_service import record_audit_event
+from app.services.project_resources import (
+    get_project_termbase_cascade,
+    sync_primary_resource_bindings,
+)
 
 _WORD_SCRIPT_BOUNDARY = r"[\w\u0600-\u06ff\u0750-\u077f]"
 _DIACRITIC_OPT = r"[\u064b-\u065f\u0670\u200c]*"
@@ -362,3 +379,170 @@ def list_termbase_concepts(session: Session, termbase_id: str) -> list[dict[str,
         }
         for c in concepts
     ]
+
+
+def quick_add_term_to_project(
+    session: Session,
+    *,
+    project_id: str,
+    source_term: str,
+    target_term: str,
+    target_status: str = "preferred",
+    domain: str = "",
+    definition: str = "",
+    part_of_speech: str = "",
+    note: str = "",
+    termbase_id: str | None = None,
+    actor: ActorContext,
+    settings: Settings | None = None,
+    _actor_revalidated: bool = False,
+) -> dict[str, Any]:
+    """Transactionally add a quick terminology concept to an accessible project's termbase."""
+    ensure_sqlite_immediate_write_tx(session)
+    if settings is not None and not _actor_revalidated:
+        actor = revalidate_live_actor(session, actor, settings)
+
+    try:
+        clean_src = source_term.strip()
+        clean_tgt = target_term.strip()
+        if not clean_src or not clean_tgt:
+            raise CatDomainError(
+                DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+                "Both `source_term` and `target_term` are required.",
+                http_status=422,
+            )
+
+        is_pg = session.get_bind().dialect.name == "postgresql"
+        with session.no_autoflush:
+            proj = session.scalar(
+                select(Project)
+                .where(Project.id == project_id)
+                .execution_options(populate_existing=True)
+            )
+            if proj is None or not is_project_accessible_to_actor(session, proj, actor):
+                raise CatDomainError(
+                    DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                    "Project not found.",
+                    http_status=404,
+                )
+
+            tb_cascade = get_project_termbase_cascade(session, proj)
+            bound_tb_ids = {b.termbase.id for b in tb_cascade}
+
+            tb: Termbase | None = None
+            clean_tb_id = (termbase_id or "").strip()
+            if clean_tb_id:
+                tb_stmt = (
+                    select(Termbase)
+                    .where(Termbase.id == clean_tb_id)
+                    .execution_options(populate_existing=True)
+                )
+                if is_pg:
+                    tb_stmt = tb_stmt.with_for_update()
+                tb = session.scalar(tb_stmt)
+                if tb is None or tb.organisation_id != actor.organisation_id:
+                    raise CatDomainError(
+                        DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                        "Termbase not found.",
+                        http_status=404,
+                    )
+                if not is_org_manager(actor) and tb.id not in bound_tb_ids:
+                    raise CatDomainError(
+                        DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                        "Termbase not found.",
+                        http_status=404,
+                    )
+            elif tb_cascade:
+                primary_tb_id = tb_cascade[0].termbase.id
+                tb_stmt = (
+                    select(Termbase)
+                    .where(Termbase.id == primary_tb_id)
+                    .execution_options(populate_existing=True)
+                )
+                if is_pg:
+                    tb_stmt = tb_stmt.with_for_update()
+                tb = session.scalar(tb_stmt)
+                if tb is None or tb.organisation_id != actor.organisation_id:
+                    raise CatDomainError(
+                        DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+                        "Termbase not found.",
+                        http_status=404,
+                    )
+            else:
+                require_resource_management_permission(actor, "create project termbase")
+                if is_pg:
+                    proj = session.scalar(
+                        select(Project)
+                        .where(Project.id == proj.id)
+                        .execution_options(populate_existing=True)
+                        .with_for_update()
+                    )
+                    assert proj is not None
+
+        if tb is None:
+            tb = Termbase(
+                organisation_id=actor.organisation_id,
+                name=f"{proj.name} — Project Termbase",
+                description="Concept-oriented project glossary",
+            )
+            session.add(tb)
+            session.flush()
+            proj.primary_termbase_id = tb.id
+            sync_primary_resource_bindings(session, proj)
+
+        tgt_status = target_status.strip().lower()
+        if tgt_status not in {"preferred", "admitted", "forbidden"}:
+            tgt_status = "preferred"
+
+        concept = add_concept_with_terms(
+            session,
+            termbase=tb,
+            domain=domain.strip() or proj.domain,
+            definition=definition.strip(),
+            terms_input=[
+                {
+                    "locale": proj.source_locale,
+                    "term_text": clean_src,
+                    "status": "preferred",
+                    "part_of_speech": part_of_speech.strip(),
+                    "note": "",
+                },
+                {
+                    "locale": proj.target_locale,
+                    "term_text": clean_tgt,
+                    "status": tgt_status,
+                    "part_of_speech": part_of_speech.strip(),
+                    "note": note.strip(),
+                },
+            ],
+        )
+        record_audit_event(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=proj.id,
+            actor_id=actor.user_id,
+            action="termbase.quick_term_added",
+            entity_type="term_concept",
+            entity_id=concept.id,
+            summary=(
+                f"Added glossary concept '{clean_src}' -> "
+                f"'{clean_tgt}' ({tgt_status}) to '{tb.name}'."
+            ),
+            metadata={
+                "termbase_id": tb.id,
+                "actor_name": actor.display_name,
+                "actor_role": actor.role,
+            },
+        )
+        session.commit()
+        return {
+            "concept_id": concept.id,
+            "termbase_id": tb.id,
+            "termbase_name": tb.name,
+            "source_term": clean_src,
+            "target_term": clean_tgt,
+            "target_status": tgt_status,
+        }
+    except Exception:
+        session.rollback()
+        raise

@@ -162,8 +162,12 @@ from app.services.review_service import (
     toggle_segment_comment_resolution,
     validate_document_approval_gates,
 )
-from app.services.term_service import add_concept_with_terms
-from app.services.tm_service import upsert_tm_entry_from_confirmed_segment
+from app.services.term_service import add_concept_with_terms, quick_add_term_to_project
+from app.services.tm_service import (
+    create_manual_tm_entry,
+    update_manual_tm_entry,
+    upsert_tm_entry_from_confirmed_segment,
+)
 from app.storage.artifacts import ArtifactStore
 
 
@@ -1200,87 +1204,23 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        proj = require_project_access(session, project_id, actor)
-        tb_cascade = get_project_termbase_cascade(session, proj)
-        bound_tb_ids = {b.termbase.id for b in tb_cascade}
-
-        tb: Termbase | None = None
-        if payload.termbase_id:
-            tb = validate_org_termbase_reference(
-                session,
-                payload.termbase_id,
-                organisation_id=actor.organisation_id,
-            )
-            assert tb is not None
-            if not is_org_manager(actor) and tb.id not in bound_tb_ids:
-                raise CatDomainError(
-                    DiagnosticErrorCode.RESOURCE_NOT_FOUND,
-                    "Termbase not found.",
-                    http_status=404,
-                )
-        else:
-            if tb_cascade:
-                tb = tb_cascade[0].termbase
-            else:
-                require_resource_management_permission(actor, "create project termbase")
-                tb = Termbase(
-                    organisation_id=actor.organisation_id,
-                    name=f"{proj.name} — Project Termbase",
-                    description="Concept-oriented project glossary",
-                )
-                session.add(tb)
-                session.flush()
-                proj.primary_termbase_id = tb.id
-                sync_primary_resource_bindings(session, proj)
-
-        tgt_status = payload.target_status.strip().lower()
-        if tgt_status not in {"preferred", "admitted", "forbidden"}:
-            tgt_status = "preferred"
-
-        concept = add_concept_with_terms(
+        ensure_sqlite_immediate_write_tx(session)
+        actor = revalidate_live_actor(session, actor, settings)
+        return quick_add_term_to_project(
             session,
-            termbase=tb,
-            domain=payload.domain.strip() or proj.domain,
-            definition=payload.definition.strip(),
-            terms_input=[
-                {
-                    "locale": proj.source_locale,
-                    "term_text": payload.source_term.strip(),
-                    "status": "preferred",
-                    "part_of_speech": payload.part_of_speech.strip(),
-                    "note": "",
-                },
-                {
-                    "locale": proj.target_locale,
-                    "term_text": payload.target_term.strip(),
-                    "status": tgt_status,
-                    "part_of_speech": payload.part_of_speech.strip(),
-                    "note": payload.note.strip(),
-                },
-            ],
+            project_id=project_id,
+            source_term=payload.source_term,
+            target_term=payload.target_term,
+            target_status=payload.target_status,
+            domain=payload.domain,
+            definition=payload.definition,
+            part_of_speech=payload.part_of_speech,
+            note=payload.note,
+            termbase_id=payload.termbase_id,
+            actor=actor,
+            settings=settings,
+            _actor_revalidated=True,
         )
-        record_audit_event(
-            session,
-            organisation_id=actor.organisation_id,
-            project_id=proj.id,
-            actor_id=actor.user_id,
-            action="termbase.quick_term_added",
-            entity_type="term_concept",
-            entity_id=concept.id,
-            summary=(
-                f"Added glossary concept '{payload.source_term.strip()}' -> "
-                f"'{payload.target_term.strip()}' ({tgt_status}) to '{tb.name}'."
-            ),
-        )
-        session.commit()
-        return {
-            "concept_id": concept.id,
-            "termbase_id": tb.id,
-            "termbase_name": tb.name,
-            "source_term": payload.source_term.strip(),
-            "target_term": payload.target_term.strip(),
-            "target_status": tgt_status,
-        }
 
     @router.post("/api/v1/projects/{project_id}/archive")
     def archive_project(
@@ -2376,50 +2316,18 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        require_resource_management_permission(actor, "add TM entry")
-        tm = session.get(TranslationMemory, tm_id)
-        if tm is None or tm.organisation_id != actor.organisation_id:
-            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Translation memory not found.", http_status=404)
-        src_plain = render_plain_text(payload.source_text.strip())
-        tgt_plain = render_plain_text(payload.target_text.strip())
-        src_norm = normalize_for_matching(src_plain, tm.source_locale)
-        entry = TmEntry(
-            tm_id=tm.id,
-            organisation_id=actor.organisation_id,
-            source_locale=tm.source_locale,
-            target_locale=tm.target_locale,
-            source_text=payload.source_text.strip(),
-            target_text=payload.target_text.strip(),
-            source_plain=src_plain,
-            target_plain=tgt_plain,
-            source_norm=src_norm,
-            source_hash=compute_source_hash(src_norm),
-            context_hash=None,
-            tag_signature=compute_tag_signature(payload.source_text.strip()),
-            status=payload.status if payload.status in {"approved", "unapproved", "deprecated"} else "approved",
-            origin="human",
-            provenance_json={"added_by": actor.user_id},
-            usage_count=1,
+        ensure_sqlite_immediate_write_tx(session)
+        actor = revalidate_live_actor(session, actor, settings)
+        return create_manual_tm_entry(
+            session,
+            tm_id=tm_id,
+            source_text=payload.source_text,
+            target_text=payload.target_text,
+            status=payload.status or "approved",
+            actor=actor,
+            settings=settings,
+            _actor_revalidated=True,
         )
-        session.add(entry)
-        session.flush()
-        if session.get_bind().dialect.name == "sqlite":
-            session.execute(
-                text(
-                    "INSERT INTO tm_entries_fts (entry_id, tm_id, source_locale, target_locale, source_norm, target_plain) "
-                    "VALUES (:eid, :tmid, :sloc, :tloc, :snorm, :tplain)"
-                ),
-                {
-                    "eid": entry.id,
-                    "tmid": tm.id,
-                    "sloc": entry.source_locale,
-                    "tloc": entry.target_locale,
-                    "snorm": entry.source_norm,
-                    "tplain": entry.target_plain,
-                },
-            )
-        session.commit()
-        return {"id": entry.id, "status": entry.status}
 
     @router.patch("/api/v1/tms/{tm_id}/entries/{entry_id}")
     def update_tm_entry(
@@ -2429,38 +2337,19 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        require_resource_management_permission(actor, "edit TM entry")
-        entry = session.get(TmEntry, entry_id)
-        if entry is None or entry.tm_id != tm_id or entry.organisation_id != actor.organisation_id:
-            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "TM entry not found.", http_status=404)
-        entry.source_text = payload.source_text.strip()
-        entry.target_text = payload.target_text.strip()
-        entry.source_plain = render_plain_text(entry.source_text)
-        entry.target_plain = render_plain_text(entry.target_text)
-        entry.source_norm = normalize_for_matching(entry.source_plain, entry.source_locale)
-        entry.source_hash = compute_source_hash(entry.source_norm)
-        entry.tag_signature = compute_tag_signature(entry.source_text)
-        if payload.status in {"approved", "unapproved", "deprecated"}:
-            entry.status = payload.status
-        entry.updated_at = utcnow()
-        if session.get_bind().dialect.name == "sqlite":
-            session.execute(text("DELETE FROM tm_entries_fts WHERE entry_id = :eid"), {"eid": entry.id})
-            session.execute(
-                text(
-                    "INSERT INTO tm_entries_fts (entry_id, tm_id, source_locale, target_locale, source_norm, target_plain) "
-                    "VALUES (:eid, :tmid, :sloc, :tloc, :snorm, :tplain)"
-                ),
-                {
-                    "eid": entry.id,
-                    "tmid": entry.tm_id,
-                    "sloc": entry.source_locale,
-                    "tloc": entry.target_locale,
-                    "snorm": entry.source_norm,
-                    "tplain": entry.target_plain,
-                },
-            )
-        session.commit()
-        return {"id": entry.id, "status": entry.status}
+        ensure_sqlite_immediate_write_tx(session)
+        actor = revalidate_live_actor(session, actor, settings)
+        return update_manual_tm_entry(
+            session,
+            tm_id=tm_id,
+            entry_id=entry_id,
+            source_text=payload.source_text,
+            target_text=payload.target_text,
+            status=payload.status,
+            actor=actor,
+            settings=settings,
+            _actor_revalidated=True,
+        )
 
     @router.delete("/api/v1/tms/{tm_id}/entries/{entry_id}")
     def delete_tm_entry(
