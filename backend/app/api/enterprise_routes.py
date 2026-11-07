@@ -127,6 +127,7 @@ from app.security.permissions import (
     validate_org_user_assignment,
 )
 from app.services.audit_service import record_audit_event
+from app.services.login_abuse_service import authenticate_with_login_abuse_protection
 from app.services.document_service import (
     get_document_details,
     get_documents_details_batch,
@@ -224,76 +225,21 @@ def build_enterprise_router(
         request: Request,
         session: Session = Depends(get_db),
     ) -> dict[str, Any]:
-        client_meta = extract_client_request_metadata(request, settings)
-        email_norm = payload.email.strip().lower()
-        user = session.scalar(select(User).where(func.lower(User.email) == email_norm))
-        if user is None or not verify_password(payload.password, user.password_hash):
-            record_auth_security_event(
-                session,
-                settings,
-                event_type="auth.login.failed_invalid_credentials",
-                outcome="failure",
-                organisation_id=user.organisation_id if user is not None else None,
-                user_id=user.id if user is not None else None,
-                email_for_hmac=email_norm,
-                client_meta=client_meta,
-                metadata={"reason": "unknown_account" if user is None else "invalid_password"},
-            )
-            session.commit()
-            raise CatDomainError(
-                DiagnosticErrorCode.AUTHORIZATION_DENIED,
-                "Invalid email address or password.",
-                stage=ProcessingStage.UPLOAD_STREAM,
-                http_status=401,
-                recovery_hint="Verify your email and password and try again.",
-            )
-        if not user.is_active:
-            record_auth_security_event(
-                session,
-                settings,
-                event_type="auth.login.failed_inactive_account",
-                outcome="denied",
-                organisation_id=user.organisation_id,
-                user_id=user.id,
-                email_for_hmac=user.email,
-                client_meta=client_meta,
-            )
-            session.commit()
-            raise CatDomainError(
-                DiagnosticErrorCode.AUTHORIZATION_DENIED,
-                "This user account has been deactivated by an administrator.",
-                stage=ProcessingStage.UPLOAD_STREAM,
-                http_status=403,
-            )
-
-        raw_token, sess_row = create_user_session(
-            session,
-            user,
-            settings,
-            ip_masked=client_meta.ip_masked,
-            user_agent_summary=client_meta.user_agent_summary,
-        )
-        record_auth_security_event(
+        auth_result = authenticate_with_login_abuse_protection(
             session,
             settings,
-            event_type="auth.login.succeeded",
-            outcome="success",
-            organisation_id=user.organisation_id,
-            user_id=user.id,
-            actor_id=user.id,
-            session_id=sess_row.id,
-            email_for_hmac=user.email,
-            client_meta=client_meta,
-            metadata={"role": user.role},
+            raw_email=payload.email,
+            raw_password=payload.password,
+            request=request,
         )
-        session.commit()
+        sess_row = auth_result.session_row
         return {
-            "access_token": raw_token,
+            "access_token": auth_result.raw_token,
             "token_type": "bearer",
             "session_id": sess_row.id,
             "expires_at": sess_row.expires_at.isoformat(),
             "idle_expires_at": session_idle_expires_at(sess_row, settings).isoformat(),
-            "user": _serialize_user(user),
+            "user": _serialize_user(auth_result.user),
         }
 
     @router.post("/api/v1/auth/logout")

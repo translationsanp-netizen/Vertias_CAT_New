@@ -158,6 +158,63 @@ class AuthSecurityEvent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
+class LoginRateLimitBucket(Base):
+    """Database-backed atomic login rate-limit & progressive lockout state (P0-B WP-2).
+
+    Keyed strictly by domain-separated 64-character hex HMAC-SHA256 digests so raw emails,
+    passwords, hashes, tokens, and unmasked IP addresses are never persisted here.
+    """
+
+    __tablename__ = "login_rate_limit_buckets"
+    __table_args__ = (
+        UniqueConstraint("scope", "bucket_key", name="uq_login_rl_buckets_scope_key"),
+        CheckConstraint(
+            "scope IN ('account', 'ip', 'account_ip')",
+            name="ck_login_rl_buckets_scope",
+        ),
+        CheckConstraint(
+            "length(bucket_key) = 64",
+            name="ck_login_rl_buckets_key_len",
+        ),
+        CheckConstraint(
+            "failure_count >= 0 AND in_flight_count >= 0 AND strike_level >= 0 AND blocked_count >= 0",
+            name="ck_login_rl_buckets_non_negative",
+        ),
+        Index("ix_login_rl_buckets_expires_at", "expires_at"),
+        Index("ix_login_rl_buckets_restricted_until", "restricted_until"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    scope: Mapped[str] = mapped_column(String(24), nullable=False)
+    bucket_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    failure_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    in_flight_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    strike_level: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    blocked_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    window_started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    in_flight_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_failure_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    restricted_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_blocked_audit_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
 class TranslationMemory(Base):
     __tablename__ = "translation_memories"
 

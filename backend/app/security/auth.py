@@ -29,17 +29,24 @@ from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, Processi
 from app.services.security_audit_service import sanitize_user_agent
 
 
+SCRYPT_N = 2**13
+SCRYPT_R = 8
+SCRYPT_P = 1
+SCRYPT_DKLEN = 32
+SCRYPT_SALT_BYTES = 16
+
+
 def hash_password(password: str) -> str:
-    salt = secrets.token_hex(16)
+    salt = secrets.token_hex(SCRYPT_SALT_BYTES)
     derived = hashlib.scrypt(
         password.encode("utf-8"),
         salt=bytes.fromhex(salt),
-        n=2**13,
-        r=8,
-        p=1,
-        dklen=32,
+        n=SCRYPT_N,
+        r=SCRYPT_R,
+        p=SCRYPT_P,
+        dklen=SCRYPT_DKLEN,
     )
-    return f"scrypt$8192$8$1${salt}${derived.hex()}"
+    return f"scrypt${SCRYPT_N}${SCRYPT_R}${SCRYPT_P}${salt}${derived.hex()}"
 
 
 def verify_password(password: str, stored_hash: str | None) -> bool:

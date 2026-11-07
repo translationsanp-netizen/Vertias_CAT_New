@@ -10,7 +10,8 @@ import {
   setStoredSessionToken,
 } from "../api/client";
 import { App } from "../App";
-import type { AuthMeResponse, DashboardData, UserRole } from "../types/cat";
+import { formatSafeAuthError } from "../auth/AuthContext";
+import { ApiClientError, type AuthMeResponse, type DashboardData, type UserRole } from "../types/cat";
 
 const originalFetch = globalThis.fetch;
 
@@ -828,5 +829,22 @@ describe("Enterprise Authentication, Route Guard, RBAC & Upload Bearer Security"
     await screen.findByTestId("login-page");
     expect(window.location.pathname).toBe("/login");
     expect(getStoredSessionToken()).toBeNull();
+  });
+
+  it("WP-2: formatSafeAuthError maps 401/403/429 uniformly without disclosing account or lockout state", () => {
+    const err401 = new ApiClientError(401, {}, "Invalid email address or password.");
+    const err403 = new ApiClientError(403, {}, "Deactivated");
+    const err429 = new ApiClientError(429, {}, "Too many requests");
+    const err503 = new ApiClientError(503, {}, "Authentication service is temporarily unavailable.");
+
+    const msg401 = formatSafeAuthError(err401);
+    expect(msg401).toBe(
+      "Invalid email address or password. Please verify your credentials and try again."
+    );
+    expect(formatSafeAuthError(err403)).toBe(msg401);
+    expect(formatSafeAuthError(err429)).toBe(msg401);
+    expect(formatSafeAuthError(err503)).toBe(
+      "Unable to reach the authentication service. Please try again in a moment."
+    );
   });
 });

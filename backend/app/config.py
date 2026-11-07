@@ -7,7 +7,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 def _resolve_repo_root() -> Path:
@@ -112,16 +112,42 @@ class Settings(BaseSettings):
     # Concurrency & soft lease settings (Report §20.2)
     segment_lease_seconds: int = 120
 
-    # Authentication & security mode (Directive Area N & P0-B WP-1)
+    # Authentication & security mode (Directive Area N & P0-B WP-1 / WP-2)
     session_secret: str = DEFAULT_DEV_SESSION_SECRET
     session_ttl_hours: int = 24 * 7
     session_idle_timeout_seconds: int = 12 * 3600  # 12 hours server-enforced idle expiry
     session_activity_touch_interval_seconds: int = 300  # 5-minute write throttle for last_active_at
     security_audit_hmac_secret: str = ""  # Optional dedicated root key; otherwise domain-derived from session_secret
+    login_rate_limit_hmac_secret: str = ""  # Optional dedicated root key for WP-2 login abuse HMAC buckets
     trust_proxy_headers: bool = False  # Only trust X-Forwarded-For / CF-Connecting-IP when behind verified proxy
     trusted_proxy_cidrs: str = ""  # Optional comma-separated proxy CIDRs allowed to supply forwarded client IPs
     require_authenticated_session: bool = False
     allow_dev_actor_header: bool = True
+
+    # Enterprise login abuse protection (P0-B WP-2)
+    login_account_ip_max_attempts: int = 5
+    login_account_ip_elevated_max_attempts: int = 2
+    login_account_ip_window_seconds: int = 900
+    login_account_ip_lockout_base_seconds: int = 60
+    login_account_ip_lockout_max_seconds: int = 900
+
+    login_ip_max_attempts: int = 20
+    login_ip_window_seconds: int = 900
+    login_ip_lockout_base_seconds: int = 60
+    login_ip_lockout_max_seconds: int = 900
+
+    login_account_elevated_threshold: int = 10
+    login_account_max_attempts: int = 25
+    login_account_window_seconds: int = 300
+    login_account_lockout_base_seconds: int = 30
+    login_account_lockout_max_seconds: int = 120
+
+    login_escalation_window_seconds: int = 3600
+    login_rate_limit_retention_seconds: int = 86400
+    login_rate_limit_cleanup_interval_seconds: int = 60
+    login_rate_limit_cleanup_batch_size: int = 200
+    login_blocked_audit_interval_seconds: int = 60
+    login_in_flight_ttl_seconds: int = 30
 
     # Default standalone tenant/user bootstrap
     default_org_id: str = "00000000-0000-4000-8000-000000000001"
@@ -173,6 +199,156 @@ class Settings(BaseSettings):
             networks.append(net)
         return tuple(networks)
 
+    @staticmethod
+    def _is_placeholder_or_weak_secret(raw_secret: str) -> bool:
+        trimmed = raw_secret.strip()
+        lowered = trimmed.lower()
+        return (
+            len(trimmed) < 32
+            or trimmed == DEFAULT_DEV_SESSION_SECRET
+            or (trimmed.startswith("<") and trimmed.endswith(">"))
+            or "replace_with" in lowered
+            or "changeme" in lowered
+        )
+
+    def validate_login_abuse_configuration(self) -> None:
+        """Eagerly reject unsafe, negative, zero, inverted, or weak WP-2 rate-limit settings."""
+        positive_bounds: tuple[tuple[str, int, int, int], ...] = (
+            ("TMU_CAT_LOGIN_ACCOUNT_IP_MAX_ATTEMPTS", self.login_account_ip_max_attempts, 1, 10_000),
+            (
+                "TMU_CAT_LOGIN_ACCOUNT_IP_ELEVATED_MAX_ATTEMPTS",
+                self.login_account_ip_elevated_max_attempts,
+                1,
+                10_000,
+            ),
+            ("TMU_CAT_LOGIN_ACCOUNT_IP_WINDOW_SECONDS", self.login_account_ip_window_seconds, 5, 86_400),
+            (
+                "TMU_CAT_LOGIN_ACCOUNT_IP_LOCKOUT_BASE_SECONDS",
+                self.login_account_ip_lockout_base_seconds,
+                1,
+                86_400,
+            ),
+            (
+                "TMU_CAT_LOGIN_ACCOUNT_IP_LOCKOUT_MAX_SECONDS",
+                self.login_account_ip_lockout_max_seconds,
+                1,
+                86_400,
+            ),
+            ("TMU_CAT_LOGIN_IP_MAX_ATTEMPTS", self.login_ip_max_attempts, 1, 100_000),
+            ("TMU_CAT_LOGIN_IP_WINDOW_SECONDS", self.login_ip_window_seconds, 5, 86_400),
+            ("TMU_CAT_LOGIN_IP_LOCKOUT_BASE_SECONDS", self.login_ip_lockout_base_seconds, 1, 86_400),
+            ("TMU_CAT_LOGIN_IP_LOCKOUT_MAX_SECONDS", self.login_ip_lockout_max_seconds, 1, 86_400),
+            (
+                "TMU_CAT_LOGIN_ACCOUNT_ELEVATED_THRESHOLD",
+                self.login_account_elevated_threshold,
+                1,
+                100_000,
+            ),
+            ("TMU_CAT_LOGIN_ACCOUNT_MAX_ATTEMPTS", self.login_account_max_attempts, 1, 100_000),
+            ("TMU_CAT_LOGIN_ACCOUNT_WINDOW_SECONDS", self.login_account_window_seconds, 5, 86_400),
+            (
+                "TMU_CAT_LOGIN_ACCOUNT_LOCKOUT_BASE_SECONDS",
+                self.login_account_lockout_base_seconds,
+                1,
+                3_600,
+            ),
+            (
+                "TMU_CAT_LOGIN_ACCOUNT_LOCKOUT_MAX_SECONDS",
+                self.login_account_lockout_max_seconds,
+                1,
+                3_600,
+            ),
+            ("TMU_CAT_LOGIN_ESCALATION_WINDOW_SECONDS", self.login_escalation_window_seconds, 10, 604_800),
+            (
+                "TMU_CAT_LOGIN_RATE_LIMIT_RETENTION_SECONDS",
+                self.login_rate_limit_retention_seconds,
+                60,
+                2_592_000,
+            ),
+            (
+                "TMU_CAT_LOGIN_RATE_LIMIT_CLEANUP_INTERVAL_SECONDS",
+                self.login_rate_limit_cleanup_interval_seconds,
+                1,
+                86_400,
+            ),
+            (
+                "TMU_CAT_LOGIN_RATE_LIMIT_CLEANUP_BATCH_SIZE",
+                self.login_rate_limit_cleanup_batch_size,
+                1,
+                10_000,
+            ),
+            (
+                "TMU_CAT_LOGIN_BLOCKED_AUDIT_INTERVAL_SECONDS",
+                self.login_blocked_audit_interval_seconds,
+                1,
+                3_600,
+            ),
+            ("TMU_CAT_LOGIN_IN_FLIGHT_TTL_SECONDS", self.login_in_flight_ttl_seconds, 5, 300),
+        )
+        for env_name, val, min_val, max_val in positive_bounds:
+            if isinstance(val, bool) or val < min_val or val > max_val:
+                raise ValueError(
+                    f"Invalid {env_name}={val!r}: expected integer in [{min_val}, {max_val}]."
+                )
+
+        if self.login_account_ip_elevated_max_attempts > self.login_account_ip_max_attempts:
+            raise ValueError(
+                "TMU_CAT_LOGIN_ACCOUNT_IP_ELEVATED_MAX_ATTEMPTS cannot exceed "
+                "TMU_CAT_LOGIN_ACCOUNT_IP_MAX_ATTEMPTS."
+            )
+        if self.login_account_elevated_threshold > self.login_account_max_attempts:
+            raise ValueError(
+                "TMU_CAT_LOGIN_ACCOUNT_ELEVATED_THRESHOLD cannot exceed "
+                "TMU_CAT_LOGIN_ACCOUNT_MAX_ATTEMPTS."
+            )
+        if self.login_account_ip_lockout_base_seconds > self.login_account_ip_lockout_max_seconds:
+            raise ValueError(
+                "TMU_CAT_LOGIN_ACCOUNT_IP_LOCKOUT_BASE_SECONDS cannot exceed "
+                "TMU_CAT_LOGIN_ACCOUNT_IP_LOCKOUT_MAX_SECONDS."
+            )
+        if self.login_ip_lockout_base_seconds > self.login_ip_lockout_max_seconds:
+            raise ValueError(
+                "TMU_CAT_LOGIN_IP_LOCKOUT_BASE_SECONDS cannot exceed "
+                "TMU_CAT_LOGIN_IP_LOCKOUT_MAX_SECONDS."
+            )
+        if self.login_account_lockout_base_seconds > self.login_account_lockout_max_seconds:
+            raise ValueError(
+                "TMU_CAT_LOGIN_ACCOUNT_LOCKOUT_BASE_SECONDS cannot exceed "
+                "TMU_CAT_LOGIN_ACCOUNT_LOCKOUT_MAX_SECONDS."
+            )
+
+        max_window = max(
+            self.login_account_ip_window_seconds,
+            self.login_ip_window_seconds,
+            self.login_account_window_seconds,
+        )
+        if self.login_escalation_window_seconds < max_window:
+            raise ValueError(
+                "TMU_CAT_LOGIN_ESCALATION_WINDOW_SECONDS must be >= the largest login rate-limit window."
+            )
+        max_lockout = max(
+            self.login_account_ip_lockout_max_seconds,
+            self.login_ip_lockout_max_seconds,
+            self.login_account_lockout_max_seconds,
+        )
+        if self.login_rate_limit_retention_seconds < max(self.login_escalation_window_seconds, max_lockout):
+            raise ValueError(
+                "TMU_CAT_LOGIN_RATE_LIMIT_RETENTION_SECONDS must be >= escalation window and max lockout duration."
+            )
+
+        if self.login_rate_limit_hmac_secret and self._is_placeholder_or_weak_secret(
+            self.login_rate_limit_hmac_secret
+        ):
+            raise ValueError(
+                "Invalid TMU_CAT_LOGIN_RATE_LIMIT_HMAC_SECRET: must be at least 32 random, "
+                "non-placeholder, non-default characters when set."
+            )
+
+    @model_validator(mode="after")
+    def _validate_eager_invariants(self) -> Settings:
+        self.validate_login_abuse_configuration()
+        return self
+
     def validate_deployment_security(self) -> None:
         """Fail fast if staging/production boots with insecure dev defaults or invalid proxy/R2 config."""
         if self.session_ttl_hours < 1:
@@ -181,6 +357,8 @@ class Settings(BaseSettings):
             raise ValueError("TMU_CAT_SESSION_IDLE_TIMEOUT_SECONDS must be positive.")
         if self.session_activity_touch_interval_seconds < 1:
             raise ValueError("TMU_CAT_SESSION_ACTIVITY_TOUCH_INTERVAL_SECONDS must be positive.")
+
+        self.validate_login_abuse_configuration()
 
         # Validate all configured trusted proxy CIDRs eagerly at startup in every environment.
         trusted_networks = self.parsed_trusted_proxy_networks()
@@ -235,10 +413,23 @@ class Settings(BaseSettings):
                 raise ValueError(
                     f"Refusing to start in '{self.environment}' with wildcard or empty TMU_CAT_CORS_ORIGINS."
                 )
-            if self.security_audit_hmac_secret and len(self.security_audit_hmac_secret.strip()) < 32:
+            if self.security_audit_hmac_secret and self._is_placeholder_or_weak_secret(
+                self.security_audit_hmac_secret
+            ):
                 raise ValueError(
-                    f"Refusing to start in '{self.environment}' with short "
+                    f"Refusing to start in '{self.environment}' with weak or placeholder "
                     "TMU_CAT_SECURITY_AUDIT_HMAC_SECRET (minimum 32 random characters required when set)."
+                )
+            if self.login_rate_limit_hmac_secret and self._is_placeholder_or_weak_secret(
+                self.login_rate_limit_hmac_secret
+            ):
+                raise ValueError(
+                    f"Refusing to start in '{self.environment}' with weak or placeholder "
+                    "TMU_CAT_LOGIN_RATE_LIMIT_HMAC_SECRET (minimum 32 random characters required when set)."
+                )
+            if self._is_placeholder_or_weak_secret(self.session_secret):
+                raise ValueError(
+                    f"Refusing to start in '{self.environment}' with placeholder or weak TMU_CAT_SESSION_SECRET."
                 )
             if self.trust_proxy_headers and not trusted_networks:
                 raise ValueError(

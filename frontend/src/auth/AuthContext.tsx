@@ -95,11 +95,8 @@ export function resolvePostLoginDestination(
 
 export function formatSafeAuthError(err: unknown): string {
   if (err instanceof ApiClientError) {
-    if (err.status === 401) {
+    if (err.status === 401 || err.status === 403 || err.status === 429) {
       return "Invalid email address or password. Please verify your credentials and try again.";
-    }
-    if (err.status === 403) {
-      return "This user account has been deactivated by an administrator.";
     }
     if (err.status === 400 || err.status === 422) {
       return "Please enter a valid workspace email address and password.";

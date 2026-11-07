@@ -886,14 +886,13 @@ def test_wp1_security_audit_completeness_secret_redaction_activity_isolation_and
             ).status_code
             == 200
         )
-        # Attempt login while deactivated -> 403 + `auth.login.failed_inactive_account`
-        assert (
-            client.post(
-                "/api/v1/auth/login",
-                json={"email": "translator@tmu.local", "password": reset_tr_pw},
-            ).status_code
-            == 403
+        # Attempt login while deactivated -> uniform 401 (WP-2 enumeration resistance) + `auth.login.failed_inactive_account`
+        deact_login_res = client.post(
+            "/api/v1/auth/login",
+            json={"email": "translator@tmu.local", "password": reset_tr_pw},
         )
+        assert deact_login_res.status_code == 401
+        assert deact_login_res.json()["message"] == "Invalid email address or password."
         # Admin session revoke on Org B user by Org B admin (to create cross-org event)
         _, ad_b_hdr, _ = _login(client, "admin_b@orgb.local")
         assert (
