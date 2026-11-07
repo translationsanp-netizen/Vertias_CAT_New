@@ -651,6 +651,8 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        ensure_sqlite_immediate_write_tx(session)
+        actor = revalidate_live_actor(session, actor, settings)
         return pretranslate_document_from_tm(
             session,
             document_id=document_id,
@@ -659,6 +661,8 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             overwrite_drafts=payload.overwrite_drafts,
             propagate_repetitions=payload.propagate_repetitions,
             actor=actor,
+            settings=settings,
+            _actor_revalidated=True,
         )
 
     @app.post("/api/v1/documents/{document_id}/replace")
@@ -668,6 +672,9 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        if not payload.preview_only:
+            ensure_sqlite_immediate_write_tx(session)
+        actor = revalidate_live_actor(session, actor, settings)
         return find_and_replace_in_document(
             session,
             document_id=document_id,
@@ -680,6 +687,8 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             preview_only=payload.preview_only,
             keep_confirmed=payload.keep_confirmed,
             actor=actor,
+            settings=settings,
+            _actor_revalidated=True,
         )
 
     @app.get("/api/v1/documents/{document_id}/preview")

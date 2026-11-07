@@ -63,7 +63,11 @@ from app.domain.tracked_changes import (
     remap_pending_changes_across_edit,
 )
 from app.qa.engine import evaluate_document_inconsistencies, evaluate_segment_qa
-from app.security.auth import ActorContext, ensure_sqlite_immediate_write_tx
+from app.security.auth import (
+    ActorContext,
+    ensure_sqlite_immediate_write_tx,
+    revalidate_live_actor,
+)
 from app.security.permissions import REVIEW_CAPABLE_ROLES, assert_segment_access
 from app.services.audit_service import record_audit_event
 from app.services.document_service import resolve_document_and_version
@@ -1161,297 +1165,331 @@ def find_and_replace_in_document(
     preview_only: bool = False,
     keep_confirmed: bool = False,
     actor: ActorContext,
+    settings: Settings | None = None,
+    _actor_revalidated: bool = False,
 ) -> dict[str, Any]:
     """Search source/target or execute tag-safe AST text replacement across target segments."""
-    if not find_text:
-        raise CatDomainError(
-            DiagnosticErrorCode.TAG_SYNTAX_INVALID,
-            "Search text (`find_text`) cannot be empty.",
-            http_status=400,
-        )
-    side = search_in.strip().lower()
-    if side not in {"source", "target"}:
-        raise CatDomainError(
-            DiagnosticErrorCode.TAG_SYNTAX_INVALID,
-            "search_in must be 'source' or 'target'.",
-            http_status=400,
-        )
-    if not preview_only and side != "target":
-        raise CatDomainError(
-            DiagnosticErrorCode.TAG_SYNTAX_INVALID,
-            "Replacements can only be applied to 'target' translations, never immutable source segments.",
-            http_status=422,
-        )
-    if not preview_only and _TAG_LIKE_INJECTION_RE.search(replace_text):
-        raise CatDomainError(
-            DiagnosticErrorCode.TAG_SYNTAX_INVALID,
-            "Replacement text cannot contain inline CAT tag syntax (<gN>, <xN/>, <phN/>).",
-            http_status=422,
-        )
-
-    doc, sfv = resolve_document_and_version(session, document_id, actor)
     if not preview_only:
-        assert_document_mutable_for_edit(session, sfv, document_id=doc.id)
-        if sfv.workflow_status == "approved":
+        ensure_sqlite_immediate_write_tx(session)
+    if settings is not None and not _actor_revalidated:
+        actor = revalidate_live_actor(session, actor, settings)
+
+    try:
+        if not find_text:
             raise CatDomainError(
-                DiagnosticErrorCode.WORKFLOW_STATE_INVALID if hasattr(DiagnosticErrorCode, "WORKFLOW_STATE_INVALID") else DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,
-                "Document is approved; reopen workflow before applying batch Find & Replace.",
-                http_status=409,
+                DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+                "Search text (`find_text`) cannot be empty.",
+                http_status=400,
+            )
+        side = search_in.strip().lower()
+        if side not in {"source", "target"}:
+            raise CatDomainError(
+                DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+                "search_in must be 'source' or 'target'.",
+                http_status=400,
+            )
+        if not preview_only and side != "target":
+            raise CatDomainError(
+                DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+                "Replacements can only be applied to 'target' translations, never immutable source segments.",
+                http_status=422,
+            )
+        if not preview_only and _TAG_LIKE_INJECTION_RE.search(replace_text):
+            raise CatDomainError(
+                DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+                "Replacement text cannot contain inline CAT tag syntax (<gN>, <xN/>, <phN/>).",
+                http_status=422,
             )
 
-    project = session.get(Project, sfv.project_id)
-    assert project is not None
-
-    pattern = _build_search_regex(find_text, match_case=match_case, whole_word=whole_word)
-
-    segments = session.scalars(
-        select(Segment)
-        .where(Segment.document_id == doc.id)
-        .options(selectinload(Segment.inline_tags), selectinload(Segment.qa_findings))
-        .order_by(Segment.ordinal.asc())
-    ).all()
-
-    allowed_ids = set(segment_ids) if segment_ids else None
-    matched_items: list[dict[str, Any]] = []
-    total_matches = 0
-    replacements_made = 0
-    skipped_locked = 0
-
-    tb_cascade = get_project_termbase_cascade(session, project)
-    term_matcher = (
-        build_termbase_matcher(
+        is_pg = session.get_bind().dialect.name == "postgresql"
+        doc, sfv = resolve_document_and_version(
             session,
-            termbase_ids=[b.termbase.id for b in tb_cascade],
-            source_locale=project.source_locale,
-            target_locale=project.target_locale,
+            document_id,
+            actor,
+            refresh_existing=True,
+            lock_sfv_for_update=not preview_only,
         )
-        if not preview_only
-        else None
-    )
+        if not preview_only:
+            assert_document_mutable_for_edit(
+                session,
+                sfv,
+                document_id=doc.id,
+                rollback_on_error=True,
+            )
+            if sfv.workflow_status == "approved":
+                raise CatDomainError(
+                    DiagnosticErrorCode.WORKFLOW_STATE_INVALID if hasattr(DiagnosticErrorCode, "WORKFLOW_STATE_INVALID") else DiagnosticErrorCode.CONFIRM_BLOCKED_BY_QA,
+                    "Document is approved; reopen workflow before applying batch Find & Replace.",
+                    http_status=409,
+                )
 
-    batch_key = f"replace:{uuid.uuid4().hex[:16]}"
-    modified_segments: list[Segment] = []
+        pattern = _build_search_regex(find_text, match_case=match_case, whole_word=whole_word)
 
-    for seg in segments:
-        if allowed_ids is not None and seg.id not in allowed_ids:
-            continue
+        with session.no_autoflush:
+            project = session.scalar(
+                select(Project)
+                .where(Project.id == sfv.project_id)
+                .execution_options(populate_existing=True)
+            )
+            assert project is not None
 
-        if side == "source":
-            hits = list(pattern.finditer(seg.source_plain))
-            if hits:
-                total_matches += len(hits)
+            seg_stmt = (
+                select(Segment)
+                .where(Segment.document_id == doc.id)
+                .options(selectinload(Segment.inline_tags), selectinload(Segment.qa_findings))
+                .order_by(Segment.ordinal.asc())
+                .execution_options(populate_existing=True)
+            )
+            if not preview_only and is_pg:
+                seg_stmt = seg_stmt.with_for_update()
+            segments = session.scalars(seg_stmt).all()
+
+            tb_cascade = get_project_termbase_cascade(session, project)
+            term_matcher = (
+                build_termbase_matcher(
+                    session,
+                    termbase_ids=[b.termbase.id for b in tb_cascade],
+                    source_locale=project.source_locale,
+                    target_locale=project.target_locale,
+                )
+                if not preview_only
+                else None
+            )
+
+        allowed_ids = set(segment_ids) if segment_ids else None
+        matched_items: list[dict[str, Any]] = []
+        total_matches = 0
+        replacements_made = 0
+        skipped_locked = 0
+
+        batch_key = f"replace:{uuid.uuid4().hex[:16]}"
+        modified_segments: list[Segment] = []
+
+        for seg in segments:
+            if allowed_ids is not None and seg.id not in allowed_ids:
+                continue
+
+            if side == "source":
+                hits = list(pattern.finditer(seg.source_plain))
+                if hits:
+                    total_matches += len(hits)
+                    matched_items.append(
+                        {
+                            "segment_id": seg.id,
+                            "ordinal": seg.ordinal,
+                            "match_count": len(hits),
+                            "status": seg.status,
+                            "preview_before": seg.source_plain,
+                            "preview_after": seg.source_plain,
+                        }
+                    )
+                continue
+
+            # Target search / replace via AST so inline tags (<g1>, <x1/>, <ph1/>) are never touched
+            if not seg.current_target_text:
+                continue
+            ast, ast_issues = parse_tagged_text_to_ast(seg.current_target_text)
+            if ast is None or ast_issues:
+                continue
+
+            new_ast, count_in_seg = _replace_in_ast_text_nodes(ast, pattern, replace_text)
+            if count_in_seg == 0:
+                continue
+
+            total_matches += count_in_seg
+            is_locked_for_actor = seg.status == "locked" or (
+                seg.status == "reviewed" and actor.role == "translator"
+            )
+            if is_locked_for_actor:
+                skipped_locked += 1
                 matched_items.append(
                     {
                         "segment_id": seg.id,
                         "ordinal": seg.ordinal,
-                        "match_count": len(hits),
+                        "match_count": count_in_seg,
                         "status": seg.status,
-                        "preview_before": seg.source_plain,
-                        "preview_after": seg.source_plain,
+                        "skipped_locked": True,
+                        "preview_before": seg.current_target_plain,
+                        "preview_after": seg.current_target_plain,
                     }
                 )
-            continue
+                continue
 
-        # Target search / replace via AST so inline tags (<g1>, <x1/>, <ph1/>) are never touched
-        if not seg.current_target_text:
-            continue
-        ast, ast_issues = parse_tagged_text_to_ast(seg.current_target_text)
-        if ast is None or ast_issues:
-            continue
+            new_target_text = _serialize_ast_nodes(new_ast)
+            tag_specs = _inline_tags_to_specs(seg.inline_tags)
+            tag_lookup = {t.tag_code: t for t in tag_specs if t.kind != "close"}
+            tag_validation = validate_target_tags(tag_specs, new_target_text)
+            if any(ti.severity == "error" for ti in tag_validation):
+                # Refuse any replacement that would invalidate inline tags
+                skipped_locked += 1
+                continue
 
-        new_ast, count_in_seg = _replace_in_ast_text_nodes(ast, pattern, replace_text)
-        if count_in_seg == 0:
-            continue
-
-        total_matches += count_in_seg
-        is_locked_for_actor = seg.status == "locked" or (
-            seg.status == "reviewed" and actor.role == "translator"
-        )
-        if is_locked_for_actor:
-            skipped_locked += 1
+            new_target_plain = render_plain_text(new_target_text, tag_lookup) if new_target_text.strip() else ""
             matched_items.append(
                 {
                     "segment_id": seg.id,
                     "ordinal": seg.ordinal,
                     "match_count": count_in_seg,
                     "status": seg.status,
-                    "skipped_locked": True,
+                    "skipped_locked": False,
                     "preview_before": seg.current_target_plain,
-                    "preview_after": seg.current_target_plain,
+                    "preview_after": new_target_plain,
+                    "preview_after_tagged": new_target_text,
                 }
             )
-            continue
 
-        new_target_text = _serialize_ast_nodes(new_ast)
-        tag_specs = _inline_tags_to_specs(seg.inline_tags)
-        tag_lookup = {t.tag_code: t for t in tag_specs if t.kind != "close"}
-        tag_validation = validate_target_tags(tag_specs, new_target_text)
-        if any(ti.severity == "error" for ti in tag_validation):
-            # Refuse any replacement that would invalidate inline tags
-            skipped_locked += 1
-            continue
+            if preview_only:
+                continue
 
-        new_target_plain = render_plain_text(new_target_text, tag_lookup) if new_target_text.strip() else ""
-        matched_items.append(
-            {
-                "segment_id": seg.id,
-                "ordinal": seg.ordinal,
-                "match_count": count_in_seg,
-                "status": seg.status,
-                "skipped_locked": False,
-                "preview_before": seg.current_target_plain,
-                "preview_after": new_target_plain,
-                "preview_after_tagged": new_target_text,
-            }
-        )
-
-        if preview_only:
-            continue
-
-        assert term_matcher is not None
-        term_hits = term_matcher.recognize(seg.source_plain)
-        wants_confirm = keep_confirmed and seg.status in {"confirmed", "reviewed"}
-        qa_issues = evaluate_segment_qa(
-            source_text=seg.source_text,
-            source_plain=seg.source_plain,
-            target_text=new_target_text,
-            source_tags=tag_specs,
-            source_locale=project.source_locale,
-            target_locale=project.target_locale,
-            recognized_terms=term_hits,
-            require_non_empty=wants_confirm,
-            qa_settings=project.qa_settings_json,
-        )
-        has_blocking = any(i.severity == "error" for i in qa_issues)
-        warn_count = sum(1 for i in qa_issues if i.severity == "warning")
-
-        if wants_confirm and not has_blocking and new_target_text.strip():
-            new_status = seg.status
-        else:
-            new_status = "draft" if new_target_text.strip() else "untranslated"
-
-        new_rev_no = seg.current_revision_no + 1
-        eff_origin = "review_edit" if actor.role == "reviewer" else "human"
-        session.add(
-            SegmentRevision(
-                segment_id=seg.id,
-                revision_no=new_rev_no,
-                based_on_revision_no=seg.current_revision_no,
+            assert term_matcher is not None
+            term_hits = term_matcher.recognize(seg.source_plain)
+            wants_confirm = keep_confirmed and seg.status in {"confirmed", "reviewed"}
+            qa_issues = evaluate_segment_qa(
+                source_text=seg.source_text,
+                source_plain=seg.source_plain,
                 target_text=new_target_text,
-                target_plain=new_target_plain,
-                tag_snapshot_json=extract_tag_tokens_snapshot(new_target_text),
-                status=new_status,
-                origin=eff_origin,
-                author_id=actor.user_id,
-                idempotency_key=f"{batch_key}:{seg.id}",
-                comment=f"Find & Replace: '{find_text}' -> '{replace_text}' ({count_in_seg}x)",
+                source_tags=tag_specs,
+                source_locale=project.source_locale,
+                target_locale=project.target_locale,
+                recognized_terms=term_hits,
+                require_non_empty=wants_confirm,
+                qa_settings=project.qa_settings_json,
             )
-        )
+            has_blocking = any(i.severity == "error" for i in qa_issues)
+            warn_count = sum(1 for i in qa_issues if i.severity == "warning")
 
-        for old_f in list(seg.qa_findings):
-            session.delete(old_f)
-        session.flush()
+            if wants_confirm and not has_blocking and new_target_text.strip():
+                new_status = seg.status
+            else:
+                new_status = "draft" if new_target_text.strip() else "untranslated"
 
-        for iss in qa_issues:
+            new_rev_no = seg.current_revision_no + 1
+            eff_origin = "review_edit" if actor.role == "reviewer" else "human"
             session.add(
-                QaFinding(
-                    document_id=doc.id,
+                SegmentRevision(
                     segment_id=seg.id,
                     revision_no=new_rev_no,
-                    rule_id=iss.rule_id,
-                    severity=iss.severity,
-                    scope=iss.scope,
-                    can_override=iss.can_override,
-                    overridden=False,
-                    message=iss.message,
-                    details_json=iss.details,
+                    based_on_revision_no=seg.current_revision_no,
+                    target_text=new_target_text,
+                    target_plain=new_target_plain,
+                    tag_snapshot_json=extract_tag_tokens_snapshot(new_target_text),
+                    status=new_status,
+                    origin=eff_origin,
+                    author_id=actor.user_id,
+                    idempotency_key=f"{batch_key}:{seg.id}",
+                    comment=f"Find & Replace: '{find_text}' -> '{replace_text}' ({count_in_seg}x)",
                 )
             )
 
-        seg.current_revision_no = new_rev_no
-        seg.current_target_text = new_target_text
-        seg.current_target_plain = new_target_plain
-        seg.status = new_status
-        seg.has_blocking_qa = has_blocking
-        seg.qa_warning_count = warn_count
-        seg.updated_at = utcnow()
-        replacements_made += count_in_seg
-        modified_segments.append(seg)
-
-    if not preview_only and modified_segments:
-        session.flush()
-        # Re-evaluate document-level repetition consistency across all segments
-        for s in segments:
-            session.expire(s, ["qa_findings"])
-        inc_map = evaluate_document_inconsistencies(
-            [(s.id, s.ordinal, s.source_hash, s.current_target_plain.strip()) for s in segments],
-            qa_settings=project.qa_settings_json,
-        )
-        for s in segments:
-            for old_inc in [
-                f for f in list(s.qa_findings) if f.rule_id == "consistency.inconsistent_target"
-            ]:
-                session.delete(old_inc)
+            for old_f in list(seg.qa_findings):
+                session.delete(old_f)
             session.flush()
-            if s.id in inc_map:
-                inc_iss = inc_map[s.id]
+
+            for iss in qa_issues:
                 session.add(
                     QaFinding(
                         document_id=doc.id,
-                        segment_id=s.id,
-                        revision_no=s.current_revision_no,
-                        rule_id=inc_iss.rule_id,
-                        severity=inc_iss.severity,
-                        scope=inc_iss.scope,
-                        can_override=inc_iss.can_override,
+                        segment_id=seg.id,
+                        revision_no=new_rev_no,
+                        rule_id=iss.rule_id,
+                        severity=iss.severity,
+                        scope=iss.scope,
+                        can_override=iss.can_override,
                         overridden=False,
-                        message=inc_iss.message,
-                        details_json=inc_iss.details,
+                        message=iss.message,
+                        details_json=iss.details,
                     )
                 )
+
+            seg.current_revision_no = new_rev_no
+            seg.current_target_text = new_target_text
+            seg.current_target_plain = new_target_plain
+            seg.status = new_status
+            seg.has_blocking_qa = has_blocking
+            seg.qa_warning_count = warn_count
+            seg.updated_at = utcnow()
+            replacements_made += count_in_seg
+            modified_segments.append(seg)
+
+        if not preview_only and modified_segments:
             session.flush()
-            active_fs = session.scalars(
-                select(QaFinding).where(
-                    QaFinding.segment_id == s.id,
-                    QaFinding.revision_no == s.current_revision_no,
-                )
-            ).all()
-            s.has_blocking_qa = any(f.severity == "error" and not f.overridden for f in active_fs)
-            s.qa_warning_count = sum(1 for f in active_fs if f.severity == "warning" and not f.overridden)
+            # Re-evaluate document-level repetition consistency across all segments
+            for s in segments:
+                session.expire(s, ["qa_findings"])
+            inc_map = evaluate_document_inconsistencies(
+                [(s.id, s.ordinal, s.source_hash, s.current_target_plain.strip()) for s in segments],
+                qa_settings=project.qa_settings_json,
+            )
+            for s in segments:
+                for old_inc in [
+                    f for f in list(s.qa_findings) if f.rule_id == "consistency.inconsistent_target"
+                ]:
+                    session.delete(old_inc)
+                session.flush()
+                if s.id in inc_map:
+                    inc_iss = inc_map[s.id]
+                    session.add(
+                        QaFinding(
+                            document_id=doc.id,
+                            segment_id=s.id,
+                            revision_no=s.current_revision_no,
+                            rule_id=inc_iss.rule_id,
+                            severity=inc_iss.severity,
+                            scope=inc_iss.scope,
+                            can_override=inc_iss.can_override,
+                            overridden=False,
+                            message=inc_iss.message,
+                            details_json=inc_iss.details,
+                        )
+                    )
+                session.flush()
+                active_fs = session.scalars(
+                    select(QaFinding).where(
+                        QaFinding.segment_id == s.id,
+                        QaFinding.revision_no == s.current_revision_no,
+                    )
+                ).all()
+                s.has_blocking_qa = any(f.severity == "error" and not f.overridden for f in active_fs)
+                s.qa_warning_count = sum(1 for f in active_fs if f.severity == "warning" and not f.overridden)
 
-        project.updated_at = utcnow()
-        sfv.updated_at = utcnow()
-        record_audit_event(
-            session,
-            organisation_id=actor.organisation_id,
-            project_id=project.id,
-            actor_id=actor.user_id,
-            action="document.find_replace",
-            entity_type="document",
-            entity_id=doc.id,
-            summary=(
-                f"Replaced '{find_text}' -> '{replace_text}' ({replacements_made} replacement(s) "
-                f"across {len(modified_segments)} segment(s)) in '{sfv.logical_filename}'."
+            project.updated_at = utcnow()
+            sfv.updated_at = utcnow()
+            record_audit_event(
+                session,
+                organisation_id=actor.organisation_id,
+                project_id=project.id,
+                actor_id=actor.user_id,
+                action="document.find_replace",
+                entity_type="document",
+                entity_id=doc.id,
+                summary=(
+                    f"Replaced '{find_text}' -> '{replace_text}' ({replacements_made} replacement(s) "
+                    f"across {len(modified_segments)} segment(s)) in '{sfv.logical_filename}'."
+                ),
+                metadata={
+                    "find_text": find_text,
+                    "replace_text": replace_text,
+                    "replacements_made": replacements_made,
+                    "affected_segments": len(modified_segments),
+                    "skipped_locked": skipped_locked,
+                    "actor_name": actor.display_name,
+                    "actor_role": actor.role,
+                },
+            )
+            session.commit()
+
+        return {
+            "document_id": doc.id,
+            "preview_only": preview_only,
+            "search_in": side,
+            "matches_found": total_matches,
+            "replacements_made": replacements_made,
+            "affected_segments_count": len(modified_segments) if not preview_only else len(
+                [m for m in matched_items if not m.get("skipped_locked")]
             ),
-            metadata={
-                "find_text": find_text,
-                "replace_text": replace_text,
-                "replacements_made": replacements_made,
-                "affected_segments": len(modified_segments),
-                "skipped_locked": skipped_locked,
-            },
-        )
-        session.commit()
-
-    return {
-        "document_id": doc.id,
-        "preview_only": preview_only,
-        "search_in": side,
-        "matches_found": total_matches,
-        "replacements_made": replacements_made,
-        "affected_segments_count": len(modified_segments) if not preview_only else len(
-            [m for m in matched_items if not m.get("skipped_locked")]
-        ),
-        "skipped_locked_count": skipped_locked,
-        "items": matched_items[:200],
-    }
+            "skipped_locked_count": skipped_locked,
+            "items": matched_items[:200],
+        }
+    except Exception:
+        session.rollback()
+        raise

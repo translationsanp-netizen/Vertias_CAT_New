@@ -15,11 +15,14 @@ Connection resolution:
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 import io
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
+import threading
+import time
 import uuid
 
 from alembic import command
@@ -28,15 +31,44 @@ from docx import Document as PythonDocx
 from fastapi.testclient import TestClient
 import psycopg
 import pytest
-from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy import create_engine, func, inspect, select, text, update
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.config import Settings
-from app.db.models import Organisation, User
+from app.db.models import (
+    AuditEvent,
+    Organisation,
+    Project,
+    QaFinding,
+    Segment,
+    SegmentRevision,
+    SourceFileVersion,
+    Term,
+    TermConcept,
+    Termbase,
+    TmEntry,
+    TranslationMemory,
+    User,
+    UserSession,
+)
+from app.db.session import create_db_engine
+from app.domain.diagnostics import CatDomainError
 from app.main import create_app
-from app.security.auth import hash_password
+from app.security.auth import (
+    ActorContext,
+    ensure_sqlite_immediate_write_tx,
+    hash_password,
+    resolve_actor,
+    revalidate_live_actor,
+    revoke_user_sessions,
+)
+from app.services.document_service import pretranslate_document_from_tm
+from app.services.review_service import restore_segment_revision
+from app.services.segment_service import find_and_replace_in_document
+from app.services.term_service import quick_add_term_to_project
+from app.services.tm_service import create_manual_tm_entry, update_manual_tm_entry
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 
@@ -844,3 +876,859 @@ def test_pg16_transactions_locking_review_governance_and_delivery_immutability(
             ).status_code
             == 409
         )
+
+
+def _wait_until_pg_pid_blocked_on_lock(
+    libpq_url: str,
+    waiter_pid: int,
+    *,
+    timeout_s: float = 10.0,
+) -> list[tuple[str, str]]:
+    """Observe PostgreSQL's `pg_locks` catalog until `waiter_pid` has an ungranted lock."""
+    deadline = time.monotonic() + timeout_s
+    with psycopg.connect(libpq_url, autocommit=True) as obs_conn:
+        while time.monotonic() < deadline:
+            rows = obs_conn.execute(
+                "SELECT locktype, mode FROM pg_locks WHERE pid = %s AND NOT granted",
+                (waiter_pid,),
+            ).fetchall()
+            if rows:
+                return [(str(r[0]), str(r[1])) for r in rows]
+            obs_conn.execute("SELECT pg_sleep(0.005)")
+    raise AssertionError(f"PostgreSQL backend pid={waiter_pid} never entered lock-wait in pg_locks.")
+
+
+def test_pg16_wp1_f03b_concurrent_revocation_demotion_and_deactivation_lock_serialization(
+    pg16_admin_url: str,
+    tmp_path: Path,
+) -> None:
+    """WP1-F03-B (A, B, C, D, E): Verify real multi-connection PostgreSQL 16 transaction-boundary
+    concurrency using deterministic `threading.Event` barriers and `pg_locks` lock-wait verification:
+      A. Concurrent session revocation (both lock orderings + post-revocation rejection `401`).
+      B. Concurrent role demotion (both lock orderings + stale authorization rejected `403`).
+      C. Concurrent account deactivation (lock serialization + post-deactivation rejection `403`).
+      D. Dirty ORM transaction safety (both pending unflushed and already-flushed uncommitted
+         unrelated ORM rows are never committed on auth failure).
+      E. Atomicity on rejection across all protected mutations (`pretranslate`, `replace`,
+         `quick-term`, `POST /tms/{id}/entries`, `PATCH /tms/{id}/entries/{entry_id}`,
+         and `restore_segment_revision`).
+    """
+    pg_url = _create_isolated_pg_database(pg16_admin_url, "wp1_f03b_pg16")
+    raw_libpq_url = _raw_libpq_url(pg_url)
+    pw = "Pg16Wp1F03bPass!2026"
+    settings = _make_pg_settings(tmp_path, pg_url, pw)
+
+    with TestClient(create_app(settings)) as client:
+        ad_hdr = _login(client, "admin@tmu.local", pw)
+        pm_hdr = _login(client, "pm@tmu.local", pw)
+        tr_hdr = _login(client, "translator@tmu.local", pw)
+        rv_hdr = _login(client, "reviewer@tmu.local", pw)
+
+        # Create TM, initial TM entry, bound Termbase, bound Project, and unbound Project
+        tm_id = client.post(
+            "/api/v1/tms",
+            headers=pm_hdr,
+            json={"name": "PG16 F03B TM", "source_locale": "en-US", "target_locale": "fa-AF"},
+        ).json()["id"]
+        entry_id = client.post(
+            f"/api/v1/tms/{tm_id}/entries",
+            headers=pm_hdr,
+            json={
+                "source_text": "Exact concurrency source sentence.",
+                "target_text": "جمله دقیق همزمانی.",
+                "status": "approved",
+            },
+        ).json()["id"]
+        tb_id = client.post(
+            "/api/v1/termbases",
+            headers=pm_hdr,
+            json={"name": "PG16 F03B TB", "description": "Bound glossary"},
+        ).json()["id"]
+        proj_id = client.post(
+            "/api/v1/projects",
+            headers=pm_hdr,
+            json={
+                "name": "PG16 F03B Bound Project",
+                "source_locale": "en-US",
+                "target_locale": "fa-AF",
+                "domain": "legal",
+                "primary_tm_id": tm_id,
+                "primary_termbase_id": tb_id,
+            },
+        ).json()["id"]
+        proj_notb_id = client.post(
+            "/api/v1/projects",
+            headers=pm_hdr,
+            json={
+                "name": "PG16 F03B Unbound Project",
+                "source_locale": "en-US",
+                "target_locale": "fa-AF",
+                "domain": "legal",
+            },
+        ).json()["id"]
+
+        docx_bytes = _make_docx(
+            "Concurrency Circular",
+            [
+                "Exact concurrency source sentence.",
+                "Draft target with oldtoken word.",
+                "Reviewed segment for revision restore.",
+            ],
+        )
+        doc_id = client.post(
+            f"/api/v1/projects/{proj_id}/documents",
+            headers=pm_hdr,
+            files={
+                "file": (
+                    "pg16_f03b.docx",
+                    docx_bytes,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        ).json()["id"]
+        assert (
+            client.patch(
+                f"/api/v1/documents/{doc_id}",
+                headers=pm_hdr,
+                json={
+                    "assigned_translator_id": settings.default_translator_id,
+                    "assigned_reviewer_id": settings.default_reviewer_id,
+                },
+            ).status_code
+            == 200
+        )
+
+        segs = client.get(f"/api/v1/documents/{doc_id}/segments", headers=pm_hdr).json()["items"]
+        pre_seg = next(s for s in segs if s["source_plain"] == "Exact concurrency source sentence.")
+        rep_seg = next(s for s in segs if s["source_plain"] == "Draft target with oldtoken word.")
+        rev_seg = next(
+            s for s in segs if s["source_plain"] == "Reviewed segment for revision restore."
+        )
+
+        # Prepare draft target on `rep_seg` and two revisions on `rev_seg`
+        assert (
+            client.put(
+                f"/api/v1/segments/{rep_seg['id']}/target",
+                headers=tr_hdr,
+                json={
+                    "target_text": "جمله پیش‌نویس با واژه قدیم.",
+                    "status": "draft",
+                    "based_on_revision_no": rep_seg["current_revision_no"],
+                    "idempotency_key": "pg16-f03b-rep-r1",
+                },
+            ).status_code
+            == 200
+        )
+        assert (
+            client.put(
+                f"/api/v1/segments/{rev_seg['id']}/target",
+                headers=tr_hdr,
+                json={
+                    "target_text": "نسخه اول بازنگری.",
+                    "status": "confirmed",
+                    "based_on_revision_no": rev_seg["current_revision_no"],
+                    "idempotency_key": "pg16-f03b-rev-r1",
+                },
+            ).status_code
+            == 200
+        )
+        assert (
+            client.put(
+                f"/api/v1/segments/{rev_seg['id']}/target",
+                headers=rv_hdr,
+                json={
+                    "target_text": "نسخه دوم بازنگری.",
+                    "status": "reviewed",
+                    "based_on_revision_no": 1,
+                    "idempotency_key": "pg16-f03b-rev-r2",
+                },
+            ).status_code
+            == 200
+        )
+
+        engine = create_db_engine(pg_url)
+        try:
+            def _snapshot_pg_state() -> dict[str, object]:
+                with Session(engine) as sdb:
+                    s_pre = sdb.get(Segment, pre_seg["id"])
+                    s_rep = sdb.get(Segment, rep_seg["id"])
+                    s_rev = sdb.get(Segment, rev_seg["id"])
+                    sfv = sdb.scalar(
+                        select(SourceFileVersion).where(SourceFileVersion.project_id == proj_id)
+                    )
+                    proj_u = sdb.get(Project, proj_notb_id)
+                    tm_e = sdb.get(TmEntry, entry_id)
+                    assert s_pre and s_rep and s_rev and sfv and proj_u and tm_e
+                    return {
+                        "pre": (s_pre.status, s_pre.current_revision_no, s_pre.current_target_text),
+                        "rep": (s_rep.status, s_rep.current_revision_no, s_rep.current_target_text),
+                        "rev": (s_rev.status, s_rev.current_revision_no, s_rev.current_target_text),
+                        "sfv_status": sfv.workflow_status,
+                        "unbound_tb": proj_u.primary_termbase_id,
+                        "entry": (tm_e.source_text, tm_e.target_text, tm_e.status),
+                        "project_count": int(sdb.scalar(select(func.count(Project.id))) or 0),
+                        "termbase_count": int(sdb.scalar(select(func.count(Termbase.id))) or 0),
+                        "rev_count": int(sdb.scalar(select(func.count(SegmentRevision.id))) or 0),
+                        "audit_count": int(sdb.scalar(select(func.count(AuditEvent.id))) or 0),
+                        "tm_entry_count": int(sdb.scalar(select(func.count(TmEntry.id))) or 0),
+                        "concept_count": int(sdb.scalar(select(func.count(TermConcept.id))) or 0),
+                        "term_count": int(sdb.scalar(select(func.count(Term.id))) or 0),
+                        "qa_count": int(sdb.scalar(select(func.count(QaFinding.id))) or 0),
+                    }
+
+            def _run_admin_first_lock_rejection(
+                *,
+                admin_mutate_fn: Callable[[Session], None],
+                worker_mutate_fn: Callable[[Session, ActorContext], object],
+                frozen_actor: ActorContext,
+                expected_http_status: int,
+                pre_flush_dirty: bool,
+            ) -> None:
+                """Admin connection acquires row lock on `users`/`user_sessions` BEFORE worker calls
+                `revalidate_live_actor`; verifies worker blocks in `pg_locks`, wakes on admin commit,
+                rejects with `expected_http_status`, and rolls back dirty ORM + business mutations.
+                """
+                snap_before = _snapshot_pg_state()
+                dirty_proj_id = str(uuid.uuid4())
+                admin_locked = threading.Event()
+                release_admin = threading.Event()
+                worker_pid_ready = threading.Event()
+                worker_pid_box: list[int] = []
+                worker_outcome: dict[str, object] = {}
+
+                def _admin_thread() -> None:
+                    with Session(engine) as adm_sess:
+                        admin_mutate_fn(adm_sess)
+                        adm_sess.flush()
+                        admin_locked.set()
+                        assert release_admin.wait(timeout=10.0)
+                        adm_sess.commit()
+
+                def _worker_thread() -> None:
+                    assert admin_locked.wait(timeout=10.0)
+                    with Session(engine) as wrk_sess:
+                        try:
+                            wrk_pid = int(wrk_sess.scalar(text("SELECT pg_backend_pid()")) or 0)
+                            # Warm identity map with stale User/UserSession if not locked yet, and stage dirty ORM row
+                            wrk_sess.add(
+                                Project(
+                                    id=dirty_proj_id,
+                                    organisation_id=settings.default_org_id,
+                                    name=f"Dirty PG16 flush={pre_flush_dirty}",
+                                    source_locale="en-US",
+                                    target_locale="fa-AF",
+                                )
+                            )
+                            if pre_flush_dirty:
+                                wrk_sess.flush()
+                            worker_pid_box.append(wrk_pid)
+                            worker_pid_ready.set()
+                            worker_mutate_fn(wrk_sess, frozen_actor)
+                            worker_outcome["status"] = "unexpected_success"
+                        except CatDomainError as exc:
+                            worker_outcome["status"] = exc.http_status
+                            wrk_sess.rollback()
+
+                t_adm = threading.Thread(target=_admin_thread)
+                t_wrk = threading.Thread(target=_worker_thread)
+                t_adm.start()
+                t_wrk.start()
+                assert worker_pid_ready.wait(timeout=10.0)
+
+                # Deterministically prove Worker is blocked on Admin's PostgreSQL row lock!
+                ungranted = _wait_until_pg_pid_blocked_on_lock(raw_libpq_url, worker_pid_box[0])
+                assert any(lock_type in {"transactionid", "tuple"} for lock_type, _ in ungranted)
+
+                release_admin.set()
+                t_adm.join(timeout=10.0)
+                t_wrk.join(timeout=10.0)
+
+                assert worker_outcome.get("status") == expected_http_status
+                with Session(engine) as check_db:
+                    assert check_db.get(Project, dirty_proj_id) is None
+                assert _snapshot_pg_state() == snap_before
+
+            # ──────────────────────────────────────────────────────────────────────
+            # A. CONCURRENT SESSION REVOCATION (Ordering 1: Worker FOR SHARE first,
+            #    then Ordering 2: Admin UPDATE first across protected mutations)
+            # ──────────────────────────────────────────────────────────────────────
+            pm_hdr_a1 = _login(client, "pm@tmu.local", pw)
+            with Session(engine) as s_actor:
+                pm_actor_a1 = resolve_actor(
+                    s_actor, settings, authorization_header=pm_hdr_a1["Authorization"]
+                )
+
+            reval_held = threading.Event()
+            finish_worker_a1 = threading.Event()
+            admin_pid_ready = threading.Event()
+            admin_pid_box: list[int] = []
+            a1_results: dict[str, object] = {}
+
+            def _worker_holds_for_share_first() -> None:
+                with Session(engine) as ws:
+                    revalidated = revalidate_live_actor(ws, pm_actor_a1, settings)
+                    reval_held.set()
+                    assert finish_worker_a1.wait(timeout=10.0)
+                    res = create_manual_tm_entry(
+                        ws,
+                        tm_id=tm_id,
+                        source_text="In-flight authorized before revocation",
+                        target_text="ترجمه مجاز پیش از ابطال",
+                        actor=revalidated,
+                        settings=settings,
+                        _actor_revalidated=True,
+                    )
+                    a1_results["worker_entry_id"] = res["id"]
+
+            def _admin_revokes_while_for_share_held() -> None:
+                assert reval_held.wait(timeout=10.0)
+                with Session(engine) as asess:
+                    apid = int(asess.scalar(text("SELECT pg_backend_pid()")) or 0)
+                    admin_pid_box.append(apid)
+                    admin_pid_ready.set()
+                    rev_cnt = revoke_user_sessions(
+                        asess,
+                        user_id=settings.default_pm_id,
+                        organisation_id=settings.default_org_id,
+                        reason="admin_revoked",
+                        revoked_by_user_id=settings.default_admin_id,
+                    )
+                    asess.commit()
+                    a1_results["revoked_count"] = rev_cnt
+
+            tw1 = threading.Thread(target=_worker_holds_for_share_first)
+            ta1 = threading.Thread(target=_admin_revokes_while_for_share_held)
+            tw1.start()
+            ta1.start()
+            assert admin_pid_ready.wait(timeout=10.0)
+
+            # Prove Admin's `UPDATE user_sessions` is blocked in `pg_locks` by Worker's `FOR SHARE`!
+            adm_ungranted = _wait_until_pg_pid_blocked_on_lock(raw_libpq_url, admin_pid_box[0])
+            assert any(lt in {"transactionid", "tuple"} for lt, _ in adm_ungranted)
+
+            finish_worker_a1.set()
+            tw1.join(timeout=10.0)
+            ta1.join(timeout=10.0)
+            assert a1_results.get("worker_entry_id")
+            assert int(a1_results.get("revoked_count", 0)) >= 1
+
+            # Immediately after revocation commits, subsequent mutation with `pm_actor_a1` MUST reject (`401`)!
+            snap_after_a1 = _snapshot_pg_state()
+            with Session(engine) as post_rev_sess:
+                with pytest.raises(CatDomainError) as exc_post_rev:
+                    create_manual_tm_entry(
+                        post_rev_sess,
+                        tm_id=tm_id,
+                        source_text="Post-revocation blocked",
+                        target_text="مسدود پس از ابطال",
+                        actor=pm_actor_a1,
+                        settings=settings,
+                    )
+                assert exc_post_rev.value.http_status == 401
+            assert _snapshot_pg_state() == snap_after_a1
+
+            # Ordering 2 (Admin `UPDATE user_sessions` first -> Worker blocks on `FOR SHARE` -> `401` + rollback)
+            mutation_factories: list[tuple[str, Callable[[Session, ActorContext], object]]] = [
+                (
+                    "pretranslate",
+                    lambda s, act: pretranslate_document_from_tm(
+                        s, document_id=doc_id, min_score=100, confirm_exact=True, actor=act, settings=settings
+                    ),
+                ),
+                (
+                    "replace",
+                    lambda s, act: find_and_replace_in_document(
+                        s,
+                        document_id=doc_id,
+                        find_text="قدیم",
+                        replace_text="جدید",
+                        preview_only=False,
+                        actor=act,
+                        settings=settings,
+                    ),
+                ),
+                (
+                    "quick_term",
+                    lambda s, act: quick_add_term_to_project(
+                        s,
+                        project_id=proj_notb_id,
+                        source_term="ConcurrentTerm",
+                        target_term="اصطلاح",
+                        actor=act,
+                        settings=settings,
+                    ),
+                ),
+                (
+                    "tm_create",
+                    lambda s, act: create_manual_tm_entry(
+                        s,
+                        tm_id=tm_id,
+                        source_text="Blocked TM create",
+                        target_text="ترجمه مسدود",
+                        actor=act,
+                        settings=settings,
+                    ),
+                ),
+                (
+                    "tm_update",
+                    lambda s, act: update_manual_tm_entry(
+                        s,
+                        tm_id=tm_id,
+                        entry_id=entry_id,
+                        source_text="Exact concurrency source sentence.",
+                        target_text="ویرایش مسدود",
+                        actor=act,
+                        settings=settings,
+                    ),
+                ),
+            ]
+
+            for idx, (_mname, m_fn) in enumerate(mutation_factories):
+                pm_hdr_loop = _login(client, "pm@tmu.local", pw)
+                with Session(engine) as s_act:
+                    frozen_pm = resolve_actor(
+                        s_act, settings, authorization_header=pm_hdr_loop["Authorization"]
+                    )
+                assert frozen_pm.session_id is not None
+                sid_to_revoke = frozen_pm.session_id
+                _run_admin_first_lock_rejection(
+                    admin_mutate_fn=lambda adm_s, sid=sid_to_revoke: adm_s.execute(
+                        update(UserSession)
+                        .where(UserSession.id == sid)
+                        .values(revoked_at= text("NOW()"), revoked_reason="admin_revoked")
+                    ),
+                    worker_mutate_fn=m_fn,
+                    frozen_actor=frozen_pm,
+                    expected_http_status=401,
+                    pre_flush_dirty=(idx % 2 == 1),
+                )
+
+            # ──────────────────────────────────────────────────────────────────────
+            # B. CONCURRENT ROLE DEMOTION (Ordering 1: Worker FOR SHARE blocks Admin
+            #    role UPDATE; Ordering 2: Admin role UPDATE blocks Worker -> `403`)
+            # ──────────────────────────────────────────────────────────────────────
+            pm_hdr_b1 = _login(client, "pm@tmu.local", pw)
+            with Session(engine) as s_b1:
+                pm_actor_b1 = resolve_actor(
+                    s_b1, settings, authorization_header=pm_hdr_b1["Authorization"]
+                )
+
+            b1_reval_held = threading.Event()
+            b1_finish = threading.Event()
+            b1_adm_ready = threading.Event()
+            b1_adm_pid: list[int] = []
+
+            def _b1_worker() -> None:
+                with Session(engine) as ws:
+                    rev_act = revalidate_live_actor(ws, pm_actor_b1, settings)
+                    b1_reval_held.set()
+                    assert b1_finish.wait(timeout=10.0)
+                    quick_add_term_to_project(
+                        ws,
+                        project_id=proj_id,
+                        source_term="AuthorizedBeforeDemotion",
+                        target_term="مجاز",
+                        actor=rev_act,
+                        settings=settings,
+                        _actor_revalidated=True,
+                    )
+
+            def _b1_admin_demotes() -> None:
+                assert b1_reval_held.wait(timeout=10.0)
+                with Session(engine) as asess:
+                    b1_adm_pid.append(int(asess.scalar(text("SELECT pg_backend_pid()")) or 0))
+                    b1_adm_ready.set()
+                    asess.execute(
+                        update(User)
+                        .where(User.id == settings.default_pm_id)
+                        .values(role="translator")
+                    )
+                    asess.commit()
+
+            tbw = threading.Thread(target=_b1_worker)
+            tba = threading.Thread(target=_b1_admin_demotes)
+            tbw.start()
+            tba.start()
+            assert b1_adm_ready.wait(timeout=10.0)
+            demote_ungranted = _wait_until_pg_pid_blocked_on_lock(raw_libpq_url, b1_adm_pid[0])
+            assert any(lt in {"transactionid", "tuple"} for lt, _ in demote_ungranted)
+            b1_finish.set()
+            tbw.join(timeout=10.0)
+            tba.join(timeout=10.0)
+
+            # Reset role to `pm`, then verify Ordering 2 (Admin role demotion first -> `403` across all 5 + reviewer restore)
+            with Session(engine) as rst_db:
+                rst_db.execute(
+                    update(User).where(User.id == settings.default_pm_id).values(role="pm")
+                )
+                rst_db.commit()
+
+            for pre_flush in (False, True):
+                for _mname, m_fn in mutation_factories:
+                    pm_hdr_dem = _login(client, "pm@tmu.local", pw)
+                    with Session(engine) as s_dem:
+                        frozen_pm_dem = resolve_actor(
+                            s_dem, settings, authorization_header=pm_hdr_dem["Authorization"]
+                        )
+                    _run_admin_first_lock_rejection(
+                        admin_mutate_fn=lambda adm_s: adm_s.execute(
+                            update(User)
+                            .where(User.id == settings.default_pm_id)
+                            .values(role="translator")
+                        ),
+                        worker_mutate_fn=m_fn,
+                        frozen_actor=frozen_pm_dem,
+                        expected_http_status=403,
+                        pre_flush_dirty=pre_flush,
+                    )
+                    with Session(engine) as rst_db:
+                        rst_db.execute(
+                            update(User).where(User.id == settings.default_pm_id).values(role="pm")
+                        )
+                        rst_db.commit()
+
+            # Also verify Reviewer -> Translator demotion on `restore_segment_revision`
+            rv_hdr_dem = _login(client, "reviewer@tmu.local", pw)
+            with Session(engine) as s_rv:
+                frozen_rv = resolve_actor(
+                    s_rv, settings, authorization_header=rv_hdr_dem["Authorization"]
+                )
+            _run_admin_first_lock_rejection(
+                admin_mutate_fn=lambda adm_s: adm_s.execute(
+                    update(User)
+                    .where(User.id == settings.default_reviewer_id)
+                    .values(role="translator")
+                ),
+                worker_mutate_fn=lambda s, act: restore_segment_revision(
+                    s,
+                    segment_id=rev_seg["id"],
+                    target_revision_no=1,
+                    based_on_revision_no=2,
+                    reason="Concurrent demotion check",
+                    actor=act,
+                    settings=settings,
+                ),
+                frozen_actor=frozen_rv,
+                expected_http_status=403,
+                pre_flush_dirty=True,
+            )
+            with Session(engine) as rst_rv:
+                rst_rv.execute(
+                    update(User)
+                    .where(User.id == settings.default_reviewer_id)
+                    .values(role="reviewer")
+                )
+                rst_rv.commit()
+
+            # ──────────────────────────────────────────────────────────────────────
+            # C. CONCURRENT ACCOUNT DEACTIVATION (`is_active = False` -> `403` +
+            #    dirty ORM unflushed/flushed rollback + cross-table atomicity)
+            # ──────────────────────────────────────────────────────────────────────
+            for pre_flush in (False, True):
+                for _mname, m_fn in mutation_factories:
+                    pm_hdr_deact = _login(client, "pm@tmu.local", pw)
+                    with Session(engine) as s_deact:
+                        frozen_pm_deact = resolve_actor(
+                            s_deact, settings, authorization_header=pm_hdr_deact["Authorization"]
+                        )
+                    _run_admin_first_lock_rejection(
+                        admin_mutate_fn=lambda adm_s: adm_s.execute(
+                            update(User)
+                            .where(User.id == settings.default_pm_id)
+                            .values(is_active=False)
+                        ),
+                        worker_mutate_fn=m_fn,
+                        frozen_actor=frozen_pm_deact,
+                        expected_http_status=403,
+                        pre_flush_dirty=pre_flush,
+                    )
+                    with Session(engine) as rst_active:
+                        rst_active.execute(
+                            update(User)
+                            .where(User.id == settings.default_pm_id)
+                            .values(is_active=True)
+                        )
+                        rst_active.commit()
+            assert ad_hdr
+        finally:
+            engine.dispose()
+
+
+def test_wp1_f03b_sqlite_immediate_write_tx_parity_and_serialization(
+    tmp_path: Path,
+) -> None:
+    """WP1-F03-B (F): Verify SQLite parity using `ensure_sqlite_immediate_write_tx()`:
+    1. Enters an active `BEGIN IMMEDIATE` write transaction without autoflushing pending
+       ORM objects or prematurely committing pre-flushed dirty ORM objects.
+    2. Serializes concurrent SQLite writers (`BEGIN IMMEDIATE` on a second connection
+       cannot interleave while `ensure_sqlite_immediate_write_tx` holds the write lock).
+    3. Rejects revoked/demoted/deactivated actors (`401`/`403`) cleanly with full rollback
+       and cross-table atomicity across all 5 protected endpoints.
+    """
+    sqlite_file = tmp_path / "wp1_f03b_parity.db"
+    sqlite_url = f"sqlite:///{sqlite_file.as_posix()}"
+    pw = "SqliteParityPass!2026"
+    settings = Settings(
+        environment="staging",
+        database_url=sqlite_url,
+        storage_backend="local",
+        storage_root=tmp_path / "sqlite_parity_store",
+        session_secret="sqlite_parity_secret_0123456789abcdef0123456789abcdef0123456789ab",
+        security_audit_hmac_secret="sqlite_parity_hmac_fedcba9876543210fedcba9876543210fedcba98765432",
+        require_authenticated_session=True,
+        allow_dev_actor_header=False,
+        default_demo_password=pw,
+        cors_origins="https://tmu-cat-staging-frontend.pages.dev",
+    )
+
+    with TestClient(create_app(settings)) as client:
+        pm_hdr = _login(client, "pm@tmu.local", pw)
+        tr_hdr = _login(client, "translator@tmu.local", pw)
+
+        tm_id = client.post(
+            "/api/v1/tms",
+            headers=pm_hdr,
+            json={"name": "SQLite Parity TM", "source_locale": "en-US", "target_locale": "fa-AF"},
+        ).json()["id"]
+        entry_id = client.post(
+            f"/api/v1/tms/{tm_id}/entries",
+            headers=pm_hdr,
+            json={"source_text": "SQLite exact source.", "target_text": "منبع دقیق.", "status": "approved"},
+        ).json()["id"]
+        proj_id = client.post(
+            "/api/v1/projects",
+            headers=pm_hdr,
+            json={
+                "name": "SQLite Parity Project",
+                "source_locale": "en-US",
+                "target_locale": "fa-AF",
+                "domain": "legal",
+                "primary_tm_id": tm_id,
+            },
+        ).json()["id"]
+        doc_id = client.post(
+            f"/api/v1/projects/{proj_id}/documents",
+            headers=pm_hdr,
+            files={
+                "file": (
+                    "sqlite_parity.docx",
+                    _make_docx("SQLite Doc", ["SQLite exact source.", "Draft oldword line."]),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        ).json()["id"]
+        client.patch(
+            f"/api/v1/documents/{doc_id}",
+            headers=pm_hdr,
+            json={"assigned_translator_id": settings.default_translator_id},
+        )
+        segs = client.get(f"/api/v1/documents/{doc_id}/segments", headers=pm_hdr).json()["items"]
+        rep_seg = next(s for s in segs if s["source_plain"] == "Draft oldword line.")
+        client.put(
+            f"/api/v1/segments/{rep_seg['id']}/target",
+            headers=tr_hdr,
+            json={
+                "target_text": "خط قدیم.",
+                "status": "draft",
+                "based_on_revision_no": rep_seg["current_revision_no"],
+                "idempotency_key": "sqlite-parity-draft",
+            },
+        )
+
+        engine = create_db_engine(sqlite_url)
+        try:
+            # 1 & 2. Prove `ensure_sqlite_immediate_write_tx` acquires SQLite writer lock without autoflush/commit
+            unflushed_proj_id = str(uuid.uuid4())
+            with Session(engine) as writer_sess:
+                writer_sess.add(
+                    Project(
+                        id=unflushed_proj_id,
+                        organisation_id=settings.default_org_id,
+                        name="Unflushed Pending Project",
+                        source_locale="en-US",
+                        target_locale="fa-AF",
+                    )
+                )
+                ensure_sqlite_immediate_write_tx(writer_sess)
+                raw_conn = writer_sess.connection().connection.dbapi_connection
+                assert raw_conn is not None and raw_conn.in_transaction is True
+                # Pending object MUST still be in `writer_sess.new` (NOT autoflushed!)
+                assert any(getattr(o, "id", None) == unflushed_proj_id for o in writer_sess.new)
+
+                # A competing connection attempting `BEGIN IMMEDIATE` MUST be blocked by SQLite's writer lock
+                competing = sqlite3.connect(str(sqlite_file), timeout=0.05, isolation_level=None)
+                try:
+                    with pytest.raises(sqlite3.OperationalError, match="locked"):
+                        competing.execute("BEGIN IMMEDIATE")
+                finally:
+                    competing.close()
+
+                writer_sess.rollback()
+
+            with Session(engine) as check_db:
+                assert check_db.get(Project, unflushed_proj_id) is None
+
+            # 3. Verify SQLite parity across revocation (`401`), demotion (`403`), and deactivation (`403`)
+            with Session(engine) as s_act:
+                frozen_pm = resolve_actor(
+                    s_act, settings, authorization_header=pm_hdr["Authorization"]
+                )
+            assert frozen_pm.session_id is not None
+
+            def _sqlite_counts() -> tuple[int, int, int, int]:
+                with Session(engine) as cdb:
+                    return (
+                        int(cdb.scalar(select(func.count(SegmentRevision.id))) or 0),
+                        int(cdb.scalar(select(func.count(AuditEvent.id))) or 0),
+                        int(cdb.scalar(select(func.count(TmEntry.id))) or 0),
+                        int(cdb.scalar(select(func.count(TermConcept.id))) or 0),
+                    )
+
+            baseline_counts = _sqlite_counts()
+
+            # Revoke session and verify all 5 services reject `401` and roll back pre-flushed dirty ORM rows
+            with Session(engine) as rev_db:
+                revoke_user_sessions(
+                    rev_db,
+                    user_id=settings.default_pm_id,
+                    organisation_id=settings.default_org_id,
+                    reason="admin_revoked",
+                    revoked_by_user_id=settings.default_admin_id,
+                )
+                rev_db.commit()
+
+            for svc_call in (
+                lambda s: pretranslate_document_from_tm(
+                    s, document_id=doc_id, actor=frozen_pm, settings=settings
+                ),
+                lambda s: find_and_replace_in_document(
+                    s,
+                    document_id=doc_id,
+                    find_text="قدیم",
+                    replace_text="جدید",
+                    actor=frozen_pm,
+                    settings=settings,
+                ),
+                lambda s: quick_add_term_to_project(
+                    s,
+                    project_id=proj_id,
+                    source_term="SqliteTerm",
+                    target_term="اصطلاح",
+                    actor=frozen_pm,
+                    settings=settings,
+                ),
+                lambda s: create_manual_tm_entry(
+                    s,
+                    tm_id=tm_id,
+                    source_text="Sqlite blocked",
+                    target_text="مسدود",
+                    actor=frozen_pm,
+                    settings=settings,
+                ),
+                lambda s: update_manual_tm_entry(
+                    s,
+                    tm_id=tm_id,
+                    entry_id=entry_id,
+                    source_text="SQLite exact source.",
+                    target_text="ویرایش مسدود",
+                    actor=frozen_pm,
+                    settings=settings,
+                ),
+            ):
+                dirty_id = str(uuid.uuid4())
+                with Session(engine) as s_mut:
+                    s_mut.add(
+                        Termbase(
+                            id=dirty_id,
+                            organisation_id=settings.default_org_id,
+                            name="Dirty Flushed Termbase",
+                        )
+                    )
+                    s_mut.flush()
+                    with pytest.raises(CatDomainError) as exc_sq:
+                        svc_call(s_mut)
+                    assert exc_sq.value.http_status == 401
+                with Session(engine) as vdb:
+                    assert vdb.get(Termbase, dirty_id) is None
+                assert _sqlite_counts() == baseline_counts
+
+            # Re-login PM and verify SQLite role demotion (`403`) and deactivation (`403`) parity
+            pm_hdr2 = _login(client, "pm@tmu.local", pw)
+            with Session(engine) as s_act2:
+                frozen_pm2 = resolve_actor(
+                    s_act2, settings, authorization_header=pm_hdr2["Authorization"]
+                )
+
+            with Session(engine) as dem_db:
+                dem_db.execute(
+                    update(User).where(User.id == settings.default_pm_id).values(role="translator")
+                )
+                dem_db.commit()
+
+            for svc_call_2 in (
+                lambda s: pretranslate_document_from_tm(
+                    s, document_id=doc_id, actor=frozen_pm2, settings=settings
+                ),
+                lambda s: find_and_replace_in_document(
+                    s,
+                    document_id=doc_id,
+                    find_text="قدیم",
+                    replace_text="جدید",
+                    actor=frozen_pm2,
+                    settings=settings,
+                ),
+                lambda s: quick_add_term_to_project(
+                    s,
+                    project_id=proj_id,
+                    source_term="SqliteDemoted",
+                    target_term="اصطلاح",
+                    actor=frozen_pm2,
+                    settings=settings,
+                ),
+                lambda s: create_manual_tm_entry(
+                    s,
+                    tm_id=tm_id,
+                    source_text="Sqlite demoted",
+                    target_text="مسدود",
+                    actor=frozen_pm2,
+                    settings=settings,
+                ),
+                lambda s: update_manual_tm_entry(
+                    s,
+                    tm_id=tm_id,
+                    entry_id=entry_id,
+                    source_text="SQLite exact source.",
+                    target_text="ویرایش مسدود",
+                    actor=frozen_pm2,
+                    settings=settings,
+                ),
+            ):
+                with Session(engine) as s_mut2:
+                    with pytest.raises(CatDomainError) as exc_dem_sq:
+                        svc_call_2(s_mut2)
+                    assert exc_dem_sq.value.http_status == 403
+                assert _sqlite_counts() == baseline_counts
+
+            with Session(engine) as deact_db:
+                deact_db.execute(
+                    update(User)
+                    .where(User.id == settings.default_pm_id)
+                    .values(role="pm", is_active=False)
+                )
+                deact_db.commit()
+
+            with Session(engine) as s_mut3:
+                with pytest.raises(CatDomainError) as exc_deact_sq:
+                    create_manual_tm_entry(
+                        s_mut3,
+                        tm_id=tm_id,
+                        source_text="Sqlite deactivated",
+                        target_text="مسدود",
+                        actor=frozen_pm2,
+                        settings=settings,
+                    )
+                assert exc_deact_sq.value.http_status == 403
+            assert _sqlite_counts() == baseline_counts
+        finally:
+            engine.dispose()
+

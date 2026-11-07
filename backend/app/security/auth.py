@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.db.models import User, UserSession, ensure_utc, utcnow
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
+from app.services.security_audit_service import sanitize_user_agent
 
 
 def hash_password(password: str) -> str:
@@ -83,7 +84,7 @@ def create_user_session(
         last_active_at=now,
         expires_at=expires_at,
         ip_masked=(ip_masked or "")[:64],
-        user_agent_summary=(user_agent_summary or "")[:255],
+        user_agent_summary=sanitize_user_agent(user_agent_summary),
     )
     session.add(row)
     session.flush()
