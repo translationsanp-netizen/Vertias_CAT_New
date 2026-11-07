@@ -61,12 +61,22 @@ _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _MULTI_SPACE_RE = re.compile(r"\s+")
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 
+_QUOTED_SECRET_VALUE_CORE = (
+    r'"(?:\\.|[^"\\])*"'
+    r"|'(?:\\.|[^'\\])*'"
+    r'|"(?:\\.|[^"\\])*$'
+    r"|'(?:\\.|[^'\\])*$"
+)
+
 # Credential, PEM key, token, header, hash, DSN, MFA URI, and email patterns scrubbed from strings
 _PEM_PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN [A-Z0-9 _\-]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 _\-]*PRIVATE KEY-----|$)",
     re.IGNORECASE,
 )
 _OTPAUTH_URI_RE = re.compile(r"(?i)\botpauth://[^\s,;'\"><\])]+")
+_QUOTED_URI_USERINFO_RE = re.compile(
+    r'(["\'])([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/"\'@:]*:[^@/"\']+@([^"\']*)\1'
+)
 _URI_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/\s:@]*:[^@\s/]+@")
 _JWT_LIKE_RE = re.compile(
     r"\beyJ[A-Za-z0-9_\-=]{4,}\.[A-Za-z0-9_\-=]{4,}(?:\.[A-Za-z0-9_\-=]*)*"
@@ -80,11 +90,12 @@ _PASSWORD_HASH_RE = re.compile(
     re.IGNORECASE,
 )
 _INLINE_AUTH_HEADER_RE = re.compile(
-    r"(?i)\b(?:authorization|set-cookie|cookie)\s*[:=]\s*"
-    r"(?:(?:bearer|basic|digest|token)\s+)?[^\s,;'\"><\])]{3,}"
+    r"(?i)\b(?:authorization|set-cookie|cookie)['\"]?\s*[:=]\s*"
+    r"(?:(?:bearer|basic|digest|token)\s+)?"
+    rf"(?:{_QUOTED_SECRET_VALUE_CORE}|[^\s,;'\"><\])]{{3,}})"
 )
 _BEARER_BASIC_RE = re.compile(
-    r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=\-:]{4,}"
+    rf"(?i)\b(?:bearer|basic)\s+(?:{_QUOTED_SECRET_VALUE_CORE}|[A-Za-z0-9._~+/=\-:]{{4,}})"
 )
 _INLINE_SECRET_KV_RE = re.compile(
     r"(?i)\b(?:password|passwords|passwd|pwd|passphrase|current_password|new_password"
@@ -94,7 +105,8 @@ _INLINE_SECRET_KV_RE = re.compile(
     r"|bearer_token|bearertoken|token|tokens|client_secret|clientsecret|session_secret|sessionsecret"
     r"|mfa_secret|mfasecret|totp_secret|totpsecret|secret|secrets|api_key|api_keys|apikey"
     r"|private_key|privatekey|recovery_code|recovery_codes|recoverycode|backup_code|backup_codes"
-    r"|backupcode|credentials?|dsn|database_url|db_url|totp|otp)\s*[=:]\s*['\"]?[^\s&;,'\"\])>]+['\"]?"
+    r"|backupcode|credentials?|dsn|database_url|db_url|totp|otp)['\"]?\s*[=:]\s*"
+    rf"(?:{_QUOTED_SECRET_VALUE_CORE}|[^\s&;,'\"\])>]+)"
 )
 _EMAIL_ADDRESS_RE = re.compile(
     r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,63}"
@@ -429,6 +441,7 @@ def _sanitize_metadata_string(
         return "[REDACTED]"
 
     cleaned = _OTPAUTH_URI_RE.sub("[REDACTED]", cleaned)
+    cleaned = _QUOTED_URI_USERINFO_RE.sub(r"\1\2[REDACTED]@\3\1", cleaned)
     cleaned = _URI_USERINFO_RE.sub(r"\1[REDACTED]@", cleaned)
     cleaned = _JWT_LIKE_RE.sub("[REDACTED]", cleaned)
     cleaned = _TMUCAT_TOKEN_RE.sub("[REDACTED]", cleaned)

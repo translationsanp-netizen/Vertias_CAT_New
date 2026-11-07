@@ -3226,6 +3226,256 @@ def test_wp1_f05a_user_agent_sanitization_and_security_audit_persistence(
             assert forbidden not in raw_db_dump
 
 
+def test_wp1_f05a_r3_01_quoted_whitespace_credentials_redacted_end_to_end(
+    tmp_path: Path,
+) -> None:
+    """WP1-F05-A-R3-01: Verify single- and double-quoted credentials containing spaces,
+    tabs/newlines normalized to spaces, escaped quotes, unterminated quotes, and multiple
+    credentials in one User-Agent are redacted in their entirety (including trailing words
+    and surrounding quotes), while preserving normal browser/client identification tokens,
+    enforcing <= 240 output / 4096 scan bounds, and persisting zero secrets in
+    `UserSession.user_agent_summary` or `AuthSecurityEvent.user_agent_summary`.
+    """
+    # 1–4. Exact required single- and double-quoted multi-word credential cases + tabs/escapes
+    individual_cases: list[tuple[str, str, list[str], list[str]]] = [
+        (
+            'Mozilla/5.0 password="my confidential password" Chrome/131.0.0.0 Safari/537.36',
+            "Mozilla/5.0 [REDACTED] Chrome/131.0.0.0 Safari/537.36",
+            ["my", "confidential", 'password="', '"'],
+            ["Mozilla/5.0", "Chrome/131.0.0.0", "Safari/537.36"],
+        ),
+        (
+            "Mozilla/5.0 password='my confidential password' Firefox/132.0",
+            "Mozilla/5.0 [REDACTED] Firefox/132.0",
+            ["my", "confidential", "password='", "'"],
+            ["Mozilla/5.0", "Firefox/132.0"],
+        ),
+        (
+            'VeritasCLI/1.8.0 clientSecret="a multi word secret" Chrome/131.0.0.0',
+            "VeritasCLI/1.8.0 [REDACTED] Chrome/131.0.0.0",
+            ["clientSecret", "multi", "word", "secret", '"'],
+            ["VeritasCLI/1.8.0", "Chrome/131.0.0.0"],
+        ),
+        (
+            "Mozilla/5.0 apiKey='a key containing spaces' Safari/537.36",
+            "Mozilla/5.0 [REDACTED] Safari/537.36",
+            ["apiKey", "containing", "spaces", "'"],
+            ["Mozilla/5.0", "Safari/537.36"],
+        ),
+        (
+            'Mozilla/5.0 sessionToken="a session token with spaces" Firefox/132.0',
+            "Mozilla/5.0 [REDACTED] Firefox/132.0",
+            ["sessionToken", "session", "token", "with", "spaces", '"'],
+            ["Mozilla/5.0", "Firefox/132.0"],
+        ),
+        (
+            'VeritasCLI/1.8.0 dsn="postgresql://user:password with spaces@host/database" Chrome/131.0.0.0',
+            "VeritasCLI/1.8.0 [REDACTED] Chrome/131.0.0.0",
+            ["dsn", "postgresql://", "user:password", "spaces", "host/database", '"'],
+            ["VeritasCLI/1.8.0", "Chrome/131.0.0.0"],
+        ),
+        # Tabs and CRLF normalized to spaces inside both double- and single-quoted values
+        (
+            'Mozilla/5.0\tpassword="tab\tseparated\tpassphrase"\r\napiKey=\'newline\r\nspaced\tkey\'\tSafari/537.36',
+            "Mozilla/5.0 [REDACTED] [REDACTED] Safari/537.36",
+            ["tab", "separated", "passphrase", "newline", "spaced", "apiKey", '"', "'"],
+            ["Mozilla/5.0", "Safari/537.36"],
+        ),
+        # Escaped inner quotes & unterminated trailing quote
+        (
+            'VeritasCLI/1.8.0 password="escaped \\"inner\\" secret" token=\'it\\\'s secret\' Firefox/132.0',
+            "VeritasCLI/1.8.0 [REDACTED] [REDACTED] Firefox/132.0",
+            ["escaped", "inner", "it's", "secret"],
+            ["VeritasCLI/1.8.0", "Firefox/132.0"],
+        ),
+        (
+            'Mozilla/5.0 Chrome/131.0.0.0 password="unterminated multi word secret',
+            "Mozilla/5.0 Chrome/131.0.0.0 [REDACTED]",
+            ["unterminated", "multi", "word", "secret", '"'],
+            ["Mozilla/5.0", "Chrome/131.0.0.0"],
+        ),
+    ]
+
+    for raw_ua, expected_exact, forbidden_parts, required_tokens in individual_cases:
+        out = sanitize_user_agent(raw_ua)
+        assert out == expected_exact, f"Expected {expected_exact!r}, got {out!r} for {raw_ua!r}"
+        assert len(out) <= 240
+        for part in forbidden_parts:
+            assert part not in out, f"Leaked {part!r} in {out!r}"
+        for tok in required_tokens:
+            assert tok in out, f"Missing safe browser token {tok!r} in {out!r}"
+
+    # 5. Multiple quoted & unquoted credentials in one User-Agent preserve intervening browser tokens
+    multi_cred_ua = (
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+        'password="my confidential password" '
+        "password='second single quoted password' "
+        'Chrome/131.0.0.0 '
+        'clientSecret="a multi word secret" '
+        "apiKey='a key containing spaces' "
+        'Safari/537.36 '
+        'sessionToken="a session token with spaces" '
+        'Firefox/132.0 '
+        'dsn="postgresql://user:password with spaces@host/database" '
+        'VeritasCLI/1.8.0'
+    )
+    cleaned_multi = sanitize_user_agent(multi_cred_ua)
+    assert len(cleaned_multi) <= 240
+    for retained in (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+        "Chrome/131.0.0.0",
+        "Safari/537.36",
+        "Firefox/132.0",
+        "VeritasCLI/1.8.0",
+    ):
+        assert retained in cleaned_multi
+    for leaked_word in (
+        "confidential",
+        "second single quoted",
+        "multi word",
+        "containing spaces",
+        "token with spaces",
+        "password with spaces",
+        "host/database",
+        "clientSecret",
+        "apiKey",
+        "sessionToken",
+        "dsn=",
+    ):
+        assert leaked_word not in cleaned_multi, f"Leaked {leaked_word!r} in {cleaned_multi!r}"
+
+    # 6. 240-char output bound & 4096-char scan bound when quoted credentials cross boundaries
+    straddling_240_ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        + ("B" * 180)
+        + ' password="boundary straddling confidential secret" Chrome/131.0.0.0'
+    )
+    cleaned_240 = sanitize_user_agent(straddling_240_ua)
+    assert len(cleaned_240) <= 240
+    for word in ("boundary", "straddling", "confidential", "secret"):
+        assert word not in cleaned_240
+
+    straddling_4096_ua = (
+        "Mozilla/5.0 Chrome/131.0.0.0 "
+        + ("P" * 4050)
+        + ' password="crosses 4096 scan window confidential secret"'
+    )
+    cleaned_4096 = sanitize_user_agent(straddling_4096_ua)
+    assert len(cleaned_4096) == 240
+    assert "crosses" not in cleaned_4096
+    assert "confidential" not in cleaned_4096
+
+    # Verify innocent quoted text NOT attached to a credential key is NOT blindly destroyed
+    benign_quoted_ua = 'Mozilla/5.0 (compatible; VeritasCLI/1.8.0; "Edition Standard Build") Chrome/131.0.0.0'
+    assert sanitize_user_agent(benign_quoted_ua) == benign_quoted_ua
+
+    # 7 & 8. Verify persisted `UserSession.user_agent_summary` and `AuthSecurityEvent.user_agent_summary`
+    settings = _make_settings(tmp_path, db_name="wp1_f05a_r3_01.db")
+    persisted_test_ua = (
+        'Mozilla/5.0\tpassword="my confidential password" '
+        "apiKey='a key containing spaces' "
+        'clientSecret="a multi word secret" '
+        'sessionToken="a session token with spaces" '
+        'dsn="postgresql://user:password with spaces@host/database" '
+        "Chrome/131.0.0.0 Safari/537.36 Firefox/132.0 VeritasCLI/1.8.0"
+    )
+    with TestClient(create_app(settings)) as client:
+        # Failed login -> persists `AuthSecurityEvent`
+        fail_login = client.post(
+            "/api/v1/auth/login",
+            json={"email": "translator@tmu.local", "password": "InvalidPassword!999"},
+            headers={"User-Agent": persisted_test_ua},
+        )
+        assert fail_login.status_code == 401
+
+        # Successful login -> persists BOTH `UserSession` and `AuthSecurityEvent`
+        _, tr_hdr, tr_login_body = _login(
+            client,
+            "translator@tmu.local",
+            user_agent=persisted_test_ua,
+        )
+        _, ad_hdr, _ = _login(
+            client,
+            "admin@tmu.local",
+            user_agent="Mozilla/5.0 Chrome/131.0.0.0",
+        )
+
+        # Inspect API responses (`/api/v1/auth/sessions` and `/api/v1/admin/security-audit`)
+        sess_resp = client.get("/api/v1/auth/sessions", headers=tr_hdr)
+        assert sess_resp.status_code == 200
+        own_sess = next(
+            s for s in sess_resp.json()["items"] if s["id"] == tr_login_body["session_id"]
+        )
+        audit_resp = client.get("/api/v1/admin/security-audit", headers=ad_hdr)
+        assert audit_resp.status_code == 200
+
+        # Inspect raw persisted database columns directly (`UserSession.user_agent_summary` & `AuthSecurityEvent.user_agent_summary`)
+        engine = create_db_engine(settings.database_url)
+        try:
+            with Session(engine) as db:
+                direct_ev = record_auth_security_event(
+                    db,
+                    settings=settings,
+                    event_type="auth.session.revoked",
+                    outcome="success",
+                    organisation_id=settings.default_org_id,
+                    user_id=settings.default_translator_id,
+                    actor_id=settings.default_admin_id,
+                    client_meta=ClientRequestMetadata(
+                        ip_masked="",
+                        ip_hmac=None,
+                        user_agent_summary=persisted_test_ua,
+                    ),
+                )
+                db.commit()
+
+                db_sess = db.get(UserSession, tr_login_body["session_id"])
+                assert db_sess is not None
+                db_events = db.scalars(select(AuthSecurityEvent)).all()
+                assert len(db_events) >= 3
+
+                persisted_summaries = [
+                    own_sess["user_agent_summary"],
+                    db_sess.user_agent_summary,
+                    direct_ev.user_agent_summary,
+                    *[ev.user_agent_summary for ev in db_events if ev.user_agent_summary],
+                ]
+        finally:
+            engine.dispose()
+
+        for summary in persisted_summaries:
+            assert len(summary) <= 240
+            for forbidden_secret_fragment in (
+                "my confidential password",
+                "confidential",
+                "a key containing spaces",
+                "containing",
+                "a multi word secret",
+                "multi",
+                "a session token with spaces",
+                "password with spaces",
+                "host/database",
+                "clientSecret",
+                "apiKey",
+                "sessionToken",
+                "dsn=",
+            ):
+                assert forbidden_secret_fragment not in summary, (
+                    f"Persisted summary leaked {forbidden_secret_fragment!r}: {summary!r}"
+                )
+
+        # Confirm browser/client product tokens survived in the persisted UserSession & AuthSecurityEvent summaries
+        for expected_browser_tok in (
+            "Mozilla/5.0",
+            "Chrome/131.0.0.0",
+            "Safari/537.36",
+            "Firefox/132.0",
+            "VeritasCLI/1.8.0",
+        ):
+            assert expected_browser_tok in db_sess.user_agent_summary
+            assert expected_browser_tok in direct_ev.user_agent_summary
+
+
 def test_wp1_f03a_bulk_and_resource_write_endpoints_revalidation_and_rollback(
     tmp_path: Path,
     wp1_pg16_admin_url: str,
