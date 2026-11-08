@@ -2826,5 +2826,395 @@ def test_pg16_wp3_f04_orchestrated_retention_cleanup_lock_hierarchy_and_races(
             event.remove(db_engine, "handle_error", _on_handle_error)
 
 
+def test_pg16_wp3_f05_live_deadlock_40p01_surfaced_across_cleanup_worker_and_cli(
+    pg16_admin_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WP3-F05 on live PostgreSQL 16.2: genuine `DeadlockDetected` (`SQLSTATE 40P01`) is surfaced, logged sanitized, and fails `--once`."""
+    from contextlib import contextmanager
+    from datetime import datetime, timedelta
+    import logging
+
+    import psycopg
+    import psycopg.errors
+    from sqlalchemy import event
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.orm import undefer
+
+    import app.services.password_reset_outbox as outbox_mod
+    from app.db.models import (
+        PasswordResetDeliveryOutbox,
+        PasswordResetToken,
+        utcnow,
+    )
+    from app.services.password_reset_delivery import InMemoryTestPasswordResetDeliveryAdapter
+    from app.services.password_reset_outbox import (
+        PasswordResetOutboxWorker,
+        encrypt_outbox_envelope,
+    )
+    from app.services.password_reset_service import (
+        compute_reset_token_hmac,
+        run_password_reset_maintenance_cleanup,
+    )
+
+    db_url = _create_isolated_pg_database(pg16_admin_url, "p0b_wp3_f05_deadlock")
+    raw_pg_dsn = (
+        "postgresql://" + db_url.split("://", 1)[1]
+        if db_url.startswith("postgresql+psycopg://")
+        else db_url
+    )
+    bootstrap_pw = "Pg16Wp3F05BootstrapPassphrase!2026"
+    SECRET_PG_RAW_TOKEN = "tmucat_pwr_Pg16LiveDeadlockSecretSentinel999777"
+    SECRET_PG_EMAIL = "admin@tmu.local"
+
+    adapter = InMemoryTestPasswordResetDeliveryAdapter()
+    settings = Settings(
+        environment="development",
+        database_url=db_url,
+        storage_backend="local",
+        storage_root=tmp_path / f"storage_wp3_f05_{uuid.uuid4().hex[:6]}",
+        require_authenticated_session=True,
+        allow_dev_actor_header=False,
+        session_secret="pg16-wp3-f05-session-secret-0123456789abcdef0123456789",
+        security_audit_hmac_secret="pg16-wp3-f05-audit-hmac-secret-0123456789abcdef0123456789",
+        password_reset_hmac_secret="pg16-wp3-f05-reset-hmac-secret-0123456789abcdef0123456789",
+        password_reset_outbox_secret="pg16-wp3-f05-outbox-aead-secret-0123456789abcdef0123456789",
+        default_demo_password=bootstrap_pw,
+        password_reset_delivery_backend="dev_safe_log",
+        password_reset_outbox_worker_enabled=False,
+        password_reset_retention_seconds=3600,
+        password_reset_cleanup_batch_size=20,
+    )
+    app = create_app(settings, password_reset_delivery_adapter=adapter)
+
+    with TestClient(app) as client:
+        assert client.get("/api/v1/health").status_code == 200
+        db_engine = app.state.db_manager.engine
+        sess_factory = app.state.db_manager.session_factory
+        now: datetime = utcnow()
+
+        with Session(db_engine) as lookup_db:
+            admin_user = lookup_db.get(User, settings.default_admin_id)
+            assert admin_user is not None
+            org_id = admin_user.organisation_id
+
+        admin_stale_tok_id = str(uuid.uuid4())
+        admin_stale_ob_id = str(uuid.uuid4())
+        admin_overdue_tok_id = str(uuid.uuid4())
+        admin_overdue_ob_id = str(uuid.uuid4())
+        trans_stale_tok_id = str(uuid.uuid4())
+        trans_stale_ob_id = str(uuid.uuid4())
+
+        nonce_ov, ct_ov = encrypt_outbox_envelope(
+            settings,
+            outbox_id=admin_overdue_ob_id,
+            token_id=admin_overdue_tok_id,
+            organisation_id=org_id,
+            user_id=settings.default_admin_id,
+            raw_token=SECRET_PG_RAW_TOKEN,
+            recipient_email=SECRET_PG_EMAIL,
+            recipient_display_name="Admin User",
+        )
+
+        with Session(db_engine) as seed_db:
+            seed_db.add_all(
+                [
+                    PasswordResetToken(
+                        id=admin_stale_tok_id,
+                        organisation_id=org_id,
+                        user_id=settings.default_admin_id,
+                        token_hmac=compute_reset_token_hmac("tmucat_pwr_pg16_f05_admin_stale", settings),
+                        expires_at=now - timedelta(hours=4),
+                        revoked_at=now - timedelta(hours=4),
+                        revoked_reason="expired",
+                        created_at=now - timedelta(hours=5),
+                    ),
+                    PasswordResetToken(
+                        id=admin_overdue_tok_id,
+                        organisation_id=org_id,
+                        user_id=settings.default_admin_id,
+                        token_hmac=compute_reset_token_hmac(SECRET_PG_RAW_TOKEN, settings),
+                        expires_at=now - timedelta(minutes=20),
+                        created_at=now - timedelta(minutes=50),
+                    ),
+                    PasswordResetToken(
+                        id=trans_stale_tok_id,
+                        organisation_id=org_id,
+                        user_id=settings.default_translator_id,
+                        token_hmac=compute_reset_token_hmac("tmucat_pwr_pg16_f05_trans_stale", settings),
+                        expires_at=now - timedelta(hours=4),
+                        revoked_at=now - timedelta(hours=4),
+                        revoked_reason="expired",
+                        created_at=now - timedelta(hours=5),
+                    ),
+                ]
+            )
+            seed_db.flush()
+            seed_db.add_all(
+                [
+                    PasswordResetDeliveryOutbox(
+                        id=admin_stale_ob_id,
+                        token_id=admin_stale_tok_id,
+                        organisation_id=org_id,
+                        user_id=settings.default_admin_id,
+                        status="expired",
+                        envelope_nonce=None,
+                        envelope_ciphertext=None,
+                        attempt_count=0,
+                        max_attempts=3,
+                        available_at=now - timedelta(hours=5),
+                        expires_at=now - timedelta(hours=4),
+                        created_at=now - timedelta(hours=5),
+                        updated_at=now - timedelta(hours=4),
+                    ),
+                    PasswordResetDeliveryOutbox(
+                        id=admin_overdue_ob_id,
+                        token_id=admin_overdue_tok_id,
+                        organisation_id=org_id,
+                        user_id=settings.default_admin_id,
+                        status="pending",
+                        envelope_nonce=nonce_ov,
+                        envelope_ciphertext=ct_ov,
+                        attempt_count=0,
+                        max_attempts=3,
+                        available_at=now - timedelta(minutes=50),
+                        expires_at=now - timedelta(minutes=20),
+                        created_at=now - timedelta(minutes=50),
+                        updated_at=now - timedelta(minutes=50),
+                    ),
+                    PasswordResetDeliveryOutbox(
+                        id=trans_stale_ob_id,
+                        token_id=trans_stale_tok_id,
+                        organisation_id=org_id,
+                        user_id=settings.default_translator_id,
+                        status="sent",
+                        envelope_nonce=None,
+                        envelope_ciphertext=None,
+                        attempt_count=1,
+                        max_attempts=3,
+                        available_at=now - timedelta(hours=5),
+                        expires_at=now - timedelta(hours=4),
+                        sent_at=now - timedelta(hours=5),
+                        created_at=now - timedelta(hours=5),
+                        updated_at=now - timedelta(hours=4),
+                    ),
+                ]
+            )
+            seed_db.commit()
+
+        @contextmanager
+        def _provoke_genuine_pg16_deadlock_on_admin(target_engine):
+            """Deterministically close a real PostgreSQL 16.2 lock cycle (`40P01`) on `admin`'s cleanup tx."""
+            maint_locked_admin_user_evt = threading.Event()
+            rogue_waiting_on_admin_user_evt = threading.Event()
+            stop_rogue_evt = threading.Event()
+            hook_triggered = {"done": False}
+            rogue_errors: list[BaseException] = []
+
+            def _rogue_worker() -> None:
+                try:
+                    if not maint_locked_admin_user_evt.wait(timeout=10.0) or stop_rogue_evt.is_set():
+                        return
+                    with psycopg.connect(raw_pg_dsn, autocommit=False) as rogue_conn, psycopg.connect(
+                        raw_pg_dsn, autocommit=True
+                    ) as obs_conn:
+                        with rogue_conn.cursor() as rcur:
+                            rcur.execute("SET LOCAL deadlock_timeout = '10s'")
+                            rcur.execute("SELECT pg_backend_pid()")
+                            rogue_pid = rcur.fetchone()[0]
+                            # Rogue out-of-band lock order: Outbox FIRST, then Users!
+                            rcur.execute(
+                                "SELECT id FROM password_reset_delivery_outbox WHERE id = %s FOR UPDATE",
+                                (admin_stale_ob_id,),
+                            )
+
+                            def _watch_pg_locks() -> None:
+                                deadline = time.monotonic() + 10.0
+                                with obs_conn.cursor() as ocur:
+                                    while time.monotonic() < deadline and not stop_rogue_evt.is_set():
+                                        ocur.execute(
+                                            "SELECT count(*) FROM pg_locks WHERE pid = %s AND NOT granted",
+                                            (rogue_pid,),
+                                        )
+                                        if ocur.fetchone()[0] >= 1:
+                                            rogue_waiting_on_admin_user_evt.set()
+                                            return
+                                        time.sleep(0.005)
+                                rogue_waiting_on_admin_user_evt.set()
+
+                            watcher = threading.Thread(target=_watch_pg_locks, daemon=True)
+                            watcher.start()
+                            # Blocks on `users(admin_id)` already held by maintenance `acct_session`!
+                            rcur.execute(
+                                "SELECT id FROM users WHERE id = %s FOR UPDATE",
+                                (settings.default_admin_id,),
+                            )
+                            watcher.join(timeout=2.0)
+                        rogue_conn.rollback()
+                except BaseException as exc:  # pragma: no cover
+                    rogue_errors.append(exc)
+                    rogue_waiting_on_admin_user_evt.set()
+
+            def _before_exec(conn, cursor, statement, parameters, context, executemany):
+                if hook_triggered["done"]:
+                    return
+                sql_norm = " ".join(statement.lower().split())
+                if (
+                    "from password_reset_delivery_outbox" in sql_norm
+                    and "for update" in sql_norm
+                    and admin_stale_ob_id in str(parameters)
+                ):
+                    hook_triggered["done"] = True
+                    cursor.execute("SET LOCAL deadlock_timeout = '50ms'")
+                    maint_locked_admin_user_evt.set()
+                    rogue_waiting_on_admin_user_evt.wait(timeout=10.0)
+
+            rogue_thread = threading.Thread(target=_rogue_worker, daemon=True)
+            rogue_thread.start()
+            event.listen(target_engine, "before_cursor_execute", _before_exec)
+            try:
+                yield rogue_errors
+            finally:
+                stop_rogue_evt.set()
+                maint_locked_admin_user_evt.set()
+                rogue_waiting_on_admin_user_evt.set()
+                event.remove(target_engine, "before_cursor_execute", _before_exec)
+                rogue_thread.join(timeout=5.0)
+
+        def _assert_no_pg_secrets(blobs: list[str]) -> None:
+            joined = "\n".join(blobs)
+            for forbidden in (SECRET_PG_RAW_TOKEN, SECRET_PG_EMAIL, bootstrap_pw, raw_pg_dsn):
+                assert forbidden not in joined, f"Sensitive value leaked: {forbidden}"
+
+        # ── Run 1: `run_password_reset_maintenance_cleanup` surfaces genuine PG16 `40P01` deadlock ──
+        caplog.clear()
+        with _provoke_genuine_pg16_deadlock_on_admin(db_engine) as rogue_errs:
+            with caplog.at_level(logging.ERROR):
+                res_dl = run_password_reset_maintenance_cleanup(
+                    sess_factory,
+                    settings,
+                    force=True,
+                    skip_locked_users=False,
+                )
+        assert rogue_errs == []
+        assert res_dl.ok is False
+        assert res_dl.status == "failed"
+        assert res_dl.bucket_cleanup_succeeded is True
+        assert res_dl.discovery_succeeded is True
+        assert res_dl.discovered_accounts == 2
+        assert res_dl.cleaned_accounts == 1
+        assert res_dl.failed_accounts == 1
+        assert res_dl.failure_count == 1
+        assert res_dl.deadlock_count == 1
+        assert res_dl.failures[0].stage == "account_cleanup"
+        assert res_dl.failures[0].error_class == "OperationalError"
+        assert res_dl.failures[0].orig_error_class == "DeadlockDetected"
+        assert res_dl.failures[0].sqlstate == "40P01"
+        assert res_dl.failures[0].is_deadlock is True
+        assert "sqlstate=40P01" in caplog.text
+        assert "deadlock=true" in caplog.text
+        _assert_no_pg_secrets([caplog.text, str(dict(res_dl))])
+
+        # Admin rolled back 100% atomically; independent Translator account succeeded!
+        with Session(db_engine) as chk_db:
+            assert chk_db.get(PasswordResetToken, admin_stale_tok_id) is not None
+            assert chk_db.get(PasswordResetDeliveryOutbox, admin_stale_ob_id) is not None
+            ov_row = chk_db.scalars(
+                select(PasswordResetDeliveryOutbox)
+                .options(undefer(PasswordResetDeliveryOutbox.envelope_ciphertext))
+                .where(PasswordResetDeliveryOutbox.id == admin_overdue_ob_id)
+            ).one()
+            assert ov_row.status == "pending"
+            assert ov_row.envelope_ciphertext is not None
+            assert chk_db.get(PasswordResetToken, trans_stale_tok_id) is None
+            assert chk_db.get(PasswordResetDeliveryOutbox, trans_stale_ob_id) is None
+
+        # ── Run 2: `raise_on_error=True` surfaces authentic `psycopg.errors.DeadlockDetected` (`40P01`) ──
+        with _provoke_genuine_pg16_deadlock_on_admin(db_engine) as rogue_errs_2:
+            with pytest.raises(OperationalError) as exc_info:
+                run_password_reset_maintenance_cleanup(
+                    sess_factory,
+                    settings,
+                    force=True,
+                    skip_locked_users=False,
+                    raise_on_error=True,
+                )
+        assert rogue_errs_2 == []
+        assert isinstance(exc_info.value.orig, psycopg.errors.DeadlockDetected)
+        assert getattr(exc_info.value.orig, "sqlstate", None) == "40P01"
+
+        # ── Run 3: Worker `drain_now(run_maintenance=True)` & CLI `--once` report `40P01` and exit nonzero ──
+        worker = PasswordResetOutboxWorker(
+            session_factory=sess_factory,
+            settings=settings,
+            delivery_adapter=adapter,
+        )
+        caplog.clear()
+        with _provoke_genuine_pg16_deadlock_on_admin(db_engine):
+            with caplog.at_level(logging.ERROR):
+                worker.drain_now(run_maintenance=True, force_maintenance=True)
+        assert worker.maintenance_failure_runs == 1
+        assert worker.maintenance_deadlock_total == 1
+        assert worker.last_maintenance_result is not None
+        assert worker.last_maintenance_result.ok is False
+        assert worker.last_maintenance_result.deadlock_count == 1
+        assert "password_reset.worker_maintenance_failed" in caplog.text
+        assert "sqlstates=40P01" in caplog.text
+        _assert_no_pg_secrets([caplog.text, str(worker.get_operational_status())])
+
+        # CLI `--once` against live PostgreSQL 16.2 (`DatabaseManager` creates its own engine -> hook via `SaEngine`)
+        from sqlalchemy.engine import Engine as SaEngine
+
+        monkeypatch.setenv("TMU_CAT_ENVIRONMENT", "development")
+        monkeypatch.setenv("TMU_CAT_DATABASE_URL", db_url)
+        monkeypatch.setenv("TMU_CAT_PASSWORD_RESET_DELIVERY_BACKEND", "dev_safe_log")
+        monkeypatch.setenv("TMU_CAT_SESSION_SECRET", settings.session_secret)
+        monkeypatch.setenv("TMU_CAT_SECURITY_AUDIT_HMAC_SECRET", settings.security_audit_hmac_secret)
+        monkeypatch.setenv("TMU_CAT_PASSWORD_RESET_HMAC_SECRET", settings.password_reset_hmac_secret)
+        monkeypatch.setenv("TMU_CAT_PASSWORD_RESET_OUTBOX_SECRET", settings.password_reset_outbox_secret)
+        monkeypatch.setenv("TMU_CAT_DEFAULT_DEMO_PASSWORD", bootstrap_pw)
+        monkeypatch.setenv("TMU_CAT_PASSWORD_RESET_RETENTION_SECONDS", "3600")
+
+        capsys.readouterr()
+        caplog.clear()
+        with _provoke_genuine_pg16_deadlock_on_admin(SaEngine):
+            with caplog.at_level(logging.ERROR):
+                rc_cli_dl = outbox_mod.main(["--once"])
+        captured_dl = capsys.readouterr()
+        assert rc_cli_dl == 1
+        assert "ERROR: password_reset.cli_once_failed" in captured_dl.err
+        assert "maintenance_ok=false" in captured_dl.err
+        assert "deadlock_count=1" in captured_dl.err
+        assert "sqlstates=40P01" in captured_dl.err
+        assert "OperationalError:DeadlockDetected" in captured_dl.err
+        _assert_no_pg_secrets([captured_dl.out, captured_dl.err, caplog.text])
+
+        # ── Run 4: Healthy CLI `--once` on PostgreSQL 16.2 exits `0` and completes cleanup ──
+        capsys.readouterr()
+        rc_cli_ok = outbox_mod.main(["--once"])
+        captured_ok = capsys.readouterr()
+        assert rc_cli_ok == 0
+        assert captured_ok.err == ""
+
+        with Session(db_engine) as chk_final:
+            assert chk_final.get(PasswordResetToken, admin_stale_tok_id) is None
+            assert chk_final.get(PasswordResetDeliveryOutbox, admin_stale_ob_id) is None
+            ov_final = chk_final.scalars(
+                select(PasswordResetDeliveryOutbox)
+                .options(
+                    undefer(PasswordResetDeliveryOutbox.envelope_nonce),
+                    undefer(PasswordResetDeliveryOutbox.envelope_ciphertext),
+                )
+                .where(PasswordResetDeliveryOutbox.id == admin_overdue_ob_id)
+            ).one()
+            assert ov_final.status == "expired"
+            assert ov_final.envelope_nonce is None
+            assert ov_final.envelope_ciphertext is None
+
+
+
 
 

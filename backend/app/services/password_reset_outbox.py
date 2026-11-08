@@ -37,9 +37,11 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import secrets
+import sys
 import threading
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import uuid
 
 from cryptography.exceptions import InvalidTag
@@ -66,7 +68,36 @@ from app.services.password_reset_delivery import (
 )
 from app.services.security_audit_service import record_auth_security_event
 
+if TYPE_CHECKING:
+    from app.services.password_reset_service import PasswordResetMaintenanceCleanupResult
+
 logger = logging.getLogger(__name__)
+
+_OUTBOX_SQLSTATE_RE = re.compile(r"^[0-9A-Z]{5}$")
+
+
+def _extract_sanitized_sql_error_meta(
+    exc: BaseException,
+) -> tuple[str, str | None, str | None, bool]:
+    """Return `(error_class, orig_error_class, sqlstate, is_deadlock)` with zero secret/param exposure."""
+    err_cls = type(exc).__name__
+    orig = getattr(exc, "orig", None)
+    orig_cls = type(orig).__name__ if orig is not None else None
+    sqlstate: str | None = None
+    for obj in (orig, exc):
+        if obj is None:
+            continue
+        for attr in ("sqlstate", "pgcode"):
+            val = getattr(obj, attr, None)
+            if isinstance(val, str):
+                cleaned = val.strip().upper()
+                if _OUTBOX_SQLSTATE_RE.fullmatch(cleaned):
+                    sqlstate = cleaned
+                    break
+        if sqlstate is not None:
+            break
+    is_deadlock = (sqlstate == "40P01") or (orig_cls == "DeadlockDetected")
+    return err_cls, orig_cls, sqlstate, is_deadlock
 
 PW_RESET_OUTBOX_AES256GCM_KEY_DOMAIN = (
     b"veritascat:p0b-wp3:password-reset:outbox-aes256gcm-key:v1"
@@ -105,6 +136,12 @@ class OutboxBatchSummary:
     failed: int = 0
     cancelled: int = 0
     expired: int = 0
+    db_errors: int = 0
+    deadlock_errors: int = 0
+
+    @property
+    def ok(self) -> bool:
+        return self.db_errors == 0
 
 
 def derive_outbox_aead_key(settings: Settings) -> bytes:
@@ -443,36 +480,52 @@ def process_password_reset_outbox_batch(
 
     scan_now = now_fn()
     with session_factory() as scan_session:
-        candidates = list(
-            scan_session.execute(
-                select(
-                    PasswordResetDeliveryOutbox.id,
-                    PasswordResetDeliveryOutbox.token_id,
-                    PasswordResetDeliveryOutbox.organisation_id,
-                    PasswordResetDeliveryOutbox.user_id,
-                )
-                .where(
-                    or_(
-                        and_(
-                            PasswordResetDeliveryOutbox.status == "pending",
-                            PasswordResetDeliveryOutbox.available_at <= scan_now,
-                        ),
-                        and_(
-                            PasswordResetDeliveryOutbox.status == "processing",
-                            or_(
-                                PasswordResetDeliveryOutbox.lease_expires_at.is_(None),
-                                PasswordResetDeliveryOutbox.lease_expires_at <= scan_now,
-                            ),
-                        ),
+        try:
+            candidates = list(
+                scan_session.execute(
+                    select(
+                        PasswordResetDeliveryOutbox.id,
+                        PasswordResetDeliveryOutbox.token_id,
+                        PasswordResetDeliveryOutbox.organisation_id,
+                        PasswordResetDeliveryOutbox.user_id,
                     )
-                )
-                .order_by(
-                    PasswordResetDeliveryOutbox.available_at.asc(),
-                    PasswordResetDeliveryOutbox.created_at.asc(),
-                )
-                .limit(effective_batch)
-            ).all()
-        )
+                    .where(
+                        or_(
+                            and_(
+                                PasswordResetDeliveryOutbox.status == "pending",
+                                PasswordResetDeliveryOutbox.available_at <= scan_now,
+                            ),
+                            and_(
+                                PasswordResetDeliveryOutbox.status == "processing",
+                                or_(
+                                    PasswordResetDeliveryOutbox.lease_expires_at.is_(None),
+                                    PasswordResetDeliveryOutbox.lease_expires_at <= scan_now,
+                                ),
+                            ),
+                        )
+                    )
+                    .order_by(
+                        PasswordResetDeliveryOutbox.available_at.asc(),
+                        PasswordResetDeliveryOutbox.created_at.asc(),
+                    )
+                    .limit(effective_batch)
+                ).all()
+            )
+            scan_session.rollback()
+        except SQLAlchemyError as exc:
+            scan_session.rollback()
+            err_cls, orig_cls, sqlstate, is_deadlock = _extract_sanitized_sql_error_meta(exc)
+            logger.error(
+                "password_reset.outbox_scan_db_error error_class=%s orig_error_class=%s sqlstate=%s deadlock=%s",
+                err_cls,
+                orig_cls or "none",
+                sqlstate or "none",
+                str(is_deadlock).lower(),
+            )
+            return OutboxBatchSummary(
+                db_errors=1,
+                deadlock_errors=1 if is_deadlock else 0,
+            )
 
     claimed_cnt = 0
     sent_cnt = 0
@@ -480,6 +533,8 @@ def process_password_reset_outbox_batch(
     failed_cnt = 0
     cancelled_cnt = 0
     expired_cnt = 0
+    db_error_cnt = 0
+    deadlock_cnt = 0
 
     for cand_id, cand_token_id, cand_org_id, cand_user_id in candidates:
         claimed_item: _ClaimedOutboxWorkItem | None = None
@@ -677,9 +732,20 @@ def process_password_reset_outbox_batch(
                 )
                 claim_session.commit()
                 claimed_cnt += 1
-            except SQLAlchemyError:
+            except SQLAlchemyError as exc:
                 claim_session.rollback()
-                logger.warning("password_reset.outbox_claim_db_error outbox_id=%s", cand_id)
+                db_error_cnt += 1
+                err_cls, orig_cls, sqlstate, is_deadlock = _extract_sanitized_sql_error_meta(exc)
+                if is_deadlock:
+                    deadlock_cnt += 1
+                logger.error(
+                    "password_reset.outbox_claim_db_error outbox_id=%s error_class=%s orig_error_class=%s sqlstate=%s deadlock=%s",
+                    cand_id,
+                    err_cls,
+                    orig_cls or "none",
+                    sqlstate or "none",
+                    str(is_deadlock).lower(),
+                )
                 continue
 
         if claimed_item is None:
@@ -789,11 +855,19 @@ def process_password_reset_outbox_batch(
                     )
                     fin_session.commit()
                     failed_cnt += 1
-            except SQLAlchemyError:
+            except SQLAlchemyError as exc:
                 fin_session.rollback()
-                logger.warning(
-                    "password_reset.outbox_finalize_db_error outbox_id=%s",
+                db_error_cnt += 1
+                err_cls, orig_cls, sqlstate, is_deadlock = _extract_sanitized_sql_error_meta(exc)
+                if is_deadlock:
+                    deadlock_cnt += 1
+                logger.error(
+                    "password_reset.outbox_finalize_db_error outbox_id=%s error_class=%s orig_error_class=%s sqlstate=%s deadlock=%s",
                     claimed_item.outbox_id,
+                    err_cls,
+                    orig_cls or "none",
+                    sqlstate or "none",
+                    str(is_deadlock).lower(),
                 )
 
     return OutboxBatchSummary(
@@ -803,11 +877,13 @@ def process_password_reset_outbox_batch(
         failed=failed_cnt,
         cancelled=cancelled_cnt,
         expired=expired_cnt,
+        db_errors=db_error_cnt,
+        deadlock_errors=deadlock_cnt,
     )
 
 
 class PasswordResetOutboxWorker:
-    """Managed background outbox poller with non-blocking wake signal & deterministic drain helper."""
+    """Managed background outbox poller with non-blocking wake signal & operational telemetry (`WP3-F05`)."""
 
     def __init__(
         self,
@@ -824,10 +900,85 @@ class PasswordResetOutboxWorker:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._lifecycle_lock = threading.Lock()
+        self._telemetry_lock = threading.Lock()
+        self._last_maintenance_result: PasswordResetMaintenanceCleanupResult | None = None
+        self._last_outbox_summary: OutboxBatchSummary | None = None
+        self._maintenance_failure_runs: int = 0
+        self._maintenance_success_runs: int = 0
+        self._maintenance_deadlock_total: int = 0
 
     @property
     def worker_id(self) -> str:
         return self._worker_id
+
+    @property
+    def last_maintenance_result(self) -> PasswordResetMaintenanceCleanupResult | None:
+        with self._telemetry_lock:
+            return self._last_maintenance_result
+
+    @property
+    def maintenance_failure_runs(self) -> int:
+        with self._telemetry_lock:
+            return self._maintenance_failure_runs
+
+    @property
+    def maintenance_success_runs(self) -> int:
+        with self._telemetry_lock:
+            return self._maintenance_success_runs
+
+    @property
+    def maintenance_deadlock_total(self) -> int:
+        with self._telemetry_lock:
+            return self._maintenance_deadlock_total
+
+    def get_operational_status(self) -> dict[str, Any]:
+        """Expose sanitized worker & maintenance status for operational monitoring (`WP3-F05`)."""
+        with self._telemetry_lock:
+            last_maint = self._last_maintenance_result
+            last_outbox = self._last_outbox_summary
+            return {
+                "worker_id": self._worker_id,
+                "maintenance_failure_runs": self._maintenance_failure_runs,
+                "maintenance_success_runs": self._maintenance_success_runs,
+                "maintenance_deadlock_total": self._maintenance_deadlock_total,
+                "last_maintenance_status": (
+                    last_maint.status if last_maint is not None else "never_run"
+                ),
+                "last_maintenance_ok": (
+                    last_maint.ok if last_maint is not None else True
+                ),
+                "last_maintenance_result": (
+                    dict(last_maint) if last_maint is not None else None
+                ),
+                "last_outbox_db_errors": (
+                    last_outbox.db_errors if last_outbox is not None else 0
+                ),
+            }
+
+    def _record_maintenance_result(
+        self,
+        maint_result: PasswordResetMaintenanceCleanupResult,
+    ) -> None:
+        with self._telemetry_lock:
+            self._last_maintenance_result = maint_result
+            if not maint_result.ok:
+                self._maintenance_failure_runs += 1
+                self._maintenance_deadlock_total += maint_result.deadlock_count
+            elif maint_result.executed:
+                self._maintenance_success_runs += 1
+
+        if not maint_result.ok:
+            logger.error(
+                "password_reset.worker_maintenance_failed worker_id=%s %s",
+                self._worker_id,
+                maint_result.format_sanitized_summary(),
+            )
+        elif maint_result.executed:
+            logger.debug(
+                "password_reset.worker_maintenance_succeeded worker_id=%s %s",
+                self._worker_id,
+                maint_result.format_sanitized_summary(),
+            )
 
     def _has_unsettled_rows(self) -> bool:
         try:
@@ -880,6 +1031,7 @@ class PasswordResetOutboxWorker:
         max_batches: int = 10,
         now_fn: Callable[[], datetime] = utcnow,
         run_maintenance: bool = False,
+        force_maintenance: bool = False,
     ) -> OutboxBatchSummary:
         """Deterministically process due outbox batches synchronously (for CLI/cron/tests)."""
         totals = OutboxBatchSummary()
@@ -898,19 +1050,27 @@ class PasswordResetOutboxWorker:
                 failed=totals.failed + batch.failed,
                 cancelled=totals.cancelled + batch.cancelled,
                 expired=totals.expired + batch.expired,
+                db_errors=totals.db_errors + batch.db_errors,
+                deadlock_errors=totals.deadlock_errors + batch.deadlock_errors,
             )
+            if not batch.ok:
+                break
             if batch.claimed == 0 and batch.cancelled == 0 and batch.expired == 0 and batch.failed == 0:
                 break
+        with self._telemetry_lock:
+            self._last_outbox_summary = totals
         if run_maintenance:
             from app.services.password_reset_service import (
                 run_password_reset_maintenance_cleanup,
             )
 
-            run_password_reset_maintenance_cleanup(
+            maint_res = run_password_reset_maintenance_cleanup(
                 self._session_factory,
                 self._settings,
                 now_fn=now_fn,
+                force=force_maintenance,
             )
+            self._record_maintenance_result(maint_res)
         return totals
 
     def _run_loop(self) -> None:
@@ -927,6 +1087,7 @@ class PasswordResetOutboxWorker:
             if self._stop_event.is_set():
                 break
             try:
+                had_outbox_db_error = False
                 while not self._stop_event.is_set():
                     summary = process_password_reset_outbox_batch(
                         self._session_factory,
@@ -934,15 +1095,32 @@ class PasswordResetOutboxWorker:
                         self._delivery_adapter,
                         worker_id=self._worker_id,
                     )
+                    with self._telemetry_lock:
+                        self._last_outbox_summary = summary
+                    if not summary.ok:
+                        had_outbox_db_error = True
+                        break
                     if summary.claimed < self._settings.password_reset_outbox_batch_size:
                         break
-                run_password_reset_maintenance_cleanup(
+                maint_res = run_password_reset_maintenance_cleanup(
                     self._session_factory,
                     self._settings,
                 )
-                next_wait = poll_s if self._has_unsettled_rows() else idle_poll_s
-            except Exception:
-                logger.warning("password_reset.outbox_worker_iteration_failed")
+                self._record_maintenance_result(maint_res)
+                if had_outbox_db_error or not maint_res.ok or self._has_unsettled_rows():
+                    next_wait = poll_s
+                else:
+                    next_wait = idle_poll_s
+            except Exception as exc:
+                err_cls, orig_cls, sqlstate, is_deadlock = _extract_sanitized_sql_error_meta(exc)
+                logger.error(
+                    "password_reset.outbox_worker_iteration_failed worker_id=%s error_class=%s orig_error_class=%s sqlstate=%s deadlock=%s",
+                    self._worker_id,
+                    err_cls,
+                    orig_cls or "none",
+                    sqlstate or "none",
+                    str(is_deadlock).lower(),
+                )
                 next_wait = poll_s
 
 
@@ -963,17 +1141,53 @@ def main(argv: list[str] | None = None) -> int:
     settings = get_settings()
     settings.validate_deployment_security()
     db_manager = DatabaseManager(settings)
-    db_manager.initialize_for_runtime(create_tables_if_missing=False)
-    adapter = create_password_reset_delivery_adapter(settings)
-    worker = PasswordResetOutboxWorker(
-        session_factory=db_manager.session_factory,
-        settings=settings,
-        delivery_adapter=adapter,
-    )
     try:
+        try:
+            db_manager.initialize_for_runtime(create_tables_if_missing=False)
+        except SQLAlchemyError as exc:
+            err_cls, orig_cls, sqlstate, is_deadlock = _extract_sanitized_sql_error_meta(exc)
+            msg = (
+                "password_reset.cli_database_init_failed "
+                f"error_class={err_cls} orig_error_class={orig_cls or 'none'} "
+                f"sqlstate={sqlstate or 'none'} deadlock={str(is_deadlock).lower()}"
+            )
+            logger.error("%s", msg)
+            sys.stderr.write(f"ERROR: {msg}\n")
+            return 1
+
+        adapter = create_password_reset_delivery_adapter(settings)
+        worker = PasswordResetOutboxWorker(
+            session_factory=db_manager.session_factory,
+            settings=settings,
+            delivery_adapter=adapter,
+        )
         if args.once:
-            worker.drain_now(run_maintenance=True)
+            outbox_summary = worker.drain_now(
+                run_maintenance=True,
+                force_maintenance=True,
+            )
+            maint_res = worker.last_maintenance_result
+            outbox_ok = outbox_summary.ok
+            maint_ok = maint_res is not None and maint_res.ok and maint_res.executed
+            if not outbox_ok or not maint_ok:
+                maint_summary = (
+                    maint_res.format_sanitized_summary()
+                    if maint_res is not None
+                    else "status=not_executed ok=false"
+                )
+                msg = (
+                    "password_reset.cli_once_failed "
+                    f"outbox_ok={str(outbox_ok).lower()} "
+                    f"outbox_db_errors={outbox_summary.db_errors} "
+                    f"outbox_deadlocks={outbox_summary.deadlock_errors} "
+                    f"maintenance_ok={str(maint_ok).lower()} "
+                    f"{maint_summary}"
+                )
+                logger.error("%s", msg)
+                sys.stderr.write(f"ERROR: {msg}\n")
+                return 1
             return 0
+
         stop_evt = threading.Event()
         poll_s = float(settings.password_reset_outbox_poll_interval_seconds)
         while not stop_evt.is_set():

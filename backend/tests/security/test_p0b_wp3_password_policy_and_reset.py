@@ -2639,7 +2639,14 @@ def test_wp3_f04_postgres16_cleanup_lifecycle_invariants_and_full_lock_hierarchy
                 force=True,
                 skip_locked_users=False,
             )
-            assert maint_res == {"purged_tokens": 1, "purged_buckets": 0, "purged_outbox": 1}
+            assert maint_res.ok is True
+            assert maint_res.status == "succeeded"
+            assert maint_res.bucket_cleanup_succeeded is True
+            assert maint_res.discovery_succeeded is True
+            assert maint_res.failure_count == 0
+            assert maint_res["purged_tokens"] == 1
+            assert maint_res["purged_buckets"] == 0
+            assert maint_res["purged_outbox"] == 1
 
             with Session(db_engine) as chk_db:
                 assert chk_db.get(PasswordResetToken, stale_tok_a) is None
@@ -2724,6 +2731,577 @@ def test_wp3_f04_postgres16_cleanup_lifecycle_invariants_and_full_lock_hierarchy
             event.remove(db_engine, "before_cursor_execute", _on_sql)
             event.remove(db_engine, "commit", _on_tx_end)
             event.remove(db_engine, "rollback", _on_tx_end)
+
+
+def test_wp3_f05_maintenance_failure_reporting_worker_cli_and_log_sanitization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WP3-F05: Verify maintenance DB failures are rolled back, surfaced, logged sanitized, and fail `--once`."""
+    import logging
+    import subprocess
+    import sys
+
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.orm import undefer
+
+    import app.services.password_reset_outbox as outbox_mod
+    import app.services.password_reset_service as reset_svc_mod
+    from app.db.models import (
+        PasswordResetDeliveryOutbox,
+        PasswordResetRateLimitBucket,
+        PasswordResetToken,
+        utcnow,
+    )
+    from app.services.password_reset_outbox import (
+        PasswordResetOutboxWorker,
+        encrypt_outbox_envelope,
+    )
+    from app.services.password_reset_service import run_password_reset_maintenance_cleanup
+
+    # Sentinel secret values that MUST NEVER appear in logs, stderr, or operational status payloads
+    SECRET_RAW_TOKEN = "tmucat_pwr_SecretSentinelRawTokenValue999888777"
+    SECRET_EMAIL = "secret-victim-sentinel@tmu.local"
+    SECRET_PASSWORD = "UltraSecretPasswordSentinel#2026!"
+    SECRET_ENVELOPE_TAG = "CIPHERTEXT_SENTINEL_DEAD_BEEF_999888"
+    SECRET_DB_CRED = "postgresql://dbadmin:SuperSecretDbPass999@db.internal:5432/veritas"
+    SECRET_SENTINELS = (
+        SECRET_RAW_TOKEN,
+        SECRET_EMAIL,
+        SECRET_PASSWORD,
+        SECRET_ENVELOPE_TAG,
+        SECRET_DB_CRED,
+        "SuperSecretDbPass999",
+    )
+
+    def _make_toxic_operational_error(sqlstate: str | None = None) -> OperationalError:
+        class _FakeDriverError(Exception):
+            def __init__(self, msg: str, code: str | None) -> None:
+                super().__init__(msg)
+                self.sqlstate = code
+
+        orig = _FakeDriverError(
+            f"FATAL driver failure conn={SECRET_DB_CRED} token={SECRET_RAW_TOKEN} "
+            f"email={SECRET_EMAIL} pw={SECRET_PASSWORD} env={SECRET_ENVELOPE_TAG}",
+            sqlstate,
+        )
+        return OperationalError(
+            f"SELECT * FROM password_reset_delivery_outbox WHERE email = '{SECRET_EMAIL}'",
+            {
+                "raw_token": SECRET_RAW_TOKEN,
+                "recipient_email": SECRET_EMAIL,
+                "password": SECRET_PASSWORD,
+                "envelope": SECRET_ENVELOPE_TAG,
+                "dsn": SECRET_DB_CRED,
+            },
+            orig,
+        )
+
+    def _assert_zero_secret_leaks(text_blobs: list[str]) -> None:
+        combined = "\n".join(text_blobs)
+        for sentinel in SECRET_SENTINELS:
+            assert sentinel not in combined, f"Sensitive sentinel leaked: {sentinel}"
+
+    db_path = tmp_path / "wp3_f05_maint.db"
+    adapter = InMemoryTestPasswordResetDeliveryAdapter()
+    settings = _make_settings(
+        tmp_path,
+        db_url=f"sqlite:///{db_path.as_posix()}",
+        environment="development",
+        password_reset_outbox_worker_enabled=False,
+        password_reset_retention_seconds=3600,
+        password_reset_cleanup_batch_size=50,
+    )
+    app = create_app(settings, password_reset_delivery_adapter=adapter)
+
+    with TestClient(app) as client:
+        assert client.get("/api/v1/health").status_code == 200
+        sess_factory = app.state.db_manager.session_factory
+        now = utcnow()
+
+        # ── Check 0: Normal zero-candidate maintenance pass is distinguished from failed discovery ──
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG):
+            zero_res = run_password_reset_maintenance_cleanup(
+                sess_factory,
+                settings,
+                force=True,
+                skip_locked_users=False,
+            )
+        assert zero_res.ok is True
+        assert zero_res.status == "succeeded"
+        assert zero_res.executed is True
+        assert zero_res.bucket_cleanup_succeeded is True
+        assert zero_res.discovery_succeeded is True
+        assert zero_res.discovered_accounts == 0
+        assert zero_res.failure_count == 0
+        assert zero_res.deadlock_count == 0
+
+        # Seed expired rate-limit bucket + two independent accounts with stale & overdue reset records
+        exp_bucket_id = str(uuid.uuid4())
+        admin_stale_tok_id = str(uuid.uuid4())
+        admin_stale_ob_id = str(uuid.uuid4())
+        admin_overdue_tok_id = str(uuid.uuid4())
+        admin_overdue_ob_id = str(uuid.uuid4())
+        trans_stale_tok_id = str(uuid.uuid4())
+        trans_stale_ob_id = str(uuid.uuid4())
+
+        with sess_factory() as lookup_db:
+            admin_row = lookup_db.get(User, settings.default_admin_id)
+            assert admin_row is not None
+            org_id = admin_row.organisation_id
+
+        nonce_ov, ct_ov = encrypt_outbox_envelope(
+            settings,
+            outbox_id=admin_overdue_ob_id,
+            token_id=admin_overdue_tok_id,
+            organisation_id=org_id,
+            user_id=settings.default_admin_id,
+            raw_token=SECRET_RAW_TOKEN,
+            recipient_email=SECRET_EMAIL,
+            recipient_display_name="Admin User",
+        )
+
+        with sess_factory() as seed_db:
+            seed_db.add(
+                PasswordResetRateLimitBucket(
+                    id=exp_bucket_id,
+                    scope="ip",
+                    bucket_key="b" * 64,
+                    attempt_count=2,
+                    blocked_count=0,
+                    window_started_at=now - timedelta(hours=5),
+                    expires_at=now - timedelta(hours=3),
+                    created_at=now - timedelta(hours=5),
+                    updated_at=now - timedelta(hours=5),
+                )
+            )
+            seed_db.add_all(
+                [
+                    PasswordResetToken(
+                        id=admin_stale_tok_id,
+                        organisation_id=org_id,
+                        user_id=settings.default_admin_id,
+                        token_hmac=compute_reset_token_hmac("tmucat_pwr_admin_stale_f05", settings),
+                        expires_at=now - timedelta(hours=4),
+                        revoked_at=now - timedelta(hours=4),
+                        revoked_reason="expired",
+                        created_at=now - timedelta(hours=5),
+                    ),
+                    PasswordResetToken(
+                        id=admin_overdue_tok_id,
+                        organisation_id=org_id,
+                        user_id=settings.default_admin_id,
+                        token_hmac=compute_reset_token_hmac(SECRET_RAW_TOKEN, settings),
+                        expires_at=now - timedelta(minutes=15),
+                        created_at=now - timedelta(minutes=45),
+                    ),
+                    PasswordResetToken(
+                        id=trans_stale_tok_id,
+                        organisation_id=org_id,
+                        user_id=settings.default_translator_id,
+                        token_hmac=compute_reset_token_hmac("tmucat_pwr_trans_stale_f05", settings),
+                        expires_at=now - timedelta(hours=4),
+                        revoked_at=now - timedelta(hours=4),
+                        revoked_reason="expired",
+                        created_at=now - timedelta(hours=5),
+                    ),
+                ]
+            )
+            seed_db.flush()
+            seed_db.add_all(
+                [
+                    PasswordResetDeliveryOutbox(
+                        id=admin_stale_ob_id,
+                        token_id=admin_stale_tok_id,
+                        organisation_id=org_id,
+                        user_id=settings.default_admin_id,
+                        status="expired",
+                        envelope_nonce=None,
+                        envelope_ciphertext=None,
+                        attempt_count=0,
+                        max_attempts=3,
+                        available_at=now - timedelta(hours=5),
+                        expires_at=now - timedelta(hours=4),
+                        created_at=now - timedelta(hours=5),
+                        updated_at=now - timedelta(hours=4),
+                    ),
+                    PasswordResetDeliveryOutbox(
+                        id=admin_overdue_ob_id,
+                        token_id=admin_overdue_tok_id,
+                        organisation_id=org_id,
+                        user_id=settings.default_admin_id,
+                        status="pending",
+                        envelope_nonce=nonce_ov,
+                        envelope_ciphertext=ct_ov,
+                        attempt_count=0,
+                        max_attempts=3,
+                        available_at=now - timedelta(minutes=45),
+                        expires_at=now - timedelta(minutes=15),
+                        created_at=now - timedelta(minutes=45),
+                        updated_at=now - timedelta(minutes=45),
+                    ),
+                    PasswordResetDeliveryOutbox(
+                        id=trans_stale_ob_id,
+                        token_id=trans_stale_tok_id,
+                        organisation_id=org_id,
+                        user_id=settings.default_translator_id,
+                        status="sent",
+                        envelope_nonce=None,
+                        envelope_ciphertext=None,
+                        attempt_count=1,
+                        max_attempts=3,
+                        available_at=now - timedelta(hours=5),
+                        expires_at=now - timedelta(hours=4),
+                        sent_at=now - timedelta(hours=5),
+                        created_at=now - timedelta(hours=5),
+                        updated_at=now - timedelta(hours=4),
+                    ),
+                ]
+            )
+            seed_db.commit()
+
+        # ── Check 1: Rate-limit bucket cleanup failure rolls back & reports failed result ──
+        orig_bucket_purge = reset_svc_mod._purge_expired_rate_limit_buckets_on_session
+
+        def _failing_bucket_purge(session, *, effective_now, batch_size):
+            # Perform an uncommitted delete first so we prove transaction rollback!
+            orig_bucket_purge(session, effective_now=effective_now, batch_size=batch_size)
+            session.flush()
+            raise _make_toxic_operational_error("08006")
+
+        caplog.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(reset_svc_mod, "_purge_expired_rate_limit_buckets_on_session", _failing_bucket_purge)
+            # Prevent account stages from mutating seeded account rows during Check 1
+            mp.setattr(reset_svc_mod, "_discover_reset_cleanup_account_plans", lambda *a, **kw: [])
+            with caplog.at_level(logging.ERROR):
+                res_bucket_fail = run_password_reset_maintenance_cleanup(
+                    sess_factory,
+                    settings,
+                    force=True,
+                )
+            # Also verify `raise_on_error=True` preserves/re-raises the exception after rollback
+            with pytest.raises(OperationalError):
+                run_password_reset_maintenance_cleanup(
+                    sess_factory,
+                    settings,
+                    force=True,
+                    raise_on_error=True,
+                )
+
+        assert res_bucket_fail.ok is False
+        assert res_bucket_fail.status == "failed"
+        assert res_bucket_fail.bucket_cleanup_succeeded is False
+        assert res_bucket_fail.purged_buckets == 0
+        assert res_bucket_fail.failure_count == 1
+        assert res_bucket_fail.failures[0].stage == "rate_limit_bucket_cleanup"
+        assert res_bucket_fail.failures[0].error_class == "OperationalError"
+        assert res_bucket_fail.failures[0].sqlstate == "08006"
+        with sess_factory() as chk_db:
+            # Rolled back cleanly — expired rate-limit bucket still exists!
+            assert chk_db.get(PasswordResetRateLimitBucket, exp_bucket_id) is not None
+        _assert_zero_secret_leaks([ caplog.text, str(dict(res_bucket_fail)) ])
+
+        # ── Check 2: Candidate discovery failure rolls back & distinguishes from 0-candidates ──
+        def _failing_discovery(session, *, effective_now, retention_cutoff, batch_size):
+            raise _make_toxic_operational_error("57P01")
+
+        caplog.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(reset_svc_mod, "_purge_expired_rate_limit_buckets_on_session", lambda *a, **kw: 0)
+            mp.setattr(reset_svc_mod, "_discover_reset_cleanup_account_plans", _failing_discovery)
+            with caplog.at_level(logging.ERROR):
+                res_disc_fail = run_password_reset_maintenance_cleanup(
+                    sess_factory,
+                    settings,
+                    force=True,
+                )
+
+        assert res_disc_fail.ok is False
+        assert res_disc_fail.status == "failed"
+        assert res_disc_fail.bucket_cleanup_succeeded is True
+        assert res_disc_fail.discovery_succeeded is False
+        assert res_disc_fail.discovered_accounts == 0
+        assert res_disc_fail.failure_count == 1
+        assert res_disc_fail.failures[0].stage == "candidate_discovery"
+        assert res_disc_fail.failures[0].sqlstate == "57P01"
+        _assert_zero_secret_leaks([ caplog.text, str(dict(res_disc_fail)) ])
+
+        # ── Check 3: Per-account cleanup failure rolls back ONLY the failed account while cleaning healthy accounts ──
+        orig_exec_plans = reset_svc_mod._execute_canonical_cleanup_for_plans
+
+        def _fail_admin_only(session, plans, **kwargs):
+            dt, do = orig_exec_plans(session, plans, **kwargs)
+            session.flush()
+            if any(p.user_id == settings.default_admin_id for p in plans):
+                raise _make_toxic_operational_error("40P01")
+            return (dt, do)
+
+        caplog.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(reset_svc_mod, "_purge_expired_rate_limit_buckets_on_session", lambda *a, **kw: 0)
+            mp.setattr(reset_svc_mod, "_execute_canonical_cleanup_for_plans", _fail_admin_only)
+            with caplog.at_level(logging.ERROR):
+                res_acct_fail = run_password_reset_maintenance_cleanup(
+                    sess_factory,
+                    settings,
+                    force=True,
+                    skip_locked_users=False,
+                )
+
+        assert res_acct_fail.ok is False
+        assert res_acct_fail.status == "failed"
+        assert res_acct_fail.discovery_succeeded is True
+        assert res_acct_fail.discovered_accounts == 2
+        assert res_acct_fail.cleaned_accounts == 1
+        assert res_acct_fail.failed_accounts == 1
+        assert res_acct_fail.purged_tokens == 1
+        assert res_acct_fail.purged_outbox == 1
+        assert res_acct_fail.failure_count == 1
+        assert res_acct_fail.deadlock_count == 1
+        assert res_acct_fail.failures[0].stage == "account_cleanup"
+        assert res_acct_fail.failures[0].sqlstate == "40P01"
+        assert res_acct_fail.failures[0].is_deadlock is True
+        assert "sqlstate=40P01" in caplog.text
+        assert "deadlock=true" in caplog.text
+        _assert_zero_secret_leaks([ caplog.text, str(dict(res_acct_fail)) ])
+
+        with sess_factory() as chk_db:
+            # Admin's transaction rolled back 100% atomically (both stale & overdue rows untouched!)
+            assert chk_db.get(PasswordResetToken, admin_stale_tok_id) is not None
+            assert chk_db.get(PasswordResetDeliveryOutbox, admin_stale_ob_id) is not None
+            ov_ob_row = chk_db.scalars(
+                select(PasswordResetDeliveryOutbox)
+                .options(undefer(PasswordResetDeliveryOutbox.envelope_ciphertext))
+                .where(PasswordResetDeliveryOutbox.id == admin_overdue_ob_id)
+            ).one()
+            assert ov_ob_row.status == "pending"
+            assert ov_ob_row.envelope_ciphertext is not None
+            # Independent Translator account WAS cleaned safely!
+            assert chk_db.get(PasswordResetToken, trans_stale_tok_id) is None
+            assert chk_db.get(PasswordResetDeliveryOutbox, trans_stale_ob_id) is None
+
+        # ── Check 4: Worker reports failed maintenance pass, exposes telemetry, and stays available ──
+        bg_settings = settings.model_copy(
+            update={
+                "password_reset_outbox_worker_enabled": True,
+                "password_reset_outbox_poll_interval_seconds": 0.2,
+                "password_reset_cleanup_interval_seconds": 1,
+            }
+        )
+        bg_worker = PasswordResetOutboxWorker(
+            session_factory=sess_factory,
+            settings=bg_settings,
+            delivery_adapter=adapter,
+        )
+        caplog.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(reset_svc_mod, "_discover_reset_cleanup_account_plans", _failing_discovery)
+            with caplog.at_level(logging.ERROR):
+                bg_worker.start()
+                try:
+                    bg_worker.notify()
+                    deadline = time.monotonic() + 5.0
+                    while bg_worker.maintenance_failure_runs < 1 and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    assert bg_worker.maintenance_failure_runs >= 1
+                    op_status = bg_worker.get_operational_status()
+                    assert op_status["last_maintenance_ok"] is False
+                    assert op_status["last_maintenance_status"] == "failed"
+                    assert "password_reset.worker_maintenance_failed" in caplog.text
+                    _assert_zero_secret_leaks([ caplog.text, str(op_status) ])
+                finally:
+                    bg_worker.stop()
+
+        # Verify worker remains available and processes new outbox deliveries + succeeds once fault clears!
+        bg_worker_ok = PasswordResetOutboxWorker(
+            session_factory=sess_factory,
+            settings=bg_settings,
+            delivery_adapter=adapter,
+        )
+        bg_worker_ok.start()
+        try:
+            assert (
+                client.post(
+                    "/api/v1/auth/password-reset/request",
+                    json={"email": "reviewer@tmu.local"},
+                ).status_code
+                == 200
+            )
+            bg_worker_ok.notify()
+            deadline = time.monotonic() + 5.0
+            while len(adapter.outbox) < 1 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert len(adapter.outbox) == 1
+            assert adapter.outbox[0].recipient_email == "reviewer@tmu.local"
+        finally:
+            bg_worker_ok.stop()
+
+        # Re-seed an expired rate-limit bucket + stale admin reset row so Check 5 & Check 6 verify CLI rollback + purge!
+        cli_exp_bucket_id = str(uuid.uuid4())
+        cli_admin_stale_tok_id = str(uuid.uuid4())
+        cli_admin_stale_ob_id = str(uuid.uuid4())
+        with sess_factory() as reseed_db:
+            reseed_db.add(
+                PasswordResetRateLimitBucket(
+                    id=cli_exp_bucket_id,
+                    scope="confirm_ip",
+                    bucket_key="c" * 64,
+                    attempt_count=3,
+                    blocked_count=0,
+                    window_started_at=now - timedelta(hours=5),
+                    expires_at=now - timedelta(hours=3),
+                    created_at=now - timedelta(hours=5),
+                    updated_at=now - timedelta(hours=5),
+                )
+            )
+            reseed_db.add(
+                PasswordResetToken(
+                    id=cli_admin_stale_tok_id,
+                    organisation_id=org_id,
+                    user_id=settings.default_admin_id,
+                    token_hmac=compute_reset_token_hmac("tmucat_pwr_cli_admin_stale_f05", settings),
+                    expires_at=now - timedelta(hours=4),
+                    revoked_at=now - timedelta(hours=4),
+                    revoked_reason="expired",
+                    created_at=now - timedelta(hours=5),
+                )
+            )
+            reseed_db.flush()
+            reseed_db.add(
+                PasswordResetDeliveryOutbox(
+                    id=cli_admin_stale_ob_id,
+                    token_id=cli_admin_stale_tok_id,
+                    organisation_id=org_id,
+                    user_id=settings.default_admin_id,
+                    status="expired",
+                    envelope_nonce=None,
+                    envelope_ciphertext=None,
+                    attempt_count=0,
+                    max_attempts=3,
+                    available_at=now - timedelta(hours=5),
+                    expires_at=now - timedelta(hours=4),
+                    created_at=now - timedelta(hours=5),
+                    updated_at=now - timedelta(hours=4),
+                )
+            )
+            reseed_db.commit()
+
+        # ── Check 5: CLI `--once` returns nonzero (`1`) when ANY maintenance stage fails ──
+        monkeypatch.setenv("TMU_CAT_ENVIRONMENT", "development")
+        monkeypatch.setenv("TMU_CAT_DATABASE_URL", f"sqlite:///{db_path.as_posix()}")
+        monkeypatch.setenv("TMU_CAT_SESSION_SECRET", TEST_SESSION_SECRET)
+        monkeypatch.setenv("TMU_CAT_SECURITY_AUDIT_HMAC_SECRET", TEST_AUDIT_SECRET)
+        monkeypatch.setenv("TMU_CAT_PASSWORD_RESET_HMAC_SECRET", TEST_RESET_SECRET)
+        monkeypatch.setenv("TMU_CAT_DEFAULT_DEMO_PASSWORD", TEST_BOOTSTRAP_PW)
+        monkeypatch.setenv("TMU_CAT_PASSWORD_RESET_RETENTION_SECONDS", "3600")
+        for stage_patch_attr, stage_patch_fn, expected_stage in [
+            (
+                "_purge_expired_rate_limit_buckets_on_session",
+                _failing_bucket_purge,
+                "rate_limit_bucket_cleanup",
+            ),
+            (
+                "_discover_reset_cleanup_account_plans",
+                _failing_discovery,
+                "candidate_discovery",
+            ),
+            (
+                "_execute_canonical_cleanup_for_plans",
+                _fail_admin_only,
+                "account_cleanup",
+            ),
+        ]:
+            capsys.readouterr()
+            caplog.clear()
+            with monkeypatch.context() as mp:
+                if expected_stage == "rate_limit_bucket_cleanup":
+                    mp.setattr(reset_svc_mod, "_discover_reset_cleanup_account_plans", lambda *a, **kw: [])
+                else:
+                    mp.setattr(reset_svc_mod, "_purge_expired_rate_limit_buckets_on_session", lambda *a, **kw: 0)
+                mp.setattr(reset_svc_mod, stage_patch_attr, stage_patch_fn)
+                with caplog.at_level(logging.ERROR):
+                    rc = outbox_mod.main(["--once"])
+            captured = capsys.readouterr()
+            assert rc == 1, f"Expected nonzero exit for stage {expected_stage}, got {rc}"
+            assert "ERROR: password_reset.cli_once_failed" in captured.err
+            assert "maintenance_ok=false" in captured.err
+            assert f"failed_stages={expected_stage}" in captured.err
+            _assert_zero_secret_leaks([captured.out, captured.err, caplog.text])
+
+        with sess_factory() as chk_pre_ok:
+            assert chk_pre_ok.get(PasswordResetRateLimitBucket, cli_exp_bucket_id) is not None
+            assert chk_pre_ok.get(PasswordResetToken, cli_admin_stale_tok_id) is not None
+            assert chk_pre_ok.get(PasswordResetDeliveryOutbox, cli_admin_stale_ob_id) is not None
+
+        # ── Check 6: Normal CLI `--once` (in-process AND subprocess) succeeds with exit code `0` ──
+        capsys.readouterr()
+        rc_ok = outbox_mod.main(["--once"])
+        captured_ok = capsys.readouterr()
+        assert rc_ok == 0
+        assert captured_ok.err == ""
+
+        # Verify admin's stale rows, expired bucket, and overdue envelope were all cleaned cleanly!
+        with sess_factory() as chk_db:
+            assert chk_db.get(PasswordResetRateLimitBucket, exp_bucket_id) is None
+            assert chk_db.get(PasswordResetRateLimitBucket, cli_exp_bucket_id) is None
+            assert chk_db.get(PasswordResetToken, admin_stale_tok_id) is None
+            assert chk_db.get(PasswordResetDeliveryOutbox, admin_stale_ob_id) is None
+            assert chk_db.get(PasswordResetToken, cli_admin_stale_tok_id) is None
+            assert chk_db.get(PasswordResetDeliveryOutbox, cli_admin_stale_ob_id) is None
+            ov_after = chk_db.scalars(
+                select(PasswordResetDeliveryOutbox)
+                .options(
+                    undefer(PasswordResetDeliveryOutbox.envelope_nonce),
+                    undefer(PasswordResetDeliveryOutbox.envelope_ciphertext),
+                )
+                .where(PasswordResetDeliveryOutbox.id == admin_overdue_ob_id)
+            ).one()
+            assert ov_after.status == "expired"
+            assert ov_after.envelope_nonce is None
+            assert ov_after.envelope_ciphertext is None
+
+        # Real OS subprocess check: healthy `--once` exits `0`, broken DB `--once` exits nonzero without leaking DSN!
+        cli_env_base = {
+            **os.environ,
+            "TMU_CAT_ENVIRONMENT": "development",
+            "TMU_CAT_SESSION_SECRET": TEST_SESSION_SECRET,
+            "TMU_CAT_SECURITY_AUDIT_HMAC_SECRET": TEST_AUDIT_SECRET,
+            "TMU_CAT_PASSWORD_RESET_HMAC_SECRET": TEST_RESET_SECRET,
+            "TMU_CAT_DEFAULT_DEMO_PASSWORD": TEST_BOOTSTRAP_PW,
+        }
+        sub_ok = subprocess.run(
+            [sys.executable, "-m", "app.services.password_reset_outbox", "--once"],
+            cwd=str(Path(__file__).resolve().parents[2]),
+            env={
+                **cli_env_base,
+                "TMU_CAT_DATABASE_URL": f"sqlite:///{db_path.as_posix()}",
+            },
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert sub_ok.returncode == 0, sub_ok.stderr
+
+        missing_dir_db = tmp_path / "nonexistent_dir_wp3_f05" / "sub" / "broken.db"
+        sub_fail = subprocess.run(
+            [sys.executable, "-m", "app.services.password_reset_outbox", "--once"],
+            cwd=str(Path(__file__).resolve().parents[2]),
+            env={
+                **cli_env_base,
+                "TMU_CAT_DATABASE_URL": f"sqlite:///{missing_dir_db.as_posix()}",
+            },
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert sub_fail.returncode != 0
+        assert "ERROR: password_reset.cli_" in sub_fail.stderr
+        assert str(missing_dir_db) not in sub_fail.stderr
+
 
 
 

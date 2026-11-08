@@ -36,11 +36,12 @@ Durable Asynchronous Outbox (`WP3-F01`) & Consolidated Profile Password Change (
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import hashlib
 import hmac
+import logging
 import re
 import secrets
 import threading
@@ -98,6 +99,10 @@ from app.services.security_audit_service import (
     record_auth_security_event,
     resolve_effective_client_ip,
 )
+
+logger = logging.getLogger(__name__)
+
+_SQLSTATE_RE = re.compile(r"^[0-9A-Z]{5}$")
 
 PW_RESET_TOKEN_HMAC_DOMAIN = b"veritascat:p0b-wp3:password-reset:token-hmac:v1"
 PW_RESET_RL_EMAIL_DOMAIN = b"veritascat:p0b-wp3:password-reset:rl-email:v1"
@@ -343,16 +348,164 @@ class _ResetCleanupAccountPlan:
         return sorted(self.overdue_outbox_ids | self.stale_outbox_ids)
 
 
-def _should_run_reset_cleanup_now(settings: Settings, *, force: bool) -> bool:
-    global _last_reset_cleanup_mono
+def _is_reset_cleanup_due_now(settings: Settings, *, force: bool) -> bool:
     if force:
         return True
     mono_now = time.monotonic()
     with _reset_cleanup_lock:
-        if (mono_now - _last_reset_cleanup_mono) < settings.password_reset_cleanup_interval_seconds:
-            return False
+        return (mono_now - _last_reset_cleanup_mono) >= settings.password_reset_cleanup_interval_seconds
+
+
+def _mark_reset_cleanup_completed() -> None:
+    global _last_reset_cleanup_mono
+    mono_now = time.monotonic()
+    with _reset_cleanup_lock:
         _last_reset_cleanup_mono = mono_now
-        return True
+
+
+@dataclass(frozen=True, slots=True)
+class PasswordResetMaintenanceFailure:
+    """Sanitized, secret-free record of a database failure during maintenance (`WP3-F05`).
+
+    Never stores raw exception messages, SQL statements, bound SQL parameters, tokens,
+    encrypted envelopes, recipient email addresses, passwords, or database credentials.
+    """
+
+    stage: str
+    error_class: str
+    orig_error_class: str | None = None
+    sqlstate: str | None = None
+    is_deadlock: bool = False
+
+    def to_sanitized_dict(self) -> dict[str, Any]:
+        return {
+            "stage": self.stage,
+            "error_class": self.error_class,
+            "orig_error_class": self.orig_error_class,
+            "sqlstate": self.sqlstate,
+            "is_deadlock": self.is_deadlock,
+        }
+
+
+def sanitize_sqlalchemy_failure(
+    exc: BaseException,
+    *,
+    stage: str,
+) -> PasswordResetMaintenanceFailure:
+    """Extract safe diagnostic metadata (including PostgreSQL `SQLSTATE 40P01`) from `exc`."""
+    error_class = type(exc).__name__
+    orig = getattr(exc, "orig", None)
+    orig_error_class = type(orig).__name__ if orig is not None else None
+
+    sqlstate: str | None = None
+    for candidate_obj in (orig, exc):
+        if candidate_obj is None:
+            continue
+        for attr_name in ("sqlstate", "pgcode"):
+            raw_code = getattr(candidate_obj, attr_name, None)
+            if isinstance(raw_code, str):
+                cleaned = raw_code.strip().upper()
+                if _SQLSTATE_RE.fullmatch(cleaned):
+                    sqlstate = cleaned
+                    break
+        if sqlstate is not None:
+            break
+
+    is_deadlock = (sqlstate == "40P01") or (orig_error_class == "DeadlockDetected")
+    return PasswordResetMaintenanceFailure(
+        stage=stage,
+        error_class=error_class,
+        orig_error_class=orig_error_class,
+        sqlstate=sqlstate,
+        is_deadlock=is_deadlock,
+    )
+
+
+@dataclass(frozen=True)
+class PasswordResetMaintenanceCleanupResult(Mapping[str, Any]):
+    """Structured outcome of `run_password_reset_maintenance_cleanup` (`WP3-F05`).
+
+    Distinguishes throttled skips, normal zero-candidate passes, and stage-specific
+    database failures (`rate_limit_bucket_cleanup`, `candidate_discovery`, `account_cleanup`)
+    while supporting both typed attribute access and `Mapping` key lookup.
+    """
+
+    status: str  # "succeeded" | "failed" | "throttled"
+    ok: bool
+    executed: bool
+    bucket_cleanup_succeeded: bool
+    discovery_succeeded: bool
+    discovered_accounts: int = 0
+    cleaned_accounts: int = 0
+    failed_accounts: int = 0
+    purged_buckets: int = 0
+    purged_tokens: int = 0
+    purged_outbox: int = 0
+    failure_count: int = 0
+    deadlock_count: int = 0
+    failures: tuple[PasswordResetMaintenanceFailure, ...] = ()
+
+    def _as_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "ok": self.ok,
+            "executed": self.executed,
+            "bucket_cleanup_succeeded": self.bucket_cleanup_succeeded,
+            "discovery_succeeded": self.discovery_succeeded,
+            "discovered_accounts": self.discovered_accounts,
+            "cleaned_accounts": self.cleaned_accounts,
+            "failed_accounts": self.failed_accounts,
+            "purged_buckets": self.purged_buckets,
+            "purged_tokens": self.purged_tokens,
+            "purged_outbox": self.purged_outbox,
+            "failure_count": self.failure_count,
+            "deadlock_count": self.deadlock_count,
+            "failures": [f.to_sanitized_dict() for f in self.failures],
+        }
+
+    def __getitem__(self, key: str) -> Any:
+        return self._as_dict()[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._as_dict())
+
+    def __len__(self) -> int:
+        return len(self._as_dict())
+
+    def format_sanitized_summary(self) -> str:
+        stages = ",".join(dict.fromkeys(f.stage for f in self.failures)) or "none"
+        sqlstates = (
+            ",".join(dict.fromkeys(f.sqlstate for f in self.failures if f.sqlstate))
+            or "none"
+        )
+        err_classes = (
+            ",".join(
+                dict.fromkeys(
+                    f"{f.error_class}:{f.orig_error_class}"
+                    if f.orig_error_class
+                    else f.error_class
+                    for f in self.failures
+                )
+            )
+            or "none"
+        )
+        return (
+            f"status={self.status} ok={str(self.ok).lower()} "
+            f"executed={str(self.executed).lower()} "
+            f"bucket_cleanup_succeeded={str(self.bucket_cleanup_succeeded).lower()} "
+            f"discovery_succeeded={str(self.discovery_succeeded).lower()} "
+            f"discovered_accounts={self.discovered_accounts} "
+            f"cleaned_accounts={self.cleaned_accounts} "
+            f"failed_accounts={self.failed_accounts} "
+            f"purged_buckets={self.purged_buckets} "
+            f"purged_tokens={self.purged_tokens} "
+            f"purged_outbox={self.purged_outbox} "
+            f"failure_count={self.failure_count} "
+            f"deadlock_count={self.deadlock_count} "
+            f"failed_stages={stages} "
+            f"sqlstates={sqlstates} "
+            f"error_classes={err_classes}"
+        )
 
 
 def _purge_expired_rate_limit_buckets_on_session(
@@ -831,7 +984,7 @@ def purge_expired_password_reset_records(
       3. `password_reset_tokens` (`id ASC` `FOR UPDATE`)
       4. `password_reset_delivery_outbox` (`id ASC` `FOR UPDATE`)
     """
-    if not _should_run_reset_cleanup_now(settings, force=force):
+    if not _is_reset_cleanup_due_now(settings, force=force):
         return {"purged_tokens": 0, "purged_buckets": 0, "purged_outbox": 0}
 
     ensure_sqlite_immediate_write_tx(session)
@@ -864,12 +1017,24 @@ def purge_expired_password_reset_records(
         max_outbox_to_delete=batch_size,
         skip_locked_users=skip_locked_users,
     )
+    _mark_reset_cleanup_completed()
 
     return {
         "purged_tokens": purged_tokens,
         "purged_buckets": purged_buckets,
         "purged_outbox": purged_outbox,
     }
+
+
+def _log_maintenance_stage_failure(failure: PasswordResetMaintenanceFailure) -> None:
+    logger.error(
+        "password_reset.maintenance_stage_failed stage=%s error_class=%s orig_error_class=%s sqlstate=%s deadlock=%s",
+        failure.stage,
+        failure.error_class,
+        failure.orig_error_class or "none",
+        failure.sqlstate or "none",
+        str(failure.is_deadlock).lower(),
+    )
 
 
 def run_password_reset_maintenance_cleanup(
@@ -879,8 +1044,9 @@ def run_password_reset_maintenance_cleanup(
     now_fn: Callable[[], datetime] = utcnow,
     force: bool = False,
     skip_locked_users: bool = True,
-) -> dict[str, int]:
-    """Execute bounded maintenance cleanup in isolated short transactions outside HTTP requests (`WP3-F04`).
+    raise_on_error: bool = False,
+) -> PasswordResetMaintenanceCleanupResult:
+    """Execute bounded maintenance cleanup in isolated short transactions (`WP3-F04` & `WP3-F05`).
 
     - Transaction 1 (isolated): purges expired `PasswordResetRateLimitBucket` rows (`#1`).
     - Read-only discovery session: identifies affected `(organisation_id, user_id)` accounts
@@ -888,14 +1054,31 @@ def run_password_reset_maintenance_cleanup(
     - Short per-account transactions: each locks a single `User` (`#2`) -> `PasswordResetToken`
       (`#4`, `id ASC`) -> `PasswordResetDeliveryOutbox` (`#5`, `id ASC`), never holding a
       multi-account transaction across unrelated users.
+    - Never silently suppresses `SQLAlchemyError` (including PostgreSQL `SQLSTATE 40P01`
+      deadlocks): rolls back failed transactions cleanly, logs sanitized structured diagnostics,
+      isolates per-account failures so healthy accounts can still be cleaned, and returns an
+      explicit `PasswordResetMaintenanceCleanupResult` with `ok=False` / `status='failed'`
+      whenever any stage fails (or re-raises when `raise_on_error=True`).
     """
-    if not _should_run_reset_cleanup_now(settings, force=force):
-        return {"purged_tokens": 0, "purged_buckets": 0, "purged_outbox": 0}
+    if not _is_reset_cleanup_due_now(settings, force=force):
+        return PasswordResetMaintenanceCleanupResult(
+            status="throttled",
+            ok=True,
+            executed=False,
+            bucket_cleanup_succeeded=False,
+            discovery_succeeded=False,
+        )
 
     batch_size = settings.password_reset_cleanup_batch_size
     purged_buckets = 0
     purged_tokens = 0
     purged_outbox = 0
+    bucket_cleanup_succeeded = False
+    discovery_succeeded = False
+    discovered_accounts = 0
+    cleaned_accounts = 0
+    failed_accounts = 0
+    failures: list[PasswordResetMaintenanceFailure] = []
 
     # Isolated Transaction 1: Rate-limit bucket cleanup (`Level #1` only)
     with session_factory() as rl_session:
@@ -908,8 +1091,15 @@ def run_password_reset_maintenance_cleanup(
                 batch_size=batch_size,
             )
             rl_session.commit()
-        except SQLAlchemyError:
+            bucket_cleanup_succeeded = True
+        except SQLAlchemyError as exc:
             rl_session.rollback()
+            purged_buckets = 0
+            failure = sanitize_sqlalchemy_failure(exc, stage="rate_limit_bucket_cleanup")
+            failures.append(failure)
+            _log_maintenance_stage_failure(failure)
+            if raise_on_error:
+                raise
 
     # Non-locking discovery session
     disc_now = now_fn()
@@ -924,13 +1114,32 @@ def run_password_reset_maintenance_cleanup(
                 batch_size=batch_size,
             )
             disc_session.rollback()
-        except SQLAlchemyError:
+            discovery_succeeded = True
+            discovered_accounts = len(plans)
+        except SQLAlchemyError as exc:
             disc_session.rollback()
-            return {
-                "purged_tokens": 0,
-                "purged_buckets": purged_buckets,
-                "purged_outbox": 0,
-            }
+            failure = sanitize_sqlalchemy_failure(exc, stage="candidate_discovery")
+            failures.append(failure)
+            _log_maintenance_stage_failure(failure)
+            if raise_on_error:
+                raise
+            deadlocks = sum(1 for f in failures if f.is_deadlock)
+            return PasswordResetMaintenanceCleanupResult(
+                status="failed",
+                ok=False,
+                executed=True,
+                bucket_cleanup_succeeded=bucket_cleanup_succeeded,
+                discovery_succeeded=False,
+                discovered_accounts=0,
+                cleaned_accounts=0,
+                failed_accounts=0,
+                purged_buckets=purged_buckets,
+                purged_tokens=0,
+                purged_outbox=0,
+                failure_count=len(failures),
+                deadlock_count=deadlocks,
+                failures=tuple(failures),
+            )
 
     # Short per-account canonical transactions (`User -> Token -> Outbox`)
     rem_tokens = batch_size
@@ -955,18 +1164,56 @@ def run_password_reset_maintenance_cleanup(
                     skip_locked_users=skip_locked_users,
                 )
                 acct_session.commit()
+                cleaned_accounts += 1
                 purged_tokens += dt
                 purged_outbox += do
                 rem_tokens = max(0, rem_tokens - dt)
                 rem_outbox = max(0, rem_outbox - do)
-            except SQLAlchemyError:
+            except SQLAlchemyError as exc:
                 acct_session.rollback()
+                failed_accounts += 1
+                failure = sanitize_sqlalchemy_failure(exc, stage="account_cleanup")
+                failures.append(failure)
+                _log_maintenance_stage_failure(failure)
+                if raise_on_error:
+                    raise
 
-    return {
-        "purged_tokens": purged_tokens,
-        "purged_buckets": purged_buckets,
-        "purged_outbox": purged_outbox,
-    }
+    if failures:
+        deadlocks = sum(1 for f in failures if f.is_deadlock)
+        return PasswordResetMaintenanceCleanupResult(
+            status="failed",
+            ok=False,
+            executed=True,
+            bucket_cleanup_succeeded=bucket_cleanup_succeeded,
+            discovery_succeeded=discovery_succeeded,
+            discovered_accounts=discovered_accounts,
+            cleaned_accounts=cleaned_accounts,
+            failed_accounts=failed_accounts,
+            purged_buckets=purged_buckets,
+            purged_tokens=purged_tokens,
+            purged_outbox=purged_outbox,
+            failure_count=len(failures),
+            deadlock_count=deadlocks,
+            failures=tuple(failures),
+        )
+
+    _mark_reset_cleanup_completed()
+    return PasswordResetMaintenanceCleanupResult(
+        status="succeeded",
+        ok=True,
+        executed=True,
+        bucket_cleanup_succeeded=bucket_cleanup_succeeded,
+        discovery_succeeded=discovery_succeeded,
+        discovered_accounts=discovered_accounts,
+        cleaned_accounts=cleaned_accounts,
+        failed_accounts=0,
+        purged_buckets=purged_buckets,
+        purged_tokens=purged_tokens,
+        purged_outbox=purged_outbox,
+        failure_count=0,
+        deadlock_count=0,
+        failures=(),
+    )
 
 
 def _upsert_and_lock_reset_buckets(
