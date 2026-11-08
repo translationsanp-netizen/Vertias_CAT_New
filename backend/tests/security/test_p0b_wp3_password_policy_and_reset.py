@@ -35,8 +35,11 @@ from datetime import timedelta
 import logging
 import os
 from pathlib import Path
+import random
+import statistics
 import tempfile
 import threading
+import time
 from typing import Any
 import uuid
 
@@ -45,10 +48,10 @@ from alembic.config import Config as AlembicConfig
 from fastapi.testclient import TestClient
 import psycopg
 import pytest
-from sqlalchemy import create_engine, func, inspect, select, text
-from sqlalchemy.engine import make_url
+from sqlalchemy import create_engine, event, func, inspect, select, text
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import IntegrityError, OperationalError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, undefer
 
 from app.config import (
     DEFAULT_DEV_DEMO_PASSWORD,
@@ -60,8 +63,10 @@ from app.db.models import (
     AuthSecurityEvent,
     LoginRateLimitBucket,
     Organisation,
+    PasswordResetDeliveryOutbox,
     PasswordResetRateLimitBucket,
     PasswordResetToken,
+    ProcessingJob,
     User,
     UserSession,
     utcnow,
@@ -84,6 +89,7 @@ from app.services.password_reset_delivery import (
     SafeLocalDevPasswordResetDeliveryAdapter,
     SmtpPasswordResetDeliveryAdapter,
 )
+from app.services.password_reset_outbox import process_password_reset_outbox_batch
 from app.services.password_reset_service import (
     compute_reset_token_hmac,
     purge_expired_password_reset_records,
@@ -118,9 +124,14 @@ def _make_settings(
         "default_demo_password": TEST_BOOTSTRAP_PW,
         "cors_origins": "https://tmu-cat-staging-frontend.pages.dev",
         "password_reset_url_template": "https://tmu-cat-staging-frontend.pages.dev/reset-password?token={token}",
+        "password_reset_outbox_worker_enabled": False,
     }
     base.update(overrides)
     return Settings(**base)
+
+
+def _drain_outbox(app: Any) -> Any:
+    return app.state.password_reset_outbox_worker.drain_now()
 
 
 def _login(
@@ -545,6 +556,7 @@ def test_wp3_authenticated_password_change_full_session_invalidation_and_guards(
             json={"email": "translator@tmu.local"},
         )
         assert req_reset.status_code == 200
+        _drain_outbox(app)
         assert len(adapter.outbox) == 1
         pending_reset_token = adapter.outbox[0].raw_token
 
@@ -722,6 +734,7 @@ def test_wp3_password_reset_request_enumeration_safety_superseding_and_inactive_
         assert set(r_active.json().keys()) == {"status", "message"}
 
         # ONLY the active eligible user triggered outbound delivery!
+        _drain_outbox(app)
         assert len(adapter.outbox) == 1
         msg_1 = adapter.outbox[0]
         assert msg_1.recipient_email == "translator@tmu.local"
@@ -734,6 +747,7 @@ def test_wp3_password_reset_request_enumeration_safety_superseding_and_inactive_
             json={"email": "translator@tmu.local"},
         )
         assert r_active_2.status_code == 200
+        _drain_outbox(app)
         assert len(adapter.outbox) == 2
         msg_2 = adapter.outbox[1]
         assert msg_2.raw_token != msg_1.raw_token
@@ -815,6 +829,7 @@ def test_wp3_password_reset_db_rate_limiting_and_anti_token_supersede_dos(
                 json={"email": "pm@tmu.local"},
             )
             assert res.status_code == 200
+            _drain_outbox(app)
         res_429_existing = client.post(
             "/api/v1/auth/password-reset/request",
             headers={"X-Forwarded-For": "198.51.100.20"},
@@ -835,6 +850,7 @@ def test_wp3_password_reset_db_rate_limiting_and_anti_token_supersede_dos(
             json={"email": "pm@tmu.local"},
         )
         assert res_cross_ip.status_code == 200
+        _drain_outbox(app)
         assert len(adapter.outbox) == 2  # No 3rd email sent and PM's token NOT superseded!
 
         # PM's legitimate token #2 STILL works!
@@ -883,13 +899,15 @@ def test_wp3_delivery_adapters_fail_closed_runtime_failure_dev_log_and_smtp_tls(
 
     # 2. Runtime delivery failure revokes the undelivered token and hides failure from unauthenticated caller
     failing_adapter = InMemoryTestPasswordResetDeliveryAdapter(available=True, simulate_failure=True)
-    fail_settings = _make_settings(tmp_path)
-    with TestClient(create_app(fail_settings, password_reset_delivery_adapter=failing_adapter)) as c_fail:
+    fail_settings = _make_settings(tmp_path, password_reset_outbox_max_attempts=1)
+    fail_app = create_app(fail_settings, password_reset_delivery_adapter=failing_adapter)
+    with TestClient(fail_app) as c_fail:
         r_ex = c_fail.post("/api/v1/auth/password-reset/request", json={"email": "translator@tmu.local"})
         r_un = c_fail.post("/api/v1/auth/password-reset/request", json={"email": "unknown@example.org"})
         assert r_ex.status_code == 200
         assert r_un.status_code == 200
         assert r_ex.json() == r_un.json()
+        _drain_outbox(fail_app)
 
         engine = create_db_engine(fail_settings.database_url)
         try:
@@ -1035,6 +1053,7 @@ def test_wp3_password_reset_confirm_policy_non_consumption_uniform_errors_and_is
         # Issue 2 active tokens for translator (since max_active_tokens_per_user=2)
         client.post("/api/v1/auth/password-reset/request", json={"email": "translator@tmu.local"})
         client.post("/api/v1/auth/password-reset/request", json={"email": "translator@tmu.local"})
+        _drain_outbox(app)
         assert len(adapter.outbox) == 2
         tok_1 = adapter.outbox[0].raw_token
         tok_2 = adapter.outbox[1].raw_token
@@ -1095,6 +1114,7 @@ def test_wp3_password_reset_confirm_policy_non_consumption_uniform_errors_and_is
         # 5. Replay (`tok_1`), sibling-revoked (`tok_2`), tampered, unknown, malformed, and expired tokens
         #    ALL return the EXACT SAME uniform 400 PASSWORD_RESET_INVALID response!
         client.post("/api/v1/auth/password-reset/request", json={"email": "pm@tmu.local"})
+        _drain_outbox(app)
         pm_tok = adapter.outbox[-1].raw_token
         engine = create_db_engine(settings.database_url)
         try:
@@ -1180,6 +1200,7 @@ def _run_concurrent_double_redemption_and_password_change_suite(
             json={"email": "translator@tmu.local"},
         )
         assert req.status_code == 200
+        _drain_outbox(app)
         shared_token = adapter.outbox[-1].raw_token
         barrier_reset = threading.Barrier(8)
 
@@ -1298,6 +1319,7 @@ def test_wp3_atomic_rollback_on_mid_operation_db_or_audit_failure(
     with TestClient(app) as client:
         _, tr_hdr, _ = _login(client, "translator@tmu.local")
         client.post("/api/v1/auth/password-reset/request", json={"email": "translator@tmu.local"})
+        _drain_outbox(app)
         valid_tok = adapter.outbox[0].raw_token
 
         # Inject a SQLAlchemy OperationalError right inside `record_auth_security_event` AFTER
@@ -1395,6 +1417,7 @@ def _run_migration_0011_constraints_and_retention_suite(
             tables = set(inspect(conn).get_table_names())
             assert "password_reset_tokens" in tables
             assert "password_reset_rate_limit_buckets" in tables
+            assert "password_reset_delivery_outbox" in tables
 
         with Session(eng_0011) as db:
             # Pre-existing hash & session were NOT rewritten or invalidated by migration!
@@ -1489,10 +1512,10 @@ def _run_migration_0011_constraints_and_retention_suite(
             # Bounded batch retention cleanup (`batch_size=2`)
             c1 = purge_expired_password_reset_records(db, settings, now=now, force=True)
             db.commit()
-            assert c1 == {"purged_tokens": 2, "purged_buckets": 2}
+            assert c1 == {"purged_tokens": 2, "purged_buckets": 2, "purged_outbox": 0}
             c2 = purge_expired_password_reset_records(db, settings, now=now, force=True)
             db.commit()
-            assert c2 == {"purged_tokens": 1, "purged_buckets": 1}
+            assert c2 == {"purged_tokens": 1, "purged_buckets": 1, "purged_outbox": 0}
             assert int(db.scalar(select(func.count(PasswordResetToken.id))) or 0) == 1
             assert int(db.scalar(select(func.count(PasswordResetRateLimitBucket.id))) or 0) == 1
     finally:
@@ -1506,6 +1529,7 @@ def _run_migration_0011_constraints_and_retention_suite(
             tables_d = set(inspect(eng_down).get_table_names())
             assert "password_reset_tokens" not in tables_d
             assert "password_reset_rate_limit_buckets" not in tables_d
+            assert "password_reset_delivery_outbox" not in tables_d
             assert db_d.get(User, user_id) is not None
             assert db_d.get(UserSession, sess_id) is not None
     finally:
@@ -1566,6 +1590,7 @@ def test_wp3_postgres16_concurrent_reset_confirm_vs_active_session_requests(
             ).status_code
             == 200
         )
+        _drain_outbox(app)
         tok = adapter.outbox[-1].raw_token
         barrier = threading.Barrier(5)
 
@@ -1630,6 +1655,7 @@ def test_wp3_client_portal_password_change_and_admin_actions_revoke_pending_rese
 
         # Pending reset token is revoked immediately if admin resets user's password
         client.post("/api/v1/auth/password-reset/request", json={"email": "reviewer@tmu.local"})
+        _drain_outbox(app)
         tok_before_admin_pw = adapter.outbox[-1].raw_token
         assert (
             client.patch(
@@ -1649,6 +1675,7 @@ def test_wp3_client_portal_password_change_and_admin_actions_revoke_pending_rese
 
         # Pending reset token is also revoked immediately if admin deactivates the user
         client.post("/api/v1/auth/password-reset/request", json={"email": "reviewer@tmu.local"})
+        _drain_outbox(app)
         tok_before_deact = adapter.outbox[-1].raw_token
         assert (
             client.patch(
@@ -1665,4 +1692,681 @@ def test_wp3_client_portal_password_change_and_admin_actions_revoke_pending_rese
             ).status_code
             == 400
         )
+
+
+# ── 7. Independent Security Review Remediations (`WP3-F01`, `WP3-F02`, `WP3-F03`) ─
+
+
+def test_wp3_f01_durable_async_outbox_no_sync_smtp_restart_recovery_and_envelope_security(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify WP3-F01: zero sync SMTP during HTTP request, durable restart survival, AES-256-GCM envelope protection & scrubbing."""
+    import re
+
+    db_url = f"sqlite:///{(tmp_path / 'wp3_f01_restart.db').as_posix()}"
+    sent_bodies: list[tuple[str, str]] = []
+    smtp_connect_count = 0
+    smtp_lock = threading.Lock()
+    delivered_event = threading.Event()
+
+    class _SpySmtpClient:
+        def __init__(self, host: str, port: int, timeout: int) -> None:
+            nonlocal smtp_connect_count
+            with smtp_lock:
+                smtp_connect_count += 1
+
+        def __enter__(self) -> _SpySmtpClient:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+        def ehlo(self) -> None:
+            pass
+
+        def starttls(self, *, context: Any) -> None:
+            assert context is not None
+
+        def login(self, username: str, password: str) -> None:
+            pass
+
+        def send_message(self, msg: Any) -> None:
+            with smtp_lock:
+                sent_bodies.append((str(msg["To"]), str(msg.get_content())))
+                delivered_event.set()
+
+    smtp_kwargs = {
+        "password_reset_delivery_backend": "smtp",
+        "password_reset_smtp_host": "smtp.internal.example",
+        "password_reset_smtp_port": 587,
+        "password_reset_smtp_username": "mailer",
+        "password_reset_smtp_password": "smtp-test-secret",
+        "password_reset_smtp_from_address": "noreply@internal.example",
+        "password_reset_smtp_use_starttls": True,
+        "password_reset_smtp_use_tls": False,
+    }
+
+    # Boot Application Instance #1 with worker disabled to prove HTTP request NEVER invokes SMTP
+    settings_1 = _make_settings(
+        tmp_path,
+        db_url=db_url,
+        password_reset_outbox_worker_enabled=False,
+        **smtp_kwargs,
+    )
+    smtp_adapter_1 = SmtpPasswordResetDeliveryAdapter(settings_1, smtp_factory=_SpySmtpClient)  # type: ignore[arg-type]
+    app_1 = create_app(settings_1, password_reset_delivery_adapter=smtp_adapter_1)
+
+    with caplog.at_level(logging.DEBUG):
+        with TestClient(app_1) as client_1:
+            _, ad_hdr, _ = _login(client_1, "admin@tmu.local")
+            assert (
+                client_1.patch(
+                    f"/api/v1/admin/users/{settings_1.default_reviewer_id}",
+                    headers=ad_hdr,
+                    json={"is_active": False},
+                ).status_code
+                == 200
+            )
+            r_act = client_1.post(
+                "/api/v1/auth/password-reset/request",
+                json={"email": "translator@tmu.local"},
+            )
+            r_inact = client_1.post(
+                "/api/v1/auth/password-reset/request",
+                json={"email": "reviewer@tmu.local"},
+            )
+            r_unk = client_1.post(
+                "/api/v1/auth/password-reset/request",
+                json={"email": "ghost.user@example.org"},
+            )
+            assert r_act.status_code == r_inact.status_code == r_unk.status_code == 200
+            assert r_act.json() == r_inact.json() == r_unk.json()
+
+            # Zero synchronous SMTP calls occurred during the HTTP requests!
+            assert smtp_connect_count == 0
+            assert len(sent_bodies) == 0
+
+    # `app_1` has now shut down completely! Inspect on-disk SQLite state before `app_2` starts:
+    eng_inspect = create_db_engine(db_url)
+    try:
+        with Session(eng_inspect) as db:
+            # General-purpose `processing_jobs` table was NEVER used
+            assert int(db.scalar(select(func.count(ProcessingJob.id))) or 0) == 0
+            # Exactly 1 outbox row exists (ONLY for the active eligible account!)
+            ob_rows = db.scalars(
+                select(PasswordResetDeliveryOutbox).options(
+                    undefer(PasswordResetDeliveryOutbox.envelope_nonce),
+                    undefer(PasswordResetDeliveryOutbox.envelope_ciphertext),
+                )
+            ).all()
+            assert len(ob_rows) == 1
+            ob = ob_rows[0]
+            assert ob.status == "pending"
+            assert ob.envelope_nonce is not None and len(ob.envelope_nonce) == 12
+            assert ob.envelope_ciphertext is not None and len(ob.envelope_ciphertext) > 32
+            # Ciphertext does NOT contain plaintext token prefix or recipient email
+            assert b"tmucat_pwr_" not in bytes(ob.envelope_ciphertext)
+            assert b"translator@tmu.local" not in bytes(ob.envelope_ciphertext)
+            # SQL CHECK constraint prevents marking row 'sent' without scrubbing envelope to NULL
+            with pytest.raises(IntegrityError):
+                db.execute(
+                    text("UPDATE password_reset_delivery_outbox SET status = 'sent' WHERE id = :id"),
+                    {"id": ob.id},
+                )
+                db.commit()
+            db.rollback()
+    finally:
+        eng_inspect.dispose()
+
+    # Boot Application Instance #2 (`worker_enabled=True`) on the SAME database -> survives restart!
+    settings_2 = _make_settings(
+        tmp_path,
+        db_url=db_url,
+        password_reset_outbox_worker_enabled=True,
+        password_reset_outbox_poll_interval_seconds=0.05,
+        **smtp_kwargs,
+    )
+    smtp_adapter_2 = SmtpPasswordResetDeliveryAdapter(settings_2, smtp_factory=_SpySmtpClient)  # type: ignore[arg-type]
+    app_2 = create_app(settings_2, password_reset_delivery_adapter=smtp_adapter_2)
+
+    with caplog.at_level(logging.DEBUG):
+        with TestClient(app_2) as client_2:
+            assert delivered_event.wait(timeout=5.0) is True
+            # Ensure finalize tx committed
+            app_2.state.password_reset_outbox_worker.drain_now()
+            assert len(sent_bodies) == 1
+            to_addr, email_body = sent_bodies[0]
+            assert to_addr == "translator@tmu.local"
+            m = re.search(r"token=(tmucat_pwr_[A-Za-z0-9_\-]+)", email_body)
+            assert m is not None
+            extracted_tok = m.group(1)
+
+            # Verify no raw token appeared in application logs, HTTP responses, or audit events
+            assert extracted_tok not in caplog.text
+            assert extracted_tok not in r_act.text
+
+            # Verify outbox row is now 'sent' AND `envelope_nonce`/`envelope_ciphertext` are NULL!
+            with Session(app_2.state.db_manager.engine) as db:
+                ob_after = db.scalars(
+                    select(PasswordResetDeliveryOutbox).options(
+                        undefer(PasswordResetDeliveryOutbox.envelope_nonce),
+                        undefer(PasswordResetDeliveryOutbox.envelope_ciphertext),
+                    )
+                ).one()
+                assert ob_after.status == "sent"
+                assert ob_after.envelope_nonce is None
+                assert ob_after.envelope_ciphertext is None
+                audit_dump = str(
+                    [
+                        (e.event_type, e.metadata_json)
+                        for e in db.scalars(select(AuthSecurityEvent)).all()
+                    ]
+                )
+                assert extracted_tok not in audit_dump
+
+            # Delivered token redeems cleanly
+            conf = client_2.post(
+                "/api/v1/auth/password-reset/confirm",
+                json={"token": extracted_tok, "new_password": "SurvivedRestartPassphrase#2026!"},
+            )
+            assert conf.status_code == 200
+
+    # Verify AES-256-GCM AAD tamper detection: corrupting ciphertext fails closed & revokes token
+    settings_tamper = _make_settings(tmp_path, password_reset_outbox_worker_enabled=False)
+    mem_adapter = InMemoryTestPasswordResetDeliveryAdapter()
+    app_tamper = create_app(settings_tamper, password_reset_delivery_adapter=mem_adapter)
+    with TestClient(app_tamper) as c_tamp:
+        assert (
+            c_tamp.post(
+                "/api/v1/auth/password-reset/request",
+                json={"email": "pm@tmu.local"},
+            ).status_code
+            == 200
+        )
+        with Session(app_tamper.state.db_manager.engine) as db:
+            ob_t = db.scalars(
+                select(PasswordResetDeliveryOutbox).options(
+                    undefer(PasswordResetDeliveryOutbox.envelope_ciphertext)
+                )
+            ).one()
+            raw_ct = bytearray(ob_t.envelope_ciphertext or b"")
+            raw_ct[0] ^= 0xFF
+            ob_t.envelope_ciphertext = bytes(raw_ct)
+            db.commit()
+            tampered_tok_id = ob_t.token_id
+
+        summary = _drain_outbox(app_tamper)
+        assert summary.failed == 1
+        assert len(mem_adapter.outbox) == 0
+        with Session(app_tamper.state.db_manager.engine) as db:
+            tok_after = db.get(PasswordResetToken, tampered_tok_id)
+            ob_after = db.scalars(
+                select(PasswordResetDeliveryOutbox).options(
+                    undefer(PasswordResetDeliveryOutbox.envelope_ciphertext)
+                )
+            ).one()
+            assert tok_after is not None and tok_after.revoked_reason == "delivery_failed"
+            assert ob_after.status == "failed"
+            assert ob_after.last_error_code == "envelope_integrity_error"
+            assert ob_after.envelope_ciphertext is None
+
+
+def test_wp3_f01_postgres16_outbox_retries_terminal_revocation_lifecycle_and_duplicate_workers(
+    pg16_admin_url: str,
+    tmp_path: Path,
+) -> None:
+    """Verify WP3-F01 retries, terminal token revocation, expired/superseded/inactive guards, and multi-worker idempotency on PostgreSQL 16."""
+    pg_url = _create_pg16_db(pg16_admin_url, "wp3_f01_outbox_pg16")
+    adapter = InMemoryTestPasswordResetDeliveryAdapter()
+    settings = _make_settings(
+        tmp_path,
+        db_url=pg_url,
+        password_reset_outbox_worker_enabled=False,
+        password_reset_outbox_max_attempts=2,
+        password_reset_outbox_retry_base_seconds=10,
+        password_reset_max_requests_per_email=20,
+        password_reset_max_requests_per_email_ip=20,
+        password_reset_max_requests_per_ip=50,
+    )
+    app = create_app(settings, password_reset_delivery_adapter=adapter)
+
+    with TestClient(app) as client:
+        _, ad_hdr, _ = _login(client, "admin@tmu.local")
+        base_now = utcnow()
+
+        # 1. Transient failure -> schedules retry -> succeeds on attempt #2
+        adapter.simulate_failure = True
+        assert (
+            client.post(
+                "/api/v1/auth/password-reset/request",
+                json={"email": "translator@tmu.local"},
+            ).status_code
+            == 200
+        )
+        t1_now = utcnow()
+        s_try1 = process_password_reset_outbox_batch(
+            app.state.db_manager.session_factory,
+            settings,
+            adapter,
+            now_fn=lambda: t1_now,
+        )
+        assert s_try1.retried == 1
+        assert len(adapter.outbox) == 0
+
+        adapter.simulate_failure = False
+        s_try2 = process_password_reset_outbox_batch(
+            app.state.db_manager.session_factory,
+            settings,
+            adapter,
+            now_fn=lambda: t1_now + timedelta(seconds=15),
+        )
+        assert s_try2.sent == 1
+        assert len(adapter.outbox) == 1
+        retried_tok = adapter.outbox[-1].raw_token
+        assert (
+            client.post(
+                "/api/v1/auth/password-reset/confirm",
+                json={"token": retried_tok, "new_password": "RetriedOutboxDeliveredCleanly#2026!"},
+            ).status_code
+            == 200
+        )
+
+        # 2. Terminal failure (`max_attempts=2` exhausted) revokes token so it can NEVER be used
+        adapter.simulate_failure = True
+        assert (
+            client.post(
+                "/api/v1/auth/password-reset/request",
+                json={"email": "pm@tmu.local"},
+            ).status_code
+            == 200
+        )
+        t2_now = utcnow()
+        process_password_reset_outbox_batch(
+            app.state.db_manager.session_factory,
+            settings,
+            adapter,
+            now_fn=lambda: t2_now,
+        )
+        s_term = process_password_reset_outbox_batch(
+            app.state.db_manager.session_factory,
+            settings,
+            adapter,
+            now_fn=lambda: t2_now + timedelta(seconds=15),
+        )
+        assert s_term.failed == 1
+        with Session(app.state.db_manager.engine) as db:
+            pm_tok = db.scalars(
+                select(PasswordResetToken).where(PasswordResetToken.user_id == settings.default_pm_id)
+            ).one()
+            assert pm_tok.revoked_at is not None
+            assert pm_tok.revoked_reason == "delivery_failed"
+        adapter.simulate_failure = False
+
+        # 3. Superseded, expired, and post-enqueue deactivated accounts are NEVER delivered
+        # 3a. Superseded before worker runs: request #1 cancelled immediately when request #2 arrives!
+        adapter.clear()
+        client.post("/api/v1/auth/password-reset/request", json={"email": "client@tmu.local"})
+        client.post("/api/v1/auth/password-reset/request", json={"email": "client@tmu.local"})
+        s_sup = _drain_outbox(app)
+        assert s_sup.sent == 1
+        assert len(adapter.outbox) == 1
+
+        # 3b. Expired before worker runs -> marked 'expired', never sent!
+        adapter.clear()
+        client.post("/api/v1/auth/password-reset/request", json={"email": "client@tmu.local"})
+        s_exp = process_password_reset_outbox_batch(
+            app.state.db_manager.session_factory,
+            settings,
+            adapter,
+            now_fn=lambda: utcnow() + timedelta(hours=2),
+        )
+        assert s_exp.expired == 1
+        assert len(adapter.outbox) == 0
+
+        # 3c. Active user deactivated AFTER enqueueing and BEFORE worker runs -> cancelled, never sent!
+        client.post("/api/v1/auth/password-reset/request", json={"email": "reviewer@tmu.local"})
+        assert (
+            client.patch(
+                f"/api/v1/admin/users/{settings.default_reviewer_id}",
+                headers=ad_hdr,
+                json={"is_active": False},
+            ).status_code
+            == 200
+        )
+        s_deact = _drain_outbox(app)
+        assert s_deact.sent == 0
+        assert len(adapter.outbox) == 0
+
+        # 4. Duplicate / 6-worker concurrent processing on live PostgreSQL 16 -> delivered EXACTLY ONCE!
+        adapter.clear()
+        client.post("/api/v1/auth/password-reset/request", json={"email": "admin@tmu.local"})
+        barrier = threading.Barrier(6)
+
+        def _worker_run(idx: int) -> int:
+            barrier.wait(timeout=10)
+            res = process_password_reset_outbox_batch(
+                app.state.db_manager.session_factory,
+                settings,
+                adapter,
+                worker_id=f"dup-worker-{idx}",
+            )
+            return res.sent
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            sent_counts = list(pool.map(_worker_run, range(6)))
+
+        assert sum(sent_counts) == 1
+        assert len(adapter.outbox) == 1
+        # Re-running drain again is a pure no-op
+        assert _drain_outbox(app).sent == 0
+        assert len(adapter.outbox) == 1
+
+
+def _measure_wp3_f01_reset_request_timing(
+    tmp_path: Path,
+    *,
+    db_url: str | None = None,
+    label_prefix: str = "sqlite",
+) -> dict[str, dict[str, float]]:
+    smtp_invocations = 0
+
+    class _SlowNetworkSmtpClient:
+        def __init__(self, host: str, port: int, timeout: int) -> None:
+            nonlocal smtp_invocations
+            smtp_invocations += 1
+            time.sleep(0.075)  # 75 ms simulated network RTT if ever called synchronously!
+
+        def __enter__(self) -> _SlowNetworkSmtpClient:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+        def ehlo(self) -> None:
+            pass
+
+        def starttls(self, *, context: Any) -> None:
+            pass
+
+        def login(self, username: str, password: str) -> None:
+            pass
+
+        def send_message(self, msg: Any) -> None:
+            time.sleep(0.025)
+
+    settings = _make_settings(
+        tmp_path,
+        db_url=db_url,
+        password_reset_outbox_worker_enabled=False,
+        password_reset_delivery_backend="smtp",
+        password_reset_smtp_host="smtp.slow.example",
+        password_reset_smtp_port=587,
+        password_reset_smtp_from_address="noreply@slow.example",
+        password_reset_smtp_use_starttls=True,
+        password_reset_max_requests_per_email=500,
+        password_reset_max_requests_per_email_ip=500,
+        password_reset_max_requests_per_ip=1000,
+    )
+    slow_smtp = SmtpPasswordResetDeliveryAdapter(settings, smtp_factory=_SlowNetworkSmtpClient)  # type: ignore[arg-type]
+    app = create_app(settings, password_reset_delivery_adapter=slow_smtp)
+
+    samples_ms: dict[str, list[float]] = {"active": [], "inactive": [], "unknown": []}
+    sample_count_per_class = 40
+
+    with TestClient(app) as client:
+        _, ad_hdr, _ = _login(client, "admin@tmu.local")
+        assert (
+            client.patch(
+                f"/api/v1/admin/users/{settings.default_reviewer_id}",
+                headers=ad_hdr,
+                json={"is_active": False},
+            ).status_code
+            == 200
+        )
+
+        # Warm up connection pool & DB page cache across all 3 classes
+        for warm_email in ("translator@tmu.local", "reviewer@tmu.local", "warmup@example.org"):
+            assert (
+                client.post(
+                    "/api/v1/auth/password-reset/request",
+                    json={"email": warm_email},
+                ).status_code
+                == 200
+            )
+
+        schedule = (
+            [("active", "translator@tmu.local")] * sample_count_per_class
+            + [("inactive", "reviewer@tmu.local")] * sample_count_per_class
+            + [
+                ("unknown", f"missing.{i:03d}@example.org")
+                for i in range(sample_count_per_class)
+            ]
+        )
+        rng = random.Random(20261108)
+        rng.shuffle(schedule)
+
+        for label, email_addr in schedule:
+            t0 = time.perf_counter_ns()
+            resp = client.post(
+                "/api/v1/auth/password-reset/request",
+                json={"email": email_addr},
+            )
+            elapsed_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+            assert resp.status_code == 200
+            samples_ms[label].append(elapsed_ms)
+
+    # Zero SMTP connections occurred during any of the 123 HTTP requests!
+    assert smtp_invocations == 0
+
+    stats_summary: dict[str, dict[str, float]] = {}
+    for cls_name, vals in samples_ms.items():
+        assert len(vals) == sample_count_per_class
+        ordered = sorted(vals)
+        q25 = ordered[len(ordered) // 4]
+        q75 = ordered[(len(ordered) * 3) // 4]
+        p95 = ordered[int(len(ordered) * 0.95)]
+        med = statistics.median(ordered)
+        stats_summary[cls_name] = {
+            "n": float(len(ordered)),
+            "median_ms": round(med, 3),
+            "iqr_ms": round(q75 - q25, 3),
+            "p95_ms": round(p95, 3),
+            "min_ms": round(ordered[0], 3),
+            "max_ms": round(ordered[-1], 3),
+        }
+        assert med < 40.0, f"Unexpectedly slow {cls_name} median: {stats_summary}"
+    print(f"\nWP3_F01_TIMING_STATS[{label_prefix}]={stats_summary}")
+    return stats_summary
+
+
+def test_wp3_f01_reset_request_timing_comparison_active_inactive_unknown(
+    tmp_path: Path,
+) -> None:
+    """Measure SQLite HTTP response-time distributions across active, inactive, and unknown accounts (`WP3-F01`)."""
+    _measure_wp3_f01_reset_request_timing(tmp_path, label_prefix="sqlite")
+
+
+def test_wp3_f01_postgres16_reset_request_timing_comparison_active_inactive_unknown(
+    pg16_admin_url: str,
+    tmp_path: Path,
+) -> None:
+    """Measure PostgreSQL 16.2 HTTP response-time distributions across active, inactive, and unknown accounts (`WP3-F01`)."""
+    pg_url = _create_pg16_db(pg16_admin_url, "wp3_f01_timing_pg16")
+    _measure_wp3_f01_reset_request_timing(tmp_path, db_url=pg_url, label_prefix="postgresql16")
+
+
+def _run_wp3_f02_profile_password_change_suite(db_url: str, tmp_path: Path) -> None:
+    adapter = InMemoryTestPasswordResetDeliveryAdapter()
+    settings = _make_settings(
+        tmp_path,
+        db_url=db_url,
+        password_reset_max_requests_per_email=10,
+        password_reset_max_requests_per_email_ip=10,
+    )
+    app = create_app(settings, password_reset_delivery_adapter=adapter)
+
+    with TestClient(app) as client:
+        _, tr_s1, _ = _login(client, "translator@tmu.local")
+        _, tr_s2, _ = _login(client, "translator@tmu.local")
+
+        # 1. Profile update WITHOUT `new_password` preserves the current session (`tr_s1`) & sibling (`tr_s2`)
+        benign_prof = client.patch(
+            "/api/v1/auth/profile",
+            headers=tr_s1,
+            json={
+                "display_name": "Mariam Ahmadi",
+                "job_title": "Principal Legal Translator",
+            },
+        )
+        assert benign_prof.status_code == 200
+        assert benign_prof.json()["user"]["job_title"] == "Principal Legal Translator"
+        assert benign_prof.json()["reauthentication_required"] is False
+        assert benign_prof.json()["session_revoked"] is False
+        assert client.get("/api/v1/auth/me", headers=tr_s1).status_code == 200
+        assert client.get("/api/v1/auth/me", headers=tr_s2).status_code == 200
+
+        # 2. Failed profile password changes do NOT revoke sessions or partially update profile metadata!
+        for bad_payload, expected_status in (
+            (
+                {
+                    "display_name": "Should Not Save WrongPw",
+                    "current_password": "WrongCurrentPassword#999",
+                    "new_password": "ValidReplacementPassphrase#2026!",
+                },
+                400,
+            ),
+            (
+                {
+                    "display_name": "Should Not Save PolicyFail",
+                    "current_password": TEST_BOOTSTRAP_PW,
+                    "new_password": "short",
+                },
+                422,
+            ),
+            (
+                {
+                    "display_name": "Should Not Save Reuse",
+                    "current_password": TEST_BOOTSTRAP_PW,
+                    "new_password": TEST_BOOTSTRAP_PW,
+                },
+                422,
+            ),
+        ):
+            r_fail = client.patch("/api/v1/auth/profile", headers=tr_s1, json=bad_payload)
+            assert r_fail.status_code == expected_status
+            me_chk = client.get("/api/v1/auth/me", headers=tr_s1)
+            assert me_chk.status_code == 200
+            assert me_chk.json()["user"]["display_name"] == "Mariam Ahmadi"
+
+        # 3. Issue a pending reset token, then change password via `PATCH /api/v1/auth/profile`:
+        #    MUST revoke `tr_s1` (current session!), `tr_s2` (sibling session!), AND pending reset token!
+        client.post("/api/v1/auth/password-reset/request", json={"email": "translator@tmu.local"})
+        _drain_outbox(app)
+        pending_tok = adapter.outbox[-1].raw_token
+
+        prof_new_pw = "HinduKush River Cedar Passphrase 2026!"
+        prof_pw_res = client.patch(
+            "/api/v1/auth/profile",
+            headers=tr_s1,
+            json={
+                "display_name": "Mariam Ahmadi-Wardak",
+                "current_password": TEST_BOOTSTRAP_PW,
+                "new_password": prof_new_pw,
+            },
+        )
+        assert prof_pw_res.status_code == 200
+        prof_body = prof_pw_res.json()
+        assert prof_body["user"]["display_name"] == "Mariam Ahmadi-Wardak"
+        assert prof_body["reauthentication_required"] is True
+        assert prof_body["session_revoked"] is True
+        assert prof_body["revoked_sessions_count"] == 2
+
+        # Current session (`tr_s1`) AND sibling session (`tr_s2`) are BOTH immediately 401!
+        assert client.get("/api/v1/auth/me", headers=tr_s1).status_code == 401
+        assert client.get("/api/v1/auth/me", headers=tr_s2).status_code == 401
+        # Pending reset token is revoked (400)!
+        assert (
+            client.post(
+                "/api/v1/auth/password-reset/confirm",
+                json={"token": pending_tok, "new_password": "CannotRedeemAfterProfilePw#2026"},
+            ).status_code
+            == 400
+        )
+        # Old password fails (401); reauthentication with new password succeeds (200)!
+        assert (
+            client.post(
+                "/api/v1/auth/login",
+                json={"email": "translator@tmu.local", "password": TEST_BOOTSTRAP_PW},
+            ).status_code
+            == 401
+        )
+        _, tr_reauth_a, _ = _login(client, "translator@tmu.local", prof_new_pw)
+        _, tr_reauth_b, _ = _login(client, "translator@tmu.local", prof_new_pw)
+
+        # 4. Concurrent race: `PATCH /api/v1/auth/profile` vs `POST /api/v1/auth/password/change`
+        barrier = threading.Barrier(2)
+        pw_from_profile = "ConcurrentProfilePathPassphrase#2026!"
+        pw_from_dedicated = "ConcurrentDedicatedPathPassphrase#2026!"
+
+        def _run_prof_race() -> int:
+            tc = TestClient(app, raise_server_exceptions=False)
+            barrier.wait(timeout=10)
+            return tc.patch(
+                "/api/v1/auth/profile",
+                headers=tr_reauth_a,
+                json={"current_password": prof_new_pw, "new_password": pw_from_profile},
+            ).status_code
+
+        def _run_ded_race() -> int:
+            tc = TestClient(app, raise_server_exceptions=False)
+            barrier.wait(timeout=10)
+            return tc.post(
+                "/api/v1/auth/password/change",
+                headers=tr_reauth_b,
+                json={"current_password": prof_new_pw, "new_password": pw_from_dedicated},
+            ).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_run_prof_race)
+            f2 = pool.submit(_run_ded_race)
+            c_prof, c_ded = f1.result(), f2.result()
+
+        assert (c_prof == 200) ^ (c_ded == 200), (c_prof, c_ded)
+        loser_code = c_ded if c_prof == 200 else c_prof
+        assert loser_code in {400, 401}
+        winner_pw = pw_from_profile if c_prof == 200 else pw_from_dedicated
+        loser_pw = pw_from_dedicated if c_prof == 200 else pw_from_profile
+        assert client.get("/api/v1/auth/me", headers=tr_reauth_a).status_code == 401
+        assert client.get("/api/v1/auth/me", headers=tr_reauth_b).status_code == 401
+        assert (
+            client.post(
+                "/api/v1/auth/login",
+                json={"email": "translator@tmu.local", "password": loser_pw},
+            ).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/api/v1/auth/login",
+                json={"email": "translator@tmu.local", "password": winner_pw},
+            ).status_code
+            == 200
+        )
+
+
+def test_wp3_f02_sqlite_profile_password_change_revokes_all_sessions_and_races(
+    tmp_path: Path,
+) -> None:
+    db_url = f"sqlite:///{(tmp_path / 'wp3_f02_sqlite.db').as_posix()}"
+    _run_wp3_f02_profile_password_change_suite(db_url, tmp_path)
+
+
+def test_wp3_f02_postgres16_profile_password_change_revokes_all_sessions_and_races(
+    pg16_admin_url: str,
+    tmp_path: Path,
+) -> None:
+    pg_url = _create_pg16_db(pg16_admin_url, "wp3_f02_pg16")
+    _run_wp3_f02_profile_password_change_suite(pg_url, tmp_path)
+
 

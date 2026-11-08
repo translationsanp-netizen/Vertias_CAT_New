@@ -168,9 +168,16 @@ class Settings(BaseSettings):
     password_reset_cleanup_batch_size: int = 200
     password_reset_blocked_audit_interval_seconds: int = 60
 
-    # Reset email delivery abstraction ("auto" -> "dev_safe_log" in dev, "disabled" fail-closed in hardened envs)
+    # Reset email delivery abstraction & durable outbox ("auto" -> "dev_safe_log" in dev, "disabled" fail-closed in hardened envs)
     password_reset_delivery_backend: str = "auto"  # "auto" | "disabled" | "dev_safe_log" | "memory_test" | "smtp"
     password_reset_url_template: str = "http://localhost:5173/reset-password?token={token}"
+    password_reset_outbox_secret: str = ""  # Optional dedicated >=32-char secret for AES-256-GCM outbox envelope key derivation
+    password_reset_outbox_worker_enabled: bool = True
+    password_reset_outbox_poll_interval_seconds: float = 1.0
+    password_reset_outbox_batch_size: int = 20
+    password_reset_outbox_max_attempts: int = 3
+    password_reset_outbox_retry_base_seconds: int = 5
+    password_reset_outbox_lease_seconds: int = 60
     password_reset_smtp_host: str = ""
     password_reset_smtp_port: int = 587
     password_reset_smtp_username: str = ""
@@ -453,12 +460,47 @@ class Settings(BaseSettings):
                 1,
                 120,
             ),
+            (
+                "TMU_CAT_PASSWORD_RESET_OUTBOX_BATCH_SIZE",
+                self.password_reset_outbox_batch_size,
+                1,
+                500,
+            ),
+            (
+                "TMU_CAT_PASSWORD_RESET_OUTBOX_MAX_ATTEMPTS",
+                self.password_reset_outbox_max_attempts,
+                1,
+                10,
+            ),
+            (
+                "TMU_CAT_PASSWORD_RESET_OUTBOX_RETRY_BASE_SECONDS",
+                self.password_reset_outbox_retry_base_seconds,
+                1,
+                3_600,
+            ),
+            (
+                "TMU_CAT_PASSWORD_RESET_OUTBOX_LEASE_SECONDS",
+                self.password_reset_outbox_lease_seconds,
+                5,
+                3_600,
+            ),
         )
         for env_name, val, min_val, max_val in bounds:
             if type(val) is bool or not isinstance(val, int) or val < min_val or val > max_val:
                 raise ValueError(
                     f"Invalid {env_name}={val!r}: must be an integer between {min_val} and {max_val}."
                 )
+
+        if (
+            type(self.password_reset_outbox_poll_interval_seconds) is bool
+            or not isinstance(self.password_reset_outbox_poll_interval_seconds, (int, float))
+            or self.password_reset_outbox_poll_interval_seconds < 0.05
+            or self.password_reset_outbox_poll_interval_seconds > 300.0
+        ):
+            raise ValueError(
+                "Invalid TMU_CAT_PASSWORD_RESET_OUTBOX_POLL_INTERVAL_SECONDS="
+                f"{self.password_reset_outbox_poll_interval_seconds!r}: must be between 0.05 and 300.0."
+            )
 
         if self.password_reset_max_requests_per_email_ip > self.password_reset_max_requests_per_ip:
             raise ValueError(
@@ -479,6 +521,13 @@ class Settings(BaseSettings):
         ):
             raise ValueError(
                 "Invalid TMU_CAT_PASSWORD_RESET_HMAC_SECRET: must be at least 32 random, "
+                "non-placeholder, non-default characters when set."
+            )
+        if self.password_reset_outbox_secret and self._is_placeholder_or_weak_secret(
+            self.password_reset_outbox_secret
+        ):
+            raise ValueError(
+                "Invalid TMU_CAT_PASSWORD_RESET_OUTBOX_SECRET: must be at least 32 random, "
                 "non-placeholder, non-default characters when set."
             )
         backend_raw = self.password_reset_delivery_backend.strip().lower()

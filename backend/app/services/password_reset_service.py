@@ -1,29 +1,30 @@
 """Enterprise password change & single-use password reset service (P0-B WP-3).
 
-Implements:
-1. `change_authenticated_user_password`:
-   - Live WP-1 session revalidation + row-locked `User` & conditional `password_hash` update
-     preventing concurrent password-change races.
-   - Bounded `verify_password`, centralized `validate_password_policy`, current-password
-     reuse rejection, canonical `hash_password`, full session revocation INCLUDING the
-     performing session, sibling reset-token revocation, and `auth_security_events` logging.
-2. `request_password_reset`:
-   - Fail-closed delivery availability check in hardened environments before user lookup.
-   - Database-backed pseudonymous HMAC rate limiting (`email`, `ip`, `email_ip`) isolated
-     from WP-2 login buckets so WP-2 login algorithms/thresholds remain untouched.
-   - Enumeration-safe uniform HTTP response and equivalent CSPRNG/HMAC execution across
-     existing active, inactive, unknown, and globally email-throttled accounts.
-   - Bounded active tokens per account (`password_reset_max_active_tokens_per_user`) with
-     automatic superseding of older tokens, zero email dispatch for inactive/unknown accounts,
-     and safe revocation of undelivered tokens if runtime outbound transport fails.
-3. `confirm_password_reset`:
-   - Centralized password-policy validation that NEVER consumes a valid reset token when the
-     submitted `new_password` fails policy checks (including account-identifier checks).
-   - Single-use HMAC token verification bound to `(organisation_id, user_id)` with row locking
-     and conditional SQL `UPDATE ... WHERE consumed_at IS NULL AND revoked_at IS NULL` to
-     prevent replay and concurrent double-redemption on both SQLite and PostgreSQL 16.
-   - Atomic token consumption + canonical `scrypt` password update + full user session
-     revocation + sibling reset-token revocation + `auth_security_events` audit record.
+Canonical WP-3 PostgreSQL Row-Lock Order (`WP3-F03`):
+Every operation that mutates or coordinates user credentials, active sessions, reset tokens,
+or reset delivery outbox entries MUST acquire PostgreSQL row locks in this strict global order:
+  1. `password_reset_rate_limit_buckets` (`FOR UPDATE`, ordered `(scope ASC, bucket_key ASC)`,
+     acquired only before any `User` lock or in an isolated short rate-limit transaction)
+  2. `users` (`SELECT ... FROM users ... FOR UPDATE`)
+  3. `user_sessions` (`SELECT ... FOR UPDATE` / `UPDATE user_sessions ...`)
+  4. `password_reset_tokens` (`SELECT ... FOR UPDATE` ordered by `id ASC` / `UPDATE ...`)
+  5. `password_reset_delivery_outbox` (`SELECT ... FOR UPDATE` ordered by `id ASC` / `UPDATE ...`)
+
+In `confirm_password_reset`, an initial NON-LOCKING lookup on `password_reset_tokens` identifies
+`(candidate_token_id, candidate_user_id, candidate_organisation_id)`. The transaction then locks
+`User` (`FOR UPDATE`) FIRST, locks `PasswordResetToken` (`FOR UPDATE`) SECOND, and revalidates
+all ownership, organisation, expiry, consumption, and revocation invariants under lock before
+redeeming the token — eliminating `PasswordResetToken <-> User` lock-order deadlocks.
+
+Durable Asynchronous Outbox (`WP3-F01`) & Consolidated Profile Password Change (`WP3-F02`):
+- `request_password_reset` never invokes SMTP or outbound delivery transports synchronously;
+  eligible resets durably enqueue an `AES-256-GCM` encrypted envelope in
+  `password_reset_delivery_outbox` inside the same database transaction and wake the background
+  worker non-blockingly (`Event.set()`), while unknown/inactive/throttled paths perform
+  equivalent bounded crypto and indexed DB work without creating tokens or outbox messages.
+- Both `POST /api/v1/auth/password/change` and `PATCH /api/v1/auth/profile` (`new_password`)
+  execute through `change_authenticated_user_password`, atomically revoking ALL active sessions
+  for the user — INCLUDING the session performing the change.
 """
 
 from __future__ import annotations
@@ -49,6 +50,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.db.models import (
     Organisation,
+    PasswordResetDeliveryOutbox,
     PasswordResetRateLimitBucket,
     PasswordResetToken,
     User,
@@ -57,6 +59,7 @@ from app.db.models import (
     utcnow,
 )
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
+from app.domain.identifiers import canonicalize_bcp47
 from app.security.auth import (
     ActorContext,
     ensure_sqlite_immediate_write_tx,
@@ -66,6 +69,7 @@ from app.security.auth import (
     revoke_user_sessions,
     verify_password,
 )
+from app.services.audit_service import record_audit_event
 from app.services.login_abuse_service import (
     UNKNOWN_PEER_SENTINEL,
     raise_auth_service_unavailable,
@@ -75,11 +79,12 @@ from app.services.password_policy_service import (
     PasswordPolicyViolationError,
     validate_password_policy,
 )
-from app.services.password_reset_delivery import (
-    PasswordResetDeliveryAdapter,
-    PasswordResetDeliveryError,
-    PasswordResetDeliveryRequest,
-    build_password_reset_url,
+from app.services.password_reset_delivery import PasswordResetDeliveryAdapter
+from app.services.password_reset_outbox import (
+    PasswordResetOutboxWorker,
+    cancel_active_outbox_for_token_ids,
+    cancel_active_outbox_for_user,
+    encrypt_outbox_envelope,
 )
 from app.services.security_audit_service import (
     record_auth_security_event,
@@ -95,6 +100,7 @@ PW_RESET_IP_CORRELATION_DOMAIN = b"veritascat:p0b-wp3:password-reset:ip-correlat
 
 RESET_TOKEN_PREFIX = "tmucat_pwr_"
 RESET_TOKEN_ENTROPY_BYTES = 32  # 256 bits of CSPRNG entropy
+_DUMMY_SENTINEL_UUID = "00000000-0000-0000-0000-000000000000"
 
 UNIFORM_RESET_REQUEST_MESSAGE = (
     "If an eligible account exists for that email address, password reset instructions have been sent."
@@ -121,6 +127,17 @@ class PasswordResetBucketKeys:
     email_key: str
     email_ip_key: str
     ip_key: str
+
+
+@dataclass(frozen=True)
+class ProfileMetadataUpdateSpec:
+    """Optional profile preference fields applied atomically alongside a password change (`WP3-F02`)."""
+
+    display_name: str | None = None
+    job_title: str | None = None
+    locale_preference: str | None = None
+    editor_preferences: dict[str, Any] | None = None
+    emit_profile_audit: bool = False
 
 
 def _derive_reset_subkey(settings: Settings, domain_label: bytes) -> bytes:
@@ -234,7 +251,11 @@ def revoke_outstanding_reset_tokens_for_user(
     now: datetime | None = None,
     exclude_token_id: str | None = None,
 ) -> int:
-    """Revoke all unconsumed, unrevoked password reset tokens for `(organisation_id, user_id)`."""
+    """Revoke all unconsumed, unrevoked reset tokens AND cancel pending outbox items in canonical order.
+
+    Callers operating on a live account MUST already hold the `User` row lock (`FOR UPDATE` on
+    PostgreSQL). Updates `password_reset_tokens` first, then `password_reset_delivery_outbox`.
+    """
     effective_now = now or utcnow()
     safe_reason = (reason or "revoked").strip()[:64] or "revoked"
     stmt = update(PasswordResetToken).where(
@@ -251,6 +272,14 @@ def revoke_outstanding_reset_tokens_for_user(
             revoked_reason=safe_reason,
         ).execution_options(synchronize_session=False)
     )
+    cancel_active_outbox_for_user(
+        session,
+        organisation_id=organisation_id,
+        user_id=user_id,
+        reason_code=safe_reason,
+        now=effective_now,
+        exclude_token_id=exclude_token_id,
+    )
     return int(res.rowcount or 0)
 
 
@@ -261,18 +290,60 @@ def purge_expired_password_reset_records(
     now: datetime | None = None,
     force: bool = False,
 ) -> dict[str, int]:
-    """Bounded retention cleanup for expired/terminal reset tokens and expired rate-limit buckets."""
+    """Bounded retention cleanup for expired/terminal reset tokens, outbox rows, and RL buckets."""
     global _last_reset_cleanup_mono
     mono_now = time.monotonic()
     if not force:
         with _reset_cleanup_lock:
             if (mono_now - _last_reset_cleanup_mono) < settings.password_reset_cleanup_interval_seconds:
-                return {"purged_tokens": 0, "purged_buckets": 0}
+                return {"purged_tokens": 0, "purged_buckets": 0, "purged_outbox": 0}
             _last_reset_cleanup_mono = mono_now
 
     effective_now = now or utcnow()
     retention_cutoff = effective_now - timedelta(seconds=settings.password_reset_retention_seconds)
     batch_size = settings.password_reset_cleanup_batch_size
+
+    # Scrub envelopes on any overdue pending/processing outbox items whose token TTL elapsed
+    session.execute(
+        update(PasswordResetDeliveryOutbox)
+        .where(
+            PasswordResetDeliveryOutbox.status.in_(("pending", "processing")),
+            PasswordResetDeliveryOutbox.expires_at <= effective_now,
+        )
+        .values(
+            status="expired",
+            envelope_nonce=None,
+            envelope_ciphertext=None,
+            lease_owner=None,
+            lease_expires_at=None,
+            last_error_code="token_expired",
+            updated_at=effective_now,
+        )
+        .execution_options(synchronize_session=False)
+    )
+
+    stale_outbox_ids = list(
+        session.scalars(
+            select(PasswordResetDeliveryOutbox.id)
+            .where(
+                PasswordResetDeliveryOutbox.status.in_(("sent", "failed", "cancelled", "expired")),
+                or_(
+                    PasswordResetDeliveryOutbox.expires_at <= retention_cutoff,
+                    PasswordResetDeliveryOutbox.updated_at <= retention_cutoff,
+                ),
+            )
+            .order_by(PasswordResetDeliveryOutbox.expires_at.asc())
+            .limit(batch_size)
+        ).all()
+    )
+    purged_outbox = 0
+    if stale_outbox_ids:
+        del_ob = session.execute(
+            delete(PasswordResetDeliveryOutbox).where(
+                PasswordResetDeliveryOutbox.id.in_(stale_outbox_ids)
+            )
+        )
+        purged_outbox = int(del_ob.rowcount or 0)
 
     stale_token_ids = list(
         session.scalars(
@@ -318,7 +389,11 @@ def purge_expired_password_reset_records(
         )
         purged_buckets = int(del_bkt.rowcount or 0)
 
-    return {"purged_tokens": purged_tokens, "purged_buckets": purged_buckets}
+    return {
+        "purged_tokens": purged_tokens,
+        "purged_buckets": purged_buckets,
+        "purged_outbox": purged_outbox,
+    }
 
 
 def _upsert_and_lock_reset_buckets(
@@ -413,7 +488,6 @@ def _evaluate_and_advance_bucket(
         retry_s = max(1, int((cooldown_exp - now).total_seconds()))
         return False, retry_s
 
-    # Clear expired cooldown and roll window if window has elapsed
     if cooldown_exp is not None and cooldown_exp <= now:
         bucket.cooldown_until = None
         bucket.attempt_count = 0
@@ -454,7 +528,7 @@ def _should_emit_throttled_block_audit(
     return False
 
 
-# ── 1. Authenticated Password Change (`POST /api/v1/auth/password/change`) ────
+# ── 1. Consolidated Authenticated Password Change (`POST /auth/password/change` & `PATCH /auth/profile`) ─
 
 
 def change_authenticated_user_password(
@@ -465,13 +539,23 @@ def change_authenticated_user_password(
     raw_current_password: object,
     raw_new_password: object,
     request: Request | None = None,
+    profile_updates: ProfileMetadataUpdateSpec | None = None,
+    user_serializer: Any | None = None,
 ) -> dict[str, Any]:
-    """Atomically verify current password, enforce WP-3 policy, update hash, and revoke ALL sessions."""
+    """Atomically verify current password, enforce WP-3 policy, update hash, and revoke ALL sessions.
+
+    Shared authoritative implementation for BOTH:
+    - `POST /api/v1/auth/password/change`
+    - `PATCH /api/v1/auth/profile` when `new_password` is supplied (`WP3-F02`)
+
+    Lock order (`WP3-F03`): `User` (`FOR UPDATE`) -> `UserSession` (`FOR UPDATE` / `UPDATE`) ->
+    `PasswordResetToken` (`UPDATE`) -> `PasswordResetDeliveryOutbox` (`UPDATE`).
+    """
     try:
         live_actor = revalidate_live_actor(session, actor, settings)
         # Release read-only `FOR SHARE` locks acquired by `revalidate_live_actor` on PostgreSQL
-        # before acquiring exclusive `FOR UPDATE` below, eliminating `FOR SHARE -> FOR UPDATE`
-        # lock-upgrade deadlocks under concurrent password-change bursts.
+        # before acquiring exclusive `FOR UPDATE` in canonical order (`User` -> `UserSession`),
+        # preventing `FOR SHARE -> FOR UPDATE` lock-upgrade deadlocks.
         session.rollback()
     except SQLAlchemyError:
         session.rollback()
@@ -491,6 +575,7 @@ def change_authenticated_user_password(
         dialect_name = session.get_bind().dialect.name
         now = utcnow()
 
+        # Canonical Lock #1: `User` (`FOR UPDATE`)
         user_stmt = (
             select(User)
             .where(
@@ -518,8 +603,7 @@ def change_authenticated_user_password(
                 http_status=403,
             )
 
-        # Re-verify that the performing Bearer session is still active after acquiring the
-        # exclusive `User` row lock (catches sessions revoked by a concurrent winner).
+        # Canonical Lock #2: `UserSession` (`FOR UPDATE`) — catches sibling concurrent revocations
         sess_stmt = (
             select(UserSession)
             .where(
@@ -550,6 +634,7 @@ def change_authenticated_user_password(
                 recovery_hint="Sign in with valid workspace credentials to obtain a fresh session.",
             )
 
+        change_source = "profile_update" if profile_updates is not None else "password_change"
         prior_hash = locked_user.password_hash
         if (
             type(raw_current_password) is not str
@@ -568,7 +653,7 @@ def change_authenticated_user_password(
                 session_id=live_actor.session_id,
                 email_for_hmac=locked_user.email,
                 request=request,
-                metadata={"reason": "invalid_current_password"},
+                metadata={"reason": "invalid_current_password", "source": change_source},
             )
             session.commit()
             raise CatDomainError(
@@ -579,7 +664,18 @@ def change_authenticated_user_password(
                 recovery_hint="Verify your current password and try again.",
             )
 
-        account_ctx = AccountPasswordContext.from_user(locked_user, org)
+        effective_display_name = (
+            profile_updates.display_name.strip()
+            if (profile_updates is not None and profile_updates.display_name is not None)
+            else locked_user.display_name
+        )
+        account_ctx = AccountPasswordContext(
+            email=locked_user.email,
+            display_name=effective_display_name,
+            organisation_slug=org.slug if org is not None else "",
+            organisation_name=org.name if org is not None else "",
+            role=locked_user.role,
+        )
         try:
             validate_password_policy(raw_new_password, account_context=account_ctx)
         except PasswordPolicyViolationError as pol_exc:
@@ -594,7 +690,11 @@ def change_authenticated_user_password(
                 session_id=live_actor.session_id,
                 email_for_hmac=locked_user.email,
                 request=request,
-                metadata={"reason": "policy_violation", "policy_rule": pol_exc.rule},
+                metadata={
+                    "reason": "policy_violation",
+                    "policy_rule": pol_exc.rule,
+                    "source": change_source,
+                },
             )
             session.commit()
             raise pol_exc.to_domain_error(http_status=422) from None
@@ -617,12 +717,32 @@ def change_authenticated_user_password(
                 session_id=live_actor.session_id,
                 email_for_hmac=locked_user.email,
                 request=request,
-                metadata={"reason": "password_reuse", "policy_rule": "password_reuse"},
+                metadata={
+                    "reason": "password_reuse",
+                    "policy_rule": "password_reuse",
+                    "source": change_source,
+                },
             )
             session.commit()
             raise reuse_err.to_domain_error(http_status=422)
 
         new_hash = hash_password(raw_new_password)
+        update_values: dict[str, Any] = {"password_hash": new_hash}
+        if profile_updates is not None:
+            if profile_updates.display_name is not None:
+                update_values["display_name"] = effective_display_name
+            if profile_updates.job_title is not None:
+                update_values["job_title"] = profile_updates.job_title.strip()
+            if profile_updates.locale_preference is not None:
+                update_values["locale_preference"] = canonicalize_bcp47(
+                    profile_updates.locale_preference
+                )
+            if profile_updates.editor_preferences is not None:
+                update_values["editor_preferences_json"] = {
+                    **(locked_user.editor_preferences_json or {}),
+                    **profile_updates.editor_preferences,
+                }
+
         upd_res = session.execute(
             update(User)
             .where(
@@ -631,7 +751,7 @@ def change_authenticated_user_password(
                 User.is_active.is_(True),
                 User.password_hash == prior_hash,
             )
-            .values(password_hash=new_hash)
+            .values(**update_values)
             .execution_options(synchronize_session=False)
         )
         if int(upd_res.rowcount or 0) != 1:
@@ -644,7 +764,11 @@ def change_authenticated_user_password(
                 recovery_hint="Verify your current password and try again.",
             )
 
-        # Revoke ALL active sessions for the user INCLUDING the session performing the change
+        # Keep in-memory ORM attributes synchronized for callers serializing `locked_user`
+        for attr_k, attr_v in update_values.items():
+            setattr(locked_user, attr_k, attr_v)
+
+        # Revoke ALL active sessions for the user INCLUDING the session performing the change (`WP3-F02`)
         revoked_sessions_count = revoke_user_sessions(
             session,
             user_id=locked_user.id,
@@ -653,6 +777,7 @@ def change_authenticated_user_password(
             revoked_by_user_id=live_actor.user_id,
             exclude_session_id=None,
         )
+        # Canonical Lock #3 & #4: `PasswordResetToken` -> `PasswordResetDeliveryOutbox`
         revoked_reset_tokens_count = revoke_outstanding_reset_tokens_for_user(
             session,
             user_id=locked_user.id,
@@ -672,20 +797,36 @@ def change_authenticated_user_password(
             email_for_hmac=locked_user.email,
             request=request,
             metadata={
+                "source": change_source,
                 "revoked_sessions_count": revoked_sessions_count,
                 "revoked_current_session": True,
                 "revoked_reset_tokens_count": revoked_reset_tokens_count,
                 "reauthentication_required": True,
             },
         )
+        if profile_updates is not None and profile_updates.emit_profile_audit:
+            record_audit_event(
+                session,
+                organisation_id=locked_user.organisation_id,
+                project_id=None,
+                actor_id=live_actor.user_id,
+                action="user.profile_updated",
+                entity_type="user",
+                entity_id=locked_user.id,
+                summary=f"Updated profile preferences for '{locked_user.display_name}'.",
+            )
+        serialized_user = user_serializer(locked_user) if callable(user_serializer) else None
         session.commit()
-        return {
+        resp_payload: dict[str, Any] = {
             "status": "password_changed",
             "reauthentication_required": True,
             "session_revoked": True,
             "revoked_sessions_count": revoked_sessions_count,
             "message": "Password updated. All active sessions have been revoked; please sign in again.",
         }
+        if serialized_user is not None:
+            resp_payload["user"] = serialized_user
+        return resp_payload
     except CatDomainError:
         raise
     except SQLAlchemyError:
@@ -702,12 +843,13 @@ def request_password_reset(
     *,
     raw_email: object,
     delivery_adapter: PasswordResetDeliveryAdapter,
+    outbox_worker: PasswordResetOutboxWorker | None = None,
     request: Request | None = None,
 ) -> dict[str, Any]:
-    """Process a password reset request with DB-backed abuse protection and zero enumeration."""
+    """Process a password reset request via durable async outbox (`WP3-F01`) & canonical locks (`WP3-F03`)."""
     normalized_email = normalize_and_validate_reset_email(raw_email)
 
-    # Fail safely and clearly BEFORE any user lookup if outbound reset delivery is unconfigured
+    # Pure in-memory config availability check BEFORE any user lookup (zero network I/O)
     if not delivery_adapter.is_available():
         try:
             ensure_sqlite_immediate_write_tx(session)
@@ -740,14 +882,13 @@ def request_password_reset(
     bkeys = compute_reset_request_bucket_keys(normalized_email, canonical_ip, settings)
     ip_corr_hmac = compute_reset_ip_correlation_hmac(canonical_ip, settings)
 
-    # Always generate CSPRNG token + HMAC upfront so every branch performs equivalent crypto work
+    # Equivalent upfront CSPRNG + HMAC + UUID generation across all account states
     candidate_raw_token = generate_raw_reset_token()
     candidate_token_hmac = compute_reset_token_hmac(candidate_raw_token, settings)
+    candidate_token_id = str(uuid.uuid4())
+    candidate_outbox_id = str(uuid.uuid4())
 
-    delivery_payload: PasswordResetDeliveryRequest | None = None
-    minted_token_id: str | None = None
-    minted_user_id: str | None = None
-    minted_org_id: str | None = None
+    enqueued_outbox = False
 
     try:
         ensure_sqlite_immediate_write_tx(session)
@@ -761,6 +902,7 @@ def request_password_reset(
                 settings.password_reset_retention_seconds,
             )
         )
+        # Canonical Lock #0: Rate-limit buckets in deterministic `(scope, bucket_key)` order
         buckets = _upsert_and_lock_reset_buckets(
             session,
             [
@@ -823,16 +965,52 @@ def request_password_reset(
             retention_seconds=settings.password_reset_retention_seconds,
         )
 
+        # Canonical Lock #1: `User` (`FOR UPDATE`)
         user_stmt = select(User).where(func.lower(User.email) == normalized_email)
         if dialect_name == "postgresql":
             user_stmt = user_stmt.with_for_update()
         with session.no_autoflush:
             target_user = session.scalar(user_stmt)
 
+        # Equivalent AES-256-GCM envelope encryption + bounded active-token index probe on ALL
+        # non-429 paths so active, inactive, unknown, and email-throttled requests execute the
+        # same cryptographic & SQL query-plan primitives without artificial fixed sleeps.
+        probe_org_id = (
+            target_user.organisation_id if target_user is not None else _DUMMY_SENTINEL_UUID
+        )
+        probe_user_id = target_user.id if target_user is not None else _DUMMY_SENTINEL_UUID
+        env_nonce, env_ciphertext = encrypt_outbox_envelope(
+            settings,
+            outbox_id=candidate_outbox_id,
+            token_id=candidate_token_id,
+            organisation_id=probe_org_id,
+            user_id=probe_user_id,
+            raw_token=candidate_raw_token,
+            recipient_email=target_user.email if target_user is not None else normalized_email,
+            recipient_display_name=(
+                target_user.display_name if target_user is not None else "Workspace User"
+            ),
+        )
+
+        # Canonical Lock #2: `PasswordResetToken` (`FOR UPDATE`, ordered by `id ASC`)
+        active_tok_stmt = (
+            select(PasswordResetToken)
+            .where(
+                PasswordResetToken.organisation_id == probe_org_id,
+                PasswordResetToken.user_id == probe_user_id,
+                PasswordResetToken.consumed_at.is_(None),
+                PasswordResetToken.revoked_at.is_(None),
+                PasswordResetToken.expires_at > now,
+            )
+            .order_by(PasswordResetToken.id.asc())
+            .execution_options(populate_existing=True)
+        )
+        if dialect_name == "postgresql" and target_user is not None:
+            active_tok_stmt = active_tok_stmt.with_for_update()
+        with session.no_autoflush:
+            active_tokens = list(session.scalars(active_tok_stmt).all())
+
         if not email_ok:
-            # Suppress token minting/superseding & email sending while returning the identical
-            # generic 200 response so cross-IP observers cannot probe recent reset activity
-            # and botnets cannot supersede a victim's valid pending reset token.
             if _should_emit_throttled_block_audit(
                 buckets["email"],
                 now=now,
@@ -878,8 +1056,6 @@ def request_password_reset(
             }
 
         if not target_user.is_active:
-            # Never issue tokens or send reset messages for inactive accounts; also ensure
-            # any residual active tokens for the deactivated account are revoked.
             revoke_outstanding_reset_tokens_for_user(
                 session,
                 user_id=target_user.id,
@@ -904,35 +1080,35 @@ def request_password_reset(
                 "message": UNIFORM_RESET_REQUEST_MESSAGE,
             }
 
-        # Enforce maximum active tokens per account by superseding oldest active tokens
-        active_tokens = list(
-            session.scalars(
-                select(PasswordResetToken)
-                .where(
-                    PasswordResetToken.organisation_id == target_user.organisation_id,
-                    PasswordResetToken.user_id == target_user.id,
-                    PasswordResetToken.consumed_at.is_(None),
-                    PasswordResetToken.revoked_at.is_(None),
-                    PasswordResetToken.expires_at > now,
-                )
-                .order_by(PasswordResetToken.created_at.asc())
-            ).all()
+        # Supersede oldest active tokens beyond `password_reset_max_active_tokens_per_user - 1`
+        active_by_age = sorted(
+            active_tokens,
+            key=lambda t: (ensure_utc(t.created_at) or now, t.id),
         )
         max_keep_prior = max(0, settings.password_reset_max_active_tokens_per_user - 1)
         tokens_to_supersede = (
-            active_tokens[: len(active_tokens) - max_keep_prior]
-            if len(active_tokens) > max_keep_prior
+            active_by_age[: len(active_by_age) - max_keep_prior]
+            if len(active_by_age) > max_keep_prior
             else []
         )
-        superseded_count = 0
+        superseded_ids: list[str] = []
         for old_tok in tokens_to_supersede:
             old_tok.revoked_at = now
             old_tok.revoked_reason = "superseded"
-            superseded_count += 1
+            superseded_ids.append(old_tok.id)
+
+        # Canonical Lock #3: Cancel pending/processing outbox entries for superseded tokens
+        if superseded_ids:
+            cancel_active_outbox_for_token_ids(
+                session,
+                token_ids=superseded_ids,
+                reason_code="superseded",
+                now=now,
+            )
 
         expires_at = now + timedelta(seconds=settings.password_reset_token_ttl_seconds)
-        expires_in_minutes = max(1, (settings.password_reset_token_ttl_seconds + 59) // 60)
         new_tok = PasswordResetToken(
+            id=candidate_token_id,
             organisation_id=target_user.organisation_id,
             user_id=target_user.id,
             token_hmac=candidate_token_hmac,
@@ -943,23 +1119,22 @@ def request_password_reset(
         session.add(new_tok)
         session.flush()
 
-        minted_token_id = new_tok.id
-        minted_user_id = target_user.id
-        minted_org_id = target_user.organisation_id
-        reset_url = build_password_reset_url(
-            settings.password_reset_url_template, candidate_raw_token
-        )
-        delivery_payload = PasswordResetDeliveryRequest(
+        outbox_row = PasswordResetDeliveryOutbox(
+            id=candidate_outbox_id,
+            token_id=new_tok.id,
             organisation_id=target_user.organisation_id,
             user_id=target_user.id,
-            recipient_email=target_user.email,
-            recipient_display_name=target_user.display_name,
-            raw_token=candidate_raw_token,
-            reset_url=reset_url,
+            status="pending",
+            envelope_nonce=env_nonce,
+            envelope_ciphertext=env_ciphertext,
+            attempt_count=0,
+            max_attempts=settings.password_reset_outbox_max_attempts,
+            available_at=now,
             expires_at=expires_at,
-            expires_in_minutes=expires_in_minutes,
-            app_name=settings.app_name,
+            created_at=now,
+            updated_at=now,
         )
+        session.add(outbox_row)
 
         record_auth_security_event(
             session,
@@ -972,51 +1147,22 @@ def request_password_reset(
             request=request,
             metadata={
                 "delivery_backend": delivery_adapter.backend_name,
-                "superseded_tokens_count": superseded_count,
+                "queued_outbox": True,
+                "superseded_tokens_count": len(superseded_ids),
                 "expires_in_seconds": settings.password_reset_token_ttl_seconds,
             },
         )
         session.commit()
+        enqueued_outbox = True
     except CatDomainError:
         raise
     except SQLAlchemyError:
         session.rollback()
         raise_auth_service_unavailable()
 
-    assert delivery_payload is not None and minted_token_id is not None
-    try:
-        delivery_adapter.deliver_reset_instructions(delivery_payload)
-    except PasswordResetDeliveryError:
-        # Revoke the undelivered token and audit the transport failure without leaking
-        # account existence to the unauthenticated HTTP caller.
-        try:
-            ensure_sqlite_immediate_write_tx(session)
-            fail_now = utcnow()
-            session.execute(
-                update(PasswordResetToken)
-                .where(
-                    PasswordResetToken.id == minted_token_id,
-                    PasswordResetToken.consumed_at.is_(None),
-                    PasswordResetToken.revoked_at.is_(None),
-                )
-                .values(revoked_at=fail_now, revoked_reason="delivery_failed")
-                .execution_options(synchronize_session=False)
-            )
-            record_auth_security_event(
-                session,
-                settings,
-                event_type="auth.password_reset.delivery_failed",
-                outcome="failure",
-                organisation_id=minted_org_id,
-                user_id=minted_user_id,
-                email_for_hmac=normalized_email,
-                request=request,
-                metadata={"delivery_backend": delivery_adapter.backend_name},
-            )
-            session.commit()
-        except SQLAlchemyError:
-            session.rollback()
-            raise_auth_service_unavailable()
+    if enqueued_outbox and outbox_worker is not None:
+        # Non-blocking O(1) wake signal (`Event.set()`); never waits for SMTP/transport!
+        outbox_worker.notify()
 
     return {
         "status": "accepted",
@@ -1035,12 +1181,21 @@ def confirm_password_reset(
     raw_new_password: object,
     request: Request | None = None,
 ) -> dict[str, Any]:
-    """Validate new password & reset token, then atomically consume token, update hash, and revoke sessions."""
+    """Validate new password & reset token, then atomically consume token, update hash, and revoke sessions.
+
+    Enforces Canonical WP-3 Lock Order (`WP3-F03`):
+      1. Non-locking token lookup identifies `(cand_token_id, cand_user_id, cand_org_id)`.
+      2. Lock `User` (`FOR UPDATE`).
+      3. Lock `PasswordResetToken` (`FOR UPDATE`) and revalidate ownership, org binding,
+         expiry, consumption, and revocation under lock.
+      4. Consume token conditionally, update `User.password_hash`, revoke all `UserSession`s,
+         and revoke/cancel sibling `PasswordResetToken`s & `PasswordResetDeliveryOutbox` rows.
+    """
     canonical_ip = resolve_effective_client_ip(request, settings)
     confirm_ip_key = compute_reset_confirm_ip_bucket_key(canonical_ip, settings)
     ip_corr_hmac = compute_reset_ip_correlation_hmac(canonical_ip, settings)
 
-    # Step 1: Enforce DB-backed per-IP confirmation rate limit
+    # Step 1: Isolated DB-backed per-IP confirmation rate limit transaction
     try:
         ensure_sqlite_immediate_write_tx(session)
         now = utcnow()
@@ -1093,7 +1248,6 @@ def confirm_password_reset(
         raise_auth_service_unavailable()
 
     # Step 2: Validate account-independent password policy BEFORE touching any reset token
-    # so policy failures NEVER consume a valid reset token!
     try:
         validate_password_policy(raw_new_password, account_context=None)
     except PasswordPolicyViolationError as pol_exc:
@@ -1109,8 +1263,7 @@ def confirm_password_reset(
     assert type(token_for_hmac) is str
     token_hmac = compute_reset_token_hmac(token_for_hmac, settings)
 
-    # Step 4: Atomically lock token & user, verify state, validate account-contextual policy,
-    # consume single-use token, update password hash, revoke all sessions & sibling tokens.
+    # Step 4: Canonical-lock-ordered atomic redemption (`User` FOR UPDATE -> `PasswordResetToken` FOR UPDATE)
     try:
         ensure_sqlite_immediate_write_tx(session)
         dialect_name = session.get_bind().dialect.name
@@ -1130,9 +1283,63 @@ def confirm_password_reset(
             session.commit()
             raise_uniform_reset_invalid()
 
+        # Step 4a: Non-locking identification lookup ONLY (never trusted as proof of validity!)
+        with session.no_autoflush:
+            unlocked_ident = session.execute(
+                select(
+                    PasswordResetToken.id,
+                    PasswordResetToken.user_id,
+                    PasswordResetToken.organisation_id,
+                ).where(PasswordResetToken.token_hmac == token_hmac)
+            ).first()
+
+        if unlocked_ident is None:
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.password_reset.confirm_failed",
+                outcome="failure",
+                organisation_id=None,
+                user_id=None,
+                request=request,
+                metadata={"reason": "unknown_token"},
+            )
+            session.commit()
+            raise_uniform_reset_invalid()
+
+        cand_token_id, cand_user_id, cand_org_id = (
+            str(unlocked_ident[0]),
+            str(unlocked_ident[1]),
+            str(unlocked_ident[2]),
+        )
+
+        # Step 4b: Canonical Lock #1 — Lock `User` (`FOR UPDATE`) FIRST
+        user_stmt = (
+            select(User)
+            .where(
+                User.id == cand_user_id,
+                User.organisation_id == cand_org_id,
+            )
+            .execution_options(populate_existing=True)
+        )
+        if dialect_name == "postgresql":
+            user_stmt = user_stmt.with_for_update()
+        with session.no_autoflush:
+            target_user = session.scalar(user_stmt)
+            org = (
+                session.get(Organisation, target_user.organisation_id)
+                if target_user is not None
+                else None
+            )
+
+        # Step 4c: Canonical Lock #2 — Lock `PasswordResetToken` (`FOR UPDATE`) SECOND
+        # and revalidate EVERY token condition from authoritative locked state!
         tok_stmt = (
             select(PasswordResetToken)
-            .where(PasswordResetToken.token_hmac == token_hmac)
+            .where(
+                PasswordResetToken.id == cand_token_id,
+                PasswordResetToken.token_hmac == token_hmac,
+            )
             .execution_options(populate_existing=True)
         )
         if dialect_name == "postgresql":
@@ -1140,7 +1347,11 @@ def confirm_password_reset(
         with session.no_autoflush:
             tok_row = session.scalar(tok_stmt)
 
-        if tok_row is None:
+        if (
+            tok_row is None
+            or tok_row.user_id != cand_user_id
+            or tok_row.organisation_id != cand_org_id
+        ):
             record_auth_security_event(
                 session,
                 settings,
@@ -1155,7 +1366,12 @@ def confirm_password_reset(
             raise_uniform_reset_invalid()
 
         tok_exp = ensure_utc(tok_row.expires_at)
-        if tok_row.consumed_at is not None or tok_row.revoked_at is not None or tok_exp is None or tok_exp <= now:
+        if (
+            tok_row.consumed_at is not None
+            or tok_row.revoked_at is not None
+            or tok_exp is None
+            or tok_exp <= now
+        ):
             fail_reason = (
                 "already_consumed"
                 if tok_row.consumed_at is not None
@@ -1174,27 +1390,15 @@ def confirm_password_reset(
             session.commit()
             raise_uniform_reset_invalid()
 
-        user_stmt = (
-            select(User)
-            .where(
-                User.id == tok_row.user_id,
-                User.organisation_id == tok_row.organisation_id,
-            )
-            .execution_options(populate_existing=True)
-        )
-        if dialect_name == "postgresql":
-            user_stmt = user_stmt.with_for_update()
-        with session.no_autoflush:
-            target_user = session.scalar(user_stmt)
-            org = (
-                session.get(Organisation, target_user.organisation_id)
-                if target_user is not None
-                else None
-            )
-
         if target_user is None or not target_user.is_active:
             tok_row.revoked_at = now
             tok_row.revoked_reason = "ineligible_account"
+            cancel_active_outbox_for_token_ids(
+                session,
+                token_ids=[tok_row.id],
+                reason_code="ineligible_account",
+                now=now,
+            )
             record_auth_security_event(
                 session,
                 settings,
@@ -1209,8 +1413,7 @@ def confirm_password_reset(
             session.commit()
             raise_uniform_reset_invalid()
 
-        # Account-contextual password-policy validation (email / display_name / org).
-        # CRITICAL: Do NOT consume or revoke `tok_row` if policy fails!
+        # Step 4d: Account-contextual password-policy validation (NEVER consumes valid token on failure)
         account_ctx = AccountPasswordContext.from_user(target_user, org)
         try:
             validate_password_policy(raw_new_password, account_context=account_ctx)
@@ -1231,7 +1434,7 @@ def confirm_password_reset(
 
         assert type(raw_new_password) is str
 
-        # Conditional single-use token consumption guarding against any concurrent race
+        # Step 4e: Conditional single-use token consumption + password update + session/token/outbox revocation
         consume_res = session.execute(
             update(PasswordResetToken)
             .where(
@@ -1253,7 +1456,19 @@ def confirm_password_reset(
             raise_uniform_reset_invalid()
 
         new_pw_hash = hash_password(raw_new_password)
-        target_user.password_hash = new_pw_hash
+        pw_upd_res = session.execute(
+            update(User)
+            .where(
+                User.id == target_user.id,
+                User.organisation_id == target_user.organisation_id,
+                User.is_active.is_(True),
+            )
+            .values(password_hash=new_pw_hash)
+            .execution_options(synchronize_session=False)
+        )
+        if int(pw_upd_res.rowcount or 0) != 1:
+            session.rollback()
+            raise_uniform_reset_invalid()
 
         revoked_sessions_count = revoke_user_sessions(
             session,
@@ -1270,6 +1485,13 @@ def confirm_password_reset(
             reason="password_reset_completed",
             now=now,
             exclude_token_id=tok_row.id,
+        )
+        # Also scrub any pending outbox envelope for the redeemed token itself
+        cancel_active_outbox_for_token_ids(
+            session,
+            token_ids=[tok_row.id],
+            reason_code="token_consumed",
+            now=now,
         )
         record_auth_security_event(
             session,

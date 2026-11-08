@@ -182,7 +182,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert rev == "0011_p0b_wp3_password_reset"
 
             tables = set(inspect(conn).get_table_names())
-            assert len(tables - {"alembic_version"}) == 34
+            assert len(tables - {"alembic_version"}) == 35
             assert {
                 "organisations",
                 "users",
@@ -191,6 +191,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
                 "login_rate_limit_buckets",
                 "password_reset_tokens",
                 "password_reset_rate_limit_buckets",
+                "password_reset_delivery_outbox",
                 "projects",
                 "source_file_versions",
                 "document_models",
@@ -263,7 +264,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
             assert rev2 == "0011_p0b_wp3_password_reset"
-            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 34
+            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 35
     finally:
         engine3.dispose()
 
@@ -1798,6 +1799,7 @@ def test_pg16_wp3_password_policy_reset_constraints_and_concurrent_redemption(
             json={"email": "translator@tmu.local"},
         )
         assert req.status_code == 200
+        app.state.password_reset_outbox_worker.drain_now()
         tok = adapter.outbox[-1].raw_token
         barrier = threading.Barrier(6)
 
@@ -1835,5 +1837,325 @@ def test_pg16_wp3_password_policy_reset_constraints_and_concurrent_redemption(
         assert chg.status_code == 200
         assert chg.json()["reauthentication_required"] is True
         assert client.get("/api/v1/auth/me", headers=fresh_hdr).status_code == 401
+
+
+def test_pg16_wp3_f03_orchestrated_lock_order_deadlock_and_cross_user_isolation(
+    pg16_admin_url: str,
+    tmp_path: Path,
+) -> None:
+    """Orchestrate conflicting WP-3 transactions on live PostgreSQL 16.2 (`WP3-F03`).
+
+    Synchronizes racing PostgreSQL transactions right before acquiring `SELECT ... FROM users ... FOR UPDATE`
+    using SQLAlchemy `before_cursor_execute` hooks to verify:
+      1. Reset confirmation racing with a new reset request for the same account (zero deadlock;
+         if reset request wins first and supersedes the token, confirmation fails 400; if
+         confirmation wins first, new request mints a fresh post-reset token cleanly).
+      2. Reset confirmation racing with authenticated password change for the same account
+         (zero deadlock; exactly one operation wins and revokes all prior sessions).
+      3. Two reset confirmations racing to redeem the same token (exactly one 200, one 400).
+      4. Authenticated password change racing with reset request (zero deadlock; if password
+         change runs second, pending reset token is revoked; if request runs second, new token
+         is valid against the updated account).
+      5. Cross-user concurrency: holding an active uncommitted PostgreSQL `SELECT ... FOR UPDATE`
+         row lock on User A (`translator@tmu.local`) NEVER blocks reset request, outbox delivery,
+         reset confirmation, or password change for User B (`reviewer@tmu.local`).
+      6. Mid-transaction rollback leaves token, password hash, and sessions completely consistent.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+    from sqlalchemy.exc import OperationalError
+
+    from app.db.models import PasswordResetDeliveryOutbox, PasswordResetToken
+    from app.security.auth import verify_password
+    from app.services.password_reset_delivery import InMemoryTestPasswordResetDeliveryAdapter
+
+    pg_url = _create_isolated_pg_database(pg16_admin_url, "p0b_wp3_f03_locks")
+    bootstrap_pw = "Pg16F03BootstrapPassphrase#2026"
+    settings = Settings(
+        database_url=pg_url,
+        storage_backend="local",
+        storage_root=tmp_path / f"storage_{uuid.uuid4().hex[:6]}",
+        require_authenticated_session=True,
+        allow_dev_actor_header=False,
+        default_demo_password=bootstrap_pw,
+        password_reset_outbox_worker_enabled=False,
+        password_reset_max_requests_per_email=50,
+        password_reset_max_requests_per_email_ip=50,
+        password_reset_max_requests_per_ip=100,
+        password_reset_confirm_max_attempts_per_ip=100,
+    )
+    adapter = InMemoryTestPasswordResetDeliveryAdapter()
+    app = create_app(settings, password_reset_delivery_adapter=adapter)
+
+    with TestClient(app) as client:
+        db_engine: Engine = app.state.db_manager.engine
+
+        def _issue_and_drain(email: str) -> str:
+            r = client.post("/api/v1/auth/password-reset/request", json={"email": email})
+            assert r.status_code == 200
+            app.state.password_reset_outbox_worker.drain_now()
+            return adapter.outbox[-1].raw_token
+
+        def _orchestrate_two_way_user_lock_race(
+            fn_a,
+            fn_b,
+        ):
+            sql_barrier = threading.Barrier(2)
+            thread_ids: set[int] = set()
+            seen_threads: set[int] = set()
+            guard = threading.Lock()
+
+            def _on_before_cursor(conn, cursor, statement, parameters, context, executemany):
+                tid = threading.get_ident()
+                with guard:
+                    if tid not in thread_ids or tid in seen_threads:
+                        return
+                    norm_sql = " ".join(statement.upper().split())
+                    if "FROM USERS" in norm_sql and "FOR UPDATE" in norm_sql and "FOR SHARE" not in norm_sql:
+                        seen_threads.add(tid)
+                        should_wait = True
+                    else:
+                        should_wait = False
+                if should_wait:
+                    try:
+                        sql_barrier.wait(timeout=5.0)
+                    except threading.BrokenBarrierError:
+                        pass
+
+            event.listen(db_engine, "before_cursor_execute", _on_before_cursor)
+            start_gate = threading.Barrier(2)
+
+            def _wrap(fn):
+                tid = threading.get_ident()
+                with guard:
+                    thread_ids.add(tid)
+                start_gate.wait(timeout=10.0)
+                return fn()
+
+            try:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_a = pool.submit(_wrap, fn_a)
+                    fut_b = pool.submit(_wrap, fn_b)
+                    return fut_a.result(timeout=20.0), fut_b.result(timeout=20.0)
+            finally:
+                event.remove(db_engine, "before_cursor_execute", _on_before_cursor)
+
+        current_tr_pw = bootstrap_pw
+
+        # ── Scenario 1: Reset confirmation racing with a new reset request (same account) ──
+        for round_idx in range(3):
+            tok_s1 = _issue_and_drain("translator@tmu.local")
+            tr_sess = _login(client, "translator@tmu.local", current_tr_pw)
+            cand_pw_s1 = f"Pg16F03_ConfirmVsReq_R{round_idx}#Solar!"
+
+            def _do_confirm_s1():
+                tc = TestClient(app, raise_server_exceptions=False)
+                return tc.post(
+                    "/api/v1/auth/password-reset/confirm",
+                    json={"token": tok_s1, "new_password": cand_pw_s1},
+                )
+
+            def _do_request_s1():
+                tc = TestClient(app, raise_server_exceptions=False)
+                return tc.post(
+                    "/api/v1/auth/password-reset/request",
+                    json={"email": "translator@tmu.local"},
+                )
+
+            r_conf, r_req = _orchestrate_two_way_user_lock_race(_do_confirm_s1, _do_request_s1)
+            # Zero PostgreSQL deadlocks (never 500 or 503)!
+            assert r_req.status_code == 200
+            assert r_conf.status_code in {200, 400}, (r_conf.status_code, r_conf.text)
+            if r_conf.status_code == 200:
+                current_tr_pw = cand_pw_s1
+                assert client.get("/api/v1/auth/me", headers=tr_sess).status_code == 401
+            else:
+                # Request ran first and superseded `tok_s1` -> `tok_s1` cannot be redeemed!
+                assert (
+                    client.post(
+                        "/api/v1/auth/password-reset/confirm",
+                        json={"token": tok_s1, "new_password": cand_pw_s1},
+                    ).status_code
+                    == 400
+                )
+            app.state.password_reset_outbox_worker.drain_now()
+
+        # ── Scenario 2: Reset confirmation racing with authenticated password change ──
+        for round_idx in range(3):
+            tok_s2 = _issue_and_drain("translator@tmu.local")
+            chg_hdr = _login(client, "translator@tmu.local", current_tr_pw)
+            sib_hdr = _login(client, "translator@tmu.local", current_tr_pw)
+            conf_pw = f"Pg16F03_ConfVsChg_ConfirmR{round_idx}#Luna!"
+            chg_pw = f"Pg16F03_ConfVsChg_ChangeR{round_idx}#Terra!"
+            prior_pw = current_tr_pw
+
+            def _do_confirm_s2():
+                tc = TestClient(app, raise_server_exceptions=False)
+                return tc.post(
+                    "/api/v1/auth/password-reset/confirm",
+                    json={"token": tok_s2, "new_password": conf_pw},
+                )
+
+            def _do_change_s2():
+                tc = TestClient(app, raise_server_exceptions=False)
+                return tc.post(
+                    "/api/v1/auth/password/change",
+                    headers=chg_hdr,
+                    json={"current_password": prior_pw, "new_password": chg_pw},
+                )
+
+            r_conf, r_chg = _orchestrate_two_way_user_lock_race(_do_confirm_s2, _do_change_s2)
+            # Conflicting operations: BOTH revoke each other's prerequisites under canonical `User` lock,
+            # so AT MOST ONE (and here EXACTLY ONE) wins with 200 and the loser fails 400/401 — zero 500/503!
+            statuses = (r_conf.status_code, r_chg.status_code)
+            assert statuses in {(200, 400), (200, 401), (400, 200)}, statuses
+            if r_conf.status_code == 200:
+                current_tr_pw = conf_pw
+            else:
+                current_tr_pw = chg_pw
+            # All prior sessions revoked regardless of which operation won
+            assert client.get("/api/v1/auth/me", headers=chg_hdr).status_code == 401
+            assert client.get("/api/v1/auth/me", headers=sib_hdr).status_code == 401
+            with Session(db_engine) as chk_db:
+                u_row = chk_db.get(User, settings.default_translator_id)
+                assert u_row is not None
+                assert verify_password(current_tr_pw, u_row.password_hash) is True
+
+        # ── Scenario 3: Two reset confirmations racing to redeem the EXACT SAME token ──
+        tok_s3 = _issue_and_drain("translator@tmu.local")
+        s3_hdr = _login(client, "translator@tmu.local", current_tr_pw)
+        pw_s3_a = "Pg16F03_DoubleConfirm_Alpha#2026!"
+        pw_s3_b = "Pg16F03_DoubleConfirm_Bravo#2026!"
+
+        r_c1, r_c2 = _orchestrate_two_way_user_lock_race(
+            lambda: TestClient(app, raise_server_exceptions=False).post(
+                "/api/v1/auth/password-reset/confirm",
+                json={"token": tok_s3, "new_password": pw_s3_a},
+            ),
+            lambda: TestClient(app, raise_server_exceptions=False).post(
+                "/api/v1/auth/password-reset/confirm",
+                json={"token": tok_s3, "new_password": pw_s3_b},
+            ),
+        )
+        assert sorted([r_c1.status_code, r_c2.status_code]) == [200, 400]
+        current_tr_pw = pw_s3_a if r_c1.status_code == 200 else pw_s3_b
+        loser_s3_pw = pw_s3_b if r_c1.status_code == 200 else pw_s3_a
+        assert client.get("/api/v1/auth/me", headers=s3_hdr).status_code == 401
+        with Session(db_engine) as chk_db:
+            u_row = chk_db.get(User, settings.default_translator_id)
+            assert u_row is not None
+            assert verify_password(current_tr_pw, u_row.password_hash) is True
+            assert verify_password(loser_s3_pw, u_row.password_hash) is False
+
+        # ── Scenario 4: Password change racing with reset request (same account) ──
+        s4_hdr = _login(client, "translator@tmu.local", current_tr_pw)
+        pw_s4 = "Pg16F03_ChangeVsRequest_Winner#2026!"
+        prior_s4_pw = current_tr_pw
+        before_outbox_len = len(adapter.outbox)
+
+        r_chg4, r_req4 = _orchestrate_two_way_user_lock_race(
+            lambda: TestClient(app, raise_server_exceptions=False).post(
+                "/api/v1/auth/password/change",
+                headers=s4_hdr,
+                json={"current_password": prior_s4_pw, "new_password": pw_s4},
+            ),
+            lambda: TestClient(app, raise_server_exceptions=False).post(
+                "/api/v1/auth/password-reset/request",
+                json={"email": "translator@tmu.local"},
+            ),
+        )
+        assert r_chg4.status_code == 200
+        assert r_req4.status_code == 200
+        current_tr_pw = pw_s4
+        assert client.get("/api/v1/auth/me", headers=s4_hdr).status_code == 401
+        app.state.password_reset_outbox_worker.drain_now()
+        if len(adapter.outbox) == before_outbox_len:
+            # Request ran BEFORE password change -> password change revoked the token & cancelled outbox!
+            with Session(db_engine) as chk_db:
+                active_left = chk_db.scalars(
+                    select(PasswordResetToken).where(
+                        PasswordResetToken.user_id == settings.default_translator_id,
+                        PasswordResetToken.consumed_at.is_(None),
+                        PasswordResetToken.revoked_at.is_(None),
+                    )
+                ).all()
+                assert len(active_left) == 0
+        else:
+            # Request ran AFTER password change -> newly minted token is valid & active
+            assert len(adapter.outbox) == before_outbox_len + 1
+
+        # ── Scenario 5: Different users NEVER serialize behind each other's locks ──
+        # Hold an explicit uncommitted `SELECT ... FOR UPDATE` on `translator@tmu.local` in PG16
+        # while `reviewer@tmu.local` executes full reset request + outbox drain + confirm + password change!
+        with db_engine.connect() as lock_conn:
+            trans = lock_conn.begin()
+            try:
+                locked_id = lock_conn.execute(
+                    text("SELECT id FROM users WHERE id = :uid FOR UPDATE"),
+                    {"uid": settings.default_translator_id},
+                ).scalar_one()
+                assert locked_id == settings.default_translator_id
+
+                t0 = time.perf_counter()
+                rv_sess = _login(client, "reviewer@tmu.local", bootstrap_pw)
+                rv_tok = _issue_and_drain("reviewer@tmu.local")
+                rv_pw_1 = "Pg16CrossUserReviewerResetPw#2026!"
+                rv_conf = client.post(
+                    "/api/v1/auth/password-reset/confirm",
+                    json={"token": rv_tok, "new_password": rv_pw_1},
+                )
+                assert rv_conf.status_code == 200
+                assert client.get("/api/v1/auth/me", headers=rv_sess).status_code == 401
+
+                rv_sess_2 = _login(client, "reviewer@tmu.local", rv_pw_1)
+                rv_pw_2 = "Pg16CrossUserReviewerChangedPw#2026!"
+                rv_chg = client.post(
+                    "/api/v1/auth/password/change",
+                    headers=rv_sess_2,
+                    json={"current_password": rv_pw_1, "new_password": rv_pw_2},
+                )
+                assert rv_chg.status_code == 200
+                elapsed_s = time.perf_counter() - t0
+                assert elapsed_s < 5.0  # Completed without blocking on User A's row lock!
+            finally:
+                trans.rollback()
+
+        # ── Scenario 6: Mid-transaction PostgreSQL rollback leaves consistent state ──
+        tok_rb = _issue_and_drain("translator@tmu.local")
+        rb_hdr = _login(client, "translator@tmu.local", current_tr_pw)
+
+        def _boom_on_session_revoke(conn, cursor, statement, parameters, context, executemany):
+            norm = " ".join(statement.upper().split())
+            if norm.startswith("UPDATE USER_SESSIONS"):
+                raise OperationalError(statement, {}, Exception("injected pg16 mid-tx failure"))
+
+        event.listen(db_engine, "before_cursor_execute", _boom_on_session_revoke)
+        try:
+            rb_resp = client.post(
+                "/api/v1/auth/password-reset/confirm",
+                json={"token": tok_rb, "new_password": "Pg16RollbackShouldNotPersist#2026!"},
+            )
+            assert rb_resp.status_code == 503
+        finally:
+            event.remove(db_engine, "before_cursor_execute", _boom_on_session_revoke)
+
+        # Session still live, prior password still active, and `tok_rb` was NOT consumed!
+        assert client.get("/api/v1/auth/me", headers=rb_hdr).status_code == 200
+        ok_after_rb = client.post(
+            "/api/v1/auth/password-reset/confirm",
+            json={"token": tok_rb, "new_password": "Pg16RecoveredAfterRollback#2026!"},
+        )
+        assert ok_after_rb.status_code == 200
+        assert client.get("/api/v1/auth/me", headers=rb_hdr).status_code == 401
+        with Session(db_engine) as chk_db:
+            pending_ob = chk_db.scalars(
+                select(PasswordResetDeliveryOutbox).where(
+                    PasswordResetDeliveryOutbox.envelope_ciphertext.is_not(None)
+                )
+            ).all()
+            assert len(pending_ob) == 0
+
 
 

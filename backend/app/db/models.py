@@ -321,6 +321,90 @@ class PasswordResetRateLimitBucket(Base):
     )
 
 
+class PasswordResetDeliveryOutbox(Base):
+    """Durable, tightly restricted password-reset delivery outbox (P0-B WP-3 / WP3-F01).
+
+    Decouples outbound email/SMTP transport from `POST /api/v1/auth/password-reset/request`
+    so HTTP response latency never leaks account existence or eligibility.
+    - `password_reset_tokens` remains strictly `token_hmac` digest-only.
+    - Temporary recoverable delivery material (`raw_token`, `recipient_email`,
+      `recipient_display_name`) is stored ONLY inside `envelope_ciphertext` encrypted with
+      vetted `AES-256-GCM` (`cryptography.hazmat.primitives.ciphers.aead.AESGCM`) and
+      authenticated associated data (`AAD`) binding `(id, token_id, organisation_id, user_id)`.
+    - SQL `CHECK` constraint `ck_pw_reset_outbox_envelope_lifecycle` enforces that as soon as
+      a row transitions to any terminal state (`sent`, `failed`, `cancelled`, `expired`),
+      `envelope_nonce` and `envelope_ciphertext` MUST be `NULL`.
+    """
+
+    __tablename__ = "password_reset_delivery_outbox"
+    __table_args__ = (
+        UniqueConstraint("token_id", name="uq_pw_reset_outbox_token_id"),
+        CheckConstraint(
+            "status IN ('pending', 'processing', 'sent', 'failed', 'cancelled', 'expired')",
+            name="ck_pw_reset_outbox_status",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0 AND max_attempts >= 1",
+            name="ck_pw_reset_outbox_attempts",
+        ),
+        CheckConstraint(
+            "expires_at > created_at",
+            name="ck_pw_reset_outbox_expiry_order",
+        ),
+        CheckConstraint(
+            "((status IN ('pending', 'processing') "
+            "AND envelope_nonce IS NOT NULL AND envelope_ciphertext IS NOT NULL) "
+            "OR (status IN ('sent', 'failed', 'cancelled', 'expired') "
+            "AND envelope_nonce IS NULL AND envelope_ciphertext IS NULL))",
+            name="ck_pw_reset_outbox_envelope_lifecycle",
+        ),
+        Index(
+            "ix_pw_reset_outbox_dispatch",
+            "status",
+            "available_at",
+            "lease_expires_at",
+        ),
+        Index(
+            "ix_pw_reset_outbox_org_user_status",
+            "organisation_id",
+            "user_id",
+            "status",
+        ),
+        Index("ix_pw_reset_outbox_expires_at", "expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    token_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("password_reset_tokens.id", ondelete="CASCADE"), nullable=False
+    )
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    envelope_nonce: Mapped[bytes | None] = deferred(mapped_column(LargeBinary, nullable=True))
+    envelope_ciphertext: Mapped[bytes | None] = deferred(mapped_column(LargeBinary, nullable=True))
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    available_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    lease_owner: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    provider_message_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    last_error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
 class TranslationMemory(Base):
     __tablename__ = "translation_memories"
 

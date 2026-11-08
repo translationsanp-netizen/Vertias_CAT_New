@@ -121,6 +121,7 @@ from app.services.password_reset_delivery import (
     PasswordResetDeliveryAdapter,
     create_password_reset_delivery_adapter,
 )
+from app.services.password_reset_outbox import PasswordResetOutboxWorker
 from app.storage.artifacts import create_artifact_store
 
 
@@ -136,12 +137,21 @@ def create_app(
     reset_delivery_adapter = (
         password_reset_delivery_adapter or create_password_reset_delivery_adapter(settings)
     )
+    reset_outbox_worker = PasswordResetOutboxWorker(
+        session_factory=db_manager.session_factory,
+        settings=settings,
+        delivery_adapter=reset_delivery_adapter,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         db_manager.initialize_for_runtime(create_tables_if_missing=True)
-        yield
-        db_manager.engine.dispose()
+        reset_outbox_worker.start()
+        try:
+            yield
+        finally:
+            reset_outbox_worker.stop()
+            db_manager.engine.dispose()
 
     app = FastAPI(
         title=settings.app_name,
@@ -155,6 +165,7 @@ def create_app(
     app.state.db_manager = db_manager
     app.state.artifact_store = artifact_store
     app.state.password_reset_delivery_adapter = reset_delivery_adapter
+    app.state.password_reset_outbox_worker = reset_outbox_worker
 
     app.add_middleware(
         CORSMiddleware,
