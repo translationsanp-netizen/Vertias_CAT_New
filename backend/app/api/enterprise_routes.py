@@ -559,8 +559,27 @@ def build_enterprise_router(
             )
 
         actor = revalidate_live_actor(session, actor, settings)
-        user = session.get(User, actor.user_id)
-        assert user is not None
+        session.rollback()
+        ensure_sqlite_immediate_write_tx(session)
+        user_stmt = (
+            select(User)
+            .where(
+                User.id == actor.user_id,
+                User.organisation_id == actor.organisation_id,
+            )
+            .execution_options(populate_existing=True)
+        )
+        if session.get_bind().dialect.name == "postgresql":
+            user_stmt = user_stmt.with_for_update()
+        with session.no_autoflush:
+            user = session.scalar(user_stmt)
+        if user is None or not user.is_active:
+            session.rollback()
+            raise CatDomainError(
+                DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                "Account is inactive or no longer exists.",
+                http_status=403,
+            )
         if payload.display_name is not None:
             user.display_name = payload.display_name.strip()
         if payload.job_title is not None:
@@ -2976,13 +2995,22 @@ def build_enterprise_router(
     ) -> dict[str, Any]:
         actor = revalidate_live_actor(session, actor, settings)
         require_roles(actor, {"admin"}, "revoke user sessions")
-        user = session.scalar(
-            select(User).where(
+        session.rollback()
+        ensure_sqlite_immediate_write_tx(session)
+        user_stmt = (
+            select(User)
+            .where(
                 User.id == user_id,
                 User.organisation_id == actor.organisation_id,
             )
+            .execution_options(populate_existing=True)
         )
+        if session.get_bind().dialect.name == "postgresql":
+            user_stmt = user_stmt.with_for_update()
+        with session.no_autoflush:
+            user = session.scalar(user_stmt)
         if user is None:
+            session.rollback()
             raise CatDomainError(
                 DiagnosticErrorCode.RESOURCE_NOT_FOUND,
                 "User not found.",

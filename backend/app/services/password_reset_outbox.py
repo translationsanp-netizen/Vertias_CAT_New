@@ -19,7 +19,12 @@ Security & Reliability Invariants:
    bound `PasswordResetToken` (`revoked_reason = 'delivery_failed'`) and record
    `auth.password_reset.delivery_failed` in `auth_security_events`.
 7. Safe under duplicate/multi-worker execution and process restarts via bounded `processing`
-   leases (`lease_owner`, `lease_expires_at`).
+   leases (`lease_owner`, `lease_expires_at`). Because external SMTP cannot participate in a
+   two-phase commit (`2PC`) with PostgreSQL, delivery is at-least-once across hard worker
+   crashes (`SIGKILL` / power loss) that occur after Phase B transmits over SMTP and before
+   Phase C commits `status = 'sent'`: once `lease_expires_at` elapses, a recovery worker may
+   re-transmit the same reset link (until `sent` commits or `expires_at` elapses), while the
+   underlying `PasswordResetToken` remains strictly single-use (`consumed_at IS NULL`).
 """
 
 from __future__ import annotations
@@ -231,16 +236,38 @@ def cancel_active_outbox_for_user(
     """Cancel pending/processing outbox entries for `(organisation_id, user_id)` and wipe envelopes.
 
     Callers MUST hold the canonical locks (`User` -> `PasswordResetToken`) before invoking this.
+    On PostgreSQL, pre-locks matching `PasswordResetDeliveryOutbox` rows in deterministic
+    `id ASC` order (`FOR UPDATE`) before updating.
     """
     effective_now = now or utcnow()
     safe_reason = (reason_code or "cancelled").strip()[:64] or "cancelled"
-    stmt = update(PasswordResetDeliveryOutbox).where(
+    predicates = [
         PasswordResetDeliveryOutbox.organisation_id == organisation_id,
         PasswordResetDeliveryOutbox.user_id == user_id,
         PasswordResetDeliveryOutbox.status.in_(("pending", "processing")),
-    )
+    ]
     if exclude_token_id:
-        stmt = stmt.where(PasswordResetDeliveryOutbox.token_id != exclude_token_id)
+        predicates.append(PasswordResetDeliveryOutbox.token_id != exclude_token_id)
+
+    if session.get_bind().dialect.name == "postgresql":
+        with session.no_autoflush:
+            locked_ids = list(
+                session.scalars(
+                    select(PasswordResetDeliveryOutbox.id)
+                    .where(*predicates)
+                    .order_by(PasswordResetDeliveryOutbox.id.asc())
+                    .with_for_update()
+                ).all()
+            )
+        if not locked_ids:
+            return 0
+        stmt = update(PasswordResetDeliveryOutbox).where(
+            PasswordResetDeliveryOutbox.id.in_(locked_ids),
+            PasswordResetDeliveryOutbox.status.in_(("pending", "processing")),
+        )
+    else:
+        stmt = update(PasswordResetDeliveryOutbox).where(*predicates)
+
     res = session.execute(
         stmt.values(
             status="cancelled",
@@ -267,13 +294,32 @@ def cancel_active_outbox_for_token_ids(
         return 0
     effective_now = now or utcnow()
     safe_reason = (reason_code or "superseded").strip()[:64] or "superseded"
-    res = session.execute(
-        update(PasswordResetDeliveryOutbox)
-        .where(
-            PasswordResetDeliveryOutbox.token_id.in_(sorted(set(token_ids))),
+    ordered_token_ids = sorted(set(token_ids))
+    predicates = [
+        PasswordResetDeliveryOutbox.token_id.in_(ordered_token_ids),
+        PasswordResetDeliveryOutbox.status.in_(("pending", "processing")),
+    ]
+    if session.get_bind().dialect.name == "postgresql":
+        with session.no_autoflush:
+            locked_ids = list(
+                session.scalars(
+                    select(PasswordResetDeliveryOutbox.id)
+                    .where(*predicates)
+                    .order_by(PasswordResetDeliveryOutbox.id.asc())
+                    .with_for_update()
+                ).all()
+            )
+        if not locked_ids:
+            return 0
+        stmt = update(PasswordResetDeliveryOutbox).where(
+            PasswordResetDeliveryOutbox.id.in_(locked_ids),
             PasswordResetDeliveryOutbox.status.in_(("pending", "processing")),
         )
-        .values(
+    else:
+        stmt = update(PasswordResetDeliveryOutbox).where(*predicates)
+
+    res = session.execute(
+        stmt.values(
             status="cancelled",
             envelope_nonce=None,
             envelope_ciphertext=None,
@@ -281,8 +327,7 @@ def cancel_active_outbox_for_token_ids(
             lease_expires_at=None,
             last_error_code=safe_reason,
             updated_at=effective_now,
-        )
-        .execution_options(synchronize_session=False)
+        ).execution_options(synchronize_session=False)
     )
     return int(res.rowcount or 0)
 
@@ -834,6 +879,7 @@ class PasswordResetOutboxWorker:
         *,
         max_batches: int = 10,
         now_fn: Callable[[], datetime] = utcnow,
+        run_maintenance: bool = False,
     ) -> OutboxBatchSummary:
         """Deterministically process due outbox batches synchronously (for CLI/cron/tests)."""
         totals = OutboxBatchSummary()
@@ -855,9 +901,23 @@ class PasswordResetOutboxWorker:
             )
             if batch.claimed == 0 and batch.cancelled == 0 and batch.expired == 0 and batch.failed == 0:
                 break
+        if run_maintenance:
+            from app.services.password_reset_service import (
+                run_password_reset_maintenance_cleanup,
+            )
+
+            run_password_reset_maintenance_cleanup(
+                self._session_factory,
+                self._settings,
+                now_fn=now_fn,
+            )
         return totals
 
     def _run_loop(self) -> None:
+        from app.services.password_reset_service import (
+            run_password_reset_maintenance_cleanup,
+        )
+
         poll_s = float(self._settings.password_reset_outbox_poll_interval_seconds)
         idle_poll_s = poll_s if poll_s < 1.0 else max(poll_s, 30.0)
         next_wait = 0.0 if self._wake_event.is_set() else idle_poll_s
@@ -876,6 +936,10 @@ class PasswordResetOutboxWorker:
                     )
                     if summary.claimed < self._settings.password_reset_outbox_batch_size:
                         break
+                run_password_reset_maintenance_cleanup(
+                    self._session_factory,
+                    self._settings,
+                )
                 next_wait = poll_s if self._has_unsettled_rows() else idle_poll_s
             except Exception:
                 logger.warning("password_reset.outbox_worker_iteration_failed")
@@ -890,7 +954,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--once",
         action="store_true",
-        help="Drain currently due outbox batches once and exit.",
+        help="Drain currently due outbox batches once, run retention cleanup, and exit.",
     )
     args = parser.parse_args(argv)
 
@@ -908,12 +972,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         if args.once:
-            worker.drain_now()
+            worker.drain_now(run_maintenance=True)
             return 0
         stop_evt = threading.Event()
         poll_s = float(settings.password_reset_outbox_poll_interval_seconds)
         while not stop_evt.is_set():
-            worker.drain_now()
+            worker.drain_now(run_maintenance=True)
             stop_evt.wait(timeout=poll_s)
         return 0
     finally:

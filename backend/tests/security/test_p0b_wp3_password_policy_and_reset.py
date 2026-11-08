@@ -2370,3 +2370,360 @@ def test_wp3_f02_postgres16_profile_password_change_revokes_all_sessions_and_rac
     _run_wp3_f02_profile_password_change_suite(pg_url, tmp_path)
 
 
+def test_wp3_f04_postgres16_cleanup_lifecycle_invariants_and_full_lock_hierarchy_audit(
+    pg16_admin_url: str,
+    tmp_path: Path,
+) -> None:
+    """Verify WP3-F04 on PostgreSQL 16.2: non-inline request path, multi-org & rollback cleanup guarantees, and strict 5-table lock order."""
+    import re
+    from app.services.password_reset_outbox import encrypt_outbox_envelope
+    from app.services.password_reset_service import (
+        generate_raw_reset_token,
+        run_password_reset_maintenance_cleanup,
+    )
+
+    pg_url = _create_pg16_db(pg16_admin_url, "wp3_f04_sec_pg16")
+    adapter = InMemoryTestPasswordResetDeliveryAdapter()
+    settings = _make_settings(
+        tmp_path,
+        db_url=pg_url,
+        password_reset_outbox_worker_enabled=False,
+        password_reset_cleanup_batch_size=2,
+        password_reset_cleanup_interval_seconds=10,
+        password_reset_retention_seconds=3600,
+        password_reset_max_requests_per_email=20,
+        password_reset_max_requests_per_email_ip=20,
+        password_reset_max_requests_per_ip=50,
+    )
+    app = create_app(settings, password_reset_delivery_adapter=adapter)
+
+    table_levels = {
+        "password_reset_rate_limit_buckets": 1,
+        "users": 2,
+        "user_sessions": 3,
+        "password_reset_tokens": 4,
+        "password_reset_delivery_outbox": 5,
+    }
+    lock_patterns = [
+        (
+            re.compile(
+                rf"\bSELECT\b.+\bFROM\s+{tbl}\b.+\bFOR\s+UPDATE\b",
+                re.IGNORECASE | re.DOTALL,
+            ),
+            tbl,
+        )
+        for tbl in table_levels
+    ] + [
+        (
+            re.compile(rf"^\s*(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+{tbl}\b", re.IGNORECASE),
+            tbl,
+        )
+        for tbl in table_levels
+    ]
+
+    audit_lock = threading.Lock()
+    conn_held: dict[int, dict[str, int]] = {}
+    conn_trace: dict[int, list[str]] = {}
+    inversions: list[str] = []
+
+    def _on_sql(conn, cursor, statement, parameters, context, executemany):
+        cid = id(conn.connection.dbapi_connection)
+        norm = " ".join(statement.strip().split())
+        if "FOR SHARE" in norm.upper():
+            return
+        hit_tbl: str | None = None
+        for pat, tbl in lock_patterns:
+            if pat.search(norm):
+                hit_tbl = tbl
+                break
+        if hit_tbl is None:
+            return
+        lvl = table_levels[hit_tbl]
+        with audit_lock:
+            held = conn_held.setdefault(cid, {})
+            tr = conn_trace.setdefault(cid, [])
+            tr.append(f"L{lvl}:{hit_tbl}")
+            if hit_tbl not in held:
+                if lvl < max(held.values(), default=0):
+                    inversions.append(f"Inversion {tr} on {norm[:120]}")
+                held[hit_tbl] = lvl
+
+    def _on_tx_end(conn) -> None:
+        raw = getattr(getattr(conn, "connection", None), "dbapi_connection", conn)
+        with audit_lock:
+            conn_held.pop(id(raw), None)
+            conn_trace.pop(id(raw), None)
+
+    with TestClient(app) as client:
+        db_engine = app.state.db_manager.engine
+        sess_factory = app.state.db_manager.session_factory
+        base_now = utcnow()
+
+        # Seed a second organisation + user to verify multi-organisation cleanup isolation
+        org_b_id = str(uuid.uuid4())
+        user_b_id = str(uuid.uuid4())
+        stale_tok_a = str(uuid.uuid4())
+        stale_ob_a = str(uuid.uuid4())
+        overdue_tok_b = str(uuid.uuid4())
+        overdue_ob_b = str(uuid.uuid4())
+        active_tok_b = str(uuid.uuid4())
+        active_ob_b = str(uuid.uuid4())
+
+        with Session(db_engine) as seed_db:
+            seed_db.add(Organisation(id=org_b_id, slug="org-b-wp3-f04", name="Org B WP3 F04"))
+            seed_db.flush()
+            seed_db.add(
+                User(
+                    id=user_b_id,
+                    organisation_id=org_b_id,
+                    email="userb@orgb.example",
+                    display_name="User B OrgB",
+                    role="translator",
+                    is_active=True,
+                    password_hash=hash_password(TEST_BOOTSTRAP_PW),
+                )
+            )
+            seed_db.flush()
+
+            # Org A retention-stale token + sent outbox
+            seed_db.add(
+                PasswordResetToken(
+                    id=stale_tok_a,
+                    organisation_id=settings.default_org_id,
+                    user_id=settings.default_pm_id,
+                    token_hmac="1" * 64,
+                    created_at=base_now - timedelta(hours=5),
+                    expires_at=base_now - timedelta(hours=4),
+                )
+            )
+            seed_db.flush()
+            seed_db.add(
+                PasswordResetDeliveryOutbox(
+                    id=stale_ob_a,
+                    token_id=stale_tok_a,
+                    organisation_id=settings.default_org_id,
+                    user_id=settings.default_pm_id,
+                    status="sent",
+                    attempt_count=1,
+                    max_attempts=3,
+                    available_at=base_now - timedelta(hours=5),
+                    expires_at=base_now - timedelta(hours=4),
+                    sent_at=base_now - timedelta(hours=5),
+                    created_at=base_now - timedelta(hours=5),
+                    updated_at=base_now - timedelta(hours=4),
+                )
+            )
+
+            # Org B overdue pending token + encrypted outbox (TTL elapsed, within retention)
+            raw_ov_b = generate_raw_reset_token()
+            seed_db.add(
+                PasswordResetToken(
+                    id=overdue_tok_b,
+                    organisation_id=org_b_id,
+                    user_id=user_b_id,
+                    token_hmac=compute_reset_token_hmac(raw_ov_b, settings),
+                    created_at=base_now - timedelta(minutes=40),
+                    expires_at=base_now - timedelta(minutes=10),
+                )
+            )
+            seed_db.flush()
+            ov_nonce, ov_ct = encrypt_outbox_envelope(
+                settings,
+                outbox_id=overdue_ob_b,
+                token_id=overdue_tok_b,
+                organisation_id=org_b_id,
+                user_id=user_b_id,
+                raw_token=raw_ov_b,
+                recipient_email="userb@orgb.example",
+                recipient_display_name="User B OrgB",
+            )
+            seed_db.add(
+                PasswordResetDeliveryOutbox(
+                    id=overdue_ob_b,
+                    token_id=overdue_tok_b,
+                    organisation_id=org_b_id,
+                    user_id=user_b_id,
+                    status="pending",
+                    envelope_nonce=ov_nonce,
+                    envelope_ciphertext=ov_ct,
+                    attempt_count=0,
+                    max_attempts=3,
+                    available_at=base_now - timedelta(minutes=40),
+                    expires_at=base_now - timedelta(minutes=10),
+                    created_at=base_now - timedelta(minutes=40),
+                    updated_at=base_now - timedelta(minutes=40),
+                )
+            )
+
+            # Org B active unexpired pending token + encrypted outbox (MUST NOT be touched!)
+            raw_act_b = generate_raw_reset_token()
+            seed_db.add(
+                PasswordResetToken(
+                    id=active_tok_b,
+                    organisation_id=org_b_id,
+                    user_id=user_b_id,
+                    token_hmac=compute_reset_token_hmac(raw_act_b, settings),
+                    created_at=base_now - timedelta(minutes=1),
+                    expires_at=base_now + timedelta(minutes=29),
+                )
+            )
+            seed_db.flush()
+            act_nonce, act_ct = encrypt_outbox_envelope(
+                settings,
+                outbox_id=active_ob_b,
+                token_id=active_tok_b,
+                organisation_id=org_b_id,
+                user_id=user_b_id,
+                raw_token=raw_act_b,
+                recipient_email="userb@orgb.example",
+                recipient_display_name="User B OrgB",
+            )
+            seed_db.add(
+                PasswordResetDeliveryOutbox(
+                    id=active_ob_b,
+                    token_id=active_tok_b,
+                    organisation_id=org_b_id,
+                    user_id=user_b_id,
+                    status="pending",
+                    envelope_nonce=act_nonce,
+                    envelope_ciphertext=act_ct,
+                    attempt_count=0,
+                    max_attempts=3,
+                    available_at=base_now - timedelta(minutes=1),
+                    expires_at=base_now + timedelta(minutes=29),
+                    created_at=base_now - timedelta(minutes=1),
+                    updated_at=base_now - timedelta(minutes=1),
+                )
+            )
+            seed_db.commit()
+
+        event.listen(db_engine, "before_cursor_execute", _on_sql)
+        event.listen(db_engine, "commit", _on_tx_end)
+        event.listen(db_engine, "rollback", _on_tx_end)
+        try:
+            # 1. `POST /api/v1/auth/password-reset/request` does NOT run cross-account cleanup inline!
+            assert (
+                client.post(
+                    "/api/v1/auth/password-reset/request",
+                    json={"email": "translator@tmu.local"},
+                ).status_code
+                == 200
+            )
+            with Session(db_engine) as chk_db:
+                assert chk_db.get(PasswordResetToken, stale_tok_a) is not None
+                assert chk_db.get(PasswordResetDeliveryOutbox, stale_ob_a) is not None
+
+            # 2. Mid-cleanup failure rolls back atomically (leaves stale_tok_a & overdue_ob_b intact)
+            def _fail_on_token_delete(conn, cursor, statement, parameters, context, executemany):
+                if "DELETE FROM password_reset_tokens" in " ".join(statement.split()):
+                    raise OperationalError(statement, {}, Exception("injected cleanup failure"))
+
+            event.listen(db_engine, "before_cursor_execute", _fail_on_token_delete)
+            try:
+                with sess_factory() as rb_s:
+                    with pytest.raises(OperationalError):
+                        purge_expired_password_reset_records(rb_s, settings, force=True)
+                    rb_s.rollback()
+            finally:
+                event.remove(db_engine, "before_cursor_execute", _fail_on_token_delete)
+
+            with Session(db_engine) as chk_db:
+                assert chk_db.get(PasswordResetToken, stale_tok_a) is not None
+                assert chk_db.get(PasswordResetDeliveryOutbox, stale_ob_a) is not None
+
+            # 3. Execute isolated maintenance cleanup: expires & scrubs overdue_ob_b, deletes stale_tok_a/stale_ob_a,
+            #    and leaves active_tok_b/active_ob_b + translator's pending reset completely untouched!
+            maint_res = run_password_reset_maintenance_cleanup(
+                sess_factory,
+                settings,
+                force=True,
+                skip_locked_users=False,
+            )
+            assert maint_res == {"purged_tokens": 1, "purged_buckets": 0, "purged_outbox": 1}
+
+            with Session(db_engine) as chk_db:
+                assert chk_db.get(PasswordResetToken, stale_tok_a) is None
+                assert chk_db.get(PasswordResetDeliveryOutbox, stale_ob_a) is None
+                ov_tok_after = chk_db.get(PasswordResetToken, overdue_tok_b)
+                ov_ob_after = chk_db.scalars(
+                    select(PasswordResetDeliveryOutbox)
+                    .options(
+                        undefer(PasswordResetDeliveryOutbox.envelope_nonce),
+                        undefer(PasswordResetDeliveryOutbox.envelope_ciphertext),
+                    )
+                    .where(PasswordResetDeliveryOutbox.id == overdue_ob_b)
+                ).one()
+                assert ov_tok_after is not None and ov_tok_after.revoked_reason == "expired"
+                assert ov_ob_after.status == "expired"
+                assert ov_ob_after.envelope_nonce is None
+                assert ov_ob_after.envelope_ciphertext is None
+
+                act_ob_after = chk_db.scalars(
+                    select(PasswordResetDeliveryOutbox)
+                    .options(undefer(PasswordResetDeliveryOutbox.envelope_ciphertext))
+                    .where(PasswordResetDeliveryOutbox.id == active_ob_b)
+                ).one()
+                assert act_ob_after.status == "pending"
+                assert act_ob_after.envelope_ciphertext is not None
+
+            # 4. Exercise every remaining WP-3 write path under the live 5-table lock-hierarchy auditor:
+            #    outbox worker -> reset confirm (`User -> UserSession -> Token -> Outbox`) ->
+            #    dedicated password change -> profile password change -> admin reset/deactivate!
+            _, tr_hdr, _ = _login(client, "translator@tmu.local")
+            s_drain = app.state.password_reset_outbox_worker.drain_now(run_maintenance=True)
+            assert s_drain.sent == 2
+            tr_msg = next(m for m in adapter.outbox if m.recipient_email == "translator@tmu.local")
+
+            pw_after_confirm = "Wp3F04ConfirmHierarchyPass#2026!"
+            assert (
+                client.post(
+                    "/api/v1/auth/password-reset/confirm",
+                    json={"token": tr_msg.raw_token, "new_password": pw_after_confirm},
+                ).status_code
+                == 200
+            )
+            assert client.get("/api/v1/auth/me", headers=tr_hdr).status_code == 401
+
+            _, tr_hdr_2, _ = _login(client, "translator@tmu.local", pw_after_confirm)
+            pw_after_change = "Wp3F04DedicatedChangePass#2026!"
+            assert (
+                client.post(
+                    "/api/v1/auth/password/change",
+                    headers=tr_hdr_2,
+                    json={"current_password": pw_after_confirm, "new_password": pw_after_change},
+                ).status_code
+                == 200
+            )
+
+            _, tr_hdr_3, _ = _login(client, "translator@tmu.local", pw_after_change)
+            pw_after_profile = "Wp3F04ProfileChangePass#2026!"
+            assert (
+                client.patch(
+                    "/api/v1/auth/profile",
+                    headers=tr_hdr_3,
+                    json={"current_password": pw_after_change, "new_password": pw_after_profile},
+                ).status_code
+                == 200
+            )
+
+            _, ad_hdr, _ = _login(client, "admin@tmu.local")
+            assert (
+                client.patch(
+                    f"/api/v1/admin/users/{settings.default_reviewer_id}",
+                    headers=ad_hdr,
+                    json={
+                        "reset_password": "Wp3F04AdminRotatedReviewerPass#2026!",
+                        "is_active": False,
+                    },
+                ).status_code
+                == 200
+            )
+
+            assert inversions == []
+        finally:
+            event.remove(db_engine, "before_cursor_execute", _on_sql)
+            event.remove(db_engine, "commit", _on_tx_end)
+            event.remove(db_engine, "rollback", _on_tx_end)
+
+
+

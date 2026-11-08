@@ -1,20 +1,27 @@
 """Enterprise password change & single-use password reset service (P0-B WP-3).
 
-Canonical WP-3 PostgreSQL Row-Lock Order (`WP3-F03`):
-Every operation that mutates or coordinates user credentials, active sessions, reset tokens,
-or reset delivery outbox entries MUST acquire PostgreSQL row locks in this strict global order:
+Canonical WP-3 PostgreSQL Row-Lock Order (`WP3-F03` & `WP3-F04`):
+Every operation — including password reset requests, confirmations, authenticated password
+changes, profile password changes, admin resets/deactivations, outbox worker claims/settlements,
+bootstrap rotations, and retention cleanup — acquires PostgreSQL row locks in ONE strict global
+table and intra-table key hierarchy:
   1. `password_reset_rate_limit_buckets` (`FOR UPDATE`, ordered `(scope ASC, bucket_key ASC)`,
      acquired only before any `User` lock or in an isolated short rate-limit transaction)
-  2. `users` (`SELECT ... FROM users ... FOR UPDATE`)
-  3. `user_sessions` (`SELECT ... FOR UPDATE` / `UPDATE user_sessions ...`)
-  4. `password_reset_tokens` (`SELECT ... FOR UPDATE` ordered by `id ASC` / `UPDATE ...`)
-  5. `password_reset_delivery_outbox` (`SELECT ... FOR UPDATE` ordered by `id ASC` / `UPDATE ...`)
+  2. `users` (`SELECT ... FROM users ... ORDER BY id ASC FOR UPDATE`)
+  3. `user_sessions` (`SELECT ... FROM user_sessions ... ORDER BY id ASC FOR UPDATE` / `UPDATE`)
+  4. `password_reset_tokens` (`SELECT ... FROM password_reset_tokens ... ORDER BY id ASC FOR UPDATE`)
+  5. `password_reset_delivery_outbox` (`SELECT ... FROM password_reset_delivery_outbox ... ORDER BY id ASC FOR UPDATE`)
 
-In `confirm_password_reset`, an initial NON-LOCKING lookup on `password_reset_tokens` identifies
-`(candidate_token_id, candidate_user_id, candidate_organisation_id)`. The transaction then locks
-`User` (`FOR UPDATE`) FIRST, locks `PasswordResetToken` (`FOR UPDATE`) SECOND, and revalidates
-all ownership, organisation, expiry, consumption, and revocation invariants under lock before
-redeeming the token — eliminating `PasswordResetToken <-> User` lock-order deadlocks.
+- In `confirm_password_reset`, an initial NON-LOCKING lookup on `password_reset_tokens`
+  identifies `(candidate_token_id, candidate_user_id, candidate_organisation_id)`, after which
+  the redemption transaction locks `User` (`#2`) -> `UserSession` (`#3`) ->
+  `PasswordResetToken` (`#4`) -> `PasswordResetDeliveryOutbox` (`#5`), revalidating all
+  ownership, organisation, expiry, consumption, and revocation invariants under lock.
+- In `purge_expired_password_reset_records` / `run_password_reset_maintenance_cleanup`
+  (`WP3-F04`), maintenance runs outside HTTP reset-request transactions, purges expired
+  `PasswordResetRateLimitBucket` rows first (`#1`), discovers expired/stale token and outbox
+  candidates without holding row locks, and processes each account in canonical order
+  (`User #2 -> PasswordResetToken #4 -> PasswordResetDeliveryOutbox #5`).
 
 Durable Asynchronous Outbox (`WP3-F01`) & Consolidated Profile Password Change (`WP3-F02`):
 - `request_password_reset` never invokes SMTP or outbound delivery transports synchronously;
@@ -29,7 +36,8 @@ Durable Asynchronous Outbox (`WP3-F01`) & Consolidated Profile Password Change (
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import hashlib
 import hmac
@@ -254,24 +262,58 @@ def revoke_outstanding_reset_tokens_for_user(
     """Revoke all unconsumed, unrevoked reset tokens AND cancel pending outbox items in canonical order.
 
     Callers operating on a live account MUST already hold the `User` row lock (`FOR UPDATE` on
-    PostgreSQL). Updates `password_reset_tokens` first, then `password_reset_delivery_outbox`.
+    PostgreSQL). Locks & updates `password_reset_tokens` (`id ASC`) first, then locks & updates
+    `password_reset_delivery_outbox` (`id ASC`).
     """
     effective_now = now or utcnow()
     safe_reason = (reason or "revoked").strip()[:64] or "revoked"
-    stmt = update(PasswordResetToken).where(
+    predicates = [
         PasswordResetToken.organisation_id == organisation_id,
         PasswordResetToken.user_id == user_id,
         PasswordResetToken.consumed_at.is_(None),
         PasswordResetToken.revoked_at.is_(None),
-    )
+    ]
     if exclude_token_id:
-        stmt = stmt.where(PasswordResetToken.id != exclude_token_id)
-    res = session.execute(
-        stmt.values(
-            revoked_at=effective_now,
-            revoked_reason=safe_reason,
-        ).execution_options(synchronize_session=False)
-    )
+        predicates.append(PasswordResetToken.id != exclude_token_id)
+
+    revoked_count = 0
+    if session.get_bind().dialect.name == "postgresql":
+        with session.no_autoflush:
+            locked_tok_ids = list(
+                session.scalars(
+                    select(PasswordResetToken.id)
+                    .where(*predicates)
+                    .order_by(PasswordResetToken.id.asc())
+                    .with_for_update()
+                ).all()
+            )
+        if locked_tok_ids:
+            res = session.execute(
+                update(PasswordResetToken)
+                .where(
+                    PasswordResetToken.id.in_(locked_tok_ids),
+                    PasswordResetToken.consumed_at.is_(None),
+                    PasswordResetToken.revoked_at.is_(None),
+                )
+                .values(
+                    revoked_at=effective_now,
+                    revoked_reason=safe_reason,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            revoked_count = int(res.rowcount or 0)
+    else:
+        res = session.execute(
+            update(PasswordResetToken)
+            .where(*predicates)
+            .values(
+                revoked_at=effective_now,
+                revoked_reason=safe_reason,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        revoked_count = int(res.rowcount or 0)
+
     cancel_active_outbox_for_user(
         session,
         organisation_id=organisation_id,
@@ -280,7 +322,497 @@ def revoke_outstanding_reset_tokens_for_user(
         now=effective_now,
         exclude_token_id=exclude_token_id,
     )
-    return int(res.rowcount or 0)
+    return revoked_count
+
+
+@dataclass
+class _ResetCleanupAccountPlan:
+    organisation_id: str
+    user_id: str
+    overdue_outbox_ids: set[str] = field(default_factory=set)
+    stale_outbox_ids: set[str] = field(default_factory=set)
+    stale_token_ids: set[str] = field(default_factory=set)
+    referenced_token_ids: set[str] = field(default_factory=set)
+
+    @property
+    def all_token_ids(self) -> list[str]:
+        return sorted(self.stale_token_ids | self.referenced_token_ids)
+
+    @property
+    def all_outbox_ids(self) -> list[str]:
+        return sorted(self.overdue_outbox_ids | self.stale_outbox_ids)
+
+
+def _should_run_reset_cleanup_now(settings: Settings, *, force: bool) -> bool:
+    global _last_reset_cleanup_mono
+    if force:
+        return True
+    mono_now = time.monotonic()
+    with _reset_cleanup_lock:
+        if (mono_now - _last_reset_cleanup_mono) < settings.password_reset_cleanup_interval_seconds:
+            return False
+        _last_reset_cleanup_mono = mono_now
+        return True
+
+
+def _purge_expired_rate_limit_buckets_on_session(
+    session: Session,
+    *,
+    effective_now: datetime,
+    batch_size: int,
+) -> int:
+    """Purge expired `PasswordResetRateLimitBucket` rows at Canonical Lock Level #1.
+
+    Uses non-locking discovery followed by `(scope ASC, bucket_key ASC)` `FOR UPDATE` locking
+    — identical to `_upsert_and_lock_reset_buckets` — and re-verifies `expires_at <= effective_now`
+    under lock so a bucket refreshed concurrently by a live request is never deleted.
+    """
+    with session.no_autoflush:
+        cand_pairs = list(
+            session.execute(
+                select(
+                    PasswordResetRateLimitBucket.scope,
+                    PasswordResetRateLimitBucket.bucket_key,
+                )
+                .where(PasswordResetRateLimitBucket.expires_at <= effective_now)
+                .order_by(
+                    PasswordResetRateLimitBucket.expires_at.asc(),
+                    PasswordResetRateLimitBucket.id.asc(),
+                )
+                .limit(batch_size)
+            ).all()
+        )
+    if not cand_pairs:
+        return 0
+
+    ordered_pairs = sorted({(str(s), str(k)) for s, k in cand_pairs})
+    pair_conds = [
+        and_(
+            PasswordResetRateLimitBucket.scope == s,
+            PasswordResetRateLimitBucket.bucket_key == k,
+        )
+        for s, k in ordered_pairs
+    ]
+    lock_stmt = (
+        select(PasswordResetRateLimitBucket.id)
+        .where(
+            or_(*pair_conds),
+            PasswordResetRateLimitBucket.expires_at <= effective_now,
+        )
+        .order_by(
+            PasswordResetRateLimitBucket.scope.asc(),
+            PasswordResetRateLimitBucket.bucket_key.asc(),
+        )
+    )
+    if session.get_bind().dialect.name == "postgresql":
+        lock_stmt = lock_stmt.with_for_update()
+    with session.no_autoflush:
+        locked_ids = list(session.scalars(lock_stmt).all())
+    if not locked_ids:
+        return 0
+
+    del_res = session.execute(
+        delete(PasswordResetRateLimitBucket).where(
+            PasswordResetRateLimitBucket.id.in_(locked_ids),
+            PasswordResetRateLimitBucket.expires_at <= effective_now,
+        )
+    )
+    return int(del_res.rowcount or 0)
+
+
+def _discover_reset_cleanup_account_plans(
+    session: Session,
+    *,
+    effective_now: datetime,
+    retention_cutoff: datetime,
+    batch_size: int,
+) -> list[_ResetCleanupAccountPlan]:
+    """Bounded non-locking discovery of accounts with overdue or retention-expired reset records."""
+    plans_by_account: dict[tuple[str, str], _ResetCleanupAccountPlan] = {}
+
+    def _plan_for(org_id: str, uid: str) -> _ResetCleanupAccountPlan:
+        key = (org_id, uid)
+        plan = plans_by_account.get(key)
+        if plan is None:
+            plan = _ResetCleanupAccountPlan(organisation_id=org_id, user_id=uid)
+            plans_by_account[key] = plan
+        return plan
+
+    with session.no_autoflush:
+        overdue_ob_rows = list(
+            session.execute(
+                select(
+                    PasswordResetDeliveryOutbox.id,
+                    PasswordResetDeliveryOutbox.token_id,
+                    PasswordResetDeliveryOutbox.organisation_id,
+                    PasswordResetDeliveryOutbox.user_id,
+                )
+                .where(
+                    PasswordResetDeliveryOutbox.status.in_(("pending", "processing")),
+                    PasswordResetDeliveryOutbox.expires_at <= effective_now,
+                )
+                .order_by(
+                    PasswordResetDeliveryOutbox.expires_at.asc(),
+                    PasswordResetDeliveryOutbox.id.asc(),
+                )
+                .limit(batch_size)
+            ).all()
+        )
+        stale_ob_rows = list(
+            session.execute(
+                select(
+                    PasswordResetDeliveryOutbox.id,
+                    PasswordResetDeliveryOutbox.token_id,
+                    PasswordResetDeliveryOutbox.organisation_id,
+                    PasswordResetDeliveryOutbox.user_id,
+                )
+                .where(
+                    PasswordResetDeliveryOutbox.status.in_(
+                        ("sent", "failed", "cancelled", "expired")
+                    ),
+                    or_(
+                        PasswordResetDeliveryOutbox.expires_at <= retention_cutoff,
+                        PasswordResetDeliveryOutbox.updated_at <= retention_cutoff,
+                    ),
+                )
+                .order_by(
+                    PasswordResetDeliveryOutbox.expires_at.asc(),
+                    PasswordResetDeliveryOutbox.id.asc(),
+                )
+                .limit(batch_size)
+            ).all()
+        )
+        stale_tok_rows = list(
+            session.execute(
+                select(
+                    PasswordResetToken.id,
+                    PasswordResetToken.organisation_id,
+                    PasswordResetToken.user_id,
+                )
+                .where(
+                    or_(
+                        PasswordResetToken.expires_at <= retention_cutoff,
+                        and_(
+                            PasswordResetToken.consumed_at.is_not(None),
+                            PasswordResetToken.consumed_at <= retention_cutoff,
+                        ),
+                        and_(
+                            PasswordResetToken.revoked_at.is_not(None),
+                            PasswordResetToken.revoked_at <= retention_cutoff,
+                        ),
+                    )
+                )
+                .order_by(
+                    PasswordResetToken.expires_at.asc(),
+                    PasswordResetToken.id.asc(),
+                )
+                .limit(batch_size)
+            ).all()
+        )
+
+    for ob_id, tok_id, org_id, uid in overdue_ob_rows:
+        p = _plan_for(str(org_id), str(uid))
+        p.overdue_outbox_ids.add(str(ob_id))
+        p.referenced_token_ids.add(str(tok_id))
+
+    for ob_id, tok_id, org_id, uid in stale_ob_rows:
+        p = _plan_for(str(org_id), str(uid))
+        p.stale_outbox_ids.add(str(ob_id))
+        p.referenced_token_ids.add(str(tok_id))
+
+    for tok_id, org_id, uid in stale_tok_rows:
+        p = _plan_for(str(org_id), str(uid))
+        p.stale_token_ids.add(str(tok_id))
+
+    return sorted(plans_by_account.values(), key=lambda p: (p.user_id, p.organisation_id))
+
+
+def _execute_canonical_cleanup_for_plans(
+    session: Session,
+    plans: list[_ResetCleanupAccountPlan],
+    *,
+    effective_now: datetime,
+    retention_cutoff: datetime,
+    max_tokens_to_delete: int,
+    max_outbox_to_delete: int,
+    skip_locked_users: bool = False,
+) -> tuple[int, int]:
+    """Execute account-scoped token/outbox cleanup strictly in `User -> Token -> Outbox` lock order."""
+    if not plans:
+        return (0, 0)
+
+    dialect_name = session.get_bind().dialect.name
+
+    # ── Canonical Lock Level #2: Lock `User` rows in deterministic `id ASC` order ──
+    user_conds = [
+        and_(User.id == p.user_id, User.organisation_id == p.organisation_id)
+        for p in plans
+    ]
+    user_stmt = (
+        select(User.id, User.organisation_id)
+        .where(or_(*user_conds))
+        .order_by(User.id.asc())
+    )
+    if dialect_name == "postgresql":
+        user_stmt = user_stmt.with_for_update(skip_locked=skip_locked_users)
+    with session.no_autoflush:
+        locked_user_rows = list(session.execute(user_stmt).all())
+
+    locked_account_keys = {(str(org_id), str(uid)) for uid, org_id in locked_user_rows}
+    active_plans = [
+        p for p in plans if (p.organisation_id, p.user_id) in locked_account_keys
+    ]
+    if not active_plans:
+        return (0, 0)
+
+    account_conds = [
+        and_(
+            PasswordResetToken.organisation_id == p.organisation_id,
+            PasswordResetToken.user_id == p.user_id,
+        )
+        for p in active_plans
+    ]
+    outbox_account_conds = [
+        and_(
+            PasswordResetDeliveryOutbox.organisation_id == p.organisation_id,
+            PasswordResetDeliveryOutbox.user_id == p.user_id,
+        )
+        for p in active_plans
+    ]
+    all_target_token_ids = sorted(
+        set().union(*(p.all_token_ids for p in active_plans))
+    )
+    all_target_outbox_ids = sorted(
+        set().union(*(p.all_outbox_ids for p in active_plans))
+    )
+    stale_token_candidate_set = set().union(*(p.stale_token_ids for p in active_plans))
+    stale_outbox_candidate_set = set().union(*(p.stale_outbox_ids for p in active_plans))
+
+    # ── Canonical Lock Level #4: Lock `PasswordResetToken` rows in `id ASC` order ──
+    locked_tokens: dict[str, PasswordResetToken] = {}
+    if all_target_token_ids:
+        tok_stmt = (
+            select(PasswordResetToken)
+            .where(
+                or_(*account_conds),
+                PasswordResetToken.id.in_(all_target_token_ids),
+            )
+            .order_by(PasswordResetToken.id.asc())
+            .execution_options(populate_existing=True)
+        )
+        if dialect_name == "postgresql":
+            tok_stmt = tok_stmt.with_for_update()
+        with session.no_autoflush:
+            for t in session.scalars(tok_stmt).all():
+                locked_tokens[t.id] = t
+
+    # ── Canonical Lock Level #5: Lock `PasswordResetDeliveryOutbox` rows in `id ASC` order ──
+    locked_outbox_rows: list[PasswordResetDeliveryOutbox] = []
+    ob_match_conds = []
+    if all_target_outbox_ids:
+        ob_match_conds.append(PasswordResetDeliveryOutbox.id.in_(all_target_outbox_ids))
+    if all_target_token_ids:
+        ob_match_conds.append(
+            PasswordResetDeliveryOutbox.token_id.in_(all_target_token_ids)
+        )
+    if ob_match_conds:
+        ob_stmt = (
+            select(PasswordResetDeliveryOutbox)
+            .where(
+                or_(*outbox_account_conds),
+                or_(*ob_match_conds),
+            )
+            .order_by(PasswordResetDeliveryOutbox.id.asc())
+            .execution_options(populate_existing=True)
+        )
+        if dialect_name == "postgresql":
+            ob_stmt = ob_stmt.with_for_update()
+        with session.no_autoflush:
+            locked_outbox_rows = list(session.scalars(ob_stmt).all())
+
+    # ── Mutations on ALREADY-LOCKED rows (zero out-of-order lock acquisitions) ──
+    # 1. Transition overdue non-terminal outbox rows to `expired` & scrub AEAD envelopes
+    expired_token_ids_to_revoke: list[str] = []
+    overdue_outbox_ids_to_expire: list[str] = []
+    inactive_outbox_ids_to_cancel: list[str] = []
+
+    for ob in locked_outbox_rows:
+        if ob.status not in ("pending", "processing"):
+            continue
+        bound_tok = locked_tokens.get(ob.token_id)
+        ob_exp = ensure_utc(ob.expires_at)
+        tok_exp = ensure_utc(bound_tok.expires_at) if bound_tok is not None else None
+        if (ob_exp is not None and ob_exp <= effective_now) or (
+            tok_exp is not None and tok_exp <= effective_now
+        ):
+            if (
+                bound_tok is not None
+                and bound_tok.consumed_at is None
+                and bound_tok.revoked_at is None
+            ):
+                expired_token_ids_to_revoke.append(bound_tok.id)
+                bound_tok.revoked_at = effective_now
+                bound_tok.revoked_reason = "expired"
+            overdue_outbox_ids_to_expire.append(ob.id)
+            ob.status = "expired"
+            ob.envelope_nonce = None
+            ob.envelope_ciphertext = None
+            ob.lease_owner = None
+            ob.lease_expires_at = None
+            ob.last_error_code = "token_expired"
+            ob.updated_at = effective_now
+        elif bound_tok is not None and (
+            bound_tok.consumed_at is not None or bound_tok.revoked_at is not None
+        ):
+            inactive_outbox_ids_to_cancel.append(ob.id)
+            ob.status = "cancelled"
+            ob.envelope_nonce = None
+            ob.envelope_ciphertext = None
+            ob.lease_owner = None
+            ob.lease_expires_at = None
+            ob.last_error_code = "token_inactive"
+            ob.updated_at = effective_now
+
+    if expired_token_ids_to_revoke:
+        session.execute(
+            update(PasswordResetToken)
+            .where(
+                PasswordResetToken.id.in_(sorted(set(expired_token_ids_to_revoke))),
+                PasswordResetToken.consumed_at.is_(None),
+                PasswordResetToken.revoked_at.is_(None),
+            )
+            .values(revoked_at=effective_now, revoked_reason="expired")
+            .execution_options(synchronize_session=False)
+        )
+    if overdue_outbox_ids_to_expire:
+        session.execute(
+            update(PasswordResetDeliveryOutbox)
+            .where(
+                PasswordResetDeliveryOutbox.id.in_(sorted(set(overdue_outbox_ids_to_expire))),
+                PasswordResetDeliveryOutbox.status.in_(("pending", "processing")),
+            )
+            .values(
+                status="expired",
+                envelope_nonce=None,
+                envelope_ciphertext=None,
+                lease_owner=None,
+                lease_expires_at=None,
+                last_error_code="token_expired",
+                updated_at=effective_now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+    if inactive_outbox_ids_to_cancel:
+        session.execute(
+            update(PasswordResetDeliveryOutbox)
+            .where(
+                PasswordResetDeliveryOutbox.id.in_(sorted(set(inactive_outbox_ids_to_cancel))),
+                PasswordResetDeliveryOutbox.status.in_(("pending", "processing")),
+            )
+            .values(
+                status="cancelled",
+                envelope_nonce=None,
+                envelope_ciphertext=None,
+                lease_owner=None,
+                lease_expires_at=None,
+                last_error_code="token_inactive",
+                updated_at=effective_now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+
+    # 2. Re-verify retention eligibility under lock before deleting any token or outbox row
+    outbox_by_token_id = {ob.token_id: ob for ob in locked_outbox_rows}
+
+    verified_delete_token_ids: list[str] = []
+    if max_tokens_to_delete > 0:
+        ordered_stale_tokens = sorted(
+            (
+                locked_tokens[tid]
+                for tid in stale_token_candidate_set
+                if tid in locked_tokens
+            ),
+            key=lambda t: (ensure_utc(t.expires_at) or effective_now, t.id),
+        )
+        for tok in ordered_stale_tokens:
+            if len(verified_delete_token_ids) >= max_tokens_to_delete:
+                break
+            t_exp = ensure_utc(tok.expires_at)
+            t_cons = ensure_utc(tok.consumed_at)
+            t_rev = ensure_utc(tok.revoked_at)
+            # Never delete an active, unconsumed, unrevoked, unexpired token!
+            if (
+                t_cons is None
+                and t_rev is None
+                and t_exp is not None
+                and t_exp > effective_now
+            ):
+                continue
+            past_retention = (
+                (t_exp is not None and t_exp <= retention_cutoff)
+                or (t_cons is not None and t_cons <= retention_cutoff)
+                or (t_rev is not None and t_rev <= retention_cutoff)
+            )
+            if not past_retention:
+                continue
+            bound_ob = outbox_by_token_id.get(tok.id)
+            if bound_ob is not None and bound_ob.status in ("pending", "processing"):
+                continue
+            verified_delete_token_ids.append(tok.id)
+
+    verified_delete_token_set = set(verified_delete_token_ids)
+
+    explicit_delete_outbox_ids: list[str] = []
+    if max_outbox_to_delete > 0:
+        ordered_stale_outbox = sorted(
+            (ob for ob in locked_outbox_rows if ob.id in stale_outbox_candidate_set),
+            key=lambda o: (ensure_utc(o.expires_at) or effective_now, o.id),
+        )
+        for ob in ordered_stale_outbox:
+            if len(explicit_delete_outbox_ids) >= max_outbox_to_delete:
+                break
+            if ob.status not in ("sent", "failed", "cancelled", "expired"):
+                continue
+            o_exp = ensure_utc(ob.expires_at)
+            o_upd = ensure_utc(ob.updated_at)
+            if (o_exp is not None and o_exp <= retention_cutoff) or (
+                o_upd is not None and o_upd <= retention_cutoff
+            ):
+                explicit_delete_outbox_ids.append(ob.id)
+
+    cascade_child_outbox_ids = [
+        ob.id
+        for ob in locked_outbox_rows
+        if ob.token_id in verified_delete_token_set
+        and ob.status in ("sent", "failed", "cancelled", "expired")
+    ]
+    all_delete_outbox_ids = sorted(
+        set(explicit_delete_outbox_ids) | set(cascade_child_outbox_ids)
+    )
+
+    # Delete child terminal outbox rows FIRST, then parent tokens (both already locked!)
+    purged_outbox = 0
+    if all_delete_outbox_ids:
+        del_ob = session.execute(
+            delete(PasswordResetDeliveryOutbox).where(
+                PasswordResetDeliveryOutbox.id.in_(all_delete_outbox_ids),
+                PasswordResetDeliveryOutbox.status.in_(
+                    ("sent", "failed", "cancelled", "expired")
+                ),
+            )
+        )
+        purged_outbox = int(del_ob.rowcount or 0)
+
+    purged_tokens = 0
+    if verified_delete_token_ids:
+        del_tok = session.execute(
+            delete(PasswordResetToken).where(
+                PasswordResetToken.id.in_(sorted(verified_delete_token_ids))
+            )
+        )
+        purged_tokens = int(del_tok.rowcount or 0)
+
+    return (purged_tokens, purged_outbox)
 
 
 def purge_expired_password_reset_records(
@@ -289,105 +821,146 @@ def purge_expired_password_reset_records(
     *,
     now: datetime | None = None,
     force: bool = False,
+    skip_locked_users: bool = False,
 ) -> dict[str, int]:
-    """Bounded retention cleanup for expired/terminal reset tokens, outbox rows, and RL buckets."""
-    global _last_reset_cleanup_mono
-    mono_now = time.monotonic()
-    if not force:
-        with _reset_cleanup_lock:
-            if (mono_now - _last_reset_cleanup_mono) < settings.password_reset_cleanup_interval_seconds:
-                return {"purged_tokens": 0, "purged_buckets": 0, "purged_outbox": 0}
-            _last_reset_cleanup_mono = mono_now
+    """Bounded retention cleanup obeying canonical WP-3 lock order (`WP3-F04`).
 
+    Acquires locks strictly in global hierarchy order:
+      1. `password_reset_rate_limit_buckets` (`(scope ASC, bucket_key ASC)` `FOR UPDATE`)
+      2. `users` (`id ASC` `FOR UPDATE`)
+      3. `password_reset_tokens` (`id ASC` `FOR UPDATE`)
+      4. `password_reset_delivery_outbox` (`id ASC` `FOR UPDATE`)
+    """
+    if not _should_run_reset_cleanup_now(settings, force=force):
+        return {"purged_tokens": 0, "purged_buckets": 0, "purged_outbox": 0}
+
+    ensure_sqlite_immediate_write_tx(session)
     effective_now = now or utcnow()
-    retention_cutoff = effective_now - timedelta(seconds=settings.password_reset_retention_seconds)
+    retention_cutoff = effective_now - timedelta(
+        seconds=settings.password_reset_retention_seconds
+    )
     batch_size = settings.password_reset_cleanup_batch_size
 
-    # Scrub envelopes on any overdue pending/processing outbox items whose token TTL elapsed
-    session.execute(
-        update(PasswordResetDeliveryOutbox)
-        .where(
-            PasswordResetDeliveryOutbox.status.in_(("pending", "processing")),
-            PasswordResetDeliveryOutbox.expires_at <= effective_now,
-        )
-        .values(
-            status="expired",
-            envelope_nonce=None,
-            envelope_ciphertext=None,
-            lease_owner=None,
-            lease_expires_at=None,
-            last_error_code="token_expired",
-            updated_at=effective_now,
-        )
-        .execution_options(synchronize_session=False)
+    # Canonical Lock Level #1: Purge expired rate-limit buckets FIRST
+    purged_buckets = _purge_expired_rate_limit_buckets_on_session(
+        session,
+        effective_now=effective_now,
+        batch_size=batch_size,
     )
 
-    stale_outbox_ids = list(
-        session.scalars(
-            select(PasswordResetDeliveryOutbox.id)
-            .where(
-                PasswordResetDeliveryOutbox.status.in_(("sent", "failed", "cancelled", "expired")),
-                or_(
-                    PasswordResetDeliveryOutbox.expires_at <= retention_cutoff,
-                    PasswordResetDeliveryOutbox.updated_at <= retention_cutoff,
-                ),
-            )
-            .order_by(PasswordResetDeliveryOutbox.expires_at.asc())
-            .limit(batch_size)
-        ).all()
+    # Non-locking bounded candidate discovery -> Canonical Lock Levels #2 -> #4 -> #5
+    plans = _discover_reset_cleanup_account_plans(
+        session,
+        effective_now=effective_now,
+        retention_cutoff=retention_cutoff,
+        batch_size=batch_size,
     )
-    purged_outbox = 0
-    if stale_outbox_ids:
-        del_ob = session.execute(
-            delete(PasswordResetDeliveryOutbox).where(
-                PasswordResetDeliveryOutbox.id.in_(stale_outbox_ids)
-            )
-        )
-        purged_outbox = int(del_ob.rowcount or 0)
+    purged_tokens, purged_outbox = _execute_canonical_cleanup_for_plans(
+        session,
+        plans,
+        effective_now=effective_now,
+        retention_cutoff=retention_cutoff,
+        max_tokens_to_delete=batch_size,
+        max_outbox_to_delete=batch_size,
+        skip_locked_users=skip_locked_users,
+    )
 
-    stale_token_ids = list(
-        session.scalars(
-            select(PasswordResetToken.id)
-            .where(
-                or_(
-                    PasswordResetToken.expires_at <= retention_cutoff,
-                    and_(
-                        PasswordResetToken.consumed_at.is_not(None),
-                        PasswordResetToken.consumed_at <= retention_cutoff,
-                    ),
-                    and_(
-                        PasswordResetToken.revoked_at.is_not(None),
-                        PasswordResetToken.revoked_at <= retention_cutoff,
-                    ),
-                )
-            )
-            .order_by(PasswordResetToken.expires_at.asc())
-            .limit(batch_size)
-        ).all()
-    )
-    purged_tokens = 0
-    if stale_token_ids:
-        del_tok = session.execute(
-            delete(PasswordResetToken).where(PasswordResetToken.id.in_(stale_token_ids))
-        )
-        purged_tokens = int(del_tok.rowcount or 0)
+    return {
+        "purged_tokens": purged_tokens,
+        "purged_buckets": purged_buckets,
+        "purged_outbox": purged_outbox,
+    }
 
-    stale_bucket_ids = list(
-        session.scalars(
-            select(PasswordResetRateLimitBucket.id)
-            .where(PasswordResetRateLimitBucket.expires_at <= effective_now)
-            .order_by(PasswordResetRateLimitBucket.expires_at.asc())
-            .limit(batch_size)
-        ).all()
-    )
+
+def run_password_reset_maintenance_cleanup(
+    session_factory: Callable[[], Session],
+    settings: Settings,
+    *,
+    now_fn: Callable[[], datetime] = utcnow,
+    force: bool = False,
+    skip_locked_users: bool = True,
+) -> dict[str, int]:
+    """Execute bounded maintenance cleanup in isolated short transactions outside HTTP requests (`WP3-F04`).
+
+    - Transaction 1 (isolated): purges expired `PasswordResetRateLimitBucket` rows (`#1`).
+    - Read-only discovery session: identifies affected `(organisation_id, user_id)` accounts
+      without holding row locks.
+    - Short per-account transactions: each locks a single `User` (`#2`) -> `PasswordResetToken`
+      (`#4`, `id ASC`) -> `PasswordResetDeliveryOutbox` (`#5`, `id ASC`), never holding a
+      multi-account transaction across unrelated users.
+    """
+    if not _should_run_reset_cleanup_now(settings, force=force):
+        return {"purged_tokens": 0, "purged_buckets": 0, "purged_outbox": 0}
+
+    batch_size = settings.password_reset_cleanup_batch_size
     purged_buckets = 0
-    if stale_bucket_ids:
-        del_bkt = session.execute(
-            delete(PasswordResetRateLimitBucket).where(
-                PasswordResetRateLimitBucket.id.in_(stale_bucket_ids)
+    purged_tokens = 0
+    purged_outbox = 0
+
+    # Isolated Transaction 1: Rate-limit bucket cleanup (`Level #1` only)
+    with session_factory() as rl_session:
+        try:
+            ensure_sqlite_immediate_write_tx(rl_session)
+            rl_now = now_fn()
+            purged_buckets = _purge_expired_rate_limit_buckets_on_session(
+                rl_session,
+                effective_now=rl_now,
+                batch_size=batch_size,
             )
-        )
-        purged_buckets = int(del_bkt.rowcount or 0)
+            rl_session.commit()
+        except SQLAlchemyError:
+            rl_session.rollback()
+
+    # Non-locking discovery session
+    disc_now = now_fn()
+    disc_cutoff = disc_now - timedelta(seconds=settings.password_reset_retention_seconds)
+    plans: list[_ResetCleanupAccountPlan] = []
+    with session_factory() as disc_session:
+        try:
+            plans = _discover_reset_cleanup_account_plans(
+                disc_session,
+                effective_now=disc_now,
+                retention_cutoff=disc_cutoff,
+                batch_size=batch_size,
+            )
+            disc_session.rollback()
+        except SQLAlchemyError:
+            disc_session.rollback()
+            return {
+                "purged_tokens": 0,
+                "purged_buckets": purged_buckets,
+                "purged_outbox": 0,
+            }
+
+    # Short per-account canonical transactions (`User -> Token -> Outbox`)
+    rem_tokens = batch_size
+    rem_outbox = batch_size
+    for plan in plans:
+        if rem_tokens <= 0 and rem_outbox <= 0 and not plan.overdue_outbox_ids:
+            break
+        with session_factory() as acct_session:
+            try:
+                ensure_sqlite_immediate_write_tx(acct_session)
+                acct_now = now_fn()
+                acct_cutoff = acct_now - timedelta(
+                    seconds=settings.password_reset_retention_seconds
+                )
+                dt, do = _execute_canonical_cleanup_for_plans(
+                    acct_session,
+                    [plan],
+                    effective_now=acct_now,
+                    retention_cutoff=acct_cutoff,
+                    max_tokens_to_delete=max(0, rem_tokens),
+                    max_outbox_to_delete=max(0, rem_outbox),
+                    skip_locked_users=skip_locked_users,
+                )
+                acct_session.commit()
+                purged_tokens += dt
+                purged_outbox += do
+                rem_tokens = max(0, rem_tokens - dt)
+                rem_outbox = max(0, rem_outbox - do)
+            except SQLAlchemyError:
+                acct_session.rollback()
 
     return {
         "purged_tokens": purged_tokens,
@@ -603,20 +1176,29 @@ def change_authenticated_user_password(
                 http_status=403,
             )
 
-        # Canonical Lock #2: `UserSession` (`FOR UPDATE`) — catches sibling concurrent revocations
+        # Canonical Lock #2: `UserSession` (`id ASC FOR UPDATE`) — locks actor session + all active
+        # sibling sessions deterministically before any `PasswordResetToken` lock is requested.
         sess_stmt = (
             select(UserSession)
             .where(
-                UserSession.id == live_actor.session_id,
                 UserSession.user_id == locked_user.id,
                 UserSession.organisation_id == locked_user.organisation_id,
+                or_(
+                    UserSession.id == live_actor.session_id,
+                    UserSession.revoked_at.is_(None),
+                ),
             )
+            .order_by(UserSession.id.asc())
             .execution_options(populate_existing=True)
         )
         if dialect_name == "postgresql":
             sess_stmt = sess_stmt.with_for_update()
         with session.no_autoflush:
-            locked_sess = session.scalar(sess_stmt)
+            locked_sessions = list(session.scalars(sess_stmt).all())
+        locked_sess = next(
+            (s for s in locked_sessions if s.id == live_actor.session_id),
+            None,
+        )
         sess_exp = ensure_utc(locked_sess.expires_at) if locked_sess is not None else None
         if (
             locked_sess is None
@@ -894,7 +1476,8 @@ def request_password_reset(
         ensure_sqlite_immediate_write_tx(session)
         dialect_name = session.get_bind().dialect.name
         now = utcnow()
-        purge_expired_password_reset_records(session, settings, now=now)
+        # NOTE (`WP3-F04`): Cross-account retention cleanup is intentionally NOT run inline inside
+        # `request_password_reset`; `PasswordResetOutboxWorker` / CLI runs isolated maintenance.
 
         initial_exp = now + timedelta(
             seconds=max(
@@ -992,23 +1575,25 @@ def request_password_reset(
             ),
         )
 
-        # Canonical Lock #2: `PasswordResetToken` (`FOR UPDATE`, ordered by `id ASC`)
-        active_tok_stmt = (
+        # Canonical Lock #4: `PasswordResetToken` (`FOR UPDATE`, ordered by `id ASC`)
+        open_tok_stmt = (
             select(PasswordResetToken)
             .where(
                 PasswordResetToken.organisation_id == probe_org_id,
                 PasswordResetToken.user_id == probe_user_id,
                 PasswordResetToken.consumed_at.is_(None),
                 PasswordResetToken.revoked_at.is_(None),
-                PasswordResetToken.expires_at > now,
             )
             .order_by(PasswordResetToken.id.asc())
             .execution_options(populate_existing=True)
         )
         if dialect_name == "postgresql" and target_user is not None:
-            active_tok_stmt = active_tok_stmt.with_for_update()
+            open_tok_stmt = open_tok_stmt.with_for_update()
         with session.no_autoflush:
-            active_tokens = list(session.scalars(active_tok_stmt).all())
+            open_tokens = list(session.scalars(open_tok_stmt).all())
+        active_tokens = [
+            t for t in open_tokens if (ensure_utc(t.expires_at) or now) > now
+        ]
 
         if not email_ok:
             if _should_emit_throttled_block_audit(
@@ -1097,15 +1682,6 @@ def request_password_reset(
             old_tok.revoked_reason = "superseded"
             superseded_ids.append(old_tok.id)
 
-        # Canonical Lock #3: Cancel pending/processing outbox entries for superseded tokens
-        if superseded_ids:
-            cancel_active_outbox_for_token_ids(
-                session,
-                token_ids=superseded_ids,
-                reason_code="superseded",
-                now=now,
-            )
-
         expires_at = now + timedelta(seconds=settings.password_reset_token_ttl_seconds)
         new_tok = PasswordResetToken(
             id=candidate_token_id,
@@ -1117,7 +1693,17 @@ def request_password_reset(
             created_at=now,
         )
         session.add(new_tok)
+        # Flush all `PasswordResetToken` (`Level #4`) changes BEFORE touching `Outbox` (`Level #5`)
         session.flush()
+
+        # Canonical Lock #5: Cancel pending/processing outbox entries for superseded tokens + insert new outbox row
+        if superseded_ids:
+            cancel_active_outbox_for_token_ids(
+                session,
+                token_ids=superseded_ids,
+                reason_code="superseded",
+                now=now,
+            )
 
         outbox_row = PasswordResetDeliveryOutbox(
             id=candidate_outbox_id,
@@ -1313,7 +1899,7 @@ def confirm_password_reset(
             str(unlocked_ident[2]),
         )
 
-        # Step 4b: Canonical Lock #1 — Lock `User` (`FOR UPDATE`) FIRST
+        # Step 4b: Canonical Lock #2 — Lock `User` (`FOR UPDATE`) FIRST
         user_stmt = (
             select(User)
             .where(
@@ -1332,20 +1918,55 @@ def confirm_password_reset(
                 else None
             )
 
-        # Step 4c: Canonical Lock #2 — Lock `PasswordResetToken` (`FOR UPDATE`) SECOND
-        # and revalidate EVERY token condition from authoritative locked state!
+        # Step 4c: Canonical Lock #3 — Lock active `UserSession` rows (`id ASC FOR UPDATE`)
+        # BEFORE acquiring `PasswordResetToken` locks so `confirm_password_reset` strictly
+        # obeys `User (#2) -> UserSession (#3) -> PasswordResetToken (#4) -> Outbox (#5)`.
+        if dialect_name == "postgresql" and target_user is not None:
+            with session.no_autoflush:
+                session.scalars(
+                    select(UserSession.id)
+                    .where(
+                        UserSession.organisation_id == target_user.organisation_id,
+                        UserSession.user_id == target_user.id,
+                        UserSession.revoked_at.is_(None),
+                    )
+                    .order_by(UserSession.id.asc())
+                    .with_for_update()
+                ).all()
+
+        # Step 4d: Canonical Lock #4 — Lock `PasswordResetToken` rows (`id ASC FOR UPDATE`)
+        # (both `cand_token_id` and any open sibling tokens) and revalidate from locked state!
         tok_stmt = (
             select(PasswordResetToken)
             .where(
-                PasswordResetToken.id == cand_token_id,
-                PasswordResetToken.token_hmac == token_hmac,
+                or_(
+                    and_(
+                        PasswordResetToken.id == cand_token_id,
+                        PasswordResetToken.token_hmac == token_hmac,
+                    ),
+                    and_(
+                        PasswordResetToken.organisation_id == cand_org_id,
+                        PasswordResetToken.user_id == cand_user_id,
+                        PasswordResetToken.consumed_at.is_(None),
+                        PasswordResetToken.revoked_at.is_(None),
+                    ),
+                )
             )
+            .order_by(PasswordResetToken.id.asc())
             .execution_options(populate_existing=True)
         )
         if dialect_name == "postgresql":
             tok_stmt = tok_stmt.with_for_update()
         with session.no_autoflush:
-            tok_row = session.scalar(tok_stmt)
+            locked_tok_rows = list(session.scalars(tok_stmt).all())
+        tok_row = next(
+            (
+                t
+                for t in locked_tok_rows
+                if t.id == cand_token_id and t.token_hmac == token_hmac
+            ),
+            None,
+        )
 
         if (
             tok_row is None
@@ -1434,27 +2055,7 @@ def confirm_password_reset(
 
         assert type(raw_new_password) is str
 
-        # Step 4e: Conditional single-use token consumption + password update + session/token/outbox revocation
-        consume_res = session.execute(
-            update(PasswordResetToken)
-            .where(
-                PasswordResetToken.id == tok_row.id,
-                PasswordResetToken.organisation_id == target_user.organisation_id,
-                PasswordResetToken.user_id == target_user.id,
-                PasswordResetToken.consumed_at.is_(None),
-                PasswordResetToken.revoked_at.is_(None),
-                PasswordResetToken.expires_at > now,
-            )
-            .values(
-                consumed_at=now,
-                consumed_ip_hmac=ip_corr_hmac,
-            )
-            .execution_options(synchronize_session=False)
-        )
-        if int(consume_res.rowcount or 0) != 1:
-            session.rollback()
-            raise_uniform_reset_invalid()
-
+        # Step 4f: Execute mutations on already-locked rows (`User` -> `UserSession` -> `Token` -> `Outbox`)
         new_pw_hash = hash_password(raw_new_password)
         pw_upd_res = session.execute(
             update(User)
@@ -1478,19 +2079,50 @@ def confirm_password_reset(
             revoked_by_user_id=target_user.id,
             exclude_session_id=None,
         )
-        revoked_other_tokens_count = revoke_outstanding_reset_tokens_for_user(
-            session,
-            user_id=target_user.id,
-            organisation_id=target_user.organisation_id,
-            reason="password_reset_completed",
-            now=now,
-            exclude_token_id=tok_row.id,
+
+        consume_res = session.execute(
+            update(PasswordResetToken)
+            .where(
+                PasswordResetToken.id == tok_row.id,
+                PasswordResetToken.organisation_id == target_user.organisation_id,
+                PasswordResetToken.user_id == target_user.id,
+                PasswordResetToken.consumed_at.is_(None),
+                PasswordResetToken.revoked_at.is_(None),
+                PasswordResetToken.expires_at > now,
+            )
+            .values(
+                consumed_at=now,
+                consumed_ip_hmac=ip_corr_hmac,
+            )
+            .execution_options(synchronize_session=False)
         )
-        # Also scrub any pending outbox envelope for the redeemed token itself
-        cancel_active_outbox_for_token_ids(
+        if int(consume_res.rowcount or 0) != 1:
+            session.rollback()
+            raise_uniform_reset_invalid()
+
+        sibling_rev_res = session.execute(
+            update(PasswordResetToken)
+            .where(
+                PasswordResetToken.organisation_id == target_user.organisation_id,
+                PasswordResetToken.user_id == target_user.id,
+                PasswordResetToken.id != tok_row.id,
+                PasswordResetToken.consumed_at.is_(None),
+                PasswordResetToken.revoked_at.is_(None),
+            )
+            .values(
+                revoked_at=now,
+                revoked_reason="password_reset_completed",
+            )
+            .execution_options(synchronize_session=False)
+        )
+        revoked_other_tokens_count = int(sibling_rev_res.rowcount or 0)
+
+        # Canonical Lock #5: Scrub/cancel all active outbox envelopes for this user (`id ASC FOR UPDATE`)
+        cancel_active_outbox_for_user(
             session,
-            token_ids=[tok_row.id],
-            reason_code="token_consumed",
+            organisation_id=target_user.organisation_id,
+            user_id=target_user.id,
+            reason_code="password_reset_completed",
             now=now,
         )
         record_auth_security_event(

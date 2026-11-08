@@ -76,23 +76,25 @@ Both `POST /api/v1/auth/password/change` and `PATCH /api/v1/auth/profile` (when 
 
 ---
 
-## 5. Canonical PostgreSQL Row-Lock Ordering (`WP3-F03`)
+## 5. Canonical PostgreSQL Row-Lock Ordering (`WP3-F03` & `WP3-F04`)
 
-To prevent multi-table lock-order deadlocks under concurrent reset confirmations, reset requests, password changes, admin updates, and outbox worker claims/finalizations, **every WP-3 operation acquires PostgreSQL row locks in one strict global hierarchy**:
+To prevent multi-table and intra-table lock-order deadlocks under concurrent reset confirmations, reset requests, password changes, profile updates, admin updates/deactivations, bootstrap rotations, outbox worker claims/finalizations, and retention cleanup, **every WP-3 operation acquires PostgreSQL row locks in one strict global table and intra-table key hierarchy**:
 
-1. **`password_reset_rate_limit_buckets`** (`SELECT ... FOR UPDATE` ordered `(scope ASC, bucket_key ASC)`, acquired only prior to `User` or inside an isolated pre-check transaction).
-2. **`users`** (`SELECT ... FROM users WHERE ... FOR UPDATE`).
-3. **`user_sessions`** (`SELECT ... FROM user_sessions ... FOR UPDATE` / `UPDATE user_sessions ...`).
-4. **`password_reset_tokens`** (`SELECT ... FROM password_reset_tokens ... FOR UPDATE` ordered by `id ASC` / `UPDATE password_reset_tokens ...`).
-5. **`password_reset_delivery_outbox`** (`SELECT ... FROM password_reset_delivery_outbox ... FOR UPDATE` ordered by `id ASC` / `UPDATE password_reset_delivery_outbox ...`).
+1. **`password_reset_rate_limit_buckets`** (`SELECT ... FOR UPDATE` ordered `(scope ASC, bucket_key ASC)`, acquired only prior to `User` or inside an isolated transaction).
+2. **`users`** (`SELECT ... FROM users ... ORDER BY id ASC FOR UPDATE`).
+3. **`user_sessions`** (`SELECT ... FROM user_sessions ... ORDER BY id ASC FOR UPDATE` -> `UPDATE user_sessions ...`).
+4. **`password_reset_tokens`** (`SELECT ... FROM password_reset_tokens ... ORDER BY id ASC FOR UPDATE` -> `INSERT` / `UPDATE` / `DELETE`).
+5. **`password_reset_delivery_outbox`** (`SELECT ... FROM password_reset_delivery_outbox ... ORDER BY id ASC FOR UPDATE` -> `INSERT` / `UPDATE` / `DELETE`).
 
-### Why This Eliminates Lock-Order Inversion
-- In `confirm_password_reset`, locking `PasswordResetToken` before `User` would invert against `request_password_reset` and `change_authenticated_user_password` (`User -> PasswordResetToken`). Instead, `confirm_password_reset` performs an initial **non-locking** `SELECT id, user_id, organisation_id FROM password_reset_tokens WHERE token_hmac = :hmac` solely to identify the owner, then acquires `User` (`FOR UPDATE`) **first**, acquires `PasswordResetToken` (`FOR UPDATE`) **second**, and revalidates ownership, `organisation_id`, `consumed_at`, `revoked_at`, `expires_at`, and `user.is_active` from authoritative locked state before consuming the token.
-- Because `User` is partitioned per account (`WHERE id = :user_id`), concurrent operations for **different** users lock disjoint `users` rows and never serialize behind one another.
+### How Every Operation Obeys the Canonical Hierarchy
+- **`confirm_password_reset`:** Executes its per-IP `confirm_ip` bucket check (`#1`) in an isolated transaction (`COMMIT`), then performs an initial **non-locking** `SELECT id, user_id, organisation_id FROM password_reset_tokens WHERE token_hmac = :hmac` solely to identify the account, acquires `User` (`#2`) -> `UserSession` (`#3`, `id ASC FOR UPDATE`) -> `PasswordResetToken` (`#4`, `id ASC FOR UPDATE`), revalidates ownership, `organisation_id`, `consumed_at`, `revoked_at`, `expires_at`, `user.is_active`, and password policy under lock, updates `User` (`#2`) + `UserSession`s (`#3`) + `PasswordResetToken`s (`#4`), and finally locks/cancels `PasswordResetDeliveryOutbox` (`#5`, `id ASC FOR UPDATE`).
+- **`request_password_reset`:** Locks `PasswordResetRateLimitBucket` (`#1`) -> `User` (`#2`) -> open `PasswordResetToken`s (`#4`, `id ASC`, flushing superseding updates and `new_tok` first) -> `PasswordResetDeliveryOutbox` (`#5`, `id ASC`, cancelling superseded outbox rows and inserting `outbox_row`). It **never** executes cross-account retention cleanup inline inside the HTTP request transaction (`WP3-F04`).
+- **`change_authenticated_user_password`, `PATCH /api/v1/auth/profile`, `PATCH /api/v1/admin/users/{user_id}`, `POST /api/v1/admin/users/{user_id}/revoke-sessions`, and `seed_default_identities`:** Release any `revalidate_live_actor` `FOR SHARE` read lock via `session.rollback()` before locking `User` (`#2`) -> `UserSession` (`#3`, `id ASC`) -> `PasswordResetToken` (`#4`, `id ASC`) -> `PasswordResetDeliveryOutbox` (`#5`, `id ASC`).
+- **`purge_expired_password_reset_records` & `run_password_reset_maintenance_cleanup` (`WP3-F04`):** Runs outside HTTP reset requests (via `PasswordResetOutboxWorker` / CLI). Purges expired `PasswordResetRateLimitBucket` rows **first** (`#1`, `(scope ASC, bucket_key ASC)` `FOR UPDATE`, isolated in its own transaction in `run_password_reset_maintenance_cleanup`), performs bounded **non-locking** discovery of affected accounts, and cleans each account in a short transaction acquiring `User` (`#2`, `SKIP LOCKED` in background sweeps so a locked account never stalls cleanup of other accounts) -> `PasswordResetToken` (`#4`, `id ASC`) -> `PasswordResetDeliveryOutbox` (`#5`, `id ASC`), deleting already-locked terminal child outbox rows before parent tokens.
 
 ---
 
-## 6. Durable Outbox Lifecycle, Worker Deployment & Operational Recovery (`WP3-F01`)
+## 6. Durable Outbox Lifecycle, Worker Deployment & Operational Recovery (`WP3-F01` & `WP3-F04`)
 
 ### Outbox State Machine (`password_reset_delivery_outbox`)
 - **`pending`:** Created atomically alongside `PasswordResetToken` in `request_password_reset()`. Holds non-null `envelope_nonce` + `envelope_ciphertext`. HTTP `200` returns immediately after `COMMIT` and a non-blocking `worker.notify()` (`threading.Event.set()`).
@@ -102,11 +104,11 @@ To prevent multi-table lock-order deadlocks under concurrent reset confirmations
 - **`failed` (terminal):** Max attempts exhausted, adapter unavailable, or envelope integrity failure; **atomically revokes `PasswordResetToken` (`revoked_reason = 'delivery_failed'`)**, wipes `envelope_nonce` / `envelope_ciphertext` to `NULL`, and emits `auth.password_reset.delivery_failed` so an undelivered token is never usable.
 - **`cancelled` / `expired` (terminal):** Set automatically when a token is superseded, consumed, revoked (password change / admin reset / deactivation), or past `expires_at`; wipes `envelope_nonce` / `envelope_ciphertext` to `NULL` without sending email.
 
-### Worker Deployment Topologies & Operational Recovery
-1. **Single-Service / Multi-Replica Web Deployment (Default `TMU_CAT_PASSWORD_RESET_OUTBOX_WORKER_ENABLED=true`):** FastAPI `lifespan` starts `PasswordResetOutboxWorker` on boot (immediately draining any durable `pending` rows surviving a restart) and stops cleanly on shutdown. Multiple replicas safely poll the same PostgreSQL database because `FOR UPDATE` claim checks + bounded `lease_expires_at` prevent duplicate sends.
-2. **Dedicated Worker Process / Cron Topology:** Set `TMU_CAT_PASSWORD_RESET_OUTBOX_WORKER_ENABLED=false` on HTTP pods and run `python -m app.services.password_reset_outbox` (continuous daemon) or `python -m app.services.password_reset_outbox --once` (scheduled recovery job).
-3. **Crash & Outage Recovery Procedure:**
-   - **Worker crash mid-SMTP:** Once `lease_expires_at` (default `60s`) elapses, the next worker pass automatically reclaims the `processing` row (unless the token expired or was revoked in the interim).
+### Worker Deployment Topologies, At-Least-Once Crash Semantics & Operational Recovery
+1. **Single-Service / Multi-Replica Web Deployment (Default `TMU_CAT_PASSWORD_RESET_OUTBOX_WORKER_ENABLED=true`):** FastAPI `lifespan` starts `PasswordResetOutboxWorker` on boot (immediately draining any durable `pending` rows surviving a restart and running periodic throttled `run_password_reset_maintenance_cleanup`) and stops cleanly on shutdown. Multiple replicas safely poll the same PostgreSQL database because `FOR UPDATE` claim checks + bounded `lease_expires_at` prevent duplicate sends while a worker lease is active.
+2. **Dedicated Worker Process / Cron Topology:** Set `TMU_CAT_PASSWORD_RESET_OUTBOX_WORKER_ENABLED=false` on HTTP pods and run `python -m app.services.password_reset_outbox` (continuous daemon) or `python -m app.services.password_reset_outbox --once` (scheduled outbox drain + retention cleanup job).
+3. **Crash & Outage Recovery Procedure (At-Least-Once Delivery / Single-Use Redemption):**
+   - **Worker crash mid-SMTP or post-SMTP before Phase C settlement:** Because external SMTP does not support distributed two-phase commit (`2PC`) with PostgreSQL, transport delivery is **at-least-once across hard process crashes (`SIGKILL` / power loss)**: if a worker crashes after transmitting over SMTP in Phase B but before committing `status = 'sent'` in Phase C, once `lease_expires_at` (default `60s`) elapses, the next worker pass reclaims the `processing` row and may re-deliver the same reset link (unless the user already redeemed the link, changed their password, or the token expired in the interim — in which case Phase A cancels/expires and scrubs the envelope without sending). Even if duplicate emails arrive after a crash, `PasswordResetToken` consumption remains strictly **at-most-once (`consumed_at IS NULL` conditional `UPDATE`)**.
    - **Prolonged SMTP outage:** Outbox rows exhaust `max_attempts` (default `3`), mark `status = 'failed'`, scrub `envelope_* = NULL`, and revoke their tokens (`delivery_failed`). After SMTP connectivity is restored, affected users simply submit a fresh reset request; operators can monitor `auth.password_reset.delivery_failed` in `auth_security_events`.
 
 ---

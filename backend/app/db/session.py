@@ -7,7 +7,7 @@ from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import create_engine, event, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -194,8 +194,16 @@ def seed_default_identities(session: Session, settings: Settings) -> None:
         LEGACY_DEV_DEMO_PASSWORD,
     }
     shared_pw_hash: str | None = None
-    for uid, email, display_name, role, job_title in default_users:
-        existing = session.get(User, uid)
+    is_pg = session.get_bind().dialect.name == "postgresql"
+    for uid, email, display_name, role, job_title in sorted(
+        default_users,
+        key=lambda item: item[0],
+    ):
+        user_stmt = select(User).where(User.id == uid).execution_options(populate_existing=True)
+        if is_pg:
+            user_stmt = user_stmt.with_for_update()
+        with session.no_autoflush:
+            existing = session.scalar(user_stmt)
         if existing is None:
             if shared_pw_hash is None:
                 shared_pw_hash = hash_password(settings.default_demo_password)
