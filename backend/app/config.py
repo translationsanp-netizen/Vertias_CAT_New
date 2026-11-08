@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import ipaddress
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -30,6 +34,51 @@ DEFAULT_DEV_DEMO_PASSWORD = "TmuCatDevBootstrap!2026"
 # WP2-F06: Enforceable upper bound on global cross-IP `account` restrictions (2 minutes max)
 # so targeted distributed floods can never impose prolonged legitimate-user account DoS.
 MAX_GLOBAL_ACCOUNT_LOCKOUT_SECONDS = 120
+
+# WP-4 non-production static 256-bit AES-GCM development key (distinct from session/HMAC secrets;
+# strictly forbidden in staging/production where explicit TMU_CAT_MFA_ENCRYPTION_KEYS is required).
+DEFAULT_DEV_MFA_KEY_VERSION = "dev-v1"
+DEFAULT_DEV_MFA_AES256_KEY_HEX = (
+    "9f4d7b2c8e1a6f3059b4c7d2e8f1036a4b7c9d2e5f80134679acbd0e2f51847a"
+)
+MFA_LOGIN_CHALLENGE_TTL_SECONDS = 300  # Fixed 5-minute security policy for login MFA challenges
+_MFA_KEY_VERSION_RE = re.compile(r"^[A-Za-z0-9_\-]{1,32}$")
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def decode_mfa_aes256_key_bytes(raw_encoded: str) -> bytes:
+    """Decode a 256-bit (32-byte) MFA AES-GCM key from 64-char hex or Base64/Base64URL."""
+    token = raw_encoded.strip()
+    if not token or any(ch.isspace() for ch in token):
+        raise ValueError("MFA encryption key entry is empty or contains whitespace.")
+    if (token.startswith("<") and token.endswith(">")) or "replace_with" in token.lower() or "changeme" in token.lower():
+        raise ValueError("MFA encryption key cannot be a placeholder value.")
+
+    decoded: bytes | None = None
+    if _HEX64_RE.fullmatch(token):
+        decoded = bytes.fromhex(token)
+    else:
+        padded = token + ("=" * ((4 - (len(token) % 4)) % 4))
+        if re.fullmatch(r"[A-Za-z0-9_\-]+={0,2}", padded):
+            try:
+                decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+            except (binascii.Error, ValueError):
+                decoded = None
+        if decoded is None and re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", padded):
+            try:
+                decoded = base64.b64decode(padded.encode("ascii"), validate=True)
+            except (binascii.Error, ValueError):
+                decoded = None
+
+    if decoded is None or len(decoded) != 32:
+        raise ValueError(
+            "MFA encryption key must decode to exactly 32 bytes (256 bits) via 64-char hex or Base64/Base64URL."
+        )
+    if len(set(decoded)) < 8:
+        raise ValueError(
+            "MFA encryption key has insufficient byte diversity (refusing trivial/all-zero key)."
+        )
+    return decoded
 
 
 def is_serverless_environment() -> bool:
@@ -186,6 +235,28 @@ class Settings(BaseSettings):
     password_reset_smtp_use_tls: bool = False
     password_reset_smtp_use_starttls: bool = True
     password_reset_smtp_timeout_seconds: int = 10
+
+    # Enterprise Multi-Factor Authentication (P0-B WP-4)
+    mfa_issuer_name: str = "TMU CAT Studio"
+    mfa_encryption_keys: str = ""  # Comma-separated "<version>:<32-byte-key-b64-or-hex>"
+    mfa_encryption_active_key_version: str = "v1"
+    mfa_require_encryption_key: bool = False  # Force startup fail-closed check even before first enrollment
+    mfa_hmac_secret: str = ""  # Optional dedicated >=32-char secret for one-way MFA HMAC digests
+    mfa_challenge_ttl_seconds: int = MFA_LOGIN_CHALLENGE_TTL_SECONDS  # Fixed 5-minute (300s) login MFA challenge TTL
+    mfa_challenge_max_attempts: int = 5  # Max verification attempts per issued login MFA challenge
+    mfa_max_active_challenges_per_user: int = 2
+    mfa_step_up_ttl_seconds: int = 300  # 5-minute session-bound step-up grant TTL
+    mfa_pending_enrollment_ttl_seconds: int = 900  # 15-minute window to confirm QR enrollment
+    mfa_rate_limit_window_seconds: int = 900  # 15-minute MFA rate-limit window
+    mfa_max_verify_attempts_per_ip: int = 20
+    mfa_max_verify_attempts_per_user_ip: int = 8
+    mfa_max_step_up_attempts_per_user: int = 8
+    mfa_max_step_up_attempts_per_ip: int = 20
+    mfa_cooldown_seconds: int = 300
+    mfa_retention_seconds: int = 86400
+    mfa_cleanup_interval_seconds: int = 60
+    mfa_cleanup_batch_size: int = 200
+    mfa_blocked_audit_interval_seconds: int = 60
 
     # Default standalone tenant/user bootstrap
     default_org_id: str = "00000000-0000-4000-8000-000000000001"
@@ -546,10 +617,222 @@ class Settings(BaseSettings):
                 "TMU_CAT_PASSWORD_RESET_SMTP_USE_STARTTLS=true, not both simultaneously."
             )
 
+    def _forbidden_mfa_key_fingerprints(self) -> tuple[set[str], set[bytes]]:
+        """Collect raw strings and 32-byte representations of non-MFA secrets that MUST NEVER be reused."""
+        raw_strings: set[str] = {DEFAULT_DEV_SESSION_SECRET}
+        forbidden_bytes: set[bytes] = set()
+        for candidate in (
+            self.session_secret,
+            self.security_audit_hmac_secret,
+            self.login_rate_limit_hmac_secret,
+            self.password_reset_hmac_secret,
+            self.password_reset_outbox_secret,
+            self.mfa_hmac_secret,
+            DEFAULT_DEV_SESSION_SECRET,
+        ):
+            trimmed = candidate.strip()
+            if not trimmed:
+                continue
+            raw_strings.add(trimmed)
+            utf8 = trimmed.encode("utf-8")
+            if len(utf8) == 32:
+                forbidden_bytes.add(utf8)
+            forbidden_bytes.add(hashlib.sha256(utf8).digest())
+            try:
+                dec = decode_mfa_aes256_key_bytes(trimmed)
+                forbidden_bytes.add(dec)
+            except ValueError:
+                pass
+        return raw_strings, forbidden_bytes
+
+    def parsed_mfa_encryption_keyring(self) -> tuple[str, dict[str, bytes]] | None:
+        """Parse and validate `TMU_CAT_MFA_ENCRYPTION_KEYS` into `(active_version, {version: 32B_key})`.
+
+        Returns `None` only when `mfa_encryption_keys` is unconfigured (`""`). Any non-empty
+        configuration is strictly validated for syntax, 256-bit key length, key-version presence,
+        and complete cryptographic isolation from session, audit, login-RL, password-reset, and
+        MFA-HMAC secrets.
+        """
+        active_ver = self.mfa_encryption_active_key_version.strip()
+        if not _MFA_KEY_VERSION_RE.fullmatch(active_ver):
+            raise ValueError(
+                "Invalid TMU_CAT_MFA_ENCRYPTION_ACTIVE_KEY_VERSION="
+                f"{self.mfa_encryption_active_key_version!r}: expected 1..32 [A-Za-z0-9_-] chars."
+            )
+
+        raw_keyring = self.mfa_encryption_keys.strip()
+        if not raw_keyring:
+            return None
+
+        forbidden_raw, forbidden_bytes = self._forbidden_mfa_key_fingerprints()
+        dev_key_bytes = bytes.fromhex(DEFAULT_DEV_MFA_AES256_KEY_HEX)
+        is_hardened = self.is_hardened_environment()
+
+        parsed: dict[str, bytes] = {}
+        seen_key_material: dict[bytes, str] = {}
+        for item in raw_keyring.split(","):
+            entry = item.strip()
+            if not entry or ":" not in entry:
+                raise ValueError(
+                    "Invalid TMU_CAT_MFA_ENCRYPTION_KEYS: each entry must have format '<version>:<key>'."
+                )
+            ver_part, key_part = entry.split(":", 1)
+            ver = ver_part.strip()
+            encoded_key = key_part.strip()
+            if not _MFA_KEY_VERSION_RE.fullmatch(ver):
+                raise ValueError(
+                    f"Invalid MFA key version '{ver}' in TMU_CAT_MFA_ENCRYPTION_KEYS."
+                )
+            if ver in parsed:
+                raise ValueError(
+                    f"Duplicate MFA key version '{ver}' in TMU_CAT_MFA_ENCRYPTION_KEYS."
+                )
+            if encoded_key in forbidden_raw:
+                raise ValueError(
+                    "Refusing to reuse session, password-reset, rate-limit, or audit HMAC secret "
+                    "as an MFA encryption key in TMU_CAT_MFA_ENCRYPTION_KEYS."
+                )
+            key_bytes = decode_mfa_aes256_key_bytes(encoded_key)
+            if key_bytes in forbidden_bytes:
+                raise ValueError(
+                    "Refusing to reuse session, password-reset, rate-limit, or audit HMAC key material "
+                    "as an MFA encryption key in TMU_CAT_MFA_ENCRYPTION_KEYS."
+                )
+            if is_hardened and key_bytes == dev_key_bytes:
+                raise ValueError(
+                    f"Refusing to use development static MFA encryption key in '{self.environment}'."
+                )
+            if key_bytes in seen_key_material:
+                raise ValueError(
+                    f"Duplicate MFA key material across versions '{seen_key_material[key_bytes]}' and '{ver}'."
+                )
+            seen_key_material[key_bytes] = ver
+            parsed[ver] = key_bytes
+
+        if active_ver not in parsed:
+            raise ValueError(
+                f"TMU_CAT_MFA_ENCRYPTION_ACTIVE_KEY_VERSION='{active_ver}' is not present in "
+                f"TMU_CAT_MFA_ENCRYPTION_KEYS versions ({sorted(parsed.keys())})."
+            )
+        return active_ver, parsed
+
+    def validate_mfa_configuration(self) -> None:
+        """Eagerly validate WP-4 MFA bounds, issuer syntax, HMAC secret strength, and AEAD keyring."""
+        if (
+            type(self.mfa_challenge_ttl_seconds) is bool
+            or not isinstance(self.mfa_challenge_ttl_seconds, int)
+            or self.mfa_challenge_ttl_seconds != MFA_LOGIN_CHALLENGE_TTL_SECONDS
+        ):
+            raise ValueError(
+                f"Invalid TMU_CAT_MFA_CHALLENGE_TTL_SECONDS={self.mfa_challenge_ttl_seconds!r}: "
+                f"login MFA challenge lifetime is fixed by security policy to exactly "
+                f"{MFA_LOGIN_CHALLENGE_TTL_SECONDS} seconds (5 minutes)."
+            )
+
+        bounds: tuple[tuple[str, int, int, int], ...] = (
+            ("TMU_CAT_MFA_CHALLENGE_MAX_ATTEMPTS", self.mfa_challenge_max_attempts, 1, 20),
+            (
+                "TMU_CAT_MFA_MAX_ACTIVE_CHALLENGES_PER_USER",
+                self.mfa_max_active_challenges_per_user,
+                1,
+                10,
+            ),
+            ("TMU_CAT_MFA_STEP_UP_TTL_SECONDS", self.mfa_step_up_ttl_seconds, 30, 1_800),
+            (
+                "TMU_CAT_MFA_PENDING_ENROLLMENT_TTL_SECONDS",
+                self.mfa_pending_enrollment_ttl_seconds,
+                60,
+                3_600,
+            ),
+            (
+                "TMU_CAT_MFA_RATE_LIMIT_WINDOW_SECONDS",
+                self.mfa_rate_limit_window_seconds,
+                5,
+                86_400,
+            ),
+            (
+                "TMU_CAT_MFA_MAX_VERIFY_ATTEMPTS_PER_IP",
+                self.mfa_max_verify_attempts_per_ip,
+                1,
+                10_000,
+            ),
+            (
+                "TMU_CAT_MFA_MAX_VERIFY_ATTEMPTS_PER_USER_IP",
+                self.mfa_max_verify_attempts_per_user_ip,
+                1,
+                1_000,
+            ),
+            (
+                "TMU_CAT_MFA_MAX_STEP_UP_ATTEMPTS_PER_USER",
+                self.mfa_max_step_up_attempts_per_user,
+                1,
+                1_000,
+            ),
+            (
+                "TMU_CAT_MFA_MAX_STEP_UP_ATTEMPTS_PER_IP",
+                self.mfa_max_step_up_attempts_per_ip,
+                1,
+                10_000,
+            ),
+            ("TMU_CAT_MFA_COOLDOWN_SECONDS", self.mfa_cooldown_seconds, 1, 86_400),
+            ("TMU_CAT_MFA_RETENTION_SECONDS", self.mfa_retention_seconds, 60, 30 * 86_400),
+            ("TMU_CAT_MFA_CLEANUP_INTERVAL_SECONDS", self.mfa_cleanup_interval_seconds, 1, 86_400),
+            ("TMU_CAT_MFA_CLEANUP_BATCH_SIZE", self.mfa_cleanup_batch_size, 1, 10_000),
+            (
+                "TMU_CAT_MFA_BLOCKED_AUDIT_INTERVAL_SECONDS",
+                self.mfa_blocked_audit_interval_seconds,
+                1,
+                86_400,
+            ),
+        )
+        for env_name, val, min_val, max_val in bounds:
+            if type(val) is bool or not isinstance(val, int) or val < min_val or val > max_val:
+                raise ValueError(
+                    f"Invalid {env_name}={val!r}: must be an integer between {min_val} and {max_val}."
+                )
+
+        if self.mfa_max_verify_attempts_per_user_ip > self.mfa_max_verify_attempts_per_ip:
+            raise ValueError(
+                "TMU_CAT_MFA_MAX_VERIFY_ATTEMPTS_PER_USER_IP cannot exceed "
+                "TMU_CAT_MFA_MAX_VERIFY_ATTEMPTS_PER_IP."
+            )
+        min_mfa_retention = max(
+            self.mfa_challenge_ttl_seconds,
+            self.mfa_step_up_ttl_seconds,
+            self.mfa_pending_enrollment_ttl_seconds,
+            self.mfa_rate_limit_window_seconds,
+            self.mfa_cooldown_seconds,
+        )
+        if self.mfa_retention_seconds < min_mfa_retention:
+            raise ValueError(
+                "TMU_CAT_MFA_RETENTION_SECONDS must be >= MFA challenge, step-up, enrollment, "
+                "rate-limit window, and cooldown durations."
+            )
+
+        issuer = self.mfa_issuer_name.strip()
+        if not issuer or len(issuer) > 64 or ":" in issuer or any(ord(c) < 32 for c in issuer):
+            raise ValueError(
+                "Invalid TMU_CAT_MFA_ISSUER_NAME: must be 1..64 printable characters without ':'."
+            )
+
+        if self.mfa_hmac_secret and self._is_placeholder_or_weak_secret(self.mfa_hmac_secret):
+            raise ValueError(
+                "Invalid TMU_CAT_MFA_HMAC_SECRET: must be at least 32 random, "
+                "non-placeholder, non-default characters when set."
+            )
+
+        keyring = self.parsed_mfa_encryption_keyring()
+        if self.mfa_require_encryption_key and keyring is None:
+            raise ValueError(
+                "TMU_CAT_MFA_REQUIRE_ENCRYPTION_KEY=true requires TMU_CAT_MFA_ENCRYPTION_KEYS "
+                "to be configured with at least one valid '<version>:<32-byte-key>' entry."
+            )
+
     @model_validator(mode="after")
     def _validate_eager_invariants(self) -> Settings:
         self.validate_login_abuse_configuration()
         self.validate_password_reset_configuration()
+        self.validate_mfa_configuration()
         return self
 
     def validate_deployment_security(self) -> None:
@@ -569,6 +852,7 @@ class Settings(BaseSettings):
 
         self.validate_login_abuse_configuration()
         self.validate_password_reset_configuration()
+        self.validate_mfa_configuration()
 
         # Validate all configured trusted proxy CIDRs eagerly at startup in every environment.
         trusted_networks = self.parsed_trusted_proxy_networks()

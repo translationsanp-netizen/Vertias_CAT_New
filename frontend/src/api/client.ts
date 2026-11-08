@@ -1,6 +1,7 @@
 import {
   ActorSummary,
   AdminDiagnosticsResponse,
+  AdminResetMfaResponse,
   ApiClientError,
   AuditEventItem,
   AuthMeResponse,
@@ -22,7 +23,15 @@ import {
   GlobalSearchResults,
   InlineTagDto,
   LoginResponse,
+  LoginUnionResponse,
+  MfaDisableResponse,
+  MfaEnrollmentConfirmResponse,
+  MfaEnrollmentStartResponse,
+  MfaRecoveryRegenerateResponse,
+  MfaStatusResponse,
+  MfaStepUpResponse,
   NotificationItem,
+  OrgMfaPolicyResponse,
   PretranslateDocumentResponse,
   ProjectClientAccessResponse,
   ProjectDetail,
@@ -208,14 +217,17 @@ export function buildAuthHeaders(extra?: HeadersInit): Headers {
   return headers;
 }
 
-function handleUnauthorizedResponse(path: string): void {
-  if (path === "/api/v1/auth/login") {
+function handleUnauthorizedResponse(path: string, reason?: string): void {
+  if (
+    path === "/api/v1/auth/login" ||
+    path === "/api/v1/auth/login/mfa"
+  ) {
     return;
   }
   clearStoredSession();
   if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
     window.dispatchEvent(
-      new CustomEvent(AUTH_SESSION_EXPIRED_EVENT, { detail: { path } })
+      new CustomEvent(AUTH_SESSION_EXPIRED_EVENT, { detail: { path, reason } })
     );
   }
 }
@@ -390,8 +402,19 @@ async function requestJson<T>(path: string, init: RequestJsonOptions = {}): Prom
   const res = await fetch(resolveApiUrl(path), { ...fetchInit, headers });
   if (!res.ok) {
     const errBody = await parseErrorPayload(res);
+    const errCode = String(
+      errBody.error_code ||
+        ((errBody.error as Record<string, unknown> | undefined)?.code as string | undefined) ||
+        ""
+    );
     if (res.status === 401 && !skipAuthExpiredEvent) {
       handleUnauthorizedResponse(path);
+    } else if (
+      res.status === 403 &&
+      !skipAuthExpiredEvent &&
+      (errCode === "MFA_ENROLLMENT_REQUIRED" || errCode === "MFA_REQUIRED")
+    ) {
+      handleUnauthorizedResponse(path, errCode);
     }
     throw new ApiClientError(res.status, errBody, `Request failed with HTTP ${res.status}`);
   }
@@ -527,15 +550,86 @@ function mapSegmentDto(raw: Record<string, unknown>): SegmentDto {
 
 export const api = {
   /* Auth & Session */
-  login: async (email: string, password: string): Promise<LoginResponse> => {
-    const res = await requestJson<LoginResponse>("/api/v1/auth/login", {
+  login: async (email: string, password: string): Promise<LoginUnionResponse> => {
+    const res = await requestJson<LoginUnionResponse>("/api/v1/auth/login", {
       method: "POST",
       body: JSON.stringify({ email: email.trim(), password }),
+      skipAuthExpiredEvent: true,
+    });
+    if (res.mfa_required || !("access_token" in res) || !res.access_token) {
+      clearStoredSession();
+      return res;
+    }
+    setStoredSessionToken(res.access_token, res.expires_at);
+    return res;
+  },
+
+  completeMfaLogin: async (
+    challengeToken: string,
+    code: string
+  ): Promise<LoginResponse> => {
+    const res = await requestJson<LoginResponse>("/api/v1/auth/login/mfa", {
+      method: "POST",
+      body: JSON.stringify({
+        challenge_token: challengeToken,
+        code: code.trim(),
+      }),
       skipAuthExpiredEvent: true,
     });
     setStoredSessionToken(res.access_token, res.expires_at);
     return res;
   },
+
+  getMfaStatus: () => requestJson<MfaStatusResponse>("/api/v1/auth/mfa/status"),
+
+  verifyMfaStepUp: (payload: {
+    current_password?: string;
+    code?: string;
+    scope: import("../types/cat").MfaStepUpScope;
+  }) =>
+    requestJson<MfaStepUpResponse>("/api/v1/auth/mfa/challenge", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      skipAuthExpiredEvent: true,
+    }),
+
+  startMfaEnrollment: (payload?: {
+    step_up_token?: string;
+    challenge_token?: string;
+  }) =>
+    requestJson<MfaEnrollmentStartResponse>("/api/v1/auth/mfa/enrollment/start", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+      skipAuthExpiredEvent: true,
+    }),
+
+  confirmMfaEnrollment: (payload: {
+    code: string;
+    step_up_token?: string;
+    challenge_token?: string;
+  }) =>
+    requestJson<MfaEnrollmentConfirmResponse>("/api/v1/auth/mfa/enrollment/confirm", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      skipAuthExpiredEvent: true,
+    }),
+
+  disableMfa: (stepUpToken: string) =>
+    requestJson<MfaDisableResponse>("/api/v1/auth/mfa/disable", {
+      method: "POST",
+      body: JSON.stringify({ step_up_token: stepUpToken }),
+      skipAuthExpiredEvent: true,
+    }),
+
+  regenerateMfaRecoveryCodes: (stepUpToken: string) =>
+    requestJson<MfaRecoveryRegenerateResponse>(
+      "/api/v1/auth/mfa/recovery-codes/regenerate",
+      {
+        method: "POST",
+        body: JSON.stringify({ step_up_token: stepUpToken }),
+        skipAuthExpiredEvent: true,
+      }
+    ),
 
   logout: async (): Promise<void> => {
     try {
@@ -1683,6 +1777,32 @@ export const api = {
       method: "POST",
       body: JSON.stringify(reason ? { reason } : {}),
     }),
+
+  adminGetMfaPolicy: () =>
+    requestJson<OrgMfaPolicyResponse>("/api/v1/admin/mfa-policy"),
+
+  adminUpdateMfaPolicy: (requireMfaRoles: string[], stepUpToken: string) =>
+    requestJson<OrgMfaPolicyResponse>("/api/v1/admin/mfa-policy", {
+      method: "PUT",
+      body: JSON.stringify({
+        require_mfa_roles: requireMfaRoles,
+        step_up_token: stepUpToken,
+      }),
+      skipAuthExpiredEvent: true,
+    }),
+
+  adminResetUserMfa: (userId: string, reason: string, stepUpToken: string) =>
+    requestJson<AdminResetMfaResponse>(
+      `/api/v1/admin/users/${encodeURIComponent(userId)}/reset-mfa`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          reason,
+          step_up_token: stepUpToken,
+        }),
+        skipAuthExpiredEvent: true,
+      }
+    ),
 
   adminListSecurityAudit: (params?: {
     eventType?: string;

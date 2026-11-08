@@ -22,14 +22,21 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.api.schemas import (
     AdminCreateUserRequest,
+    AdminResetUserMfaRequest,
     AdminRevokeUserSessionsRequest,
+    AdminUpdateOrgMfaPolicyRequest,
     AdminUpdateUserRequest,
     ChangePasswordRequest,
     CreateConceptRequest,
     CreateSegmentCommentRequest,
     DocumentReviewDecisionRequest,
     DocumentWorkflowTransitionRequest,
+    LoginMfaCompleteRequest,
     LoginRequest,
+    MfaEnrollmentConfirmRequest,
+    MfaEnrollmentStartRequest,
+    MfaStepUpActionRequest,
+    MfaStepUpChallengeRequest,
     PasswordResetConfirmPayload,
     PasswordResetRequestPayload,
     ProposeTrackedChangesRequest,
@@ -46,7 +53,7 @@ from app.api.schemas import (
     UpdateTmRequest,
     UpsertTmEntryRequest,
 )
-from app.config import Settings, is_serverless_environment
+from app.config import MFA_LOGIN_CHALLENGE_TTL_SECONDS, Settings, is_serverless_environment
 from app.db.models import (
     Artifact,
     AuditEvent,
@@ -91,10 +98,12 @@ from app.security.auth import (
     ActorContext,
     build_user_sessions_query,
     create_user_session,
+    enforce_client_portal_boundary,
     ensure_sqlite_immediate_write_tx,
     extract_bearer_token,
     hash_password,
     require_roles,
+    resolve_actor,
     revalidate_live_actor,
     revoke_session_by_id,
     revoke_session_by_token,
@@ -189,6 +198,22 @@ from app.services.password_reset_service import (
     request_password_reset,
     revoke_outstanding_reset_tokens_for_user,
 )
+from app.services.mfa_service import (
+    admin_reset_user_mfa,
+    complete_mfa_login,
+    confirm_mfa_enrollment,
+    disable_own_mfa,
+    get_admin_org_mfa_policy,
+    get_org_required_mfa_roles,
+    get_own_mfa_status,
+    get_user_enabled_authenticator,
+    get_users_mfa_summary_map,
+    issue_mfa_step_up_grant,
+    regenerate_own_recovery_codes,
+    revoke_open_mfa_transients_for_user,
+    start_mfa_enrollment,
+    update_admin_org_mfa_policy,
+)
 from app.storage.artifacts import ArtifactStore
 
 
@@ -240,8 +265,27 @@ def build_enterprise_router(
         users = session.scalars(select(User).where(User.organisation_id == org_id)).all()
         return {u.id: u for u in users}
 
-    def _serialize_user(u: User) -> dict[str, Any]:
-        return {
+    def _serialize_user(
+        u: User,
+        *,
+        mfa_summary: dict[str, Any] | None = None,
+        db_session: Session | None = None,
+    ) -> dict[str, Any]:
+        resolved_mfa = mfa_summary
+        if resolved_mfa is None and db_session is not None:
+            enabled_auth = get_user_enabled_authenticator(
+                db_session,
+                organisation_id=u.organisation_id,
+                user_id=u.id,
+            )
+            required_roles = set(get_org_required_mfa_roles(db_session, u.organisation_id))
+            enrolled_dt = enabled_auth.enrolled_at if enabled_auth is not None else None
+            resolved_mfa = {
+                "mfa_enabled": enabled_auth is not None,
+                "mfa_enrolled_at": enrolled_dt.isoformat() if enrolled_dt is not None else None,
+                "mfa_required_by_org": u.role.strip().lower() in required_roles,
+            }
+        payload: dict[str, Any] = {
             "id": u.id,
             "organisation_id": u.organisation_id,
             "email": u.email,
@@ -252,7 +296,21 @@ def build_enterprise_router(
             "locale_preference": u.locale_preference,
             "editor_preferences": u.editor_preferences_json or {},
             "created_at": u.created_at.isoformat() if u.created_at else None,
+            "mfa_enabled": bool(resolved_mfa.get("mfa_enabled", False)) if resolved_mfa else False,
+            "mfa_enrolled_at": resolved_mfa.get("mfa_enrolled_at") if resolved_mfa else None,
+            "mfa_required_by_org": bool(resolved_mfa.get("mfa_required_by_org", False)) if resolved_mfa else False,
         }
+        return payload
+
+    def _extract_step_up_token(
+        payload_token: str | None,
+        header_token: str | None,
+    ) -> str | None:
+        if payload_token and payload_token.strip():
+            return payload_token.strip()
+        if header_token and header_token.strip():
+            return header_token.strip()
+        return None
 
     # ── AREA N & M: Authentication, Session Lifecycle & User Profile ─────────
 
@@ -269,15 +327,207 @@ def build_enterprise_router(
             raw_password=payload.password,
             request=request,
         )
+        if auth_result.mfa_required:
+            assert auth_result.challenge_token is not None
+            assert auth_result.challenge_expires_at is not None
+            return {
+                "status": (
+                    "mfa_enrollment_required"
+                    if auth_result.mfa_enrollment_required
+                    else "mfa_required"
+                ),
+                "mfa_required": True,
+                "mfa_enrollment_required": bool(auth_result.mfa_enrollment_required),
+                "challenge_token": auth_result.challenge_token,
+                "challenge_expires_at": auth_result.challenge_expires_at.isoformat(),
+                "expires_in_seconds": int(
+                    auth_result.challenge_expires_in_seconds
+                    or MFA_LOGIN_CHALLENGE_TTL_SECONDS
+                ),
+                "methods": (
+                    ["totp_enrollment"]
+                    if auth_result.mfa_enrollment_required
+                    else ["totp", "recovery_code"]
+                ),
+            }
         sess_row = auth_result.session_row
+        assert sess_row is not None and auth_result.raw_token is not None
         return {
+            "status": "authenticated",
+            "mfa_required": False,
+            "mfa_enrollment_required": False,
             "access_token": auth_result.raw_token,
             "token_type": "bearer",
             "session_id": sess_row.id,
             "expires_at": sess_row.expires_at.isoformat(),
             "idle_expires_at": session_idle_expires_at(sess_row, settings).isoformat(),
-            "user": _serialize_user(auth_result.user),
+            "user": _serialize_user(auth_result.user, db_session=session),
         }
+
+    @router.post("/api/v1/auth/login/mfa")
+    def auth_login_mfa(
+        payload: LoginMfaCompleteRequest,
+        request: Request,
+        session: Session = Depends(get_db),
+    ) -> dict[str, Any]:
+        return complete_mfa_login(
+            session,
+            settings,
+            raw_challenge_token=payload.challenge_token,
+            raw_code=payload.code,
+            user_serializer=lambda u: _serialize_user(u, db_session=session),
+            request=request,
+        )
+
+    @router.get("/api/v1/auth/mfa/status")
+    def auth_mfa_status(
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return get_own_mfa_status(session, settings, actor=actor)
+
+    @router.post("/api/v1/auth/mfa/challenge")
+    def auth_mfa_step_up_challenge(
+        payload: MfaStepUpChallengeRequest,
+        request: Request,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return issue_mfa_step_up_grant(
+            session,
+            settings,
+            actor=actor,
+            raw_current_password=payload.current_password,
+            raw_code=payload.code,
+            scope=payload.scope,
+            request=request,
+        )
+
+    @router.post("/api/v1/auth/mfa/enrollment/start")
+    def auth_mfa_enrollment_start(
+        request: Request,
+        payload: MfaEnrollmentStartRequest | None = Body(default=None),
+        authorization: str | None = Header(default=None),
+        x_tmu_actor_id: str | None = Header(default=None),
+        x_tmu_step_up_token: str | None = Header(default=None),
+        session: Session = Depends(get_db),
+    ) -> dict[str, Any]:
+        raw_challenge_token = (
+            payload.challenge_token.strip()
+            if payload and payload.challenge_token and payload.challenge_token.strip()
+            else None
+        )
+        if raw_challenge_token:
+            return start_mfa_enrollment(
+                session,
+                settings,
+                actor=None,
+                raw_step_up_token=None,
+                raw_challenge_token=raw_challenge_token,
+                request=request,
+            )
+        actor = resolve_actor(
+            session,
+            settings,
+            actor_header=x_tmu_actor_id,
+            authorization_header=authorization,
+        )
+        enforce_client_portal_boundary(actor, request.url.path)
+        return start_mfa_enrollment(
+            session,
+            settings,
+            actor=actor,
+            raw_step_up_token=_extract_step_up_token(
+                payload.step_up_token if payload else None,
+                x_tmu_step_up_token,
+            ),
+            raw_challenge_token=None,
+            request=request,
+        )
+
+    @router.post("/api/v1/auth/mfa/enrollment/confirm")
+    def auth_mfa_enrollment_confirm(
+        payload: MfaEnrollmentConfirmRequest,
+        request: Request,
+        authorization: str | None = Header(default=None),
+        x_tmu_actor_id: str | None = Header(default=None),
+        x_tmu_step_up_token: str | None = Header(default=None),
+        session: Session = Depends(get_db),
+    ) -> dict[str, Any]:
+        raw_challenge_token = (
+            payload.challenge_token.strip()
+            if payload.challenge_token and payload.challenge_token.strip()
+            else None
+        )
+        if raw_challenge_token:
+            return confirm_mfa_enrollment(
+                session,
+                settings,
+                raw_code=payload.code,
+                actor=None,
+                raw_step_up_token=None,
+                raw_challenge_token=raw_challenge_token,
+                user_serializer=lambda u: _serialize_user(u, db_session=session),
+                request=request,
+            )
+        actor = resolve_actor(
+            session,
+            settings,
+            actor_header=x_tmu_actor_id,
+            authorization_header=authorization,
+        )
+        enforce_client_portal_boundary(actor, request.url.path)
+        return confirm_mfa_enrollment(
+            session,
+            settings,
+            raw_code=payload.code,
+            actor=actor,
+            raw_step_up_token=_extract_step_up_token(
+                payload.step_up_token,
+                x_tmu_step_up_token,
+            ),
+            raw_challenge_token=None,
+            user_serializer=lambda u: _serialize_user(u, db_session=session),
+            request=request,
+        )
+
+    @router.post("/api/v1/auth/mfa/disable")
+    def auth_mfa_disable(
+        request: Request,
+        payload: MfaStepUpActionRequest | None = Body(default=None),
+        x_tmu_step_up_token: str | None = Header(default=None),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return disable_own_mfa(
+            session,
+            settings,
+            actor=actor,
+            raw_step_up_token=_extract_step_up_token(
+                payload.step_up_token if payload else None,
+                x_tmu_step_up_token,
+            ),
+            request=request,
+        )
+
+    @router.post("/api/v1/auth/mfa/recovery-codes/regenerate")
+    def auth_mfa_regenerate_recovery_codes(
+        request: Request,
+        payload: MfaStepUpActionRequest | None = Body(default=None),
+        x_tmu_step_up_token: str | None = Header(default=None),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return regenerate_own_recovery_codes(
+            session,
+            settings,
+            actor=actor,
+            raw_step_up_token=_extract_step_up_token(
+                payload.step_up_token if payload else None,
+                x_tmu_step_up_token,
+            ),
+            request=request,
+        )
 
     @router.post("/api/v1/auth/logout")
     def auth_logout(
@@ -515,7 +765,7 @@ def build_enterprise_router(
         ) or 0
         is_hardened = settings.is_hardened_environment()
         return {
-            "user": _serialize_user(user),
+            "user": _serialize_user(user, db_session=session),
             "auth_method": actor.auth_method,
             "session_id": actor.session_id,
             "unread_notifications_count": int(unread_notifications),
@@ -2718,7 +2968,27 @@ def build_enterprise_router(
             .where(User.organisation_id == actor.organisation_id)
             .order_by(User.created_at.asc())
         ).all()
-        return {"items": [_serialize_user(u) for u in users]}
+        required_roles, enrolled_map = get_users_mfa_summary_map(
+            session,
+            organisation_id=actor.organisation_id,
+        )
+        return {
+            "items": [
+                _serialize_user(
+                    u,
+                    mfa_summary={
+                        "mfa_enabled": u.id in enrolled_map,
+                        "mfa_enrolled_at": (
+                            enrolled_map[u.id].isoformat()
+                            if u.id in enrolled_map and enrolled_map[u.id] is not None
+                            else None
+                        ),
+                        "mfa_required_by_org": u.role.strip().lower() in required_roles,
+                    },
+                )
+                for u in users
+            ]
+        }
 
     @router.post("/api/v1/admin/users", status_code=201)
     def admin_create_user(
@@ -2889,6 +3159,12 @@ def build_enterprise_router(
                 revocation_reason = "admin_password_reset"
             else:
                 revocation_reason = "role_changed"
+            revoke_open_mfa_transients_for_user(
+                session,
+                organisation_id=user.organisation_id,
+                user_id=user.id,
+                reason=revocation_reason,
+            )
             revoked_count = revoke_user_sessions(
                 session,
                 user_id=user.id,
@@ -2983,7 +3259,56 @@ def build_enterprise_router(
             summary=f"Updated user '{user.display_name}' (role={user.role}, active={user.is_active}).",
         )
         session.commit()
-        return _serialize_user(user)
+        return _serialize_user(user, db_session=session)
+
+    @router.get("/api/v1/admin/mfa-policy")
+    def admin_get_mfa_policy_route(
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return get_admin_org_mfa_policy(session, actor=actor)
+
+    @router.put("/api/v1/admin/mfa-policy")
+    def admin_update_mfa_policy_route(
+        payload: AdminUpdateOrgMfaPolicyRequest,
+        request: Request,
+        x_tmu_step_up_token: str | None = Header(default=None),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return update_admin_org_mfa_policy(
+            session,
+            settings,
+            actor=actor,
+            raw_roles=payload.require_mfa_roles,
+            raw_step_up_token=_extract_step_up_token(
+                payload.step_up_token,
+                x_tmu_step_up_token,
+            ),
+            request=request,
+        )
+
+    @router.post("/api/v1/admin/users/{user_id}/reset-mfa")
+    def admin_reset_user_mfa_route(
+        user_id: str,
+        payload: AdminResetUserMfaRequest,
+        request: Request,
+        x_tmu_step_up_token: str | None = Header(default=None),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return admin_reset_user_mfa(
+            session,
+            settings,
+            actor=actor,
+            target_user_id=user_id,
+            raw_reason=payload.reason,
+            raw_step_up_token=_extract_step_up_token(
+                payload.step_up_token,
+                x_tmu_step_up_token,
+            ),
+            request=request,
+        )
 
     @router.post("/api/v1/admin/users/{user_id}/revoke-sessions")
     def admin_revoke_user_sessions(
@@ -3037,6 +3362,12 @@ def build_enterprise_router(
                 http_status=403,
             )
 
+        revoke_open_mfa_transients_for_user(
+            session,
+            organisation_id=actor.organisation_id,
+            user_id=user.id,
+            reason="admin_revoked_sessions",
+        )
         revoked_count = revoke_user_sessions(
             session,
             user_id=user.id,

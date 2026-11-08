@@ -58,6 +58,8 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.db.models import (
+    MfaLoginChallenge,
+    MfaStepUpGrant,
     Organisation,
     PasswordResetDeliveryOutbox,
     PasswordResetRateLimitBucket,
@@ -1597,6 +1599,17 @@ def change_authenticated_user_password(
         for attr_k, attr_v in update_values.items():
             setattr(locked_user, attr_k, attr_v)
 
+        # Canonical Lock L3 & L4: revoke open MFA login challenges and MFA step-up grants
+        from app.services.mfa_service import revoke_open_mfa_transients_for_user
+
+        revoke_open_mfa_transients_for_user(
+            session,
+            organisation_id=locked_user.organisation_id,
+            user_id=locked_user.id,
+            reason="password_changed",
+            now=now,
+        )
+
         # Revoke ALL active sessions for the user INCLUDING the session performing the change (`WP3-F02`)
         revoked_sessions_count = revoke_user_sessions(
             session,
@@ -2165,7 +2178,40 @@ def confirm_password_reset(
                 else None
             )
 
-        # Step 4c: Canonical Lock #3 — Lock active `UserSession` rows (`id ASC FOR UPDATE`)
+        # Step 4b.1: Canonical Lock L3 & L4 — Lock open `MfaLoginChallenge` & `MfaStepUpGrant` rows (`id ASC`)
+        locked_mfa_challenges: list[MfaLoginChallenge] = []
+        locked_mfa_stepups: list[MfaStepUpGrant] = []
+        if target_user is not None:
+            ch_mfa_stmt = (
+                select(MfaLoginChallenge)
+                .where(
+                    MfaLoginChallenge.organisation_id == target_user.organisation_id,
+                    MfaLoginChallenge.user_id == target_user.id,
+                    MfaLoginChallenge.consumed_at.is_(None),
+                    MfaLoginChallenge.revoked_at.is_(None),
+                )
+                .order_by(MfaLoginChallenge.id.asc())
+                .execution_options(populate_existing=True)
+            )
+            su_mfa_stmt = (
+                select(MfaStepUpGrant)
+                .where(
+                    MfaStepUpGrant.organisation_id == target_user.organisation_id,
+                    MfaStepUpGrant.user_id == target_user.id,
+                    MfaStepUpGrant.consumed_at.is_(None),
+                    MfaStepUpGrant.revoked_at.is_(None),
+                )
+                .order_by(MfaStepUpGrant.id.asc())
+                .execution_options(populate_existing=True)
+            )
+            if dialect_name == "postgresql":
+                ch_mfa_stmt = ch_mfa_stmt.with_for_update()
+                su_mfa_stmt = su_mfa_stmt.with_for_update()
+            with session.no_autoflush:
+                locked_mfa_challenges = list(session.scalars(ch_mfa_stmt).all())
+                locked_mfa_stepups = list(session.scalars(su_mfa_stmt).all())
+
+        # Step 4c: Canonical Lock L7 — Lock active `UserSession` rows (`id ASC FOR UPDATE`)
         # BEFORE acquiring `PasswordResetToken` locks so `confirm_password_reset` strictly
         # obeys `User (#2) -> UserSession (#3) -> PasswordResetToken (#4) -> Outbox (#5)`.
         if dialect_name == "postgresql" and target_user is not None:
@@ -2317,6 +2363,15 @@ def confirm_password_reset(
         if int(pw_upd_res.rowcount or 0) != 1:
             session.rollback()
             raise_uniform_reset_invalid()
+
+        for mfa_ch in locked_mfa_challenges:
+            mfa_ch.revoked_at = now
+            mfa_ch.revoked_reason = "password_reset"
+        for mfa_su in locked_mfa_stepups:
+            mfa_su.revoked_at = now
+            mfa_su.revoked_reason = "password_reset"
+        if locked_mfa_challenges or locked_mfa_stepups:
+            session.flush()
 
         revoked_sessions_count = revoke_user_sessions(
             session,

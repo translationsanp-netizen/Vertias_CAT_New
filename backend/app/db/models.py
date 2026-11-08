@@ -405,6 +405,376 @@ class PasswordResetDeliveryOutbox(Base):
     )
 
 
+class OrganisationMfaPolicy(Base):
+    """Organisation-scoped role-based mandatory MFA policy (P0-B WP-4).
+
+    Additive and empty (`[]`) by default so existing organisations are never silently
+    locked out upon schema upgrade until an authorized administrator configures roles.
+    """
+
+    __tablename__ = "organisation_mfa_policies"
+
+    organisation_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("organisations.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    require_mfa_roles_json: Mapped[list[str]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
+    updated_by_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class UserSessionMfaState(Base):
+    """Server-side record proving a `UserSession` satisfied MFA verification (P0-B WP-4)."""
+
+    __tablename__ = "user_session_mfa_states"
+    __table_args__ = (
+        CheckConstraint(
+            "mfa_method IN ('totp', 'recovery_code')",
+            name="ck_user_session_mfa_states_method",
+        ),
+        Index(
+            "ix_user_session_mfa_states_org_user",
+            "organisation_id",
+            "user_id",
+        ),
+    )
+
+    session_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("user_sessions.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    mfa_verified_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    mfa_method: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class UserMfaAuthenticator(Base):
+    """RFC 6238 TOTP authenticator registration encrypted at rest with AES-256-GCM (P0-B WP-4).
+
+    - Plaintext TOTP secrets are NEVER stored in database columns.
+    - `secret_nonce` + `secret_ciphertext` are bound via AEAD `AAD` to
+      `(organisation_id, user_id, id, key_version)`.
+    - `last_accepted_counter` enforces monotonic TOTP replay protection so a previously
+      accepted 30-second time step can never be re-accepted even under high concurrency.
+    """
+
+    __tablename__ = "user_mfa_authenticators"
+    __table_args__ = (
+        UniqueConstraint("user_id", "status", name="uq_user_mfa_auth_user_status"),
+        CheckConstraint(
+            "status IN ('pending', 'enabled')",
+            name="ck_user_mfa_auth_status",
+        ),
+        CheckConstraint(
+            "length(key_version) >= 1",
+            name="ck_user_mfa_auth_key_version_nonempty",
+        ),
+        CheckConstraint(
+            "algorithm IN ('SHA1', 'SHA256', 'SHA512')",
+            name="ck_user_mfa_auth_algorithm",
+        ),
+        CheckConstraint(
+            "digits IN (6, 8) AND period_seconds = 30 AND recovery_generation >= 0",
+            name="ck_user_mfa_auth_params",
+        ),
+        CheckConstraint(
+            "last_accepted_counter IS NULL OR last_accepted_counter >= 0",
+            name="ck_user_mfa_auth_counter_nonneg",
+        ),
+        CheckConstraint(
+            "((status = 'pending' AND pending_expires_at IS NOT NULL AND enrolled_at IS NULL) "
+            "OR (status = 'enabled' AND pending_expires_at IS NULL AND enrolled_at IS NOT NULL))",
+            name="ck_user_mfa_auth_status_lifecycle",
+        ),
+        Index(
+            "ix_user_mfa_auth_org_user_status",
+            "organisation_id",
+            "user_id",
+            "status",
+        ),
+        Index("ix_user_mfa_auth_key_version", "key_version"),
+        Index("ix_user_mfa_auth_pending_exp", "pending_expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    key_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    secret_nonce: Mapped[bytes] = deferred(mapped_column(LargeBinary, nullable=False))
+    secret_ciphertext: Mapped[bytes] = deferred(mapped_column(LargeBinary, nullable=False))
+    algorithm: Mapped[str] = mapped_column(String(16), nullable=False, default="SHA1")
+    digits: Mapped[int] = mapped_column(Integer, nullable=False, default=6)
+    period_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
+    last_accepted_counter: Mapped[int | None] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), nullable=True
+    )
+    recovery_generation: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    pending_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    enrolled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class UserMfaRecoveryCode(Base):
+    """One-way HMAC-SHA256 hashed single-use MFA recovery code ledger (P0-B WP-4)."""
+
+    __tablename__ = "user_mfa_recovery_codes"
+    __table_args__ = (
+        UniqueConstraint(
+            "authenticator_id",
+            "code_hmac",
+            name="uq_user_mfa_recovery_auth_hmac",
+        ),
+        CheckConstraint(
+            "length(code_hmac) = 64 AND generation_no >= 1",
+            name="ck_user_mfa_recovery_hmac_gen",
+        ),
+        Index(
+            "ix_user_mfa_recovery_user_active",
+            "organisation_id",
+            "user_id",
+            "consumed_at",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    authenticator_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("user_mfa_authenticators.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    generation_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    code_hmac: Mapped[str] = mapped_column(String(64), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class MfaLoginChallenge(Base):
+    """Short-lived pre-session MFA challenge ledger storing only 64-hex HMAC digests (P0-B WP-4).
+
+    Strictly isolated from `user_sessions`: possessing a challenge token never grants
+    authenticated access to any workspace, project, document, delivery, or admin API.
+    """
+
+    __tablename__ = "mfa_login_challenges"
+    __table_args__ = (
+        UniqueConstraint("challenge_hmac", name="uq_mfa_login_challenges_hmac"),
+        CheckConstraint(
+            "length(challenge_hmac) = 64",
+            name="ck_mfa_login_challenges_hmac_len",
+        ),
+        CheckConstraint(
+            "challenge_purpose IN ('mfa_verify', 'mfa_enroll')",
+            name="ck_mfa_login_challenges_purpose",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0 AND max_attempts >= 1",
+            name="ck_mfa_login_challenges_attempts",
+        ),
+        CheckConstraint(
+            "requested_ip_hmac IS NULL OR length(requested_ip_hmac) = 64",
+            name="ck_mfa_login_challenges_ip_hmac_len",
+        ),
+        CheckConstraint(
+            "expires_at > created_at",
+            name="ck_mfa_login_challenges_expiry_order",
+        ),
+        Index(
+            "ix_mfa_challenges_org_user_open",
+            "organisation_id",
+            "user_id",
+            "consumed_at",
+            "revoked_at",
+            "expires_at",
+        ),
+        Index("ix_mfa_challenges_expires_at", "expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    challenge_hmac: Mapped[str] = mapped_column(String(64), nullable=False)
+    challenge_purpose: Mapped[str] = mapped_column(String(24), nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    requested_ip_hmac: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ip_masked: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    user_agent_summary: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    consumed_method: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    revoked_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class MfaStepUpGrant(Base):
+    """Short-lived session/user/org-bound step-up authorization grant (P0-B WP-4)."""
+
+    __tablename__ = "mfa_step_up_grants"
+    __table_args__ = (
+        UniqueConstraint("token_hmac", name="uq_mfa_step_up_grants_hmac"),
+        CheckConstraint(
+            "length(token_hmac) = 64",
+            name="ck_mfa_step_up_grants_hmac_len",
+        ),
+        CheckConstraint(
+            "verified_method IN ('password', 'totp', 'recovery_code', "
+            "'password_and_totp', 'password_and_recovery_code')",
+            name="ck_mfa_step_up_grants_method",
+        ),
+        CheckConstraint(
+            "expires_at > created_at",
+            name="ck_mfa_step_up_grants_expiry_order",
+        ),
+        Index(
+            "ix_mfa_step_up_session_open",
+            "session_id",
+            "consumed_at",
+            "revoked_at",
+            "expires_at",
+        ),
+        Index(
+            "ix_mfa_step_up_org_user_open",
+            "organisation_id",
+            "user_id",
+            "consumed_at",
+            "revoked_at",
+        ),
+        Index("ix_mfa_step_up_expires_at", "expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    session_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("user_sessions.id", ondelete="CASCADE"), nullable=False
+    )
+    token_hmac: Mapped[str] = mapped_column(String(64), nullable=False)
+    scope: Mapped[str] = mapped_column(String(64), nullable=False, default="account_security")
+    verified_method: Mapped[str] = mapped_column(String(32), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    revoked_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class MfaRateLimitBucket(Base):
+    """Database-backed atomic MFA verification & step-up rate-limit buckets (P0-B WP-4)."""
+
+    __tablename__ = "mfa_rate_limit_buckets"
+    __table_args__ = (
+        UniqueConstraint("scope", "bucket_key", name="uq_mfa_rl_buckets_scope_key"),
+        CheckConstraint(
+            "scope IN ('challenge_ip', 'challenge_user_ip', 'stepup_user', 'stepup_ip')",
+            name="ck_mfa_rl_buckets_scope",
+        ),
+        CheckConstraint(
+            "length(bucket_key) = 64",
+            name="ck_mfa_rl_buckets_key_len",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0 AND blocked_count >= 0",
+            name="ck_mfa_rl_buckets_non_negative",
+        ),
+        Index("ix_mfa_rl_buckets_expires_at", "expires_at"),
+        Index("ix_mfa_rl_buckets_cooldown_until", "cooldown_until"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    scope: Mapped[str] = mapped_column(String(24), nullable=False)
+    bucket_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    blocked_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    window_started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    last_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    cooldown_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_blocked_audit_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
 class TranslationMemory(Base):
     __tablename__ = "translation_memories"
 

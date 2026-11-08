@@ -19,12 +19,20 @@ import hmac
 import secrets
 from typing import Any
 
-from sqlalchemy import Select, select, text, update
+from sqlalchemy import Select, exists, select, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app.config import Settings
-from app.db.models import User, UserSession, ensure_utc, utcnow
+from app.db.models import (
+    OrganisationMfaPolicy,
+    User,
+    UserMfaAuthenticator,
+    UserSession,
+    UserSessionMfaState,
+    ensure_utc,
+    utcnow,
+)
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.services.security_audit_service import sanitize_user_agent
 
@@ -535,18 +543,87 @@ def _raise_invalid_session_401() -> None:
     )
 
 
+def _enforce_org_mfa_policy_if_required(
+    session: Session,
+    *,
+    user: User,
+    raw_policy_roles: Any,
+    session_id: str | None,
+) -> None:
+    """Enforce organisation-level mandatory MFA policy on session & non-session actor resolution."""
+    if not raw_policy_roles:
+        return
+    required_roles = {str(r).strip().lower() for r in raw_policy_roles if r}
+    if user.role.strip().lower() not in required_roles:
+        return
+
+    with session.no_autoflush:
+        has_enabled_mfa = bool(
+            session.scalar(
+                select(
+                    exists().where(
+                        UserMfaAuthenticator.organisation_id == user.organisation_id,
+                        UserMfaAuthenticator.user_id == user.id,
+                        UserMfaAuthenticator.status == "enabled",
+                    )
+                )
+            )
+        )
+        session_mfa_verified = bool(
+            session_id
+            and session.scalar(
+                select(
+                    exists().where(
+                        UserSessionMfaState.session_id == session_id,
+                        UserSessionMfaState.organisation_id == user.organisation_id,
+                        UserSessionMfaState.user_id == user.id,
+                    )
+                )
+            )
+        )
+
+    if not has_enabled_mfa:
+        raise CatDomainError(
+            DiagnosticErrorCode.MFA_ENROLLMENT_REQUIRED,
+            f"Your organisation requires multi-factor authentication enrollment for the '{user.role}' role.",
+            stage=ProcessingStage.UPLOAD_STREAM,
+            http_status=403,
+            recovery_hint="Sign in via POST /api/v1/auth/login to complete mandatory MFA enrollment.",
+            diagnostics={
+                "mfa_required": True,
+                "mfa_enrollment_required": True,
+                "role": user.role,
+            },
+        )
+    if not session_mfa_verified:
+        raise CatDomainError(
+            DiagnosticErrorCode.MFA_CHALLENGE_REQUIRED,
+            f"Your organisation requires an MFA-verified session for the '{user.role}' role.",
+            stage=ProcessingStage.UPLOAD_STREAM,
+            http_status=403,
+            recovery_hint="Sign in via POST /api/v1/auth/login and complete multi-factor verification.",
+            diagnostics={
+                "mfa_required": True,
+                "mfa_enrollment_required": False,
+                "role": user.role,
+            },
+        )
+
+
 def resolve_actor(
     session: Session,
     settings: Settings,
     actor_header: str | None = None,
     authorization_header: str | None = None,
+    *,
+    allow_unverified_mfa_for_logout: bool = False,
 ) -> ActorContext:
     caller_had_transaction = session.in_transaction() or bool(
         session.new or session.dirty or session.deleted
     )
     bearer = extract_bearer_token(authorization_header)
     if bearer:
-        if bearer.startswith("tmucat_pwr_"):
+        if bearer.startswith(("tmucat_pwr_", "tmucat_mfac_", "tmucat_mfas_")):
             _raise_invalid_session_401()
         token_hash = _hash_session_token(bearer, settings.session_secret)
         with session.no_autoflush:
@@ -567,11 +644,17 @@ def resolve_actor(
                 _raise_invalid_session_401()
             assert sess_row is not None
 
-            user = session.scalar(
-                select(User)
+            user_pol_row = session.execute(
+                select(User, OrganisationMfaPolicy.require_mfa_roles_json)
+                .outerjoin(
+                    OrganisationMfaPolicy,
+                    OrganisationMfaPolicy.organisation_id == User.organisation_id,
+                )
                 .where(User.id == sess_row.user_id)
                 .execution_options(populate_existing=True)
-            )
+            ).first()
+            user = user_pol_row[0] if user_pol_row is not None else None
+            pol_roles = user_pol_row[1] if user_pol_row is not None else None
         if user is None or not user.is_active:
             raise CatDomainError(
                 DiagnosticErrorCode.AUTHORIZATION_DENIED,
@@ -582,6 +665,14 @@ def resolve_actor(
             )
         if user.organisation_id != sess_row.organisation_id:
             _raise_invalid_session_401()
+
+        if not allow_unverified_mfa_for_logout:
+            _enforce_org_mfa_policy_if_required(
+                session,
+                user=user,
+                raw_policy_roles=pol_roles,
+                session_id=sess_row.id,
+            )
 
         if not touch_session_activity_if_due(
             session,
@@ -617,11 +708,17 @@ def resolve_actor(
         actor_header if (actor_header and settings.allow_dev_actor_header) else settings.default_admin_id
     )
     with session.no_autoflush:
-        user = session.scalar(
-            select(User)
+        user_pol_row = session.execute(
+            select(User, OrganisationMfaPolicy.require_mfa_roles_json)
+            .outerjoin(
+                OrganisationMfaPolicy,
+                OrganisationMfaPolicy.organisation_id == User.organisation_id,
+            )
             .where(User.id == target_user_id)
             .execution_options(populate_existing=True)
-        )
+        ).first()
+        user = user_pol_row[0] if user_pol_row is not None else None
+        pol_roles = user_pol_row[1] if user_pol_row is not None else None
     if user is None:
         raise CatDomainError(
             DiagnosticErrorCode.AUTHORIZATION_DENIED,
@@ -637,6 +734,13 @@ def resolve_actor(
             stage=ProcessingStage.UPLOAD_STREAM,
             http_status=403,
             recovery_hint="Contact a workspace administrator.",
+        )
+    if not allow_unverified_mfa_for_logout:
+        _enforce_org_mfa_policy_if_required(
+            session,
+            user=user,
+            raw_policy_roles=pol_roles,
+            session_id=None,
         )
     return ActorContext(
         user_id=user.id,
@@ -746,6 +850,19 @@ def revalidate_live_actor(
         ):
             session.rollback()
             _raise_invalid_session_401()
+
+    with session.no_autoflush:
+        live_pol = session.get(OrganisationMfaPolicy, live_user.organisation_id)
+    try:
+        _enforce_org_mfa_policy_if_required(
+            session,
+            user=live_user,
+            raw_policy_roles=(live_pol.require_mfa_roles_json if live_pol else None),
+            session_id=actor.session_id if actor.auth_method == "session" else None,
+        )
+    except CatDomainError:
+        session.rollback()
+        raise
 
     return ActorContext(
         user_id=live_user.id,

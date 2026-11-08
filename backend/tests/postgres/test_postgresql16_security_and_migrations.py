@@ -179,14 +179,21 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0011_p0b_wp3_password_reset"
+            assert rev == "0012_p0b_wp4_enterprise_mfa"
 
             tables = set(inspect(conn).get_table_names())
-            assert len(tables - {"alembic_version"}) == 35
+            assert len(tables - {"alembic_version"}) == 42
             assert {
                 "organisations",
                 "users",
                 "user_sessions",
+                "user_session_mfa_states",
+                "organisation_mfa_policies",
+                "user_mfa_authenticators",
+                "user_mfa_recovery_codes",
+                "mfa_login_challenges",
+                "mfa_step_up_grants",
+                "mfa_rate_limit_buckets",
                 "auth_security_events",
                 "login_rate_limit_buckets",
                 "password_reset_tokens",
@@ -263,8 +270,8 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0011_p0b_wp3_password_reset"
-            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 35
+            assert rev2 == "0012_p0b_wp4_enterprise_mfa"
+            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 42
     finally:
         engine3.dispose()
 
@@ -2213,18 +2220,20 @@ def test_pg16_wp3_f04_orchestrated_retention_cleanup_lock_hierarchy_and_races(
     )
     app = create_app(settings, password_reset_delivery_adapter=adapter)
 
-    # Canonical hierarchy table levels:
-    # 1: password_reset_rate_limit_buckets
-    # 2: users
-    # 3: user_sessions
-    # 4: password_reset_tokens
-    # 5: password_reset_delivery_outbox
+    # Canonical hierarchy table levels (WP-3 + WP-4 unified hierarchy):
     table_levels = {
         "password_reset_rate_limit_buckets": 1,
+        "mfa_rate_limit_buckets": 1,
         "users": 2,
-        "user_sessions": 3,
-        "password_reset_tokens": 4,
-        "password_reset_delivery_outbox": 5,
+        "mfa_login_challenges": 3,
+        "mfa_step_up_grants": 4,
+        "user_mfa_authenticators": 5,
+        "user_mfa_recovery_codes": 6,
+        "user_sessions": 7,
+        "user_session_mfa_states": 8,
+        "password_reset_tokens": 9,
+        "password_reset_delivery_outbox": 10,
+        "organisation_mfa_policies": 11,
     }
     lock_stmt_patterns: list[tuple[re.Pattern[str], str]] = [
         (

@@ -22,13 +22,21 @@ import type {
   AdminDiagnosticsResponse,
   AuditEventItem,
   AuthMeResponse,
+  MfaEnrollmentStartResponse,
+  MfaStatusResponse,
+  OrgMfaPolicyResponse,
   ProjectSummary,
   QaOverviewResponse,
   ReportsSummaryResponse,
   SecurityAuditEventItem,
   UserProfile,
+  UserRole,
   UserSessionItem,
 } from "../types/cat";
+import {
+  LocalMfaQrSetupPanel,
+  OneTimeRecoveryCodesPanel,
+} from "./MfaQrAndRecoveryCard";
 
 /* ═══════════════════════════════════════════════════════════════════════════
    CROSS-PROJECT QUALITY ASSURANCE CENTER (/qa — Area H)
@@ -423,6 +431,29 @@ export const SettingsView: React.FC<{
   const [idleTimeoutSeconds, setIdleTimeoutSeconds] = useState<number>(12 * 3600);
   const [sessionsBusy, setSessionsBusy] = useState<boolean>(false);
 
+  // Ephemeral React-only MFA management state (never persisted to localStorage)
+  const [mfaStatus, setMfaStatus] = useState<MfaStatusResponse | null>(null);
+  const [mfaActionMode, setMfaActionMode] = useState<
+    null | "enable_stepup" | "enable_qr" | "regenerate_stepup" | "disable_stepup"
+  >(null);
+  const [mfaStepUpSecretInput, setMfaStepUpSecretInput] = useState("");
+  const [mfaStepUpToken, setMfaStepUpToken] = useState<string | null>(null);
+  const [mfaEnrollSetup, setMfaEnrollSetup] = useState<MfaEnrollmentStartResponse | null>(null);
+  const [mfaEnrollCode, setMfaEnrollCode] = useState("");
+  const [mfaOneTimeRecoveryCodes, setMfaOneTimeRecoveryCodes] = useState<string[] | null>(null);
+  const [mfaBusy, setMfaBusy] = useState(false);
+
+  const loadMfaStatus = useCallback(async () => {
+    try {
+      const st = await api.getMfaStatus();
+      if (st && typeof st.mfa_enabled === "boolean") {
+        setMfaStatus(st);
+      }
+    } catch {
+      // Degrade cleanly in partial test mocks without `/api/v1/auth/mfa/status`
+    }
+  }, []);
+
   const loadSessions = useCallback(async () => {
     try {
       const res = await api.listMySessions();
@@ -448,7 +479,8 @@ export const SettingsView: React.FC<{
 
   useEffect(() => {
     void loadSessions();
-  }, [loadSessions]);
+    void loadMfaStatus();
+  }, [loadSessions, loadMfaStatus]);
 
   return (
     <div className="page-container">
@@ -577,6 +609,350 @@ export const SettingsView: React.FC<{
               </tbody>
             </table>
           </div>
+        </div>
+      </div>
+
+      {/* P0-B WP-4: Enterprise Multi-Factor Authentication (RFC 6238 TOTP) */}
+      <div className="card" style={{ marginTop: 16 }} data-testid="settings-mfa-card">
+        <div
+          className="card-header"
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <div>
+            <h2 className="card-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <ShieldCheck size={15} /> Multi-Factor Authentication (RFC 6238 TOTP)
+            </h2>
+            <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+              Protect your workspace account with a 6-digit authenticator app and 10 single-use
+              recovery codes.
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <span
+              className={
+                (mfaStatus?.mfa_enabled ?? auth?.user.mfa_enabled)
+                  ? "badge badge-success"
+                  : "badge badge-warning"
+              }
+              data-testid="settings-mfa-status-badge"
+            >
+              {(mfaStatus?.mfa_enabled ?? auth?.user.mfa_enabled) ? "MFA Enabled" : "MFA Disabled"}
+            </span>
+            {(mfaStatus?.mfa_required_by_org ?? auth?.user.mfa_required_by_org) && (
+              <span className="badge badge-blue" data-testid="settings-mfa-required-badge">
+                Required by Organization Policy
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          {mfaOneTimeRecoveryCodes ? (
+            <OneTimeRecoveryCodesPanel
+              codes={mfaOneTimeRecoveryCodes}
+              onAcknowledge={() => {
+                setMfaOneTimeRecoveryCodes(null);
+              }}
+            />
+          ) : mfaActionMode === "enable_qr" && mfaEnrollSetup ? (
+            <LocalMfaQrSetupPanel
+              otpauthUri={mfaEnrollSetup.otpauth_uri}
+              secret={mfaEnrollSetup.secret}
+              accountName={mfaEnrollSetup.account_name}
+              issuer={mfaEnrollSetup.issuer}
+              code={mfaEnrollCode}
+              onCodeChange={setMfaEnrollCode}
+              busy={mfaBusy}
+              onCancel={() => {
+                setMfaActionMode(null);
+                setMfaEnrollSetup(null);
+                setMfaEnrollCode("");
+                setMfaStepUpToken(null);
+              }}
+              onConfirm={async (e) => {
+                e.preventDefault();
+                if (!mfaStepUpToken || mfaEnrollCode.length !== 6) return;
+                setMfaBusy(true);
+                setErrMsg(null);
+                setSavedMsg(null);
+                try {
+                  const confirmed = await api.confirmMfaEnrollment({
+                    step_up_token: mfaStepUpToken,
+                    code: mfaEnrollCode,
+                  });
+                  setMfaActionMode(null);
+                  setMfaEnrollSetup(null);
+                  setMfaEnrollCode("");
+                  setMfaStepUpToken(null);
+                  setMfaOneTimeRecoveryCodes(confirmed.recovery_codes);
+                  setSavedMsg(
+                    `Multi-Factor Authentication enabled. Revoked ${confirmed.revoked_other_sessions_count} other active session(s).`
+                  );
+                  await Promise.all([loadMfaStatus(), loadSessions(), onProfileSaved()]);
+                } catch (err) {
+                  setErrMsg(
+                    err instanceof Error
+                      ? err.message
+                      : "Invalid 6-digit authenticator code. Please verify and try again."
+                  );
+                } finally {
+                  setMfaBusy(false);
+                }
+              }}
+            />
+          ) : mfaActionMode === "enable_stepup" ? (
+            <form
+              data-testid="settings-mfa-stepup-form"
+              style={{ display: "flex", gap: 8, alignItems: "flex-end", flexWrap: "wrap" }}
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!mfaStepUpSecretInput) return;
+                setMfaBusy(true);
+                setErrMsg(null);
+                setSavedMsg(null);
+                try {
+                  const su = await api.verifyMfaStepUp({
+                    current_password: mfaStepUpSecretInput,
+                    scope: "mfa_enroll",
+                  });
+                  setMfaStepUpSecretInput("");
+                  const setup = await api.startMfaEnrollment({
+                    step_up_token: su.step_up_token,
+                  });
+                  setMfaStepUpToken(su.step_up_token);
+                  setMfaEnrollSetup(setup);
+                  setMfaEnrollCode("");
+                  setMfaActionMode("enable_qr");
+                } catch (err) {
+                  setErrMsg(
+                    err instanceof Error
+                      ? err.message
+                      : "Could not verify password for MFA enrollment."
+                  );
+                } finally {
+                  setMfaBusy(false);
+                }
+              }}
+            >
+              <div>
+                <label className="field-label" htmlFor="settings-mfa-stepup-password">
+                  Confirm Current Password to Begin MFA Setup
+                </label>
+                <input
+                  id="settings-mfa-stepup-password"
+                  data-testid="settings-mfa-stepup-input"
+                  type="password"
+                  className="input"
+                  style={{ width: 260 }}
+                  placeholder="Enter current password"
+                  value={mfaStepUpSecretInput}
+                  onChange={(e) => setMfaStepUpSecretInput(e.target.value)}
+                  disabled={mfaBusy}
+                  required
+                />
+              </div>
+              <button type="submit" className="btn btn-primary" disabled={mfaBusy}>
+                {mfaBusy ? "Verifying…" : "Continue to QR Setup"}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setMfaActionMode(null);
+                  setMfaStepUpSecretInput("");
+                }}
+                disabled={mfaBusy}
+              >
+                Cancel
+              </button>
+            </form>
+          ) : mfaActionMode === "regenerate_stepup" || mfaActionMode === "disable_stepup" ? (
+            <form
+              data-testid="settings-mfa-stepup-form"
+              style={{ display: "flex", gap: 8, alignItems: "flex-end", flexWrap: "wrap" }}
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const code = mfaStepUpSecretInput.trim();
+                if (!code) return;
+                setMfaBusy(true);
+                setErrMsg(null);
+                setSavedMsg(null);
+                try {
+                  const scope =
+                    mfaActionMode === "regenerate_stepup"
+                      ? "mfa_recovery_regenerate"
+                      : "mfa_disable";
+                  const su = await api.verifyMfaStepUp({ code, scope });
+                  setMfaStepUpSecretInput("");
+                  if (mfaActionMode === "regenerate_stepup") {
+                    const regen = await api.regenerateMfaRecoveryCodes(su.step_up_token);
+                    setMfaActionMode(null);
+                    setMfaOneTimeRecoveryCodes(regen.recovery_codes);
+                    setSavedMsg(
+                      "Generated 10 new single-use recovery codes. All prior recovery codes were invalidated."
+                    );
+                    await loadMfaStatus();
+                  } else {
+                    const dis = await api.disableMfa(su.step_up_token);
+                    setMfaActionMode(null);
+                    setSavedMsg(
+                      `Multi-Factor Authentication disabled. Revoked ${dis.revoked_other_sessions_count} other active session(s).`
+                    );
+                    await Promise.all([loadMfaStatus(), loadSessions(), onProfileSaved()]);
+                  }
+                } catch (err) {
+                  setErrMsg(
+                    err instanceof Error
+                      ? err.message
+                      : "Step-up verification failed. Enter a valid 6-digit code or recovery code."
+                  );
+                } finally {
+                  setMfaBusy(false);
+                }
+              }}
+            >
+              <div>
+                <label className="field-label" htmlFor="settings-mfa-stepup-code">
+                  {mfaActionMode === "regenerate_stepup"
+                    ? "Enter 6-Digit Authenticator Code (or Recovery Code) to Regenerate Recovery Codes"
+                    : "Enter 6-Digit Authenticator Code (or Recovery Code) to Disable MFA"}
+                </label>
+                <input
+                  id="settings-mfa-stepup-code"
+                  data-testid="settings-mfa-stepup-input"
+                  type="text"
+                  className="input"
+                  style={{ width: 260, fontFamily: "monospace" }}
+                  placeholder="6-digit code or XXXX-XXXX-XXXX"
+                  value={mfaStepUpSecretInput}
+                  onChange={(e) => setMfaStepUpSecretInput(e.target.value)}
+                  disabled={mfaBusy}
+                  required
+                />
+              </div>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                data-testid="settings-mfa-stepup-submit-btn"
+                disabled={mfaBusy}
+              >
+                {mfaBusy
+                  ? "Verifying…"
+                  : mfaActionMode === "regenerate_stepup"
+                    ? "Confirm & Regenerate Codes"
+                    : "Confirm & Disable MFA"}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setMfaActionMode(null);
+                  setMfaStepUpSecretInput("");
+                }}
+                disabled={mfaBusy}
+              >
+                Cancel
+              </button>
+            </form>
+          ) : (mfaStatus?.mfa_enabled ?? auth?.user.mfa_enabled) ? (
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 12,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ fontSize: 13 }}>
+                <div>
+                  <strong>Remaining Single-Use Recovery Codes:</strong>{" "}
+                  <span data-testid="settings-mfa-remaining-codes">
+                    {mfaStatus?.remaining_recovery_codes ?? "—"}
+                  </span>{" "}
+                  / 10
+                  {typeof mfaStatus?.remaining_recovery_codes === "number" &&
+                    mfaStatus.remaining_recovery_codes <= 2 && (
+                      <span className="badge badge-danger" style={{ marginLeft: 8 }}>
+                        Low — Regenerate Soon
+                      </span>
+                    )}
+                </div>
+                {mfaStatus?.enrolled_at && (
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+                    Enrolled on {new Date(mfaStatus.enrolled_at).toLocaleString()}
+                  </div>
+                )}
+              </div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  data-testid="settings-mfa-regenerate-btn"
+                  onClick={() => {
+                    setErrMsg(null);
+                    setSavedMsg(null);
+                    setMfaStepUpSecretInput("");
+                    setMfaActionMode("regenerate_stepup");
+                  }}
+                >
+                  Regenerate Recovery Codes
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  data-testid="settings-mfa-disable-btn"
+                  disabled={Boolean(mfaStatus?.mfa_required_by_org ?? auth?.user.mfa_required_by_org)}
+                  title={
+                    (mfaStatus?.mfa_required_by_org ?? auth?.user.mfa_required_by_org)
+                      ? "Your organization requires MFA for your role."
+                      : "Disable Multi-Factor Authentication"
+                  }
+                  onClick={() => {
+                    setErrMsg(null);
+                    setSavedMsg(null);
+                    setMfaStepUpSecretInput("");
+                    setMfaActionMode("disable_stepup");
+                  }}
+                >
+                  Disable MFA
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 12,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+                Authenticator MFA is not currently enabled on your account.
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary"
+                data-testid="settings-mfa-enable-btn"
+                onClick={() => {
+                  setErrMsg(null);
+                  setSavedMsg(null);
+                  setMfaStepUpSecretInput("");
+                  setMfaActionMode("enable_stepup");
+                }}
+              >
+                Enable Authenticator MFA
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -724,6 +1100,19 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
   const [uRole, setURole] = useState("translator");
   const [uPassword, setUPassword] = useState("");
 
+  // Ephemeral React-only Organization MFA Policy & Admin MFA Reset state
+  const [orgMfaPolicy, setOrgMfaPolicy] = useState<OrgMfaPolicyResponse | null>(null);
+  const [draftRequiredMfaRoles, setDraftRequiredMfaRoles] = useState<UserRole[]>([]);
+  const [adminSelfMfaEnabled, setAdminSelfMfaEnabled] = useState<boolean>(false);
+  const [policyStepUpPromptOpen, setPolicyStepUpOpen] = useState<boolean>(false);
+  const [policyStepUpCredential, setPolicyStepUpCredential] = useState<string>("");
+  const [policyBusy, setPolicyBusy] = useState<boolean>(false);
+
+  const [resetMfaTarget, setResetMfaTarget] = useState<UserProfile | null>(null);
+  const [resetMfaReason, setResetMfaReason] = useState<string>("");
+  const [resetMfaStepUpCredential, setResetMfaStepUpCredential] = useState<string>("");
+  const [resetMfaBusy, setResetMfaBusy] = useState<boolean>(false);
+
   const isAdmin = isOrgAdminRole(currentRole);
   const isPlatformOperator = currentRole === "platform_admin";
 
@@ -758,11 +1147,20 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
       setAudits(Array.isArray(aRes?.items) ? aRes.items : []);
       setIntegration(intRes);
       if (isAdmin) {
-        const [diag] = await Promise.all([
+        const [diag, pol, selfMfa] = await Promise.all([
           api.adminGetDiagnostics(),
+          api.adminGetMfaPolicy().catch(() => null),
+          api.getMfaStatus().catch(() => null),
           loadSecurityAudit(),
         ]);
         setDiagnostics(diag);
+        if (pol && Array.isArray(pol.require_mfa_roles)) {
+          setOrgMfaPolicy(pol);
+          setDraftRequiredMfaRoles(pol.require_mfa_roles);
+        }
+        if (selfMfa && typeof selfMfa.mfa_enabled === "boolean") {
+          setAdminSelfMfaEnabled(selfMfa.mfa_enabled);
+        }
       }
       setError(null);
     } catch (err) {
@@ -853,6 +1251,7 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
                     <th>Name & Email</th>
                     <th>Role</th>
                     <th>Status</th>
+                    <th>MFA</th>
                     {isAdmin && <th>Governance</th>}
                   </tr>
                 </thead>
@@ -903,6 +1302,17 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
                             {u.is_active ? "Active" : "Deactivated"}
                           </span>
                         </td>
+                        <td>
+                          {u.mfa_enabled ? (
+                            <span className="badge badge-success">MFA Enabled</span>
+                          ) : u.mfa_required_by_org ? (
+                            <span className="badge badge-warning">Required (Unenrolled)</span>
+                          ) : (
+                            <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                              Not Enabled
+                            </span>
+                          )}
+                        </td>
                         {isAdmin && (
                           <td>
                             {canGovernTarget ? (
@@ -944,6 +1354,23 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
                                 >
                                   Revoke Sessions
                                 </button>
+                                {u.mfa_enabled && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-xs"
+                                    data-testid={`admin-reset-mfa-btn-${u.id}`}
+                                    aria-label={`Reset MFA for ${u.display_name}`}
+                                    onClick={() => {
+                                      setAdminBanner(null);
+                                      setError(null);
+                                      setResetMfaTarget(u);
+                                      setResetMfaReason("");
+                                      setResetMfaStepUpCredential("");
+                                    }}
+                                  >
+                                    Reset MFA
+                                  </button>
+                                )}
                               </div>
                             ) : (
                               <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
@@ -958,9 +1385,288 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
                 </tbody>
               </table>
             </div>
+            {resetMfaTarget && isAdmin && (
+              <div
+                data-testid="admin-reset-mfa-dialog"
+                style={{
+                  borderTop: "1px solid var(--border)",
+                  padding: 16,
+                  background: "#fffbeb",
+                }}
+              >
+                <div style={{ fontWeight: 700, fontSize: 13.5, marginBottom: 4 }}>
+                  Reset Multi-Factor Authentication for {resetMfaTarget.display_name} (
+                  {resetMfaTarget.email})
+                </div>
+                <p style={{ fontSize: 12, color: "#92400e", margin: "0 0 10px 0" }}>
+                  This immediately invalidates their TOTP authenticator, recovery codes, pending
+                  challenges, and revokes all active sessions.
+                </p>
+                <form
+                  style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "flex-end" }}
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (resetMfaReason.trim().length < 5 || !resetMfaStepUpCredential.trim()) {
+                      setError(
+                        "Provide a verification reason (min 5 chars) and your step-up credential."
+                      );
+                      return;
+                    }
+                    setResetMfaBusy(true);
+                    setError(null);
+                    setAdminBanner(null);
+                    try {
+                      const su = await api.verifyMfaStepUp(
+                        adminSelfMfaEnabled
+                          ? { code: resetMfaStepUpCredential.trim(), scope: "admin_mfa_reset" }
+                          : {
+                              current_password: resetMfaStepUpCredential,
+                              scope: "admin_mfa_reset",
+                            }
+                      );
+                      const res = await api.adminResetUserMfa(
+                        resetMfaTarget.id,
+                        resetMfaReason.trim(),
+                        su.step_up_token
+                      );
+                      const targetName = resetMfaTarget.display_name;
+                      setResetMfaTarget(null);
+                      setResetMfaReason("");
+                      setResetMfaStepUpCredential("");
+                      setAdminBanner(
+                        `Reset MFA for ${targetName} and revoked ${res.revoked_sessions_count} active session(s).`
+                      );
+                      await load();
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : "MFA reset denied.");
+                    } finally {
+                      setResetMfaBusy(false);
+                    }
+                  }}
+                >
+                  <div style={{ flex: 1, minWidth: 220 }}>
+                    <label className="field-label" htmlFor="admin-reset-mfa-reason">
+                      Verified Recovery Reason (min 5 chars)
+                    </label>
+                    <input
+                      id="admin-reset-mfa-reason"
+                      data-testid="admin-reset-mfa-reason-input"
+                      className="input"
+                      placeholder="e.g., Lost device verified via helpdesk ticket #481"
+                      value={resetMfaReason}
+                      onChange={(e) => setResetMfaReason(e.target.value)}
+                      disabled={resetMfaBusy}
+                      required
+                    />
+                  </div>
+                  <div style={{ minWidth: 200 }}>
+                    <label className="field-label" htmlFor="admin-reset-mfa-stepup">
+                      {adminSelfMfaEnabled
+                        ? "Your 6-Digit MFA Code"
+                        : "Your Current Admin Password"}
+                    </label>
+                    <input
+                      id="admin-reset-mfa-stepup"
+                      data-testid="admin-reset-mfa-stepup-input"
+                      type={adminSelfMfaEnabled ? "text" : "password"}
+                      className="input"
+                      placeholder={adminSelfMfaEnabled ? "000000" : "Admin password"}
+                      value={resetMfaStepUpCredential}
+                      onChange={(e) => setResetMfaStepUpCredential(e.target.value)}
+                      disabled={resetMfaBusy}
+                      required
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    data-testid="admin-reset-mfa-confirm-btn"
+                    disabled={resetMfaBusy}
+                  >
+                    {resetMfaBusy ? "Resetting…" : "Confirm MFA Reset"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      setResetMfaTarget(null);
+                      setResetMfaReason("");
+                      setResetMfaStepUpCredential("");
+                    }}
+                    disabled={resetMfaBusy}
+                  >
+                    Cancel
+                  </button>
+                </form>
+              </div>
+            )}
           </div>
 
           {isAdmin && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <div className="card" data-testid="admin-mfa-policy-card">
+                <div className="card-header">
+                  <h2 className="card-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <ShieldCheck size={15} /> Organization MFA Policy
+                  </h2>
+                </div>
+                <div className="card-body">
+                  <p style={{ fontSize: 12, color: "var(--text-secondary)", margin: "0 0 10px 0" }}>
+                    Select workspace roles that must enroll and verify RFC 6238 MFA before obtaining
+                    an authenticated workspace session.
+                  </p>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 12 }}>
+                    {(
+                      [
+                        ...(isPlatformOperator
+                          ? (["platform_admin"] as UserRole[])
+                          : ([] as UserRole[])),
+                        "admin",
+                        "pm",
+                        "reviewer",
+                        "translator",
+                        "client",
+                      ] as UserRole[]
+                    ).map((roleItem) => {
+                      const checked = draftRequiredMfaRoles.includes(roleItem);
+                      return (
+                        <label
+                          key={roleItem}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 8,
+                            fontSize: 13,
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            data-testid={`admin-mfa-role-checkbox-${roleItem}`}
+                            checked={checked}
+                            onChange={(e) => {
+                              setDraftRequiredMfaRoles((prev) =>
+                                e.target.checked
+                                  ? Array.from(new Set([...prev, roleItem]))
+                                  : prev.filter((r) => r !== roleItem)
+                              );
+                            }}
+                          />
+                          <span>
+                            Require MFA for <code>{roleItem}</code>
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+
+                  {!policyStepUpPromptOpen ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      data-testid="admin-mfa-policy-save-btn"
+                      style={{ width: "100%" }}
+                      onClick={() => {
+                        setError(null);
+                        setAdminBanner(null);
+                        setPolicyStepUpCredential("");
+                        setPolicyStepUpOpen(true);
+                      }}
+                    >
+                      Save MFA Policy…
+                    </button>
+                  ) : (
+                    <form
+                      data-testid="admin-mfa-policy-stepup-form"
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        if (!policyStepUpCredential.trim()) return;
+                        setPolicyBusy(true);
+                        setError(null);
+                        setAdminBanner(null);
+                        try {
+                          const su = await api.verifyMfaStepUp(
+                            adminSelfMfaEnabled
+                              ? {
+                                  code: policyStepUpCredential.trim(),
+                                  scope: "admin_mfa_policy",
+                                }
+                              : {
+                                  current_password: policyStepUpCredential,
+                                  scope: "admin_mfa_policy",
+                                }
+                          );
+                          const updated = await api.adminUpdateMfaPolicy(
+                            draftRequiredMfaRoles,
+                            su.step_up_token
+                          );
+                          setOrgMfaPolicy(updated);
+                          setDraftRequiredMfaRoles(updated.require_mfa_roles);
+                          setPolicyStepUpOpen(false);
+                          setPolicyStepUpCredential("");
+                          setAdminBanner(
+                            updated.require_mfa_roles.length > 0
+                              ? `Organization MFA policy updated (required roles: ${updated.require_mfa_roles.join(", ")}).`
+                              : "Organization MFA policy updated (optional for all roles)."
+                          );
+                          await load();
+                        } catch (err) {
+                          setError(
+                            err instanceof Error ? err.message : "Could not update MFA policy."
+                          );
+                        } finally {
+                          setPolicyBusy(false);
+                        }
+                      }}
+                    >
+                      <label className="field-label" htmlFor="admin-mfa-policy-stepup-input">
+                        {adminSelfMfaEnabled
+                          ? "Enter Your 6-Digit MFA Code to Confirm Policy"
+                          : "Enter Your Admin Password to Confirm Policy"}
+                      </label>
+                      <input
+                        id="admin-mfa-policy-stepup-input"
+                        data-testid="admin-mfa-policy-stepup-input"
+                        type={adminSelfMfaEnabled ? "text" : "password"}
+                        className="input"
+                        style={{ marginBottom: 8 }}
+                        placeholder={adminSelfMfaEnabled ? "000000" : "Admin password"}
+                        value={policyStepUpCredential}
+                        onChange={(e) => setPolicyStepUpCredential(e.target.value)}
+                        disabled={policyBusy}
+                        required
+                      />
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          type="submit"
+                          className="btn btn-primary"
+                          data-testid="admin-mfa-policy-confirm-btn"
+                          style={{ flex: 1 }}
+                          disabled={policyBusy}
+                        >
+                          {policyBusy ? "Saving…" : "Confirm"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => {
+                            setPolicyStepUpOpen(false);
+                            setPolicyStepUpCredential("");
+                          }}
+                          disabled={policyBusy}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                  {orgMfaPolicy?.updated_at && (
+                    <div style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 8 }}>
+                      Last updated {new Date(orgMfaPolicy.updated_at).toLocaleString()}
+                    </div>
+                  )}
+                </div>
+              </div>
+
             <div className="card">
               <div className="card-header">
                 <h2 className="card-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -1040,6 +1746,7 @@ export const AdminView: React.FC<{ currentRole: string }> = ({ currentRole }) =>
                   <Plus size={14} /> Create Account
                 </button>
               </form>
+            </div>
             </div>
           )}
         </div>
