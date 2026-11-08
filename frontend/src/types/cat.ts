@@ -46,6 +46,9 @@ export interface UserProfile {
     show_whitespace_marks?: boolean;
   };
   created_at?: string | null;
+  mfa_enabled?: boolean;
+  mfa_enrolled_at?: string | null;
+  mfa_required_by_org?: boolean;
 }
 
 export interface ActorSummary {
@@ -69,12 +72,100 @@ export interface AuthMeResponse {
 }
 
 export interface LoginResponse {
+  status?: "authenticated";
+  mfa_required?: false;
+  mfa_enrollment_required?: false;
   access_token: string;
   token_type: "bearer" | string;
   session_id?: string;
   expires_at: string;
   idle_expires_at?: string;
   user: UserProfile;
+}
+
+export interface LoginMfaChallengeResponse {
+  status: "mfa_required" | "mfa_enrollment_required";
+  mfa_required: true;
+  mfa_enrollment_required: boolean;
+  challenge_token: string;
+  challenge_expires_at: string;
+  expires_in_seconds: number;
+  methods: string[];
+}
+
+export type LoginUnionResponse = LoginResponse | LoginMfaChallengeResponse;
+
+export interface MfaStatusResponse {
+  mfa_enabled: boolean;
+  enrolled_at: string | null;
+  key_version: string | null;
+  remaining_recovery_codes: number;
+  mfa_required_by_org: boolean;
+  org_required_roles: UserRole[];
+  pending_enrollment: boolean;
+  pending_expires_at: string | null;
+}
+
+export interface MfaStepUpResponse {
+  status: "step_up_verified";
+  step_up_token: string;
+  scope: string;
+  expires_at: string;
+  expires_in_seconds: number;
+}
+
+export interface MfaEnrollmentStartResponse {
+  status: "enrollment_pending";
+  authenticator_id: string;
+  secret: string;
+  otpauth_uri: string;
+  issuer: string;
+  account_name: string;
+  digits: number;
+  period_seconds: number;
+  algorithm: string;
+  expires_at: string;
+}
+
+export interface MfaEnrollmentConfirmResponse {
+  status: "mfa_enabled";
+  enrolled_at: string;
+  recovery_codes: string[];
+  recovery_codes_count: number;
+  revoked_other_sessions_count: number;
+  access_token?: string;
+  token_type?: string;
+  session_id?: string;
+  expires_at?: string;
+  idle_expires_at?: string;
+  user?: UserProfile;
+}
+
+export interface MfaRecoveryRegenerateResponse {
+  status: "recovery_codes_regenerated";
+  recovery_codes: string[];
+  recovery_codes_count: number;
+}
+
+export interface MfaDisableResponse {
+  status: "mfa_disabled";
+  revoked_other_sessions_count: number;
+}
+
+export interface OrgMfaPolicyResponse {
+  organisation_id: string;
+  require_mfa_roles: UserRole[];
+  available_roles: UserRole[];
+  updated_by_user_id: string | null;
+  updated_at: string | null;
+}
+
+export interface AdminResetMfaResponse {
+  status: "mfa_reset";
+  user_id: string;
+  revoked_sessions_count: number;
+  had_mfa_enabled: boolean;
+  mfa_re_enrollment_required: boolean;
 }
 
 export interface UserSessionItem {

@@ -75,8 +75,13 @@ class LoginBucketKeys:
 @dataclass(frozen=True)
 class AuthenticatedLoginResult:
     user: User
-    raw_token: str
-    session_row: UserSession
+    raw_token: str | None = None
+    session_row: UserSession | None = None
+    mfa_required: bool = False
+    mfa_enrollment_required: bool = False
+    challenge_token: str | None = None
+    challenge_expires_at: datetime | None = None
+    challenge_expires_in_seconds: int | None = None
 
 
 def _derive_rl_subkey(settings: Settings, domain_label: bytes) -> bytes:
@@ -763,7 +768,7 @@ def authenticate_with_login_abuse_protection(
                     .execution_options(populate_existing=True)
                 )
                 if session.get_bind().dialect.name == "postgresql":
-                    if needs_scrypt_rehash(candidate_pw_hash):
+                    if password_matched or needs_scrypt_rehash(candidate_pw_hash):
                         user_stmt = user_stmt.with_for_update()
                     else:
                         user_stmt = user_stmt.with_for_update(read=True)
@@ -1002,6 +1007,33 @@ def authenticate_with_login_abuse_protection(
         if needs_scrypt_rehash(live_user.password_hash):
             live_user.password_hash = hash_password(raw_password)
             rehashed_to_canonical = True
+
+        # WP-4 Pre-Session MFA Gate: if the user has MFA enabled OR their organisation policy
+        # requires MFA for their role, issue a short-lived digest-only challenge (`L3`) and
+        # NEVER create a usable `UserSession` (`L7`) before MFA completion.
+        from app.services.mfa_service import evaluate_login_mfa_gate_in_tx
+
+        mfa_challenge = evaluate_login_mfa_gate_in_tx(
+            session,
+            settings,
+            user=live_user,
+            req_meta=req_meta,
+            canonical_ip=canonical_ip,
+            now=phase3_now,
+        )
+        if mfa_challenge is not None:
+            _maybe_opportunistic_cleanup(session, settings, phase3_now)
+            session.commit()
+            return AuthenticatedLoginResult(
+                user=live_user,
+                raw_token=None,
+                session_row=None,
+                mfa_required=True,
+                mfa_enrollment_required=(mfa_challenge.challenge_purpose == "mfa_enroll"),
+                challenge_token=mfa_challenge.raw_token,
+                challenge_expires_at=mfa_challenge.expires_at,
+                challenge_expires_in_seconds=mfa_challenge.expires_in_seconds,
+            )
 
         raw_token, sess_row = create_user_session(
             session,

@@ -15,12 +15,21 @@ import {
   getStoredSessionExpiresAt,
   getStoredSessionToken,
   SESSION_STORAGE_KEY,
+  setStoredSessionToken,
 } from "../api/client";
 import { useRouter } from "../router";
 import { ApiClientError, isOrgManagerRole } from "../types/cat";
 import type { ActorSummary, AuthMeResponse, UserRole } from "../types/cat";
 
 export type AuthStatus = "checking" | "authenticated" | "unauthenticated";
+
+export interface PendingMfaChallengeState {
+  status: "mfa_required" | "mfa_enrollment_required";
+  challengeToken: string;
+  mfaEnrollmentRequired: boolean;
+  expiresAt: string;
+  methods: string[];
+}
 
 export interface AuthContextValue {
   status: AuthStatus;
@@ -29,9 +38,16 @@ export interface AuthContextValue {
   sessionNotice: string | null;
   connectionError: string | null;
   intendedPath: string | null;
+  pendingMfaChallenge: PendingMfaChallengeState | null;
   setIntendedPath: (path: string | null) => void;
   clearSessionNotice: () => void;
-  signIn: (email: string, password: string) => Promise<AuthMeResponse>;
+  signIn: (email: string, password: string) => Promise<AuthMeResponse | null>;
+  completeMfaSignIn: (code: string) => Promise<AuthMeResponse>;
+  commitPreSessionEnrollment: (
+    accessToken: string,
+    expiresAt?: string | null
+  ) => Promise<AuthMeResponse>;
+  cancelPendingMfaChallenge: () => void;
   signOut: () => Promise<void>;
   refreshIdentity: () => Promise<void>;
 }
@@ -114,6 +130,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [intendedPath, setIntendedPath] = useState<string | null>(null);
+  const [pendingMfaChallenge, setPendingMfaChallenge] =
+    useState<PendingMfaChallengeState | null>(null);
 
   const locationRef = useRef({ pathname, search });
   locationRef.current = { pathname, search };
@@ -159,11 +177,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setAuth(null);
         setActors([]);
         setConnectionError(null);
-        setSessionNotice(
-          err.status === 403
-            ? "Your account has been deactivated by an administrator."
-            : "Your session has expired or is no longer valid. Please sign in again."
-        );
+        if (
+          err.errorCode === "MFA_ENROLLMENT_REQUIRED" ||
+          err.errorCode === "MFA_REQUIRED"
+        ) {
+          setSessionNotice(
+            "Your organization requires Multi-Factor Authentication (MFA) for your role. Please sign in to verify or enroll your authenticator."
+          );
+        } else {
+          setSessionNotice(
+            err.status === 403
+              ? "Your account has been deactivated by an administrator."
+              : "Your session has expired or is no longer valid. Please sign in again."
+          );
+        }
         setStatus("unauthenticated");
       } else {
         setAuth(null);
@@ -181,7 +208,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [refreshIdentity]);
 
   useEffect(() => {
-    const onSessionExpired = () => {
+    const onSessionExpired = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ path?: string; reason?: string }>).detail;
       const currentFull = `${locationRef.current.pathname}${locationRef.current.search}`;
       if (
         locationRef.current.pathname !== "/login" &&
@@ -192,10 +220,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       clearStoredSession();
       setAuth(null);
       setActors([]);
+      setPendingMfaChallenge(null);
       setConnectionError(null);
-      setSessionNotice(
-        "Your session has expired or authentication is required. Please sign in again."
-      );
+      if (
+        detail?.reason === "MFA_ENROLLMENT_REQUIRED" ||
+        detail?.reason === "MFA_REQUIRED"
+      ) {
+        setSessionNotice(
+          "Your organization requires Multi-Factor Authentication (MFA) for your role. Please sign in to verify or enroll your authenticator."
+        );
+      } else {
+        setSessionNotice(
+          "Your session has expired or authentication is required. Please sign in again."
+        );
+      }
       setStatus("unauthenticated");
       navigate("/login", { replace: true });
     };
@@ -266,9 +304,51 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [status, auth, navigate]);
 
   const signIn = useCallback(
-    async (email: string, password: string): Promise<AuthMeResponse> => {
+    async (email: string, password: string): Promise<AuthMeResponse | null> => {
       try {
-        await api.login(email, password);
+        const res = await api.login(email, password);
+        if (res.mfa_required) {
+          clearStoredSession();
+          setAuth(null);
+          setActors([]);
+          setSessionNotice(null);
+          setPendingMfaChallenge({
+            status: res.status,
+            challengeToken: res.challenge_token,
+            mfaEnrollmentRequired: Boolean(res.mfa_enrollment_required),
+            expiresAt: res.challenge_expires_at,
+            methods: res.methods || [],
+          });
+          setStatus("unauthenticated");
+          return null;
+        }
+        setPendingMfaChallenge(null);
+        const me = await loadAuthenticatedIdentity();
+        setSessionNotice(null);
+        const target = resolvePostLoginDestination(intendedPath, me.user.role);
+        setIntendedPath(null);
+        navigate(target, { replace: true });
+        return me;
+      } catch (err) {
+        clearStoredSession();
+        setAuth(null);
+        setActors([]);
+        setPendingMfaChallenge(null);
+        setStatus("unauthenticated");
+        throw new Error(formatSafeAuthError(err));
+      }
+    },
+    [intendedPath, loadAuthenticatedIdentity, navigate]
+  );
+
+  const completeMfaSignIn = useCallback(
+    async (code: string): Promise<AuthMeResponse> => {
+      if (!pendingMfaChallenge) {
+        throw new Error("MFA challenge has expired. Please enter your password again.");
+      }
+      try {
+        await api.completeMfaLogin(pendingMfaChallenge.challengeToken, code);
+        setPendingMfaChallenge(null);
         const me = await loadAuthenticatedIdentity();
         setSessionNotice(null);
         const target = resolvePostLoginDestination(intendedPath, me.user.role);
@@ -280,11 +360,49 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setAuth(null);
         setActors([]);
         setStatus("unauthenticated");
-        throw new Error(formatSafeAuthError(err));
+        if (err instanceof ApiClientError) {
+          if (err.errorCode === "MFA_CHALLENGE_INVALID") {
+            setPendingMfaChallenge(null);
+            throw new Error(
+              "Your MFA verification challenge expired or exceeded its attempt limit. Please sign in again."
+            );
+          }
+          if (err.status === 429) {
+            throw new Error(
+              "Too many verification attempts. Please wait a moment and try again."
+            );
+          }
+          throw new Error(
+            err.message ||
+              "Invalid verification code. Enter a current 6-digit authenticator code or unused recovery code."
+          );
+        }
+        throw new Error("Unable to verify your authentication code. Please try again.");
       }
+    },
+    [intendedPath, loadAuthenticatedIdentity, navigate, pendingMfaChallenge]
+  );
+
+  const commitPreSessionEnrollment = useCallback(
+    async (
+      accessToken: string,
+      expiresAt?: string | null
+    ): Promise<AuthMeResponse> => {
+      setStoredSessionToken(accessToken, expiresAt);
+      setPendingMfaChallenge(null);
+      const me = await loadAuthenticatedIdentity();
+      setSessionNotice(null);
+      const target = resolvePostLoginDestination(intendedPath, me.user.role);
+      setIntendedPath(null);
+      navigate(target, { replace: true });
+      return me;
     },
     [intendedPath, loadAuthenticatedIdentity, navigate]
   );
+
+  const cancelPendingMfaChallenge = useCallback(() => {
+    setPendingMfaChallenge(null);
+  }, []);
 
   const signOut = useCallback(async (): Promise<void> => {
     try {
@@ -292,6 +410,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } finally {
       setAuth(null);
       setActors([]);
+      setPendingMfaChallenge(null);
       setIntendedPath(null);
       setSessionNotice(null);
       setConnectionError(null);
@@ -312,9 +431,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       sessionNotice,
       connectionError,
       intendedPath,
+      pendingMfaChallenge,
       setIntendedPath,
       clearSessionNotice,
       signIn,
+      completeMfaSignIn,
+      commitPreSessionEnrollment,
+      cancelPendingMfaChallenge,
       signOut,
       refreshIdentity,
     }),
@@ -325,8 +448,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       sessionNotice,
       connectionError,
       intendedPath,
+      pendingMfaChallenge,
       clearSessionNotice,
       signIn,
+      completeMfaSignIn,
+      commitPreSessionEnrollment,
+      cancelPendingMfaChallenge,
       signOut,
       refreshIdentity,
     ]

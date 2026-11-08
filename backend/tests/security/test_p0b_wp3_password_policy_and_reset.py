@@ -1407,8 +1407,8 @@ def _run_migration_0011_constraints_and_retention_suite(
     finally:
         eng_0010.dispose()
 
-    # Forward upgrade 0010 -> 0011 (`head`)
-    command.upgrade(cfg, "head")
+    # Forward upgrade 0010 -> 0011
+    command.upgrade(cfg, "0011_p0b_wp3_password_reset")
     eng_0011 = create_db_engine(db_url)
     try:
         with eng_0011.connect() as conn:

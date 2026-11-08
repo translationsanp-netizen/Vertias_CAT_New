@@ -1,21 +1,30 @@
 import React, { useEffect, useState } from "react";
 import {
   AlertCircle,
+  ArrowLeft,
   Clock,
   Eye,
   EyeOff,
   FileCheck2,
+  KeyRound,
   Languages,
   Lock,
   LogIn,
   ShieldCheck,
 } from "lucide-react";
+import { api } from "../api/client";
 import {
   resolvePostLoginDestination,
   useAuth,
 } from "../auth/AuthContext";
 import { SessionLoadingScreen } from "../auth/RequireAuth";
 import { useRouter } from "../router";
+import { ApiClientError } from "../types/cat";
+import type { MfaEnrollmentStartResponse } from "../types/cat";
+import {
+  LocalMfaQrSetupPanel,
+  OneTimeRecoveryCodesPanel,
+} from "./MfaQrAndRecoveryCard";
 
 export const LoginPage: React.FC = () => {
   const { navigate } = useRouter();
@@ -25,8 +34,12 @@ export const LoginPage: React.FC = () => {
     sessionNotice,
     connectionError,
     intendedPath,
+    pendingMfaChallenge,
     clearSessionNotice,
     signIn,
+    completeMfaSignIn,
+    commitPreSessionEnrollment,
+    cancelPendingMfaChallenge,
     refreshIdentity,
     signOut,
   } = useAuth();
@@ -37,14 +50,35 @@ export const LoginPage: React.FC = () => {
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  // Ephemeral React-only MFA verification & enrollment state (never written to localStorage)
+  const [mfaMode, setMfaMode] = useState<"totp" | "recovery">("totp");
+  const [mfaCode, setMfaCode] = useState("");
+  const [enrollSetup, setEnrollSetup] = useState<MfaEnrollmentStartResponse | null>(null);
+  const [enrollCode, setEnrollCode] = useState("");
+  const [postEnrollSession, setPostEnrollSession] = useState<{
+    recoveryCodes: string[];
+    accessToken: string;
+    expiresAt?: string | null;
+  } | null>(null);
+
   useEffect(() => {
-    if (status === "authenticated" && auth) {
+    if (status === "authenticated" && auth && !postEnrollSession) {
       const target = resolvePostLoginDestination(intendedPath, auth.user.role);
       navigate(target, { replace: true });
     }
-  }, [status, auth, intendedPath, navigate]);
+  }, [status, auth, intendedPath, navigate, postEnrollSession]);
 
-  if (status === "checking" && !submitting) {
+  // Clear ephemeral MFA inputs whenever challenge resets
+  useEffect(() => {
+    if (!pendingMfaChallenge && !postEnrollSession) {
+      setMfaMode("totp");
+      setMfaCode("");
+      setEnrollSetup(null);
+      setEnrollCode("");
+    }
+  }, [pendingMfaChallenge, postEnrollSession]);
+
+  if (status === "checking" && !submitting && !postEnrollSession) {
     return (
       <SessionLoadingScreen
         connectionError={connectionError}
@@ -58,7 +92,7 @@ export const LoginPage: React.FC = () => {
     );
   }
 
-  if (status === "authenticated" && auth) {
+  if (status === "authenticated" && auth && !postEnrollSession) {
     return <SessionLoadingScreen message="Opening your workspace…" />;
   }
 
@@ -85,6 +119,109 @@ export const LoginPage: React.FC = () => {
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleMfaChallengeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = mfaCode.trim();
+    if (!clean) {
+      setErrorMessage(
+        mfaMode === "totp"
+          ? "Please enter the 6-digit code from your authenticator app."
+          : "Please enter a single-use recovery code."
+      );
+      return;
+    }
+    setSubmitting(true);
+    setErrorMessage(null);
+    try {
+      await completeMfaSignIn(clean);
+      setMfaCode("");
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : "Invalid verification code. Please try again."
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleStartMandatoryEnrollment = async () => {
+    if (!pendingMfaChallenge) return;
+    setSubmitting(true);
+    setErrorMessage(null);
+    try {
+      const setup = await api.startMfaEnrollment({
+        challenge_token: pendingMfaChallenge.challengeToken,
+      });
+      setEnrollSetup(setup);
+      setEnrollCode("");
+    } catch (err) {
+      if (err instanceof ApiClientError && err.errorCode === "MFA_CHALLENGE_INVALID") {
+        cancelPendingMfaChallenge();
+        setErrorMessage(
+          "Your enrollment session expired. Please sign in with your password again."
+        );
+      } else {
+        setErrorMessage(
+          err instanceof Error
+            ? err.message
+            : "Could not start authenticator setup. Please try again."
+        );
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleConfirmMandatoryEnrollment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingMfaChallenge || enrollCode.length !== 6) return;
+    setSubmitting(true);
+    setErrorMessage(null);
+    try {
+      const confirmed = await api.confirmMfaEnrollment({
+        challenge_token: pendingMfaChallenge.challengeToken,
+        code: enrollCode,
+      });
+      // Immediately scrub TOTP secret & otpauth URI from memory
+      setEnrollSetup(null);
+      setEnrollCode("");
+      if (confirmed.access_token) {
+        setPostEnrollSession({
+          recoveryCodes: confirmed.recovery_codes,
+          accessToken: confirmed.access_token,
+          expiresAt: confirmed.expires_at ?? null,
+        });
+      }
+    } catch (err) {
+      if (err instanceof ApiClientError && err.errorCode === "MFA_CHALLENGE_INVALID") {
+        setEnrollSetup(null);
+        setEnrollCode("");
+        cancelPendingMfaChallenge();
+        setErrorMessage(
+          "Your enrollment challenge expired or exceeded its attempt limit. Please sign in again."
+        );
+      } else {
+        setErrorMessage(
+          err instanceof Error
+            ? err.message
+            : "Invalid 6-digit authenticator code. Please verify and try again."
+        );
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleCancelChallenge = () => {
+    setErrorMessage(null);
+    setMfaCode("");
+    setEnrollSetup(null);
+    setEnrollCode("");
+    cancelPendingMfaChallenge();
   };
 
   return (
@@ -137,8 +274,8 @@ export const LoginPage: React.FC = () => {
                   <ShieldCheck size={12} />
                 </span>
                 <span>
-                  Authenticated session security and role-based workflows across
-                  Translators, Reviewers, PMs, and Administrators
+                  Authenticated session security, RFC 6238 Multi-Factor Authentication, and
+                  role-based workflows
                 </span>
               </li>
             </ul>
@@ -167,119 +304,317 @@ export const LoginPage: React.FC = () => {
           <div className="login-eyebrow">
             <Lock size={11} /> Authenticated Workspace Access
           </div>
-          <h1 className="login-title">Sign in to TMU CAT Studio</h1>
-          <p className="login-subtitle">
-            Enter your authorized workspace credentials to access projects, translation
-            memories, and document workflows.
-          </p>
 
-          {sessionNotice && !errorMessage && (
-            <div
-              className="banner banner-warning"
-              role="status"
-              data-testid="session-expired-banner"
-              style={{ marginBottom: 16 }}
-            >
-              <Clock size={15} style={{ flexShrink: 0, marginTop: 1 }} />
-              <span>{sessionNotice}</span>
-            </div>
-          )}
-
-          {errorMessage && (
-            <div
-              className="banner banner-error"
-              role="alert"
-              data-testid="login-error-banner"
-              style={{ marginBottom: 16 }}
-            >
-              <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
-              <span>{errorMessage}</span>
-            </div>
-          )}
-
-          <form onSubmit={handleSubmit} noValidate>
-            <div className="login-field-group">
-              <label className="field-label" htmlFor="login-email">
-                Email Address
-              </label>
-              <input
-                id="login-email"
-                name="email"
-                type="email"
-                className="login-input"
-                placeholder="name@organisation.org"
-                autoComplete="username"
-                autoFocus
-                value={email}
-                onChange={(e) => {
-                  setEmail(e.target.value);
-                  if (errorMessage) setErrorMessage(null);
+          {postEnrollSession ? (
+            <div data-testid="login-mfa-post-enroll-recovery">
+              <h1 className="login-title">Multi-Factor Authentication Enabled</h1>
+              <p className="login-subtitle">
+                Save your 10 single-use recovery codes before opening your workspace.
+              </p>
+              <OneTimeRecoveryCodesPanel
+                codes={postEnrollSession.recoveryCodes}
+                acknowledgeLabel="I Have Saved My Recovery Codes — Continue to Workspace"
+                onAcknowledge={() => {
+                  const { accessToken, expiresAt } = postEnrollSession;
+                  setPostEnrollSession(null);
+                  void commitPreSessionEnrollment(accessToken, expiresAt);
                 }}
-                disabled={submitting}
-                required
               />
             </div>
+          ) : pendingMfaChallenge?.mfaEnrollmentRequired ? (
+            <div data-testid="login-mfa-mandatory-enroll-step">
+              <h1 className="login-title">Set Up Required Multi-Factor Authentication</h1>
+              <p className="login-subtitle">
+                Your organization requires RFC 6238 Multi-Factor Authentication (MFA) for your
+                role before an active workspace session can be issued.
+              </p>
 
-            <div className="login-field-group">
-              <label className="field-label" htmlFor="login-password">
-                Password
-              </label>
-              <div className="password-field-wrapper">
-                <input
-                  id="login-password"
-                  name="password"
-                  type={showPassword ? "text" : "password"}
-                  className="login-input"
-                  placeholder="Enter your password"
-                  autoComplete="current-password"
-                  value={password}
-                  onChange={(e) => {
-                    setPassword(e.target.value);
+              {errorMessage && (
+                <div
+                  className="banner banner-error"
+                  role="alert"
+                  data-testid="login-error-banner"
+                  style={{ marginBottom: 16 }}
+                >
+                  <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>{errorMessage}</span>
+                </div>
+              )}
+
+              {!enrollSetup ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <button
+                    type="button"
+                    className="login-submit-btn"
+                    data-testid="login-start-mandatory-mfa-btn"
+                    disabled={submitting}
+                    onClick={() => void handleStartMandatoryEnrollment()}
+                  >
+                    <ShieldCheck size={15} />
+                    <span>
+                      {submitting
+                        ? "Preparing Authenticator Setup…"
+                        : "Generate Authenticator QR & Setup Key"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={handleCancelChallenge}
+                    disabled={submitting}
+                  >
+                    <ArrowLeft size={14} /> Use a Different Account
+                  </button>
+                </div>
+              ) : (
+                <LocalMfaQrSetupPanel
+                  otpauthUri={enrollSetup.otpauth_uri}
+                  secret={enrollSetup.secret}
+                  accountName={enrollSetup.account_name}
+                  issuer={enrollSetup.issuer}
+                  code={enrollCode}
+                  onCodeChange={(v) => {
+                    setEnrollCode(v);
                     if (errorMessage) setErrorMessage(null);
                   }}
-                  disabled={submitting}
-                  required
+                  onConfirm={handleConfirmMandatoryEnrollment}
+                  onCancel={handleCancelChallenge}
+                  busy={submitting}
+                  submitLabel="Confirm MFA & Sign In"
                 />
+              )}
+            </div>
+          ) : pendingMfaChallenge ? (
+            <div data-testid="login-mfa-challenge-step">
+              <h1 className="login-title">Two-Step Verification</h1>
+              <p className="login-subtitle">
+                {mfaMode === "totp"
+                  ? "Enter the current 6-digit verification code from your authenticator app."
+                  : "Enter one of your unused single-use recovery codes (XXXX-XXXX-XXXX)."}
+              </p>
+
+              {errorMessage && (
+                <div
+                  className="banner banner-error"
+                  role="alert"
+                  data-testid="login-error-banner"
+                  style={{ marginBottom: 16 }}
+                >
+                  <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>{errorMessage}</span>
+                </div>
+              )}
+
+              <form onSubmit={handleMfaChallengeSubmit} noValidate>
+                <div className="login-field-group">
+                  <label className="field-label" htmlFor="login-mfa-code">
+                    {mfaMode === "totp" ? "Authenticator 6-Digit Code" : "Single-Use Recovery Code"}
+                  </label>
+                  <input
+                    id="login-mfa-code"
+                    data-testid="login-mfa-code-input"
+                    type="text"
+                    inputMode={mfaMode === "totp" ? "numeric" : "text"}
+                    autoComplete="one-time-code"
+                    maxLength={mfaMode === "totp" ? 6 : 24}
+                    className="login-input"
+                    style={{
+                      fontFamily: "monospace",
+                      letterSpacing: mfaMode === "totp" ? "0.2em" : "0.08em",
+                    }}
+                    placeholder={mfaMode === "totp" ? "000000" : "XXXX-XXXX-XXXX"}
+                    autoFocus
+                    value={mfaCode}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setMfaCode(
+                        mfaMode === "totp"
+                          ? raw.replace(/\D+/g, "").slice(0, 6)
+                          : raw.toUpperCase()
+                      );
+                      if (errorMessage) setErrorMessage(null);
+                    }}
+                    disabled={submitting}
+                    required
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  className="login-submit-btn"
+                  data-testid="login-mfa-submit-btn"
+                  disabled={submitting}
+                  aria-busy={submitting}
+                >
+                  {submitting ? (
+                    <>
+                      <span className="auth-spinner light" aria-hidden="true" />
+                      <span>Verifying…</span>
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck size={15} />
+                      <span>Verify &amp; Open Workspace</span>
+                    </>
+                  )}
+                </button>
+              </form>
+
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  marginTop: 14,
+                  gap: 8,
+                  flexWrap: "wrap",
+                }}
+              >
                 <button
                   type="button"
-                  className="password-toggle-btn"
-                  data-testid="toggle-password-visibility"
-                  aria-label={showPassword ? "Hide password" : "Show password"}
-                  aria-pressed={showPassword}
-                  onClick={() => setShowPassword((prev) => !prev)}
-                  tabIndex={0}
+                  className="btn btn-xs"
+                  data-testid="login-mfa-toggle-recovery-btn"
+                  onClick={() => {
+                    setMfaMode((prev) => (prev === "totp" ? "recovery" : "totp"));
+                    setMfaCode("");
+                    setErrorMessage(null);
+                  }}
+                  disabled={submitting}
                 >
-                  {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  <KeyRound size={12} />{" "}
+                  {mfaMode === "totp"
+                    ? "Use a recovery code instead"
+                    : "Use 6-digit authenticator code"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  data-testid="login-mfa-cancel-btn"
+                  onClick={handleCancelChallenge}
+                  disabled={submitting}
+                >
+                  <ArrowLeft size={12} /> Different account
                 </button>
               </div>
             </div>
+          ) : (
+            <>
+              <h1 className="login-title">Sign in to TMU CAT Studio</h1>
+              <p className="login-subtitle">
+                Enter your authorized workspace credentials to access projects, translation
+                memories, and document workflows.
+              </p>
 
-            <button
-              type="submit"
-              className="login-submit-btn"
-              data-testid="login-submit-btn"
-              disabled={submitting}
-              aria-busy={submitting}
-            >
-              {submitting ? (
-                <>
-                  <span className="auth-spinner light" aria-hidden="true" />
-                  <span>Signing in…</span>
-                </>
-              ) : (
-                <>
-                  <LogIn size={15} />
-                  <span>Sign In to Workspace</span>
-                </>
+              {sessionNotice && !errorMessage && (
+                <div
+                  className="banner banner-warning"
+                  role="status"
+                  data-testid="session-expired-banner"
+                  style={{ marginBottom: 16 }}
+                >
+                  <Clock size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>{sessionNotice}</span>
+                </div>
               )}
-            </button>
-          </form>
+
+              {errorMessage && (
+                <div
+                  className="banner banner-error"
+                  role="alert"
+                  data-testid="login-error-banner"
+                  style={{ marginBottom: 16 }}
+                >
+                  <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>{errorMessage}</span>
+                </div>
+              )}
+
+              <form onSubmit={handleSubmit} noValidate>
+                <div className="login-field-group">
+                  <label className="field-label" htmlFor="login-email">
+                    Email Address
+                  </label>
+                  <input
+                    id="login-email"
+                    name="email"
+                    type="email"
+                    className="login-input"
+                    placeholder="name@organisation.org"
+                    autoComplete="username"
+                    autoFocus
+                    value={email}
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      if (errorMessage) setErrorMessage(null);
+                    }}
+                    disabled={submitting}
+                    required
+                  />
+                </div>
+
+                <div className="login-field-group">
+                  <label className="field-label" htmlFor="login-password">
+                    Password
+                  </label>
+                  <div className="password-field-wrapper">
+                    <input
+                      id="login-password"
+                      name="password"
+                      type={showPassword ? "text" : "password"}
+                      className="login-input"
+                      placeholder="Enter your password"
+                      autoComplete="current-password"
+                      value={password}
+                      onChange={(e) => {
+                        setPassword(e.target.value);
+                        if (errorMessage) setErrorMessage(null);
+                      }}
+                      disabled={submitting}
+                      required
+                    />
+                    <button
+                      type="button"
+                      className="password-toggle-btn"
+                      data-testid="toggle-password-visibility"
+                      aria-label={showPassword ? "Hide password" : "Show password"}
+                      aria-pressed={showPassword}
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      tabIndex={0}
+                    >
+                      {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                    </button>
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  className="login-submit-btn"
+                  data-testid="login-submit-btn"
+                  disabled={submitting}
+                  aria-busy={submitting}
+                >
+                  {submitting ? (
+                    <>
+                      <span className="auth-spinner light" aria-hidden="true" />
+                      <span>Signing in…</span>
+                    </>
+                  ) : (
+                    <>
+                      <LogIn size={15} />
+                      <span>Sign In to Workspace</span>
+                    </>
+                  )}
+                </button>
+              </form>
+            </>
+          )}
 
           <div className="login-security-note">
             <ShieldCheck size={14} style={{ color: "var(--cyan-700)", flexShrink: 0 }} />
             <span>
-              Protected by revocable server-validated Bearer sessions. Contact your workspace
-              administrator for account provisioning or password resets.
+              Protected by revocable server-validated Bearer sessions and RFC 6238 Multi-Factor
+              Authentication. Contact your workspace administrator for account provisioning or
+              recovery assistance.
             </span>
           </div>
         </main>

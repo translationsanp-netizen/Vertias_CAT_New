@@ -281,12 +281,15 @@ class DatabaseManager:
         self._init_lock = threading.Lock()
 
     def initialize_for_runtime(self, create_tables_if_missing: bool = True) -> None:
+        from app.services.mfa_service import validate_runtime_mfa_startup_state
+
         with self._init_lock:
             if create_tables_if_missing:
                 Base.metadata.create_all(self.engine)
             ensure_search_indexes(self.engine)
             with self.session_factory() as session:
                 seed_default_identities(session, self.settings)
+                validate_runtime_mfa_startup_state(session, self.settings)
             self._initialized = True
 
     def ensure_initialized(self) -> None:

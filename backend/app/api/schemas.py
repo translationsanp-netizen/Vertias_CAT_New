@@ -26,6 +26,42 @@ class PasswordResetConfirmPayload(BaseModel):
     new_password: StrictStr = Field(max_length=4096)
 
 
+class LoginMfaCompleteRequest(BaseModel):
+    challenge_token: StrictStr = Field(min_length=1, max_length=512)
+    code: StrictStr = Field(min_length=1, max_length=64)
+
+
+class MfaStepUpChallengeRequest(BaseModel):
+    current_password: StrictStr | None = Field(default=None, max_length=4096)
+    code: StrictStr | None = Field(default=None, max_length=64)
+    scope: StrictStr = Field(default="account_security", max_length=64)
+
+
+class MfaEnrollmentStartRequest(BaseModel):
+    step_up_token: StrictStr | None = Field(default=None, max_length=512)
+    challenge_token: StrictStr | None = Field(default=None, max_length=512)
+
+
+class MfaEnrollmentConfirmRequest(BaseModel):
+    code: StrictStr = Field(min_length=1, max_length=64)
+    step_up_token: StrictStr | None = Field(default=None, max_length=512)
+    challenge_token: StrictStr | None = Field(default=None, max_length=512)
+
+
+class MfaStepUpActionRequest(BaseModel):
+    step_up_token: StrictStr | None = Field(default=None, max_length=512)
+
+
+class AdminUpdateOrgMfaPolicyRequest(BaseModel):
+    require_mfa_roles: list[StrictStr] = Field(default_factory=list, max_length=16)
+    step_up_token: StrictStr | None = Field(default=None, max_length=512)
+
+
+class AdminResetUserMfaRequest(BaseModel):
+    reason: StrictStr = Field(min_length=1, max_length=500)
+    step_up_token: StrictStr | None = Field(default=None, max_length=512)
+
+
 class UpdateProfileRequest(BaseModel):
     display_name: str | None = Field(default=None, min_length=1, max_length=255)
     job_title: str | None = Field(default=None, max_length=128)

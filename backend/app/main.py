@@ -207,6 +207,14 @@ def create_app(
             "reset_token",
             "access_token",
             "secret",
+            "code",
+            "totp_code",
+            "recovery_code",
+            "challenge_token",
+            "step_up_token",
+            "otpauth_uri",
+            "mfa_encryption_keys",
+            "mfa_hmac_secret",
         }
     )
 
@@ -258,6 +266,7 @@ def create_app(
             settings,
             actor_header=x_tmu_actor_id,
             authorization_header=authorization,
+            allow_unverified_mfa_for_logout=(request.url.path == "/api/v1/auth/logout"),
         )
         enforce_client_portal_boundary(actor, request.url.path)
         return actor
