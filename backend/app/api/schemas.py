@@ -34,7 +34,7 @@ class LoginMfaCompleteRequest(BaseModel):
 class MfaStepUpChallengeRequest(BaseModel):
     current_password: StrictStr | None = Field(default=None, max_length=4096)
     code: StrictStr | None = Field(default=None, max_length=64)
-    scope: StrictStr = Field(default="account_security", max_length=64)
+    scope: StrictStr | None = Field(default=None, max_length=256)
 
 
 class MfaEnrollmentStartRequest(BaseModel):

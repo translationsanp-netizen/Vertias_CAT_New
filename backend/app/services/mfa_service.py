@@ -47,6 +47,7 @@ from sqlalchemy.orm import Session, undefer
 from app.config import (
     DEFAULT_DEV_MFA_AES256_KEY_HEX,
     DEFAULT_DEV_MFA_KEY_VERSION,
+    MFA_LOGIN_CHALLENGE_TTL_SECONDS,
     Settings,
 )
 from app.db.models import (
@@ -101,6 +102,42 @@ RECOVERY_CODE_RAW_LEN = 12  # 60 bits of CSPRNG entropy per recovery code
 MFA_CHALLENGE_TOKEN_PREFIX = "tmucat_mfac_"
 MFA_STEP_UP_TOKEN_PREFIX = "tmucat_mfas_"
 MFA_TOKEN_ENTROPY_BYTES = 32  # 256 bits of CSPRNG entropy
+
+# Centralized explicit allowlist of operation-bound MFA step-up scopes (no generic/wildcard scope)
+MFA_STEP_UP_SCOPE_ENROLL = "mfa_enroll"
+MFA_STEP_UP_SCOPE_DISABLE = "mfa_disable"
+MFA_STEP_UP_SCOPE_RECOVERY_REGENERATE = "mfa_recovery_regenerate"
+MFA_STEP_UP_SCOPE_ADMIN_MFA_POLICY = "admin_mfa_policy"
+MFA_STEP_UP_SCOPE_ADMIN_MFA_RESET = "admin_mfa_reset"
+
+ALLOWED_MFA_STEP_UP_SCOPES: frozenset[str] = frozenset(
+    {
+        MFA_STEP_UP_SCOPE_ENROLL,
+        MFA_STEP_UP_SCOPE_DISABLE,
+        MFA_STEP_UP_SCOPE_RECOVERY_REGENERATE,
+        MFA_STEP_UP_SCOPE_ADMIN_MFA_POLICY,
+        MFA_STEP_UP_SCOPE_ADMIN_MFA_RESET,
+    }
+)
+ADMIN_ONLY_MFA_STEP_UP_SCOPES: frozenset[str] = frozenset(
+    {
+        MFA_STEP_UP_SCOPE_ADMIN_MFA_POLICY,
+        MFA_STEP_UP_SCOPE_ADMIN_MFA_RESET,
+    }
+)
+
+
+def validate_mfa_step_up_scope(raw_scope: object) -> str:
+    """Strictly validate `raw_scope` against `ALLOWED_MFA_STEP_UP_SCOPES` without truncation."""
+    if not isinstance(raw_scope, str) or raw_scope not in ALLOWED_MFA_STEP_UP_SCOPES:
+        raise CatDomainError(
+            DiagnosticErrorCode.TAG_SYNTAX_INVALID,
+            "Invalid or unsupported MFA step-up scope.",
+            stage=ProcessingStage.UPLOAD_STREAM,
+            http_status=422,
+            diagnostics={"allowed_scopes": sorted(ALLOWED_MFA_STEP_UP_SCOPES)},
+        )
+    return raw_scope
 
 MFA_CHALLENGE_HMAC_DOMAIN = b"veritascat:p0b-wp4:mfa:challenge-hmac:v1"
 MFA_STEP_UP_HMAC_DOMAIN = b"veritascat:p0b-wp4:mfa:stepup-hmac:v1"
@@ -972,6 +1009,15 @@ def evaluate_login_mfa_gate_in_tx(
 
     # Fail closed if MFA crypto keyring is unusable in hardened deployment before issuing challenge
     ensure_mfa_encryption_ready(settings)
+    if (
+        type(settings.mfa_challenge_ttl_seconds) is bool
+        or not isinstance(settings.mfa_challenge_ttl_seconds, int)
+        or settings.mfa_challenge_ttl_seconds != MFA_LOGIN_CHALLENGE_TTL_SECONDS
+    ):
+        raise ValueError(
+            f"Login MFA challenge TTL must equal exactly {MFA_LOGIN_CHALLENGE_TTL_SECONDS} seconds."
+        )
+    now = ensure_utc(now) or utcnow()
 
     purpose = "mfa_verify" if has_enabled_mfa else "mfa_enroll"
     dialect = session.get_bind().dialect.name
@@ -1014,7 +1060,7 @@ def evaluate_login_mfa_gate_in_tx(
 
     raw_token = generate_raw_mfa_challenge_token()
     challenge_hmac = compute_mfa_challenge_hmac(raw_token, settings)
-    expires_at = now + timedelta(seconds=settings.mfa_challenge_ttl_seconds)
+    expires_at = now + timedelta(seconds=MFA_LOGIN_CHALLENGE_TTL_SECONDS)
     ip_hmac = compute_mfa_ip_correlation_hmac(canonical_ip, settings)
 
     challenge_row = MfaLoginChallenge(
@@ -1048,7 +1094,7 @@ def evaluate_login_mfa_gate_in_tx(
             "purpose": purpose,
             "role": user.role,
             "policy_required": role_requires_mfa,
-            "expires_in_seconds": settings.mfa_challenge_ttl_seconds,
+            "expires_in_seconds": MFA_LOGIN_CHALLENGE_TTL_SECONDS,
         },
     )
 
@@ -1057,7 +1103,7 @@ def evaluate_login_mfa_gate_in_tx(
         raw_token=raw_token,
         challenge_purpose=purpose,
         expires_at=expires_at,
-        expires_in_seconds=settings.mfa_challenge_ttl_seconds,
+        expires_in_seconds=MFA_LOGIN_CHALLENGE_TTL_SECONDS,
     )
 
 
@@ -1211,6 +1257,7 @@ def complete_mfa_login(
     raw_code: object,
     user_serializer: Callable[[User], dict[str, Any]],
     request: Request | None = None,
+    now_override: datetime | None = None,
 ) -> dict[str, Any]:
     """Atomically verify an MFA login challenge + TOTP/recovery code and create a `UserSession`.
 
@@ -1289,7 +1336,7 @@ def complete_mfa_login(
     try:
         ensure_sqlite_immediate_write_tx(session)
         dialect = session.get_bind().dialect.name
-        now = utcnow()
+        now = ensure_utc(now_override) or utcnow()
         _maybe_opportunistic_mfa_cleanup_unlocked_check(settings)
 
         if not token_plausible:
@@ -1525,6 +1572,7 @@ def complete_mfa_login(
                 MfaLoginChallenge.id == ch_row.id,
                 MfaLoginChallenge.consumed_at.is_(None),
                 MfaLoginChallenge.revoked_at.is_(None),
+                MfaLoginChallenge.expires_at > now,
             )
             .values(consumed_at=now, consumed_method=method_used)
             .execution_options(synchronize_session=False)
@@ -1665,12 +1713,13 @@ def issue_mfa_step_up_grant(
     settings: Settings,
     *,
     actor: ActorContext,
+    scope: object,
     raw_current_password: str | None = None,
     raw_code: str | None = None,
-    scope: str = "account_security",
     request: Request | None = None,
+    now_override: datetime | None = None,
 ) -> dict[str, Any]:
-    """Verify current credentials and issue a short-lived session-bound `MfaStepUpGrant` (`L4`)."""
+    """Verify current credentials and issue a short-lived operation-scoped `MfaStepUpGrant` (`L4`)."""
     actor = revalidate_live_actor(session, actor, settings)
     if actor.auth_method != "session" or not actor.session_id:
         session.rollback()
@@ -1680,7 +1729,13 @@ def issue_mfa_step_up_grant(
             http_status=401,
         )
 
-    scope_clean = (scope or "account_security").strip()[:64] or "account_security"
+    try:
+        scope_clean = validate_mfa_step_up_scope(scope)
+        if scope_clean in ADMIN_ONLY_MFA_STEP_UP_SCOPES:
+            require_roles(actor, {"admin"}, "issue administrative MFA step-up grant")
+    except CatDomainError:
+        session.rollback()
+        raise
     # Snapshot password hash & MFA state before releasing `FOR SHARE` read lock
     snap_user = session.get(User, actor.user_id)
     if snap_user is None or not snap_user.is_active:
@@ -1750,7 +1805,7 @@ def issue_mfa_step_up_grant(
     try:
         ensure_sqlite_immediate_write_tx(session)
         dialect = session.get_bind().dialect.name
-        now = utcnow()
+        now = ensure_utc(now_override) or utcnow()
 
         # Canonical Lock #2: `users` (`FOR UPDATE`)
         user_stmt = (
@@ -2015,12 +2070,14 @@ def _lock_and_validate_step_up_grant(
     user_id: str,
     session_id: str | None,
     raw_step_up_token: object,
+    expected_scope: str,
     require_mfa_factor_when_enabled: bool,
     user_has_enabled_mfa: bool,
     consume: bool,
     now: datetime,
 ) -> MfaStepUpGrant:
-    """Validate (and optionally consume) a session-bound `MfaStepUpGrant` at Canonical Lock #4."""
+    """Validate (and optionally consume) an operation-scoped, session-bound `MfaStepUpGrant` (`L4`)."""
+    expected_scope_clean = validate_mfa_step_up_scope(expected_scope)
     if not session_id or not is_plausible_mfa_step_up_token(raw_step_up_token):
         raise_mfa_step_up_required()
 
@@ -2052,6 +2109,16 @@ def _lock_and_validate_step_up_grant(
         or grant.revoked_at is not None
         or exp is None
         or exp <= now
+    ):
+        raise_mfa_step_up_required()
+
+    stored_scope = grant.scope if isinstance(grant.scope, str) else ""
+    if (
+        stored_scope not in ALLOWED_MFA_STEP_UP_SCOPES
+        or not hmac.compare_digest(
+            stored_scope.encode("utf-8"),
+            expected_scope_clean.encode("utf-8"),
+        )
     ):
         raise_mfa_step_up_required()
 
@@ -2087,8 +2154,10 @@ def _lock_and_validate_step_up_grant(
             update(MfaStepUpGrant)
             .where(
                 MfaStepUpGrant.id == grant.id,
+                MfaStepUpGrant.scope == expected_scope_clean,
                 MfaStepUpGrant.consumed_at.is_(None),
                 MfaStepUpGrant.revoked_at.is_(None),
+                MfaStepUpGrant.expires_at > now,
             )
             .values(consumed_at=now)
             .execution_options(synchronize_session=False)
@@ -2178,6 +2247,7 @@ def start_mfa_enrollment(
     raw_step_up_token: str | None = None,
     raw_challenge_token: str | None = None,
     request: Request | None = None,
+    now_override: datetime | None = None,
 ) -> dict[str, Any]:
     """Start TOTP enrollment (pending encrypted secret + one-time secret & `otpauth://` URI).
 
@@ -2202,7 +2272,7 @@ def start_mfa_enrollment(
     try:
         ensure_sqlite_immediate_write_tx(session)
         dialect = session.get_bind().dialect.name
-        now = utcnow()
+        now = ensure_utc(now_override) or utcnow()
 
         target_user: User | None = None
         active_session_id: str | None = None
@@ -2236,6 +2306,7 @@ def start_mfa_enrollment(
                     user_id=actor.user_id,
                     session_id=actor.session_id,
                     raw_step_up_token=raw_step_up_token,
+                    expected_scope=MFA_STEP_UP_SCOPE_ENROLL,
                     require_mfa_factor_when_enabled=False,
                     user_has_enabled_mfa=False,
                     consume=False,
@@ -2253,7 +2324,10 @@ def start_mfa_enrollment(
                     session_id=actor.session_id,
                     email_for_hmac=target_user.email,
                     client_meta=req_meta,
-                    metadata={"reason": "step_up_required"},
+                    metadata={
+                        "reason": "step_up_required",
+                        "expected_scope": MFA_STEP_UP_SCOPE_ENROLL,
+                    },
                 )
                 session.commit()
                 raise
@@ -2313,7 +2387,17 @@ def start_mfa_enrollment(
                 or ch_exp <= now
                 or ch_row.attempt_count >= ch_row.max_attempts
             ):
-                session.rollback()
+                if (
+                    ch_row is not None
+                    and ch_row.consumed_at is None
+                    and ch_row.revoked_at is None
+                    and (ch_exp is None or ch_exp <= now)
+                ):
+                    ch_row.revoked_at = now
+                    ch_row.revoked_reason = "expired"
+                    session.commit()
+                else:
+                    session.rollback()
                 raise_mfa_challenge_invalid()
 
         assert target_user is not None
@@ -2448,6 +2532,7 @@ def confirm_mfa_enrollment(
     raw_challenge_token: str | None = None,
     user_serializer: Callable[[User], dict[str, Any]] | None = None,
     request: Request | None = None,
+    now_override: datetime | None = None,
 ) -> dict[str, Any]:
     """Confirm pending TOTP enrollment, generate 10 single-use recovery codes, and revoke other sessions."""
     ensure_mfa_encryption_ready(settings)
@@ -2491,7 +2576,7 @@ def confirm_mfa_enrollment(
     try:
         ensure_sqlite_immediate_write_tx(session)
         dialect = session.get_bind().dialect.name
-        now = utcnow()
+        now = ensure_utc(now_override) or utcnow()
 
         target_user: User | None = None
         active_session_id: str | None = None
@@ -2537,18 +2622,39 @@ def confirm_mfa_enrollment(
                 sibling_challenges = list(session.scalars(ch_open_stmt).all())
 
             # Canonical Lock #4: validate step-up grant (consume only after TOTP code succeeds!)
-            locked_step_up = _lock_and_validate_step_up_grant(
-                session,
-                settings,
-                organisation_id=actor.organisation_id,
-                user_id=actor.user_id,
-                session_id=actor.session_id,
-                raw_step_up_token=raw_step_up_token,
-                require_mfa_factor_when_enabled=False,
-                user_has_enabled_mfa=False,
-                consume=False,
-                now=now,
-            )
+            try:
+                locked_step_up = _lock_and_validate_step_up_grant(
+                    session,
+                    settings,
+                    organisation_id=actor.organisation_id,
+                    user_id=actor.user_id,
+                    session_id=actor.session_id,
+                    raw_step_up_token=raw_step_up_token,
+                    expected_scope=MFA_STEP_UP_SCOPE_ENROLL,
+                    require_mfa_factor_when_enabled=False,
+                    user_has_enabled_mfa=False,
+                    consume=False,
+                    now=now,
+                )
+            except CatDomainError:
+                record_auth_security_event(
+                    session,
+                    settings,
+                    event_type="auth.mfa.enrollment.denied",
+                    outcome="denied",
+                    organisation_id=actor.organisation_id,
+                    user_id=actor.user_id,
+                    actor_id=actor.user_id,
+                    session_id=actor.session_id,
+                    email_for_hmac=target_user.email,
+                    client_meta=req_meta,
+                    metadata={
+                        "reason": "step_up_required",
+                        "expected_scope": MFA_STEP_UP_SCOPE_ENROLL,
+                    },
+                )
+                session.commit()
+                raise
         else:
             if not is_plausible_mfa_challenge_token(raw_challenge_token):
                 session.rollback()
@@ -2617,7 +2723,17 @@ def confirm_mfa_enrollment(
                 or ch_exp <= now
                 or locked_challenge.attempt_count >= locked_challenge.max_attempts
             ):
-                session.rollback()
+                if (
+                    locked_challenge is not None
+                    and locked_challenge.consumed_at is None
+                    and locked_challenge.revoked_at is None
+                    and (ch_exp is None or ch_exp <= now)
+                ):
+                    locked_challenge.revoked_at = now
+                    locked_challenge.revoked_reason = "expired"
+                    session.commit()
+                else:
+                    session.rollback()
                 raise_mfa_challenge_invalid()
 
         assert target_user is not None
@@ -2710,8 +2826,10 @@ def confirm_mfa_enrollment(
                 update(MfaStepUpGrant)
                 .where(
                     MfaStepUpGrant.id == locked_step_up.id,
+                    MfaStepUpGrant.scope == MFA_STEP_UP_SCOPE_ENROLL,
                     MfaStepUpGrant.consumed_at.is_(None),
                     MfaStepUpGrant.revoked_at.is_(None),
+                    MfaStepUpGrant.expires_at > now,
                 )
                 .values(consumed_at=now)
                 .execution_options(synchronize_session=False)
@@ -2728,6 +2846,7 @@ def confirm_mfa_enrollment(
                     MfaLoginChallenge.id == locked_challenge.id,
                     MfaLoginChallenge.consumed_at.is_(None),
                     MfaLoginChallenge.revoked_at.is_(None),
+                    MfaLoginChallenge.expires_at > now,
                 )
                 .values(consumed_at=now, consumed_method="totp_enrollment")
                 .execution_options(synchronize_session=False)
@@ -2994,6 +3113,7 @@ def disable_own_mfa(
                 user_id=actor.user_id,
                 session_id=actor.session_id,
                 raw_step_up_token=raw_step_up_token,
+                expected_scope=MFA_STEP_UP_SCOPE_DISABLE,
                 require_mfa_factor_when_enabled=True,
                 user_has_enabled_mfa=True,
                 consume=True,
@@ -3011,7 +3131,10 @@ def disable_own_mfa(
                 session_id=actor.session_id,
                 email_for_hmac=live_user.email,
                 request=request,
-                metadata={"reason": "step_up_required"},
+                metadata={
+                    "reason": "step_up_required",
+                    "expected_scope": MFA_STEP_UP_SCOPE_DISABLE,
+                },
             )
             session.commit()
             raise
@@ -3155,6 +3278,7 @@ def regenerate_own_recovery_codes(
                 user_id=actor.user_id,
                 session_id=actor.session_id,
                 raw_step_up_token=raw_step_up_token,
+                expected_scope=MFA_STEP_UP_SCOPE_RECOVERY_REGENERATE,
                 require_mfa_factor_when_enabled=True,
                 user_has_enabled_mfa=True,
                 consume=True,
@@ -3172,7 +3296,10 @@ def regenerate_own_recovery_codes(
                 session_id=actor.session_id,
                 email_for_hmac=live_user.email,
                 request=request,
-                metadata={"reason": "step_up_required"},
+                metadata={
+                    "reason": "step_up_required",
+                    "expected_scope": MFA_STEP_UP_SCOPE_RECOVERY_REGENERATE,
+                },
             )
             session.commit()
             raise
@@ -3374,6 +3501,7 @@ def update_admin_org_mfa_policy(
                 user_id=actor.user_id,
                 session_id=actor.session_id,
                 raw_step_up_token=raw_step_up_token,
+                expected_scope=MFA_STEP_UP_SCOPE_ADMIN_MFA_POLICY,
                 require_mfa_factor_when_enabled=True,
                 user_has_enabled_mfa=has_mfa,
                 consume=True,
@@ -3391,7 +3519,10 @@ def update_admin_org_mfa_policy(
                 session_id=actor.session_id,
                 email_for_hmac=admin_user.email,
                 request=request,
-                metadata={"reason": "step_up_required"},
+                metadata={
+                    "reason": "step_up_required",
+                    "expected_scope": MFA_STEP_UP_SCOPE_ADMIN_MFA_POLICY,
+                },
             )
             session.commit()
             raise
@@ -3623,6 +3754,7 @@ def admin_reset_user_mfa(
                 user_id=actor.user_id,
                 session_id=actor.session_id,
                 raw_step_up_token=raw_step_up_token,
+                expected_scope=MFA_STEP_UP_SCOPE_ADMIN_MFA_RESET,
                 require_mfa_factor_when_enabled=True,
                 user_has_enabled_mfa=actor_has_mfa,
                 consume=True,
@@ -3640,7 +3772,10 @@ def admin_reset_user_mfa(
                 session_id=actor.session_id,
                 email_for_hmac=target_user.email,
                 request=request,
-                metadata={"reason": "step_up_required"},
+                metadata={
+                    "reason": "step_up_required",
+                    "expected_scope": MFA_STEP_UP_SCOPE_ADMIN_MFA_RESET,
+                },
             )
             session.commit()
             raise

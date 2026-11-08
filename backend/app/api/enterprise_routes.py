@@ -53,7 +53,7 @@ from app.api.schemas import (
     UpdateTmRequest,
     UpsertTmEntryRequest,
 )
-from app.config import Settings, is_serverless_environment
+from app.config import MFA_LOGIN_CHALLENGE_TTL_SECONDS, Settings, is_serverless_environment
 from app.db.models import (
     Artifact,
     AuditEvent,
@@ -342,7 +342,7 @@ def build_enterprise_router(
                 "challenge_expires_at": auth_result.challenge_expires_at.isoformat(),
                 "expires_in_seconds": int(
                     auth_result.challenge_expires_in_seconds
-                    or settings.mfa_challenge_ttl_seconds
+                    or MFA_LOGIN_CHALLENGE_TTL_SECONDS
                 ),
                 "methods": (
                     ["totp_enrollment"]

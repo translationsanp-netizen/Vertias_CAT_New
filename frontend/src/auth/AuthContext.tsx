@@ -28,6 +28,7 @@ export interface PendingMfaChallengeState {
   challengeToken: string;
   mfaEnrollmentRequired: boolean;
   expiresAt: string;
+  expiresInSeconds: number;
   methods: string[];
 }
 
@@ -317,6 +318,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             challengeToken: res.challenge_token,
             mfaEnrollmentRequired: Boolean(res.mfa_enrollment_required),
             expiresAt: res.challenge_expires_at,
+            expiresInSeconds: typeof res.expires_in_seconds === "number" ? res.expires_in_seconds : 300,
             methods: res.methods || [],
           });
           setStatus("unauthenticated");

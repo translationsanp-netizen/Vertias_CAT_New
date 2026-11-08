@@ -106,10 +106,17 @@ export interface MfaStatusResponse {
   pending_expires_at: string | null;
 }
 
+export type MfaStepUpScope =
+  | "mfa_enroll"
+  | "mfa_disable"
+  | "mfa_recovery_regenerate"
+  | "admin_mfa_policy"
+  | "admin_mfa_reset";
+
 export interface MfaStepUpResponse {
-  status: "step_up_verified";
+  status: "step_up_verified" | "verified";
   step_up_token: string;
-  scope: string;
+  scope: MfaStepUpScope;
   expires_at: string;
   expires_in_seconds: number;
 }

@@ -135,6 +135,7 @@ def _enroll_user_mfa(
     client: TestClient,
     bearer_token: str,
     password: str = DEFAULT_BOOTSTRAP_PW,
+    at_time: datetime | None = None,
 ) -> tuple[str, list[str]]:
     """Complete full step-up + enrollment start + TOTP confirm and return `(secret, recovery_codes)`."""
     headers = {"Authorization": f"Bearer {bearer_token}"}
@@ -155,7 +156,7 @@ def _enroll_user_mfa(
     secret = start.json()["secret"]
     assert start.json()["otpauth_uri"].startswith("otpauth://totp/")
 
-    code = _totp_now(secret)
+    code = _totp_now(secret, at_time=at_time)
     confirm = client.post(
         "/api/v1/auth/mfa/enrollment/confirm",
         headers=headers,
@@ -583,7 +584,7 @@ def test_wp4_pre_mfa_login_gate_and_protected_endpoint_denial_matrix(tmp_path: P
         su_tok = client.post(
             "/api/v1/auth/mfa/challenge",
             headers=pm_hdr,
-            json={"code": recovery_codes[0], "scope": "account_security"},
+            json={"code": recovery_codes[0], "scope": "mfa_disable"},
         ).json()["step_up_token"]
         assert client.post("/api/v1/auth/logout", headers=pm_hdr).status_code == 200
 
@@ -1278,7 +1279,7 @@ def _run_concurrent_replay_and_double_spend_suite(
                 r = c.post(
                     "/api/v1/auth/mfa/challenge",
                     headers=rev_hdr,
-                    json={"code": target_rec, "scope": "account_security"},
+                    json={"code": target_rec, "scope": "mfa_disable"},
                 )
                 return r.status_code
 
@@ -1298,7 +1299,7 @@ def _run_concurrent_replay_and_double_spend_suite(
                 r = c.post(
                     "/api/v1/auth/mfa/challenge",
                     headers=rev_hdr,
-                    json={"code": next_step_code, "scope": "account_security"},
+                    json={"code": next_step_code, "scope": "mfa_disable"},
                 )
                 return r.status_code
 
@@ -1400,7 +1401,7 @@ def test_wp4_password_mutations_session_revocation_and_recovery_exhaustion_audit
             r = client.post(
                 "/api/v1/auth/mfa/challenge",
                 headers=hdr,
-                json={"code": rc, "scope": "account_security"},
+                json={"code": rc, "scope": "mfa_disable"},
             )
             assert r.status_code == 200, f"Recovery code #{idx} failed: {r.text}"
             last_step_up = r.json()["step_up_token"]
@@ -1472,4 +1473,732 @@ def test_wp4_password_mutations_session_revocation_and_recovery_exhaustion_audit
                 assert "auth.mfa.recovery_codes.exhausted" in ev_types
         finally:
             eng.dispose()
+
+
+def test_wp4_f01_step_up_scope_binding_matrix_and_negative_controls(
+    tmp_path: Path,
+) -> None:
+    """WP4-F01: Prove strict operation-scope binding, allowlist enforcement, and negative bindings."""
+    db_url = f"sqlite:///{(tmp_path / 'wp4_f01_scope_matrix.db').as_posix()}"
+    adapter = InMemoryTestPasswordResetDeliveryAdapter()
+    settings = _make_settings(tmp_path, db_url=db_url)
+    app = create_app(settings, password_reset_delivery_adapter=adapter)
+
+    with TestClient(app) as client:
+        # Bootstrap a second tenant & admin to verify cross-organisation step-up rejection too
+        eng = create_db_engine(db_url)
+        try:
+            with Session(eng) as db:
+                org_b_id = str(uuid.uuid4())
+                db.add(Organisation(id=org_b_id, name="Tenant B", slug="tenant-b-f01"))
+                db.flush()
+                db.add(
+                    User(
+                        id=str(uuid.uuid4()),
+                        organisation_id=org_b_id,
+                        email="admin@tenant-b.local",
+                        display_name="Org B Admin",
+                        role="admin",
+                        password_hash=hash_password(DEFAULT_BOOTSTRAP_PW),
+                        is_active=True,
+                    )
+                )
+                db.commit()
+        finally:
+            eng.dispose()
+
+        adm_tok_1 = client.post(
+            "/api/v1/auth/login",
+            json={"email": "admin@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+        ).json()["access_token"]
+        adm_tok_2 = client.post(
+            "/api/v1/auth/login",
+            json={"email": "admin@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+        ).json()["access_token"]
+        adm_hdr_1 = {"Authorization": f"Bearer {adm_tok_1}"}
+        adm_hdr_2 = {"Authorization": f"Bearer {adm_tok_2}"}
+
+        tr_tok = client.post(
+            "/api/v1/auth/login",
+            json={"email": "translator@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+        ).json()["access_token"]
+        tr_hdr = {"Authorization": f"Bearer {tr_tok}"}
+        tr_id = client.get("/api/v1/auth/me", headers=tr_hdr).json()["user"]["id"]
+
+        org_b_tok = client.post(
+            "/api/v1/auth/login",
+            json={"email": "admin@tenant-b.local", "password": DEFAULT_BOOTSTRAP_PW},
+        ).json()["access_token"]
+        org_b_hdr = {"Authorization": f"Bearer {org_b_tok}"}
+
+        # 1. Unknown, omitted, empty, whitespace-padded, uppercase, wildcard, generic, and
+        #    >64-char truncation-smuggling scopes MUST ALL be rejected (422)!
+        invalid_scopes: list[object] = [
+            None,
+            "",
+            "   ",
+            "account_security",
+            "*",
+            "any",
+            "wildcard",
+            "MFA_ENROLL",
+            "mfa_enroll ",
+            " mfa_enroll",
+            "mfa_enroll\n",
+            "mfa_enroll" + ("x" * 60),  # 70 chars: must NOT truncate [:64] or smuggle prefix!
+            "mfa_enroll" + (" " * 60),
+            "unknown_operation",
+        ]
+        for bad_scope in invalid_scopes:
+            body = (
+                {"current_password": DEFAULT_BOOTSTRAP_PW}
+                if bad_scope is None
+                else {"current_password": DEFAULT_BOOTSTRAP_PW, "scope": bad_scope}
+            )
+            bad_res = client.post("/api/v1/auth/mfa/challenge", headers=adm_hdr_1, json=body)
+            assert bad_res.status_code == 422, f"Scope {bad_scope!r} was not rejected: {bad_res.text}"
+
+        # Non-admin role cannot even issue admin step-up scopes (`admin_mfa_policy`, `admin_mfa_reset`)
+        for admin_scope in ("admin_mfa_policy", "admin_mfa_reset"):
+            non_adm = client.post(
+                "/api/v1/auth/mfa/challenge",
+                headers=tr_hdr,
+                json={"current_password": DEFAULT_BOOTSTRAP_PW, "scope": admin_scope},
+            )
+            assert non_adm.status_code == 403
+
+        # 2. Pre-MFA enrollment scope checks:
+        #    `mfa_disable`, `mfa_recovery_regenerate`, `admin_mfa_policy`, `admin_mfa_reset` CANNOT start/confirm enrollment!
+        for wrong_enroll_scope in (
+            "mfa_disable",
+            "mfa_recovery_regenerate",
+            "admin_mfa_policy",
+            "admin_mfa_reset",
+        ):
+            su_wrong = client.post(
+                "/api/v1/auth/mfa/challenge",
+                headers=adm_hdr_1,
+                json={"current_password": DEFAULT_BOOTSTRAP_PW, "scope": wrong_enroll_scope},
+            )
+            assert su_wrong.status_code == 200, su_wrong.text
+            wrong_tok = su_wrong.json()["step_up_token"]
+            r_start = client.post(
+                "/api/v1/auth/mfa/enrollment/start",
+                headers=adm_hdr_1,
+                json={"step_up_token": wrong_tok},
+            )
+            assert r_start.status_code == 403
+            assert r_start.json()["error_code"] == "MFA_STEP_UP_REQUIRED"
+
+        # Issue valid `mfa_enroll` grant on `adm_hdr_1`:
+        # - Verify `mfa_enroll` CANNOT authorize `admin_mfa_policy`, `admin_mfa_reset`, `mfa/disable`, or `recovery-codes/regenerate`!
+        su_enroll = client.post(
+            "/api/v1/auth/mfa/challenge",
+            headers=adm_hdr_1,
+            json={"current_password": DEFAULT_BOOTSTRAP_PW, "scope": "mfa_enroll"},
+        ).json()["step_up_token"]
+
+        for url, method, payload in [
+            ("/api/v1/admin/mfa-policy", "PUT", {"require_mfa_roles": ["translator"], "step_up_token": su_enroll}),
+            (f"/api/v1/admin/users/{tr_id}/reset-mfa", "POST", {"reason": "Scope mismatch probe #1", "step_up_token": su_enroll}),
+            ("/api/v1/auth/mfa/disable", "POST", {"step_up_token": su_enroll}),
+            ("/api/v1/auth/mfa/recovery-codes/regenerate", "POST", {"step_up_token": su_enroll}),
+        ]:
+            resp = client.request(method, url, headers=adm_hdr_1, json=payload)
+            assert resp.status_code == 403, f"mfa_enroll unexpectedly authorized {url}: {resp.text}"
+            assert resp.json()["error_code"] == "MFA_STEP_UP_REQUIRED"
+
+        # Wrong-session (`adm_hdr_2`), wrong-user (`tr_hdr`), and wrong-org (`org_b_hdr`) rejected even with matching endpoint!
+        for wrong_hdr in (adm_hdr_2, tr_hdr, org_b_hdr):
+            ws = client.post(
+                "/api/v1/auth/mfa/enrollment/start",
+                headers=wrong_hdr,
+                json={"step_up_token": su_enroll},
+            )
+            assert ws.status_code == 403
+            assert ws.json()["error_code"] == "MFA_STEP_UP_REQUIRED"
+
+        # Correct scope (`mfa_enroll`) on original session (`adm_hdr_1`) succeeds for `start`,
+        # while a `mfa_disable` grant STILL cannot `confirm` the pending enrollment!
+        st_ok = client.post(
+            "/api/v1/auth/mfa/enrollment/start",
+            headers=adm_hdr_1,
+            json={"step_up_token": su_enroll},
+        )
+        assert st_ok.status_code == 200, st_ok.text
+        adm_secret = st_ok.json()["secret"]
+
+        su_dis_pre = client.post(
+            "/api/v1/auth/mfa/challenge",
+            headers=adm_hdr_1,
+            json={"current_password": DEFAULT_BOOTSTRAP_PW, "scope": "mfa_disable"},
+        ).json()["step_up_token"]
+        bad_conf = client.post(
+            "/api/v1/auth/mfa/enrollment/confirm",
+            headers=adm_hdr_1,
+            json={"step_up_token": su_dis_pre, "code": _totp_now(adm_secret)},
+        )
+        assert bad_conf.status_code == 403
+        assert bad_conf.json()["error_code"] == "MFA_STEP_UP_REQUIRED"
+
+        # Re-issue `mfa_enroll` (since issuing `su_dis_pre` superseded prior session grant) and confirm enrollment -> 200!
+        su_enroll_2 = client.post(
+            "/api/v1/auth/mfa/challenge",
+            headers=adm_hdr_1,
+            json={"current_password": DEFAULT_BOOTSTRAP_PW, "scope": "mfa_enroll"},
+        ).json()["step_up_token"]
+        conf_ok = client.post(
+            "/api/v1/auth/mfa/enrollment/confirm",
+            headers=adm_hdr_1,
+            json={"step_up_token": su_enroll_2, "code": _totp_now(adm_secret)},
+        )
+        assert conf_ok.status_code == 200, conf_ok.text
+        adm_rec = list(conf_ok.json()["recovery_codes"])
+
+        # Consumed `su_enroll_2` cannot be reused!
+        assert (
+            client.post(
+                "/api/v1/auth/mfa/enrollment/start",
+                headers=adm_hdr_1,
+                json={"step_up_token": su_enroll_2},
+            ).status_code
+            == 403
+        )
+
+        # Also enroll `translator` so we can exercise admin MFA reset cleanly
+        tr_login_fresh = client.post(
+            "/api/v1/auth/login",
+            json={"email": "translator@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+        ).json()["access_token"]
+        _enroll_user_mfa(client, tr_login_fresh)
+
+        # 3. Full Cross-Scope Rejection Matrix on MFA-enabled admin (`adm_hdr_1`):
+        # (a) `mfa_enroll` on MFA-enabled user CANNOT authorize disable, regenerate, policy, or admin reset
+        su_enr_mfa = client.post(
+            "/api/v1/auth/mfa/challenge",
+            headers=adm_hdr_1,
+            json={"code": adm_rec.pop(0), "scope": "mfa_enroll"},
+        ).json()["step_up_token"]
+        for url, method, payload in [
+            ("/api/v1/auth/mfa/disable", "POST", {"step_up_token": su_enr_mfa}),
+            ("/api/v1/auth/mfa/recovery-codes/regenerate", "POST", {"step_up_token": su_enr_mfa}),
+            ("/api/v1/admin/mfa-policy", "PUT", {"require_mfa_roles": ["reviewer"], "step_up_token": su_enr_mfa}),
+            (f"/api/v1/admin/users/{tr_id}/reset-mfa", "POST", {"reason": "Cross scope probe enroll", "step_up_token": su_enr_mfa}),
+        ]:
+            r = client.request(method, url, headers=adm_hdr_1, json=payload)
+            assert r.status_code == 403 and r.json()["error_code"] == "MFA_STEP_UP_REQUIRED"
+
+        # (b) `mfa_disable` scope CANNOT authorize recovery-code regeneration, org policy, or admin reset!
+        su_dis = client.post(
+            "/api/v1/auth/mfa/challenge",
+            headers=adm_hdr_1,
+            json={"code": adm_rec.pop(0), "scope": "mfa_disable"},
+        ).json()["step_up_token"]
+        for url, method, payload in [
+            ("/api/v1/auth/mfa/recovery-codes/regenerate", "POST", {"step_up_token": su_dis}),
+            ("/api/v1/admin/mfa-policy", "PUT", {"require_mfa_roles": ["reviewer"], "step_up_token": su_dis}),
+            (f"/api/v1/admin/users/{tr_id}/reset-mfa", "POST", {"reason": "Cross scope probe disable", "step_up_token": su_dis}),
+        ]:
+            r = client.request(method, url, headers=adm_hdr_1, json=payload)
+            assert r.status_code == 403 and r.json()["error_code"] == "MFA_STEP_UP_REQUIRED"
+
+        # (c) `mfa_recovery_regenerate` scope CANNOT authorize disable, org policy, or admin reset — and SUCCEEDS for regenerate!
+        su_reg = client.post(
+            "/api/v1/auth/mfa/challenge",
+            headers=adm_hdr_1,
+            json={"code": adm_rec.pop(0), "scope": "mfa_recovery_regenerate"},
+        ).json()["step_up_token"]
+        for url, method, payload in [
+            ("/api/v1/auth/mfa/disable", "POST", {"step_up_token": su_reg}),
+            ("/api/v1/admin/mfa-policy", "PUT", {"require_mfa_roles": ["reviewer"], "step_up_token": su_reg}),
+            (f"/api/v1/admin/users/{tr_id}/reset-mfa", "POST", {"reason": "Cross scope probe regen", "step_up_token": su_reg}),
+        ]:
+            r = client.request(method, url, headers=adm_hdr_1, json=payload)
+            assert r.status_code == 403 and r.json()["error_code"] == "MFA_STEP_UP_REQUIRED"
+
+        reg_ok = client.post(
+            "/api/v1/auth/mfa/recovery-codes/regenerate",
+            headers=adm_hdr_1,
+            json={"step_up_token": su_reg},
+        )
+        assert reg_ok.status_code == 200, reg_ok.text
+        adm_rec = list(reg_ok.json()["recovery_codes"])
+        # Replay of consumed `su_reg` rejected!
+        assert (
+            client.post(
+                "/api/v1/auth/mfa/recovery-codes/regenerate",
+                headers=adm_hdr_1,
+                json={"step_up_token": su_reg},
+            ).status_code
+            == 403
+        )
+
+        # (d) `admin_mfa_policy` scope CANNOT authorize admin MFA reset, disable, or regenerate — and SUCCEEDS for org policy!
+        su_pol = client.post(
+            "/api/v1/auth/mfa/challenge",
+            headers=adm_hdr_1,
+            json={"code": adm_rec.pop(0), "scope": "admin_mfa_policy"},
+        ).json()["step_up_token"]
+        for url, method, payload in [
+            (f"/api/v1/admin/users/{tr_id}/reset-mfa", "POST", {"reason": "Policy token on reset", "step_up_token": su_pol}),
+            ("/api/v1/auth/mfa/disable", "POST", {"step_up_token": su_pol}),
+            ("/api/v1/auth/mfa/recovery-codes/regenerate", "POST", {"step_up_token": su_pol}),
+        ]:
+            r = client.request(method, url, headers=adm_hdr_1, json=payload)
+            assert r.status_code == 403 and r.json()["error_code"] == "MFA_STEP_UP_REQUIRED"
+
+        pol_ok = client.put(
+            "/api/v1/admin/mfa-policy",
+            headers=adm_hdr_1,
+            json={"require_mfa_roles": ["reviewer"], "step_up_token": su_pol},
+        )
+        assert pol_ok.status_code == 200, pol_ok.text
+
+        # (e) `admin_mfa_reset` scope CANNOT authorize org policy, disable, or regenerate — and SUCCEEDS for admin MFA reset!
+        su_rst = client.post(
+            "/api/v1/auth/mfa/challenge",
+            headers=adm_hdr_1,
+            json={"code": adm_rec.pop(0), "scope": "admin_mfa_reset"},
+        ).json()["step_up_token"]
+        for url, method, payload in [
+            ("/api/v1/admin/mfa-policy", "PUT", {"require_mfa_roles": [], "step_up_token": su_rst}),
+            ("/api/v1/auth/mfa/disable", "POST", {"step_up_token": su_rst}),
+            ("/api/v1/auth/mfa/recovery-codes/regenerate", "POST", {"step_up_token": su_rst}),
+        ]:
+            r = client.request(method, url, headers=adm_hdr_1, json=payload)
+            assert r.status_code == 403 and r.json()["error_code"] == "MFA_STEP_UP_REQUIRED"
+
+        rst_ok = client.post(
+            f"/api/v1/admin/users/{tr_id}/reset-mfa",
+            headers=adm_hdr_1,
+            json={"reason": "Verified helpdesk reset #551", "step_up_token": su_rst},
+        )
+        assert rst_ok.status_code == 200, rst_ok.text
+
+        # 4. Expired & revoked step-up grants remain rejected even with matching scope!
+        su_exp = client.post(
+            "/api/v1/auth/mfa/challenge",
+            headers=adm_hdr_1,
+            json={"code": adm_rec.pop(0), "scope": "mfa_disable"},
+        ).json()["step_up_token"]
+        eng2 = create_db_engine(db_url)
+        try:
+            with Session(eng2) as db:
+                for g in db.scalars(select(MfaStepUpGrant).where(MfaStepUpGrant.consumed_at.is_(None))).all():
+                    g.created_at = utcnow() - timedelta(minutes=10)
+                    g.expires_at = utcnow() - timedelta(seconds=1)
+                db.commit()
+        finally:
+            eng2.dispose()
+        assert (
+            client.post(
+                "/api/v1/auth/mfa/disable",
+                headers=adm_hdr_1,
+                json={"step_up_token": su_exp},
+            ).status_code
+            == 403
+        )
+
+        # Valid `mfa_disable` scope succeeds cleanly!
+        su_dis_final = client.post(
+            "/api/v1/auth/mfa/challenge",
+            headers=adm_hdr_1,
+            json={"code": adm_rec.pop(0), "scope": "mfa_disable"},
+        ).json()["step_up_token"]
+        dis_ok = client.post(
+            "/api/v1/auth/mfa/disable",
+            headers=adm_hdr_1,
+            json={"step_up_token": su_dis_final},
+        )
+        assert dis_ok.status_code == 200, dis_ok.text
+
+
+def test_wp4_f01_postgres16_concurrent_step_up_scope_binding_and_single_consumption(
+    pg16_admin_url: str,
+    tmp_path: Path,
+) -> None:
+    """WP4-F01 (Live PostgreSQL 16.2): Concurrent mixed-scope & same-scope step-up races + 11-level lock audit."""
+    pg_url = _create_pg16_db(pg16_admin_url, "wp4_f01_scope_pg16")
+    adapter = InMemoryTestPasswordResetDeliveryAdapter()
+    settings = _make_settings(tmp_path, db_url=pg_url)
+    app = create_app(settings, password_reset_delivery_adapter=adapter)
+
+    table_levels = {
+        "login_rate_limit_buckets": 1,
+        "password_reset_rate_limit_buckets": 1,
+        "mfa_rate_limit_buckets": 1,
+        "users": 2,
+        "mfa_login_challenges": 3,
+        "mfa_step_up_grants": 4,
+        "user_mfa_authenticators": 5,
+        "user_mfa_recovery_codes": 6,
+        "user_sessions": 7,
+        "user_session_mfa_states": 8,
+        "password_reset_tokens": 9,
+        "password_reset_delivery_outbox": 10,
+        "organisation_mfa_policies": 11,
+    }
+    lock_stmt_patterns: list[tuple[re.Pattern[str], str]] = [
+        (
+            re.compile(rf"\bSELECT\b.+\bFROM\s+{tbl}\b.+\bFOR\s+UPDATE\b", re.IGNORECASE | re.DOTALL),
+            tbl,
+        )
+        for tbl in table_levels
+    ] + [
+        (
+            re.compile(rf"^\s*(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+{tbl}\b", re.IGNORECASE),
+            tbl,
+        )
+        for tbl in table_levels
+    ]
+
+    auditor_lock = threading.Lock()
+    conn_locked: dict[int, dict[str, int]] = {}
+    hierarchy_violations: list[str] = []
+    deadlock_errors: list[str] = []
+
+    def _audit_sql(conn, cursor, statement, parameters, context, executemany):
+        cid = id(conn.connection.dbapi_connection)
+        norm = " ".join(statement.strip().split())
+        matched_tbl: str | None = None
+        for pat, tbl in lock_stmt_patterns:
+            if pat.search(norm):
+                if "FOR SHARE" in norm.upper():
+                    continue
+                matched_tbl = tbl
+                break
+        if matched_tbl is None:
+            return
+        lvl = table_levels[matched_tbl]
+        with auditor_lock:
+            held = conn_locked.setdefault(cid, {})
+            if matched_tbl not in held:
+                max_prev = max(held.values(), default=0)
+                if lvl < max_prev:
+                    hierarchy_violations.append(
+                        f"Lock-order inversion on conn={cid}: L{lvl} ({matched_tbl}) after {held}"
+                    )
+                held[matched_tbl] = lvl
+
+    def _clear_locks(conn) -> None:
+        raw_dbapi = getattr(getattr(conn, "connection", None), "dbapi_connection", conn)
+        with auditor_lock:
+            conn_locked.pop(id(raw_dbapi), None)
+
+    def _on_error(exc_ctx) -> None:
+        orig = getattr(exc_ctx, "original_exception", None)
+        msg = f"{type(orig).__name__}: {orig}"
+        if "deadlock" in msg.lower() or "40p01" in msg.lower():
+            with auditor_lock:
+                deadlock_errors.append(msg)
+
+    with TestClient(app) as main_client:
+        db_engine = app.state.db_manager.engine
+        assert db_engine.dialect.name == "postgresql"
+        event.listen(db_engine, "before_cursor_execute", _audit_sql)
+        event.listen(db_engine, "commit", _clear_locks)
+        event.listen(db_engine, "rollback", _clear_locks)
+        event.listen(db_engine, "handle_error", _on_error)
+        try:
+            adm_tok = main_client.post(
+                "/api/v1/auth/login",
+                json={"email": "admin@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+            ).json()["access_token"]
+            adm_hdr = {"Authorization": f"Bearer {adm_tok}"}
+            _, adm_rec = _enroll_user_mfa(main_client, adm_tok)
+
+            tr_tok = main_client.post(
+                "/api/v1/auth/login",
+                json={"email": "translator@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+            ).json()["access_token"]
+            tr_id = main_client.get(
+                "/api/v1/auth/me", headers={"Authorization": f"Bearer {tr_tok}"}
+            ).json()["user"]["id"]
+            _enroll_user_mfa(main_client, tr_tok)
+
+            # Race 1: 12 concurrent requests presenting ONE `admin_mfa_policy` grant:
+            # - 6 threads hit `PUT /api/v1/admin/mfa-policy` (matching scope)
+            # - 3 threads hit `POST /api/v1/admin/users/{tr_id}/reset-mfa` (wrong scope!)
+            # - 3 threads hit `POST /api/v1/auth/mfa/disable` (wrong scope!)
+            su_policy = main_client.post(
+                "/api/v1/auth/mfa/challenge",
+                headers=adm_hdr,
+                json={"code": adm_rec[0], "scope": "admin_mfa_policy"},
+            ).json()["step_up_token"]
+
+            barrier_1 = threading.Barrier(12)
+
+            def _worker_mixed(kind: str) -> tuple[str, int]:
+                c = TestClient(app, raise_server_exceptions=False)
+                barrier_1.wait(timeout=10.0)
+                if kind == "policy":
+                    r = c.put(
+                        "/api/v1/admin/mfa-policy",
+                        headers=adm_hdr,
+                        json={"require_mfa_roles": ["reviewer"], "step_up_token": su_policy},
+                    )
+                elif kind == "reset":
+                    r = c.post(
+                        f"/api/v1/admin/users/{tr_id}/reset-mfa",
+                        headers=adm_hdr,
+                        json={"reason": "Concurrent wrong-scope reset probe", "step_up_token": su_policy},
+                    )
+                else:
+                    r = c.post(
+                        "/api/v1/auth/mfa/disable",
+                        headers=adm_hdr,
+                        json={"step_up_token": su_policy},
+                    )
+                return kind, r.status_code
+
+            kinds = (["policy"] * 6) + (["reset"] * 3) + (["disable"] * 3)
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                outcomes_1 = [f.result(timeout=20) for f in [pool.submit(_worker_mixed, k) for k in kinds]]
+
+            policy_statuses = [st for k, st in outcomes_1 if k == "policy"]
+            wrong_statuses = [st for k, st in outcomes_1 if k != "policy"]
+            assert policy_statuses.count(200) == 1, outcomes_1
+            assert policy_statuses.count(403) == 5, outcomes_1
+            assert all(st == 403 for st in wrong_statuses), outcomes_1
+
+            # Verify translator's MFA was NOT reset and admin's MFA was NOT disabled!
+            assert main_client.get("/api/v1/auth/mfa/status", headers=adm_hdr).json()["mfa_enabled"] is True
+
+            # Race 2: 10 concurrent requests presenting ONE `mfa_recovery_regenerate` grant:
+            # - 6 threads hit `/api/v1/auth/mfa/recovery-codes/regenerate` (matching scope)
+            # - 4 threads hit `/api/v1/auth/mfa/disable` (wrong scope!)
+            su_regen = main_client.post(
+                "/api/v1/auth/mfa/challenge",
+                headers=adm_hdr,
+                json={"code": adm_rec[1], "scope": "mfa_recovery_regenerate"},
+            ).json()["step_up_token"]
+
+            barrier_2 = threading.Barrier(10)
+
+            def _worker_regen(kind: str) -> tuple[str, int]:
+                c = TestClient(app, raise_server_exceptions=False)
+                barrier_2.wait(timeout=10.0)
+                if kind == "regen":
+                    r = c.post(
+                        "/api/v1/auth/mfa/recovery-codes/regenerate",
+                        headers=adm_hdr,
+                        json={"step_up_token": su_regen},
+                    )
+                else:
+                    r = c.post(
+                        "/api/v1/auth/mfa/disable",
+                        headers=adm_hdr,
+                        json={"step_up_token": su_regen},
+                    )
+                return kind, r.status_code
+
+            kinds_2 = (["regen"] * 6) + (["disable"] * 4)
+            with ThreadPoolExecutor(max_workers=10) as pool:
+                outcomes_2 = [f.result(timeout=20) for f in [pool.submit(_worker_regen, k) for k in kinds_2]]
+
+            regen_statuses = [st for k, st in outcomes_2 if k == "regen"]
+            dis_statuses = [st for k, st in outcomes_2 if k == "disable"]
+            assert regen_statuses.count(200) == 1, outcomes_2
+            assert regen_statuses.count(403) == 5, outcomes_2
+            assert all(st == 403 for st in dis_statuses), outcomes_2
+            assert (
+                main_client.get("/api/v1/auth/mfa/status", headers=adm_hdr).json()["remaining_recovery_codes"]
+                == 10
+            )
+
+            assert deadlock_errors == [], f"PostgreSQL deadlocks: {deadlock_errors}"
+            assert hierarchy_violations == [], f"PostgreSQL lock inversions: {hierarchy_violations}"
+        finally:
+            event.remove(db_engine, "before_cursor_execute", _audit_sql)
+            event.remove(db_engine, "commit", _clear_locks)
+            event.remove(db_engine, "rollback", _clear_locks)
+            event.remove(db_engine, "handle_error", _on_error)
+
+
+def test_wp4_f02_fixed_300s_login_challenge_ttl_sqlite_and_postgres16(
+    pg16_admin_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WP4-F02: Prove fixed 300-second login MFA challenge policy on both SQLite and PostgreSQL 16.2."""
+    import app.security.auth as auth_mod
+    import app.services.login_abuse_service as login_abuse_mod
+    import app.services.mfa_service as mfa_mod
+
+    # 1. Configuration rejects ANY login MFA challenge TTL != 300, while preserving step-up & pending-enrollment TTLs!
+    for bad_ttl in (299, 301, 30, 60, 600, 1_800, 0, -5, True, False):
+        with pytest.raises(ValueError, match="TMU_CAT_MFA_CHALLENGE_TTL_SECONDS|Input should be a valid integer"):
+            _make_settings(tmp_path, mfa_challenge_ttl_seconds=bad_ttl)
+
+    # Separate `mfa_step_up_ttl_seconds` and `mfa_pending_enrollment_ttl_seconds` remain independently configurable!
+    valid_other_ttls = _make_settings(
+        tmp_path,
+        mfa_step_up_ttl_seconds=120,
+        mfa_pending_enrollment_ttl_seconds=600,
+    )
+    assert valid_other_ttls.mfa_challenge_ttl_seconds == 300
+    assert valid_other_ttls.mfa_step_up_ttl_seconds == 120
+    assert valid_other_ttls.mfa_pending_enrollment_ttl_seconds == 600
+
+    # 2. Verify identical exact-300s boundary behavior on BOTH SQLite and Live PostgreSQL 16.2!
+    sqlite_url = f"sqlite:///{(tmp_path / 'wp4_f02_ttl_sqlite.db').as_posix()}"
+    pg_url = _create_pg16_db(pg16_admin_url, "wp4_f02_ttl_pg16")
+
+    for engine_label, db_url in (("sqlite", sqlite_url), ("postgresql16", pg_url)):
+        adapter = InMemoryTestPasswordResetDeliveryAdapter()
+        settings = _make_settings(tmp_path, db_url=db_url)
+        app = create_app(settings, password_reset_delivery_adapter=adapter)
+
+        clock = {"now": datetime(2026, 10, 27, 12, 0, 0, tzinfo=timezone.utc)}
+        monkeypatch.setattr(auth_mod, "utcnow", lambda: clock["now"])
+        monkeypatch.setattr(login_abuse_mod, "utcnow", lambda: clock["now"])
+        monkeypatch.setattr(mfa_mod, "utcnow", lambda: clock["now"])
+
+        with TestClient(app) as client:
+            # Enroll `translator@tmu.local` for `mfa_verify`, and mandate MFA for `reviewer` (`mfa_enroll`)!
+            tr_init = client.post(
+                "/api/v1/auth/login",
+                json={"email": "translator@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+            ).json()["access_token"]
+            tr_secret, _ = _enroll_user_mfa(client, tr_init, at_time=clock["now"])
+
+            adm_tok = client.post(
+                "/api/v1/auth/login",
+                json={"email": "admin@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+            ).json()["access_token"]
+            adm_hdr = {"Authorization": f"Bearer {adm_tok}"}
+            su_pol = client.post(
+                "/api/v1/auth/mfa/challenge",
+                headers=adm_hdr,
+                json={"current_password": DEFAULT_BOOTSTRAP_PW, "scope": "admin_mfa_policy"},
+            ).json()["step_up_token"]
+            assert (
+                client.put(
+                    "/api/v1/admin/mfa-policy",
+                    headers=adm_hdr,
+                    json={"require_mfa_roles": ["reviewer"], "step_up_token": su_pol},
+                ).status_code
+                == 200
+            )
+
+            # ── Case A: `mfa_verify` challenge valid at t0 + 299.999s, invalid at t1 + 300.000s & after ──
+            t0 = datetime(2026, 10, 27, 13, 0, 0, tzinfo=timezone.utc)
+            clock["now"] = t0
+            ch_verify_1 = client.post(
+                "/api/v1/auth/login",
+                json={"email": "translator@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+            )
+            assert ch_verify_1.status_code == 200, f"[{engine_label}] {ch_verify_1.text}"
+            b1 = ch_verify_1.json()
+            assert b1["status"] == "mfa_required"
+            assert b1["expires_in_seconds"] == 300
+            assert datetime.fromisoformat(b1["challenge_expires_at"]) == t0 + timedelta(seconds=300)
+
+            # Immediately before expiry (`t0 + 299.999s`) -> VALID (`200`)!
+            clock["now"] = t0 + timedelta(seconds=299, microseconds=999_000)
+            ok_before = client.post(
+                "/api/v1/auth/login/mfa",
+                json={"challenge_token": b1["challenge_token"], "code": _totp_now(tr_secret, at_time=clock["now"])},
+            )
+            assert ok_before.status_code == 200, f"[{engine_label}] {ok_before.text}"
+
+            # Issue second `mfa_verify` challenge at `t1`: test exact expiry (`t1 + 300s`) and post-expiry (`t1 + 301s`)
+            t1 = datetime(2026, 10, 27, 14, 0, 0, tzinfo=timezone.utc)
+            clock["now"] = t1
+            b2 = client.post(
+                "/api/v1/auth/login",
+                json={"email": "translator@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+            ).json()
+            assert b2["expires_in_seconds"] == 300
+            assert datetime.fromisoformat(b2["challenge_expires_at"]) == t1 + timedelta(seconds=300)
+
+            # At exact expiry (`t1 + 300.000s`) -> INVALID (`401 MFA_CHALLENGE_INVALID`)!
+            clock["now"] = t1 + timedelta(seconds=300)
+            at_exp = client.post(
+                "/api/v1/auth/login/mfa",
+                json={"challenge_token": b2["challenge_token"], "code": _totp_now(tr_secret, at_time=clock["now"])},
+            )
+            assert at_exp.status_code == 401
+            assert at_exp.json()["error_code"] == "MFA_CHALLENGE_INVALID"
+
+            # After expiry (`t1 + 301s`) AND even if clock moved backwards (`t1 + 100s`), expired challenge stays permanently revoked!
+            for probe_dt in (t1 + timedelta(seconds=301), t1 + timedelta(seconds=100)):
+                clock["now"] = probe_dt
+                re_try = client.post(
+                    "/api/v1/auth/login/mfa",
+                    json={"challenge_token": b2["challenge_token"], "code": _totp_now(tr_secret, at_time=probe_dt)},
+                )
+                assert re_try.status_code == 401
+                assert re_try.json()["error_code"] == "MFA_CHALLENGE_INVALID"
+
+            # ── Case B: `mfa_enroll` challenge uses exact 300s TTL, valid at +299.999s, invalid at +300.000s ──
+            t2 = datetime(2026, 10, 27, 15, 0, 0, tzinfo=timezone.utc)
+            clock["now"] = t2
+            b_enr_exp = client.post(
+                "/api/v1/auth/login",
+                json={"email": "reviewer@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+            ).json()
+            assert b_enr_exp["status"] == "mfa_enrollment_required"
+            assert b_enr_exp["expires_in_seconds"] == 300
+            assert datetime.fromisoformat(b_enr_exp["challenge_expires_at"]) == t2 + timedelta(seconds=300)
+
+            # Start QR before expiry (`t2 + 10s`), then attempt confirm at exact expiry (`t2 + 300s`) -> INVALID (`401`)!
+            clock["now"] = t2 + timedelta(seconds=10)
+            enr_setup_1 = client.post(
+                "/api/v1/auth/mfa/enrollment/start",
+                json={"challenge_token": b_enr_exp["challenge_token"]},
+            )
+            assert enr_setup_1.status_code == 200
+            rev_secret_1 = enr_setup_1.json()["secret"]
+
+            clock["now"] = t2 + timedelta(seconds=300)
+            enr_conf_exp = client.post(
+                "/api/v1/auth/mfa/enrollment/confirm",
+                json={
+                    "challenge_token": b_enr_exp["challenge_token"],
+                    "code": _totp_now(rev_secret_1, at_time=clock["now"]),
+                },
+            )
+            assert enr_conf_exp.status_code == 401
+            assert enr_conf_exp.json()["error_code"] == "MFA_CHALLENGE_INVALID"
+
+            # Even if retried at `t2 + 100s`, expired `mfa_enroll` challenge remains permanently revoked!
+            clock["now"] = t2 + timedelta(seconds=100)
+            assert (
+                client.post(
+                    "/api/v1/auth/mfa/enrollment/start",
+                    json={"challenge_token": b_enr_exp["challenge_token"]},
+                ).status_code
+                == 401
+            )
+
+            # Fresh `mfa_enroll` challenge at `t3`: valid immediately before expiry (`t3 + 299.999s`) -> `200`!
+            t3 = datetime(2026, 10, 27, 16, 0, 0, tzinfo=timezone.utc)
+            clock["now"] = t3
+            b_enr_ok = client.post(
+                "/api/v1/auth/login",
+                json={"email": "reviewer@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+            ).json()
+            assert b_enr_ok["expires_in_seconds"] == 300
+            assert datetime.fromisoformat(b_enr_ok["challenge_expires_at"]) == t3 + timedelta(seconds=300)
+
+            clock["now"] = t3 + timedelta(seconds=299, microseconds=500_000)
+            enr_setup_2 = client.post(
+                "/api/v1/auth/mfa/enrollment/start",
+                json={"challenge_token": b_enr_ok["challenge_token"]},
+            )
+            assert enr_setup_2.status_code == 200
+            rev_secret_2 = enr_setup_2.json()["secret"]
+
+            clock["now"] = t3 + timedelta(seconds=299, microseconds=999_000)
+            enr_conf_ok = client.post(
+                "/api/v1/auth/mfa/enrollment/confirm",
+                json={
+                    "challenge_token": b_enr_ok["challenge_token"],
+                    "code": _totp_now(rev_secret_2, at_time=clock["now"]),
+                },
+            )
+            assert enr_conf_ok.status_code == 200, f"[{engine_label}] {enr_conf_ok.text}"
+            assert "access_token" in enr_conf_ok.json()
+
 

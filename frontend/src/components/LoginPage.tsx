@@ -60,6 +60,52 @@ export const LoginPage: React.FC = () => {
     accessToken: string;
     expiresAt?: string | null;
   } | null>(null);
+  const [challengeRemainingSec, setChallengeRemainingSec] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!pendingMfaChallenge || postEnrollSession) {
+      setChallengeRemainingSec(null);
+      return;
+    }
+    const parsedExpMs = Date.parse(pendingMfaChallenge.expiresAt);
+    const targetExpMs = Number.isNaN(parsedExpMs)
+      ? Date.now() + pendingMfaChallenge.expiresInSeconds * 1000
+      : parsedExpMs;
+
+    const tick = () => {
+      const remSec = Math.ceil((targetExpMs - Date.now()) / 1000);
+      if (remSec <= 0) {
+        setChallengeRemainingSec(0);
+        setEnrollSetup(null);
+        setEnrollCode("");
+        setMfaCode("");
+        cancelPendingMfaChallenge();
+        setErrorMessage(
+          "Your 5-minute MFA verification challenge has expired. Please sign in again."
+        );
+        return false;
+      }
+      setChallengeRemainingSec(remSec);
+      return true;
+    };
+
+    if (!tick()) return;
+    const intervalId = window.setInterval(() => {
+      if (!tick()) {
+        window.clearInterval(intervalId);
+      }
+    }, 1000);
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [pendingMfaChallenge, postEnrollSession, cancelPendingMfaChallenge]);
+
+  const formattedCountdown =
+    challengeRemainingSec !== null
+      ? `${String(Math.floor(challengeRemainingSec / 60)).padStart(2, "0")}:${String(
+          challengeRemainingSec % 60
+        ).padStart(2, "0")}`
+      : null;
 
   useEffect(() => {
     if (status === "authenticated" && auth && !postEnrollSession) {
@@ -328,6 +374,22 @@ export const LoginPage: React.FC = () => {
                 Your organization requires RFC 6238 Multi-Factor Authentication (MFA) for your
                 role before an active workspace session can be issued.
               </p>
+              {formattedCountdown && (
+                <div
+                  data-testid="login-mfa-countdown"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    fontSize: 12,
+                    color: "var(--text-muted)",
+                    marginBottom: 12,
+                  }}
+                >
+                  <Clock size={13} />
+                  <span>Challenge expires in {formattedCountdown}</span>
+                </div>
+              )}
 
               {errorMessage && (
                 <div
@@ -392,6 +454,22 @@ export const LoginPage: React.FC = () => {
                   ? "Enter the current 6-digit verification code from your authenticator app."
                   : "Enter one of your unused single-use recovery codes (XXXX-XXXX-XXXX)."}
               </p>
+              {formattedCountdown && (
+                <div
+                  data-testid="login-mfa-countdown"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    fontSize: 12,
+                    color: "var(--text-muted)",
+                    marginBottom: 12,
+                  }}
+                >
+                  <Clock size={13} />
+                  <span>Challenge expires in {formattedCountdown}</span>
+                </div>
+              )}
 
               {errorMessage && (
                 <div

@@ -90,6 +90,7 @@ describe("P0-B WP-4 — Enterprise Multi-Factor Authentication (MFA) Frontend Fl
     const user = userEvent.setup();
     const challengeSecretToken = "tmucat_mfac_ephemeral_secret_challenge_999";
     const postMfaSessionToken = "tmucat_sess_verified_session_token_777";
+    const challengeExpiry300s = new Date(Date.now() + 300_000).toISOString();
     const futureExpiry = new Date(Date.now() + 3600_000).toISOString();
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -100,7 +101,7 @@ describe("P0-B WP-4 — Enterprise Multi-Factor Authentication (MFA) Frontend Fl
           mfa_required: true,
           mfa_enrollment_required: false,
           challenge_token: challengeSecretToken,
-          challenge_expires_at: futureExpiry,
+          challenge_expires_at: challengeExpiry300s,
           expires_in_seconds: 300,
           methods: ["totp", "recovery_code"],
         });
@@ -140,6 +141,7 @@ describe("P0-B WP-4 — Enterprise Multi-Factor Authentication (MFA) Frontend Fl
 
     // Must transition to MFA challenge step — workspace dashboard MUST NOT be rendered!
     expect(await screen.findByTestId("login-mfa-challenge-step")).toBeInTheDocument();
+    expect(screen.getByTestId("login-mfa-countdown")).toHaveTextContent(/0[45]:\d{2}/);
     expect(screen.queryByText(/Active Projects/i)).not.toBeInTheDocument();
 
     // Verify localStorage has ZERO session token and ZERO challenge token during pre-MFA step
@@ -388,6 +390,7 @@ describe("P0-B WP-4 — Enterprise Multi-Factor Authentication (MFA) Frontend Fl
     ];
     let requiredRoles: UserRole[] = [];
     let resetPayloadCaptured: Record<string, unknown> | null = null;
+    const requestedStepUpScopes: string[] = [];
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -460,10 +463,12 @@ describe("P0-B WP-4 — Enterprise Multi-Factor Authentication (MFA) Frontend Fl
         });
       }
       if (url.endsWith("/api/v1/auth/mfa/challenge") && init?.method === "POST") {
+        const suBody = JSON.parse(String(init.body || "{}"));
+        requestedStepUpScopes.push(String(suBody.scope || ""));
         return jsonResponse({
-          status: "step_up_verified",
+          status: "verified",
           step_up_token: "tmucat_mfas_admin_stepup_1",
-          scope: "admin_mfa",
+          scope: suBody.scope,
           expires_at: futureExpiry,
           expires_in_seconds: 300,
         });
@@ -516,6 +521,7 @@ describe("P0-B WP-4 — Enterprise Multi-Factor Authentication (MFA) Frontend Fl
       reason: "Verified lost authenticator device via helpdesk #404",
       step_up_token: "tmucat_mfas_admin_stepup_1",
     });
+    expect(requestedStepUpScopes).toEqual(["admin_mfa_policy", "admin_mfa_reset"]);
   });
 
   it("5. signs out stale un-enrolled sessions immediately when backend returns 403 MFA_ENROLLMENT_REQUIRED", async () => {
@@ -543,5 +549,44 @@ describe("P0-B WP-4 — Enterprise Multi-Factor Authentication (MFA) Frontend Fl
     const banner = await screen.findByTestId("session-expired-banner");
     expect(banner).toHaveTextContent(/requires Multi-Factor Authentication/i);
     expect(window.location.pathname).toBe("/login");
+  });
+
+  it("6. expires pending MFA login challenge automatically once server challenge_expires_at elapses", async () => {
+    const user = userEvent.setup();
+    const nearExpiry = new Date(Date.now() + 1_100).toISOString();
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/login") && init?.method === "POST") {
+        return jsonResponse({
+          status: "mfa_required",
+          mfa_required: true,
+          mfa_enrollment_required: false,
+          challenge_token: "tmucat_mfac_short_countdown_test",
+          challenge_expires_at: nearExpiry,
+          expires_in_seconds: 300,
+          methods: ["totp", "recovery_code"],
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(<App />);
+
+    await user.type(await screen.findByLabelText(/Email Address/i), "translator@tmu.local");
+    await user.type(screen.getByLabelText(/^Password$/i), "Wp4Bootstrap#Pass!2026");
+    await user.click(screen.getByTestId("login-submit-btn"));
+
+    expect(await screen.findByTestId("login-mfa-challenge-step")).toBeInTheDocument();
+
+    await waitFor(
+      () => {
+        expect(screen.queryByTestId("login-mfa-challenge-step")).not.toBeInTheDocument();
+        expect(screen.getByTestId("login-error-banner")).toHaveTextContent(
+          /5-minute MFA verification challenge has expired/i
+        );
+      },
+      { timeout: 3000 }
+    );
   });
 });

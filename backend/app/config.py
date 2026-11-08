@@ -41,6 +41,7 @@ DEFAULT_DEV_MFA_KEY_VERSION = "dev-v1"
 DEFAULT_DEV_MFA_AES256_KEY_HEX = (
     "9f4d7b2c8e1a6f3059b4c7d2e8f1036a4b7c9d2e5f80134679acbd0e2f51847a"
 )
+MFA_LOGIN_CHALLENGE_TTL_SECONDS = 300  # Fixed 5-minute security policy for login MFA challenges
 _MFA_KEY_VERSION_RE = re.compile(r"^[A-Za-z0-9_\-]{1,32}$")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -241,7 +242,7 @@ class Settings(BaseSettings):
     mfa_encryption_active_key_version: str = "v1"
     mfa_require_encryption_key: bool = False  # Force startup fail-closed check even before first enrollment
     mfa_hmac_secret: str = ""  # Optional dedicated >=32-char secret for one-way MFA HMAC digests
-    mfa_challenge_ttl_seconds: int = 300  # 5-minute login MFA challenge TTL
+    mfa_challenge_ttl_seconds: int = MFA_LOGIN_CHALLENGE_TTL_SECONDS  # Fixed 5-minute (300s) login MFA challenge TTL
     mfa_challenge_max_attempts: int = 5  # Max verification attempts per issued login MFA challenge
     mfa_max_active_challenges_per_user: int = 2
     mfa_step_up_ttl_seconds: int = 300  # 5-minute session-bound step-up grant TTL
@@ -717,8 +718,18 @@ class Settings(BaseSettings):
 
     def validate_mfa_configuration(self) -> None:
         """Eagerly validate WP-4 MFA bounds, issuer syntax, HMAC secret strength, and AEAD keyring."""
+        if (
+            type(self.mfa_challenge_ttl_seconds) is bool
+            or not isinstance(self.mfa_challenge_ttl_seconds, int)
+            or self.mfa_challenge_ttl_seconds != MFA_LOGIN_CHALLENGE_TTL_SECONDS
+        ):
+            raise ValueError(
+                f"Invalid TMU_CAT_MFA_CHALLENGE_TTL_SECONDS={self.mfa_challenge_ttl_seconds!r}: "
+                f"login MFA challenge lifetime is fixed by security policy to exactly "
+                f"{MFA_LOGIN_CHALLENGE_TTL_SECONDS} seconds (5 minutes)."
+            )
+
         bounds: tuple[tuple[str, int, int, int], ...] = (
-            ("TMU_CAT_MFA_CHALLENGE_TTL_SECONDS", self.mfa_challenge_ttl_seconds, 30, 1_800),
             ("TMU_CAT_MFA_CHALLENGE_MAX_ATTEMPTS", self.mfa_challenge_max_attempts, 1, 20),
             (
                 "TMU_CAT_MFA_MAX_ACTIVE_CHALLENGES_PER_USER",

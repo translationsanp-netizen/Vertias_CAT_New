@@ -18,7 +18,9 @@ Before writing any WP-4 code, the merged `main` authentication, session, passwor
    - `resolve_actor()` already rejects `tmucat_pwr_` tokens (`401`). WP-4 extends prefix rejection to `tmucat_mfac_` (login challenges) and `tmucat_mfas_` (step-up grants) and enforces live organization MFA policy (`OrganisationMfaPolicy.require_mfa_roles_json`) via a zero-extra-round-trip `LEFT OUTER JOIN` in `resolve_actor()` and `revalidate_live_actor()`.
 3. **User & Organization Schema (`backend/app/db/models.py`, `0011_p0b_wp3_password_reset.py`):**
    - Users belong to exactly one `Organisation` (`users.organisation_id`, six RBAC roles: `platform_admin`, `admin`, `pm`, `reviewer`, `translator`, `client`).
-   - Existing migrations `0001`–`0011` remain untouched; `0012_p0b_wp4_enterprise_mfa` additively adds `mfa_verified_at` and `mfa_method` to `user_sessions` and creates six isolated MFA tables compatible with both SQLite and PostgreSQL 16.
+   - Existing migrations `0001`–`0011` and existing tables (`user_sessions`) remain untouched; `0012_p0b_wp4_enterprise_mfa` additively creates seven isolated MFA tables (`35 -> 42` logical tables, including `user_session_mfa_states`) compatible with both SQLite and PostgreSQL 16.
+   - Pre-session login MFA challenges (`mfa_verify` and `mfa_enroll`) enforce a fixed `300`-second (`5`-minute) lifetime (`MFA_LOGIN_CHALLENGE_TTL_SECONDS = 300`), rejecting any configuration override.
+   - Session-bound step-up grants (`MfaStepUpGrant`) enforce strict operation-level scope binding (`ALLOWED_MFA_STEP_UP_SCOPES = {"mfa_enroll", "mfa_disable", "mfa_recovery_regenerate", "admin_mfa_policy", "admin_mfa_reset"}`), with zero generic or wildcard scopes.
 4. **Session Revocation & Canonical Lock Ordering (`backend/app/security/auth.py`, `backend/app/services/password_reset_service.py`):**
    - `revoke_user_sessions()` locks active `UserSession` rows in `id ASC` (`FOR UPDATE` on PostgreSQL) and supports `exclude_session_id` to preserve the current performing session when enabling/disabling MFA while revoking all other sessions on password change/reset, deactivation, or admin MFA reset.
    - Mutating routes call `session.rollback()` after `revalidate_live_actor()` before acquiring exclusive `FOR UPDATE` locks to prevent PostgreSQL `FOR SHARE -> FOR UPDATE` upgrade deadlocks.
@@ -61,7 +63,7 @@ Before writing any WP-4 code, the merged `main` authentication, session, passwor
 
 ---
 
-## 3. Canonical 10-Level PostgreSQL Row-Lock Hierarchy
+## 3. Canonical 11-Level PostgreSQL Row-Lock Hierarchy
 
 All authentication, session, password-reset, and MFA transactions acquire exclusive locks in strictly increasing table and intra-table (`id ASC` / `(scope ASC, bucket_key ASC)`) order:
 
@@ -72,6 +74,7 @@ All authentication, session, password-reset, and MFA transactions acquire exclus
 5. **Level 5:** `user_mfa_authenticators` (`ORDER BY id ASC FOR UPDATE`)
 6. **Level 6:** `user_mfa_recovery_codes` (`ORDER BY id ASC FOR UPDATE`)
 7. **Level 7:** `user_sessions` (`ORDER BY id ASC FOR UPDATE` / `INSERT` / `UPDATE`)
-8. **Level 8:** `password_reset_tokens` (`ORDER BY id ASC FOR UPDATE`)
-9. **Level 9:** `password_reset_delivery_outbox` (`ORDER BY id ASC FOR UPDATE`)
-10. **Level 10:** `organisation_mfa_policies` (`ORDER BY organisation_id ASC FOR UPDATE`)
+8. **Level 8:** `user_session_mfa_states` (`ORDER BY session_id ASC FOR UPDATE` / `INSERT` / `DELETE`)
+9. **Level 9:** `password_reset_tokens` (`ORDER BY id ASC FOR UPDATE`)
+10. **Level 10:** `password_reset_delivery_outbox` (`ORDER BY id ASC FOR UPDATE`)
+11. **Level 11:** `organisation_mfa_policies` (`ORDER BY organisation_id ASC FOR UPDATE`)

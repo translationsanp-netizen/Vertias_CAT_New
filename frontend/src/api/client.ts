@@ -585,7 +585,7 @@ export const api = {
   verifyMfaStepUp: (payload: {
     current_password?: string;
     code?: string;
-    scope?: string;
+    scope: import("../types/cat").MfaStepUpScope;
   }) =>
     requestJson<MfaStepUpResponse>("/api/v1/auth/mfa/challenge", {
       method: "POST",
