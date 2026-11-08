@@ -393,7 +393,7 @@ def test_wp1_automatic_session_revocation_on_credential_role_and_status_mutation
     with TestClient(app) as client:
         _, ad_hdr, _ = _login(client, "admin@tmu.local")
 
-        # ── #7A. Self-service password change revokes all OTHER sessions while keeping current session ──
+        # ── #7A. Self-service profile password change revokes ALL sessions INCLUDING current session (WP-3 WP3-F02) ──
         _, tr_s1, tr_l1 = _login(client, "translator@tmu.local")
         _, tr_s2, tr_l2 = _login(client, "translator@tmu.local")
 
@@ -407,16 +407,19 @@ def test_wp1_automatic_session_revocation_on_credential_role_and_status_mutation
             },
         )
         assert prof_res.status_code == 200
-        # Current session (`tr_s1`) remains valid; sibling session (`tr_s2`) is immediately 401!
-        assert client.get("/api/v1/auth/me", headers=tr_s1).status_code == 200
+        assert prof_res.json()["reauthentication_required"] is True
+        assert prof_res.json()["session_revoked"] is True
+        # Both the performing session (`tr_s1`) AND sibling session (`tr_s2`) are immediately 401!
+        assert client.get("/api/v1/auth/me", headers=tr_s1).status_code == 401
         assert client.get("/api/v1/auth/me", headers=tr_s2).status_code == 401
 
+        _, tr_s_reauth, _ = _login(client, "translator@tmu.local", password=pw_1)
         tr_hist = client.get(
-            "/api/v1/auth/sessions?include_inactive=true", headers=tr_s1
+            "/api/v1/auth/sessions?include_inactive=true", headers=tr_s_reauth
         ).json()["items"]
         by_id = {s["id"]: s for s in tr_hist}
         assert by_id[tr_l2["session_id"]]["revoked_reason"] == "password_changed"
-        assert by_id[tr_l1["session_id"]]["status"] == "active"
+        assert by_id[tr_l1["session_id"]]["revoked_reason"] == "password_changed"
 
         # ── #8. Administrator password reset revokes ALL active sessions of target user ──
         _, tr_s3, tr_l3 = _login(client, "translator@tmu.local", password=pw_1)
@@ -427,7 +430,7 @@ def test_wp1_automatic_session_revocation_on_credential_role_and_status_mutation
             json={"reset_password": pw_2},
         )
         assert reset_res.status_code == 200
-        assert client.get("/api/v1/auth/me", headers=tr_s1).status_code == 401
+        assert client.get("/api/v1/auth/me", headers=tr_s_reauth).status_code == 401
         assert client.get("/api/v1/auth/me", headers=tr_s3).status_code == 401
 
         # Non-security metadata edit (job_title + unchanged role) does NOT gratuitously kill active sessions
@@ -867,7 +870,9 @@ def test_wp1_security_audit_completeness_secret_redaction_activity_isolation_and
             ).status_code
             == 200
         )
-        assert client.post("/api/v1/auth/logout", headers=tr_hdr).status_code == 200
+        # Re-authenticate after all-session revocation (`WP3-F02`) to exercise logout audit event
+        _, tr_hdr_after_pw, _ = _login(client, "translator@tmu.local", password=new_tr_pw)
+        assert client.post("/api/v1/auth/logout", headers=tr_hdr_after_pw).status_code == 200
 
         reset_tr_pw = "AdminResetTranslatorSecret#6677"
         assert (

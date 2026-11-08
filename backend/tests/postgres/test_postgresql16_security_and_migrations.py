@@ -179,16 +179,19 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0010_p0b_wp2_login_abuse_protection"
+            assert rev == "0011_p0b_wp3_password_reset"
 
             tables = set(inspect(conn).get_table_names())
-            assert len(tables - {"alembic_version"}) == 32
+            assert len(tables - {"alembic_version"}) == 35
             assert {
                 "organisations",
                 "users",
                 "user_sessions",
                 "auth_security_events",
                 "login_rate_limit_buckets",
+                "password_reset_tokens",
+                "password_reset_rate_limit_buckets",
+                "password_reset_delivery_outbox",
                 "projects",
                 "source_file_versions",
                 "document_models",
@@ -260,8 +263,8 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0010_p0b_wp2_login_abuse_protection"
-            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 32
+            assert rev2 == "0011_p0b_wp3_password_reset"
+            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 35
     finally:
         engine3.dispose()
 
@@ -1732,4 +1735,1486 @@ def test_wp1_f03b_sqlite_immediate_write_tx_parity_and_serialization(
             assert _sqlite_counts() == baseline_counts
         finally:
             engine.dispose()
+
+
+def test_pg16_wp3_password_policy_reset_constraints_and_concurrent_redemption(
+    pg16_admin_url: str,
+    tmp_path: Path,
+) -> None:
+    """Verify WP-3 PostgreSQL 16 FK/CHECK constraints, single-use FOR UPDATE reset redemption, and session revocation."""
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import timedelta
+
+    from app.db.models import PasswordResetRateLimitBucket, PasswordResetToken, utcnow
+    from app.services.password_reset_delivery import InMemoryTestPasswordResetDeliveryAdapter
+
+    pg_url = _create_isolated_pg_database(pg16_admin_url, "p0b_wp3_reset")
+    bootstrap_pw = "Pg16Wp3BootstrapPassphrase#2026"
+    settings = _make_pg_settings(tmp_path, pg_url, bootstrap_pw)
+    adapter = InMemoryTestPasswordResetDeliveryAdapter()
+    app = create_app(settings, password_reset_delivery_adapter=adapter)
+
+    with TestClient(app) as client:
+        tr_hdr_1 = _login(client, "translator@tmu.local", bootstrap_pw)
+        tr_hdr_2 = _login(client, "translator@tmu.local", bootstrap_pw)
+
+        # Native PostgreSQL 16 FK + CHECK constraints on `password_reset_tokens` & `password_reset_rate_limit_buckets`
+        engine = create_db_engine(settings.database_url)
+        try:
+            with Session(engine) as db:
+                now = utcnow()
+                # Orphan user_id FK rejected by PostgreSQL 16
+                db.add(
+                    PasswordResetToken(
+                        organisation_id=settings.default_org_id,
+                        user_id=str(uuid.uuid4()),
+                        token_hmac="c" * 64,
+                        created_at=now,
+                        expires_at=now + timedelta(minutes=30),
+                    )
+                )
+                with pytest.raises(IntegrityError):
+                    db.commit()
+                db.rollback()
+
+                # Negative counter rejected by PostgreSQL 16 `ck_pw_reset_rl_buckets_non_negative`
+                db.add(
+                    PasswordResetRateLimitBucket(
+                        scope="ip",
+                        bucket_key="d" * 64,
+                        attempt_count=-1,
+                        window_started_at=now,
+                        expires_at=now + timedelta(minutes=30),
+                    )
+                )
+                with pytest.raises(IntegrityError):
+                    db.commit()
+                db.rollback()
+        finally:
+            engine.dispose()
+
+        # Concurrent single-use redemption on live PostgreSQL 16 (`SELECT ... FOR UPDATE` + conditional UPDATE)
+        req = client.post(
+            "/api/v1/auth/password-reset/request",
+            json={"email": "translator@tmu.local"},
+        )
+        assert req.status_code == 200
+        app.state.password_reset_outbox_worker.drain_now()
+        tok = adapter.outbox[-1].raw_token
+        barrier = threading.Barrier(6)
+
+        def _redeem(i: int) -> tuple[int, str]:
+            new_pw = f"Pg16ConcurrentWinnerPass#{i:02d}_Aurora!"
+            tc = TestClient(app, raise_server_exceptions=False)
+            barrier.wait(timeout=10)
+            r = tc.post(
+                "/api/v1/auth/password-reset/confirm",
+                json={"token": tok, "new_password": new_pw},
+            )
+            return r.status_code, new_pw
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            outcomes = list(pool.map(_redeem, range(6)))
+
+        winners = [pw for status, pw in outcomes if status == 200]
+        assert len(winners) == 1
+        assert all(status == 400 for status, _ in outcomes if status != 200)
+
+        # Both pre-reset sessions are immediately 401 on PostgreSQL 16
+        assert client.get("/api/v1/auth/me", headers=tr_hdr_1).status_code == 401
+        assert client.get("/api/v1/auth/me", headers=tr_hdr_2).status_code == 401
+
+        # Authenticated password change revokes the session performing the change too
+        fresh_hdr = _login(client, "translator@tmu.local", winners[0])
+        chg = client.post(
+            "/api/v1/auth/password/change",
+            headers=fresh_hdr,
+            json={
+                "current_password": winners[0],
+                "new_password": "Pg16PostResetChangedPassphrase#2026!",
+            },
+        )
+        assert chg.status_code == 200
+        assert chg.json()["reauthentication_required"] is True
+        assert client.get("/api/v1/auth/me", headers=fresh_hdr).status_code == 401
+
+
+def test_pg16_wp3_f03_orchestrated_lock_order_deadlock_and_cross_user_isolation(
+    pg16_admin_url: str,
+    tmp_path: Path,
+) -> None:
+    """Orchestrate conflicting WP-3 transactions on live PostgreSQL 16.2 (`WP3-F03`).
+
+    Synchronizes racing PostgreSQL transactions right before acquiring `SELECT ... FROM users ... FOR UPDATE`
+    using SQLAlchemy `before_cursor_execute` hooks to verify:
+      1. Reset confirmation racing with a new reset request for the same account (zero deadlock;
+         if reset request wins first and supersedes the token, confirmation fails 400; if
+         confirmation wins first, new request mints a fresh post-reset token cleanly).
+      2. Reset confirmation racing with authenticated password change for the same account
+         (zero deadlock; exactly one operation wins and revokes all prior sessions).
+      3. Two reset confirmations racing to redeem the same token (exactly one 200, one 400).
+      4. Authenticated password change racing with reset request (zero deadlock; if password
+         change runs second, pending reset token is revoked; if request runs second, new token
+         is valid against the updated account).
+      5. Cross-user concurrency: holding an active uncommitted PostgreSQL `SELECT ... FOR UPDATE`
+         row lock on User A (`translator@tmu.local`) NEVER blocks reset request, outbox delivery,
+         reset confirmation, or password change for User B (`reviewer@tmu.local`).
+      6. Mid-transaction rollback leaves token, password hash, and sessions completely consistent.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+    from sqlalchemy.exc import OperationalError
+
+    from app.db.models import PasswordResetDeliveryOutbox, PasswordResetToken
+    from app.security.auth import verify_password
+    from app.services.password_reset_delivery import InMemoryTestPasswordResetDeliveryAdapter
+
+    pg_url = _create_isolated_pg_database(pg16_admin_url, "p0b_wp3_f03_locks")
+    bootstrap_pw = "Pg16F03BootstrapPassphrase#2026"
+    settings = Settings(
+        database_url=pg_url,
+        storage_backend="local",
+        storage_root=tmp_path / f"storage_{uuid.uuid4().hex[:6]}",
+        require_authenticated_session=True,
+        allow_dev_actor_header=False,
+        default_demo_password=bootstrap_pw,
+        password_reset_outbox_worker_enabled=False,
+        password_reset_max_requests_per_email=50,
+        password_reset_max_requests_per_email_ip=50,
+        password_reset_max_requests_per_ip=100,
+        password_reset_confirm_max_attempts_per_ip=100,
+    )
+    adapter = InMemoryTestPasswordResetDeliveryAdapter()
+    app = create_app(settings, password_reset_delivery_adapter=adapter)
+
+    with TestClient(app) as client:
+        db_engine: Engine = app.state.db_manager.engine
+
+        def _issue_and_drain(email: str) -> str:
+            r = client.post("/api/v1/auth/password-reset/request", json={"email": email})
+            assert r.status_code == 200
+            app.state.password_reset_outbox_worker.drain_now()
+            return adapter.outbox[-1].raw_token
+
+        def _orchestrate_two_way_user_lock_race(
+            fn_a,
+            fn_b,
+        ):
+            sql_barrier = threading.Barrier(2)
+            thread_ids: set[int] = set()
+            seen_threads: set[int] = set()
+            guard = threading.Lock()
+
+            def _on_before_cursor(conn, cursor, statement, parameters, context, executemany):
+                tid = threading.get_ident()
+                with guard:
+                    if tid not in thread_ids or tid in seen_threads:
+                        return
+                    norm_sql = " ".join(statement.upper().split())
+                    if "FROM USERS" in norm_sql and "FOR UPDATE" in norm_sql and "FOR SHARE" not in norm_sql:
+                        seen_threads.add(tid)
+                        should_wait = True
+                    else:
+                        should_wait = False
+                if should_wait:
+                    try:
+                        sql_barrier.wait(timeout=5.0)
+                    except threading.BrokenBarrierError:
+                        pass
+
+            event.listen(db_engine, "before_cursor_execute", _on_before_cursor)
+            start_gate = threading.Barrier(2)
+
+            def _wrap(fn):
+                tid = threading.get_ident()
+                with guard:
+                    thread_ids.add(tid)
+                start_gate.wait(timeout=10.0)
+                return fn()
+
+            try:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_a = pool.submit(_wrap, fn_a)
+                    fut_b = pool.submit(_wrap, fn_b)
+                    return fut_a.result(timeout=20.0), fut_b.result(timeout=20.0)
+            finally:
+                event.remove(db_engine, "before_cursor_execute", _on_before_cursor)
+
+        current_tr_pw = bootstrap_pw
+
+        # ── Scenario 1: Reset confirmation racing with a new reset request (same account) ──
+        for round_idx in range(3):
+            tok_s1 = _issue_and_drain("translator@tmu.local")
+            tr_sess = _login(client, "translator@tmu.local", current_tr_pw)
+            cand_pw_s1 = f"Pg16F03_ConfirmVsReq_R{round_idx}#Solar!"
+
+            def _do_confirm_s1():
+                tc = TestClient(app, raise_server_exceptions=False)
+                return tc.post(
+                    "/api/v1/auth/password-reset/confirm",
+                    json={"token": tok_s1, "new_password": cand_pw_s1},
+                )
+
+            def _do_request_s1():
+                tc = TestClient(app, raise_server_exceptions=False)
+                return tc.post(
+                    "/api/v1/auth/password-reset/request",
+                    json={"email": "translator@tmu.local"},
+                )
+
+            r_conf, r_req = _orchestrate_two_way_user_lock_race(_do_confirm_s1, _do_request_s1)
+            # Zero PostgreSQL deadlocks (never 500 or 503)!
+            assert r_req.status_code == 200
+            assert r_conf.status_code in {200, 400}, (r_conf.status_code, r_conf.text)
+            if r_conf.status_code == 200:
+                current_tr_pw = cand_pw_s1
+                assert client.get("/api/v1/auth/me", headers=tr_sess).status_code == 401
+            else:
+                # Request ran first and superseded `tok_s1` -> `tok_s1` cannot be redeemed!
+                assert (
+                    client.post(
+                        "/api/v1/auth/password-reset/confirm",
+                        json={"token": tok_s1, "new_password": cand_pw_s1},
+                    ).status_code
+                    == 400
+                )
+            app.state.password_reset_outbox_worker.drain_now()
+
+        # ── Scenario 2: Reset confirmation racing with authenticated password change ──
+        for round_idx in range(3):
+            tok_s2 = _issue_and_drain("translator@tmu.local")
+            chg_hdr = _login(client, "translator@tmu.local", current_tr_pw)
+            sib_hdr = _login(client, "translator@tmu.local", current_tr_pw)
+            conf_pw = f"Pg16F03_ConfVsChg_ConfirmR{round_idx}#Luna!"
+            chg_pw = f"Pg16F03_ConfVsChg_ChangeR{round_idx}#Terra!"
+            prior_pw = current_tr_pw
+
+            def _do_confirm_s2():
+                tc = TestClient(app, raise_server_exceptions=False)
+                return tc.post(
+                    "/api/v1/auth/password-reset/confirm",
+                    json={"token": tok_s2, "new_password": conf_pw},
+                )
+
+            def _do_change_s2():
+                tc = TestClient(app, raise_server_exceptions=False)
+                return tc.post(
+                    "/api/v1/auth/password/change",
+                    headers=chg_hdr,
+                    json={"current_password": prior_pw, "new_password": chg_pw},
+                )
+
+            r_conf, r_chg = _orchestrate_two_way_user_lock_race(_do_confirm_s2, _do_change_s2)
+            # Conflicting operations: BOTH revoke each other's prerequisites under canonical `User` lock,
+            # so AT MOST ONE (and here EXACTLY ONE) wins with 200 and the loser fails 400/401 — zero 500/503!
+            statuses = (r_conf.status_code, r_chg.status_code)
+            assert statuses in {(200, 400), (200, 401), (400, 200)}, statuses
+            if r_conf.status_code == 200:
+                current_tr_pw = conf_pw
+            else:
+                current_tr_pw = chg_pw
+            # All prior sessions revoked regardless of which operation won
+            assert client.get("/api/v1/auth/me", headers=chg_hdr).status_code == 401
+            assert client.get("/api/v1/auth/me", headers=sib_hdr).status_code == 401
+            with Session(db_engine) as chk_db:
+                u_row = chk_db.get(User, settings.default_translator_id)
+                assert u_row is not None
+                assert verify_password(current_tr_pw, u_row.password_hash) is True
+
+        # ── Scenario 3: Two reset confirmations racing to redeem the EXACT SAME token ──
+        tok_s3 = _issue_and_drain("translator@tmu.local")
+        s3_hdr = _login(client, "translator@tmu.local", current_tr_pw)
+        pw_s3_a = "Pg16F03_DoubleConfirm_Alpha#2026!"
+        pw_s3_b = "Pg16F03_DoubleConfirm_Bravo#2026!"
+
+        r_c1, r_c2 = _orchestrate_two_way_user_lock_race(
+            lambda: TestClient(app, raise_server_exceptions=False).post(
+                "/api/v1/auth/password-reset/confirm",
+                json={"token": tok_s3, "new_password": pw_s3_a},
+            ),
+            lambda: TestClient(app, raise_server_exceptions=False).post(
+                "/api/v1/auth/password-reset/confirm",
+                json={"token": tok_s3, "new_password": pw_s3_b},
+            ),
+        )
+        assert sorted([r_c1.status_code, r_c2.status_code]) == [200, 400]
+        current_tr_pw = pw_s3_a if r_c1.status_code == 200 else pw_s3_b
+        loser_s3_pw = pw_s3_b if r_c1.status_code == 200 else pw_s3_a
+        assert client.get("/api/v1/auth/me", headers=s3_hdr).status_code == 401
+        with Session(db_engine) as chk_db:
+            u_row = chk_db.get(User, settings.default_translator_id)
+            assert u_row is not None
+            assert verify_password(current_tr_pw, u_row.password_hash) is True
+            assert verify_password(loser_s3_pw, u_row.password_hash) is False
+
+        # ── Scenario 4: Password change racing with reset request (same account) ──
+        s4_hdr = _login(client, "translator@tmu.local", current_tr_pw)
+        pw_s4 = "Pg16F03_ChangeVsRequest_Winner#2026!"
+        prior_s4_pw = current_tr_pw
+        before_outbox_len = len(adapter.outbox)
+
+        r_chg4, r_req4 = _orchestrate_two_way_user_lock_race(
+            lambda: TestClient(app, raise_server_exceptions=False).post(
+                "/api/v1/auth/password/change",
+                headers=s4_hdr,
+                json={"current_password": prior_s4_pw, "new_password": pw_s4},
+            ),
+            lambda: TestClient(app, raise_server_exceptions=False).post(
+                "/api/v1/auth/password-reset/request",
+                json={"email": "translator@tmu.local"},
+            ),
+        )
+        assert r_chg4.status_code == 200
+        assert r_req4.status_code == 200
+        current_tr_pw = pw_s4
+        assert client.get("/api/v1/auth/me", headers=s4_hdr).status_code == 401
+        app.state.password_reset_outbox_worker.drain_now()
+        if len(adapter.outbox) == before_outbox_len:
+            # Request ran BEFORE password change -> password change revoked the token & cancelled outbox!
+            with Session(db_engine) as chk_db:
+                active_left = chk_db.scalars(
+                    select(PasswordResetToken).where(
+                        PasswordResetToken.user_id == settings.default_translator_id,
+                        PasswordResetToken.consumed_at.is_(None),
+                        PasswordResetToken.revoked_at.is_(None),
+                    )
+                ).all()
+                assert len(active_left) == 0
+        else:
+            # Request ran AFTER password change -> newly minted token is valid & active
+            assert len(adapter.outbox) == before_outbox_len + 1
+
+        # ── Scenario 5: Different users NEVER serialize behind each other's locks ──
+        # Hold an explicit uncommitted `SELECT ... FOR UPDATE` on `translator@tmu.local` in PG16
+        # while `reviewer@tmu.local` executes full reset request + outbox drain + confirm + password change!
+        with db_engine.connect() as lock_conn:
+            trans = lock_conn.begin()
+            try:
+                locked_id = lock_conn.execute(
+                    text("SELECT id FROM users WHERE id = :uid FOR UPDATE"),
+                    {"uid": settings.default_translator_id},
+                ).scalar_one()
+                assert locked_id == settings.default_translator_id
+
+                t0 = time.perf_counter()
+                rv_sess = _login(client, "reviewer@tmu.local", bootstrap_pw)
+                rv_tok = _issue_and_drain("reviewer@tmu.local")
+                rv_pw_1 = "Pg16CrossUserReviewerResetPw#2026!"
+                rv_conf = client.post(
+                    "/api/v1/auth/password-reset/confirm",
+                    json={"token": rv_tok, "new_password": rv_pw_1},
+                )
+                assert rv_conf.status_code == 200
+                assert client.get("/api/v1/auth/me", headers=rv_sess).status_code == 401
+
+                rv_sess_2 = _login(client, "reviewer@tmu.local", rv_pw_1)
+                rv_pw_2 = "Pg16CrossUserReviewerChangedPw#2026!"
+                rv_chg = client.post(
+                    "/api/v1/auth/password/change",
+                    headers=rv_sess_2,
+                    json={"current_password": rv_pw_1, "new_password": rv_pw_2},
+                )
+                assert rv_chg.status_code == 200
+                elapsed_s = time.perf_counter() - t0
+                assert elapsed_s < 5.0  # Completed without blocking on User A's row lock!
+            finally:
+                trans.rollback()
+
+        # ── Scenario 6: Mid-transaction PostgreSQL rollback leaves consistent state ──
+        tok_rb = _issue_and_drain("translator@tmu.local")
+        rb_hdr = _login(client, "translator@tmu.local", current_tr_pw)
+
+        def _boom_on_session_revoke(conn, cursor, statement, parameters, context, executemany):
+            norm = " ".join(statement.upper().split())
+            if norm.startswith("UPDATE USER_SESSIONS"):
+                raise OperationalError(statement, {}, Exception("injected pg16 mid-tx failure"))
+
+        event.listen(db_engine, "before_cursor_execute", _boom_on_session_revoke)
+        try:
+            rb_resp = client.post(
+                "/api/v1/auth/password-reset/confirm",
+                json={"token": tok_rb, "new_password": "Pg16RollbackShouldNotPersist#2026!"},
+            )
+            assert rb_resp.status_code == 503
+        finally:
+            event.remove(db_engine, "before_cursor_execute", _boom_on_session_revoke)
+
+        # Session still live, prior password still active, and `tok_rb` was NOT consumed!
+        assert client.get("/api/v1/auth/me", headers=rb_hdr).status_code == 200
+        ok_after_rb = client.post(
+            "/api/v1/auth/password-reset/confirm",
+            json={"token": tok_rb, "new_password": "Pg16RecoveredAfterRollback#2026!"},
+        )
+        assert ok_after_rb.status_code == 200
+        assert client.get("/api/v1/auth/me", headers=rb_hdr).status_code == 401
+        with Session(db_engine) as chk_db:
+            pending_ob = chk_db.scalars(
+                select(PasswordResetDeliveryOutbox).where(
+                    PasswordResetDeliveryOutbox.envelope_ciphertext.is_not(None)
+                )
+            ).all()
+            assert len(pending_ob) == 0
+
+
+def test_pg16_wp3_f04_orchestrated_retention_cleanup_lock_hierarchy_and_races(
+    pg16_admin_url: str,
+    tmp_path: Path,
+) -> None:
+    """Verify WP3-F04 on live PostgreSQL 16.2: canonical cleanup lock hierarchy & all 5 race scenarios."""
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timedelta
+    import re
+    import time
+    from sqlalchemy import event
+    from sqlalchemy.orm import undefer
+    from app.db.models import (
+        PasswordResetDeliveryOutbox,
+        PasswordResetRateLimitBucket,
+        PasswordResetToken,
+        utcnow,
+    )
+    from app.security.auth import verify_password
+    from app.services.password_reset_delivery import InMemoryTestPasswordResetDeliveryAdapter
+    from app.services.password_reset_outbox import (
+        encrypt_outbox_envelope,
+        process_password_reset_outbox_batch,
+    )
+    from app.services.password_reset_service import (
+        compute_reset_token_hmac,
+        generate_raw_reset_token,
+        purge_expired_password_reset_records,
+        run_password_reset_maintenance_cleanup,
+    )
+
+    db_url = _create_isolated_pg_database(pg16_admin_url, "p0b_wp3_f04_locks")
+    bootstrap_pw = "Pg16Wp3F04BootstrapPassphrase!2026"
+    adapter = InMemoryTestPasswordResetDeliveryAdapter()
+    settings = Settings(
+        database_url=db_url,
+        storage_backend="local",
+        storage_root=tmp_path / f"storage_wp3_f04_{uuid.uuid4().hex[:6]}",
+        require_authenticated_session=True,
+        allow_dev_actor_header=False,
+        session_secret="pg16-wp3-f04-session-secret-0123456789abcdef0123456789",
+        password_reset_hmac_secret="pg16-wp3-f04-reset-hmac-secret-0123456789abcdef0123456789",
+        password_reset_outbox_secret="pg16-wp3-f04-outbox-aead-secret-0123456789abcdef0123456789",
+        default_demo_password=bootstrap_pw,
+        password_reset_delivery_backend="memory_test",
+        password_reset_outbox_worker_enabled=False,
+        password_reset_max_active_tokens_per_user=3,
+        password_reset_retention_seconds=3600,
+        password_reset_cleanup_batch_size=10,
+        password_reset_max_requests_per_email=50,
+        password_reset_max_requests_per_email_ip=50,
+        password_reset_max_requests_per_ip=100,
+        password_reset_confirm_max_attempts_per_ip=100,
+    )
+    app = create_app(settings, password_reset_delivery_adapter=adapter)
+
+    # Canonical hierarchy table levels:
+    # 1: password_reset_rate_limit_buckets
+    # 2: users
+    # 3: user_sessions
+    # 4: password_reset_tokens
+    # 5: password_reset_delivery_outbox
+    table_levels = {
+        "password_reset_rate_limit_buckets": 1,
+        "users": 2,
+        "user_sessions": 3,
+        "password_reset_tokens": 4,
+        "password_reset_delivery_outbox": 5,
+    }
+    lock_stmt_patterns: list[tuple[re.Pattern[str], str]] = [
+        (
+            re.compile(
+                rf"\bSELECT\b.+\bFROM\s+{tbl}\b.+\bFOR\s+UPDATE\b",
+                re.IGNORECASE | re.DOTALL,
+            ),
+            tbl,
+        )
+        for tbl in table_levels
+    ] + [
+        (
+            re.compile(
+                rf"^\s*(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+{tbl}\b",
+                re.IGNORECASE,
+            ),
+            tbl,
+        )
+        for tbl in table_levels
+    ]
+
+    auditor_lock = threading.Lock()
+    conn_locked_tables: dict[int, dict[str, int]] = {}
+    conn_sql_history: dict[int, list[str]] = {}
+    hierarchy_violations: list[str] = []
+    deadlock_errors: list[str] = []
+
+    def _audit_sql_lock_order(conn, cursor, statement, parameters, context, executemany):
+        cid = id(conn.connection.dbapi_connection)
+        norm = " ".join(statement.strip().split())
+        matched_tbl: str | None = None
+        for pat, tbl in lock_stmt_patterns:
+            if pat.search(norm):
+                # Ignore `FOR SHARE` read locks from `revalidate_live_actor` (rolled back before write tx)
+                if "FOR SHARE" in norm.upper():
+                    continue
+                matched_tbl = tbl
+                break
+        if matched_tbl is None:
+            return
+        lvl = table_levels[matched_tbl]
+        with auditor_lock:
+            held = conn_locked_tables.setdefault(cid, {})
+            hist = conn_sql_history.setdefault(cid, [])
+            hist.append(f"[L{lvl}:{matched_tbl}] {norm[:140]}")
+            if matched_tbl not in held:
+                max_prev = max(held.values(), default=0)
+                if lvl < max_prev:
+                    hierarchy_violations.append(
+                        f"Lock-order inversion on conn={cid}: acquired L{lvl} ({matched_tbl}) "
+                        f"after holding {held}; trace={hist}"
+                    )
+                held[matched_tbl] = lvl
+
+    def _clear_conn_locks(conn) -> None:
+        raw_dbapi = getattr(getattr(conn, "connection", None), "dbapi_connection", conn)
+        with auditor_lock:
+            conn_locked_tables.pop(id(raw_dbapi), None)
+            conn_sql_history.pop(id(raw_dbapi), None)
+
+    def _on_handle_error(exception_context) -> None:
+        orig = getattr(exception_context, "original_exception", None)
+        msg = f"{type(orig).__name__}: {orig}"
+        if "deadlock" in msg.lower() or "40p01" in msg.lower():
+            with auditor_lock:
+                deadlock_errors.append(msg)
+
+    def _seed_token_and_outbox(
+        db: Session,
+        *,
+        user_id: str,
+        org_id: str,
+        email: str,
+        created_at: datetime,
+        expires_at: datetime,
+        outbox_status: str = "pending",
+        consumed_at: datetime | None = None,
+        revoked_at: datetime | None = None,
+        revoked_reason: str | None = None,
+        lease_owner: str | None = None,
+        lease_expires_at: datetime | None = None,
+        updated_at: datetime | None = None,
+    ) -> tuple[str, str, str]:
+        raw_tok = generate_raw_reset_token()
+        tok_id = str(uuid.uuid4())
+        ob_id = str(uuid.uuid4())
+        tok_row = PasswordResetToken(
+            id=tok_id,
+            organisation_id=org_id,
+            user_id=user_id,
+            token_hmac=compute_reset_token_hmac(raw_tok, settings),
+            created_at=created_at,
+            expires_at=expires_at,
+            consumed_at=consumed_at,
+            revoked_at=revoked_at,
+            revoked_reason=revoked_reason,
+        )
+        db.add(tok_row)
+        db.flush()
+        if outbox_status in ("pending", "processing"):
+            nonce, ct = encrypt_outbox_envelope(
+                settings,
+                outbox_id=ob_id,
+                token_id=tok_id,
+                organisation_id=org_id,
+                user_id=user_id,
+                raw_token=raw_tok,
+                recipient_email=email,
+                recipient_display_name="PG16 Test User",
+            )
+        else:
+            nonce, ct = None, None
+        ob_row = PasswordResetDeliveryOutbox(
+            id=ob_id,
+            token_id=tok_id,
+            organisation_id=org_id,
+            user_id=user_id,
+            status=outbox_status,
+            envelope_nonce=nonce,
+            envelope_ciphertext=ct,
+            attempt_count=1 if outbox_status == "processing" else 0,
+            max_attempts=3,
+            available_at=created_at,
+            lease_owner=lease_owner,
+            lease_expires_at=lease_expires_at,
+            expires_at=expires_at,
+            created_at=created_at,
+            updated_at=updated_at or created_at,
+        )
+        db.add(ob_row)
+        db.flush()
+        return raw_tok, tok_id, ob_id
+
+    with TestClient(app) as client:
+        db_engine = app.state.db_manager.engine
+        sess_factory = app.state.db_manager.session_factory
+        event.listen(db_engine, "before_cursor_execute", _audit_sql_lock_order)
+        event.listen(db_engine, "commit", _clear_conn_locks)
+        event.listen(db_engine, "rollback", _clear_conn_locks)
+        event.listen(db_engine, "handle_error", _on_handle_error)
+
+        try:
+            def _race_on_user_for_update(
+                fn_a: Callable[[], object],
+                fn_b: Callable[[], object],
+            ) -> tuple[object, object]:
+                tx_barrier = threading.Barrier(2)
+                seen_threads: set[int] = set()
+                seen_lock = threading.Lock()
+
+                def _sync_user_lock(conn, cursor, statement, parameters, context, executemany):
+                    tid = threading.get_ident()
+                    norm = " ".join(statement.upper().split())
+                    if "FROM USERS" in norm and "FOR UPDATE" in norm and "FOR SHARE" not in norm:
+                        should_wait = False
+                        with seen_lock:
+                            if tid not in seen_threads and len(seen_threads) < 2:
+                                seen_threads.add(tid)
+                                should_wait = True
+                        if should_wait:
+                            try:
+                                tx_barrier.wait(timeout=5.0)
+                            except threading.BrokenBarrierError:
+                                pass
+
+                event.listen(db_engine, "before_cursor_execute", _sync_user_lock)
+                try:
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        fa = pool.submit(fn_a)
+                        fb = pool.submit(fn_b)
+                        return fa.result(timeout=20), fb.result(timeout=20)
+                finally:
+                    event.remove(db_engine, "before_cursor_execute", _sync_user_lock)
+
+            # ── Scenario 1: Cleanup vs. Outbox Worker on the SAME expired pending/processing records ──
+            now_s1 = utcnow()
+            with Session(db_engine) as seed_db:
+                _, s1_tok_pend, s1_ob_pend = _seed_token_and_outbox(
+                    seed_db,
+                    user_id=settings.default_translator_id,
+                    org_id=settings.default_org_id,
+                    email="translator@tmu.local",
+                    created_at=now_s1 - timedelta(minutes=45),
+                    expires_at=now_s1 - timedelta(minutes=5),
+                    outbox_status="pending",
+                )
+                _, s1_tok_proc, s1_ob_proc = _seed_token_and_outbox(
+                    seed_db,
+                    user_id=settings.default_translator_id,
+                    org_id=settings.default_org_id,
+                    email="translator@tmu.local",
+                    created_at=now_s1 - timedelta(minutes=50),
+                    expires_at=now_s1 - timedelta(minutes=10),
+                    outbox_status="processing",
+                    lease_owner="stale-crashed-worker",
+                    lease_expires_at=now_s1 - timedelta(minutes=2),
+                )
+                seed_db.commit()
+
+            def _run_s1_worker():
+                return process_password_reset_outbox_batch(
+                    sess_factory,
+                    settings,
+                    adapter,
+                    worker_id="s1-live-worker",
+                )
+
+            def _run_s1_cleanup():
+                with sess_factory() as clean_s:
+                    res = purge_expired_password_reset_records(clean_s, settings, force=True)
+                    clean_s.commit()
+                    return res
+
+            w_res_s1, c_res_s1 = _race_on_user_for_update(_run_s1_worker, _run_s1_cleanup)
+            assert len(adapter.outbox) == 0
+            assert c_res_s1 == {"purged_tokens": 0, "purged_buckets": 0, "purged_outbox": 0}
+            with Session(db_engine) as chk_db:
+                for tid, oid in ((s1_tok_pend, s1_ob_pend), (s1_tok_proc, s1_ob_proc)):
+                    t_row = chk_db.get(PasswordResetToken, tid)
+                    o_row = chk_db.scalars(
+                        select(PasswordResetDeliveryOutbox)
+                        .options(
+                            undefer(PasswordResetDeliveryOutbox.envelope_nonce),
+                            undefer(PasswordResetDeliveryOutbox.envelope_ciphertext),
+                        )
+                        .where(PasswordResetDeliveryOutbox.id == oid)
+                    ).one()
+                    assert t_row is not None and t_row.revoked_reason == "expired"
+                    assert o_row.status == "expired"
+                    assert o_row.envelope_nonce is None
+                    assert o_row.envelope_ciphertext is None
+
+            # ── Scenario 2: Cleanup vs. Password-Reset Request (same account with expired + active records) ──
+            now_s2 = utcnow()
+            with Session(db_engine) as seed_db:
+                # Expired RL bucket (should be deleted) + active RL bucket (MUST NOT be deleted)
+                stale_bkt_id = str(uuid.uuid4())
+                live_bkt_id = str(uuid.uuid4())
+                seed_db.add_all(
+                    [
+                        PasswordResetRateLimitBucket(
+                            id=stale_bkt_id,
+                            scope="ip",
+                            bucket_key="a" * 64,
+                            attempt_count=2,
+                            window_started_at=now_s2 - timedelta(hours=3),
+                            expires_at=now_s2 - timedelta(minutes=15),
+                        ),
+                        PasswordResetRateLimitBucket(
+                            id=live_bkt_id,
+                            scope="ip",
+                            bucket_key="b" * 64,
+                            attempt_count=1,
+                            window_started_at=now_s2,
+                            expires_at=now_s2 + timedelta(hours=1),
+                        ),
+                    ]
+                )
+                seed_db.flush()
+                # Retention-stale token + terminal outbox (should be deleted)
+                _, s2_stale_tok, s2_stale_ob = _seed_token_and_outbox(
+                    seed_db,
+                    user_id=settings.default_translator_id,
+                    org_id=settings.default_org_id,
+                    email="translator@tmu.local",
+                    created_at=now_s2 - timedelta(hours=4),
+                    expires_at=now_s2 - timedelta(hours=3),
+                    outbox_status="sent",
+                    consumed_at=now_s2 - timedelta(hours=3, minutes=30),
+                    updated_at=now_s2 - timedelta(hours=3),
+                )
+                # Active unconsumed token + pending outbox (MUST NOT be deleted; max_active=3 keeps it active!)
+                _, s2_active_tok, s2_active_ob = _seed_token_and_outbox(
+                    seed_db,
+                    user_id=settings.default_translator_id,
+                    org_id=settings.default_org_id,
+                    email="translator@tmu.local",
+                    created_at=now_s2 - timedelta(minutes=2),
+                    expires_at=now_s2 + timedelta(minutes=28),
+                    outbox_status="pending",
+                )
+                seed_db.commit()
+
+            def _run_s2_cleanup():
+                with sess_factory() as clean_s:
+                    res = purge_expired_password_reset_records(clean_s, settings, force=True)
+                    clean_s.commit()
+                    return res
+
+            def _run_s2_request():
+                return TestClient(app, raise_server_exceptions=False).post(
+                    "/api/v1/auth/password-reset/request",
+                    json={"email": "translator@tmu.local"},
+                )
+
+            c_res_s2, req_res_s2 = _race_on_user_for_update(_run_s2_cleanup, _run_s2_request)
+            assert req_res_s2.status_code == 200
+            assert c_res_s2["purged_tokens"] >= 1
+            assert c_res_s2["purged_outbox"] >= 1
+            assert c_res_s2["purged_buckets"] == 1
+
+            with Session(db_engine) as chk_db:
+                assert chk_db.get(PasswordResetToken, s2_stale_tok) is None
+                assert chk_db.get(PasswordResetDeliveryOutbox, s2_stale_ob) is None
+                assert chk_db.get(PasswordResetRateLimitBucket, stale_bkt_id) is None
+                assert chk_db.get(PasswordResetRateLimitBucket, live_bkt_id) is not None
+                # Both the pre-existing active token AND the newly requested token + outbox are intact!
+                active_toks = chk_db.scalars(
+                    select(PasswordResetToken).where(
+                        PasswordResetToken.user_id == settings.default_translator_id,
+                        PasswordResetToken.consumed_at.is_(None),
+                        PasswordResetToken.revoked_at.is_(None),
+                    )
+                ).all()
+                assert len(active_toks) == 2
+                assert s2_active_tok in {t.id for t in active_toks}
+
+            drain_s2 = app.state.password_reset_outbox_worker.drain_now()
+            assert drain_s2.sent == 2
+            assert len(adapter.outbox) == 2
+            adapter.clear()
+
+            # ── Scenario 3: Cleanup vs. Reset Confirmation (beyond retention boundary & active sibling) ──
+            tr_sess_s3 = _login(client, "translator@tmu.local", bootstrap_pw)
+            now_s3 = utcnow()
+            with Session(db_engine) as seed_db:
+                raw_past_ret, s3_past_tok, s3_past_ob = _seed_token_and_outbox(
+                    seed_db,
+                    user_id=settings.default_translator_id,
+                    org_id=settings.default_org_id,
+                    email="translator@tmu.local",
+                    created_at=now_s3 - timedelta(hours=3),
+                    expires_at=now_s3 - timedelta(hours=2),
+                    outbox_status="expired",
+                    updated_at=now_s3 - timedelta(hours=2),
+                )
+                seed_db.commit()
+
+            # 3A: Confirming a token beyond the retention boundary while cleanup deletes it
+            c_res_3a, conf_3a = _race_on_user_for_update(
+                lambda: run_password_reset_maintenance_cleanup(
+                    sess_factory,
+                    settings,
+                    force=True,
+                    skip_locked_users=False,
+                ),
+                lambda: TestClient(app, raise_server_exceptions=False).post(
+                    "/api/v1/auth/password-reset/confirm",
+                    json={
+                        "token": raw_past_ret,
+                        "new_password": "Pg16S3ExpiredCannotRedeem#2026!",
+                    },
+                ),
+            )
+            assert conf_3a.status_code == 400
+            # Session and password hash were NOT mutated!
+            assert client.get("/api/v1/auth/me", headers=tr_sess_s3).status_code == 200
+            with Session(db_engine) as chk_db:
+                assert chk_db.get(PasswordResetToken, s3_past_tok) is None
+                assert chk_db.get(PasswordResetDeliveryOutbox, s3_past_ob) is None
+
+            # 3B: Confirming a valid live token (`User -> UserSession -> Token -> Outbox`) while
+            # cleanup concurrently purges stale sibling records (`User -> Token -> Outbox`)
+            now_s3b = utcnow()
+            with Session(db_engine) as seed_db:
+                _, s3b_stale_tok, s3b_stale_ob = _seed_token_and_outbox(
+                    seed_db,
+                    user_id=settings.default_translator_id,
+                    org_id=settings.default_org_id,
+                    email="translator@tmu.local",
+                    created_at=now_s3b - timedelta(hours=4),
+                    expires_at=now_s3b - timedelta(hours=3),
+                    outbox_status="cancelled",
+                    revoked_at=now_s3b - timedelta(hours=3),
+                    revoked_reason="superseded",
+                    updated_at=now_s3b - timedelta(hours=3),
+                )
+                raw_live_s3b, s3b_live_tok, _ = _seed_token_and_outbox(
+                    seed_db,
+                    user_id=settings.default_translator_id,
+                    org_id=settings.default_org_id,
+                    email="translator@tmu.local",
+                    created_at=now_s3b - timedelta(minutes=1),
+                    expires_at=now_s3b + timedelta(minutes=29),
+                    outbox_status="sent",
+                )
+                seed_db.commit()
+
+            new_tr_pw_s3b = "Pg16S3LiveConfirmWinnerPass#2026!"
+            c_res_3b, conf_3b = _race_on_user_for_update(
+                lambda: run_password_reset_maintenance_cleanup(
+                    sess_factory,
+                    settings,
+                    force=True,
+                    skip_locked_users=False,
+                ),
+                lambda: TestClient(app, raise_server_exceptions=False).post(
+                    "/api/v1/auth/password-reset/confirm",
+                    json={"token": raw_live_s3b, "new_password": new_tr_pw_s3b},
+                ),
+            )
+            assert conf_3b.status_code == 200
+            assert client.get("/api/v1/auth/me", headers=tr_sess_s3).status_code == 401
+            with Session(db_engine) as chk_db:
+                assert chk_db.get(PasswordResetToken, s3b_stale_tok) is None
+                assert chk_db.get(PasswordResetDeliveryOutbox, s3b_stale_ob) is None
+                live_after = chk_db.get(PasswordResetToken, s3b_live_tok)
+                assert live_after is not None and live_after.consumed_at is not None
+                u_tr = chk_db.get(User, settings.default_translator_id)
+                assert u_tr is not None and verify_password(new_tr_pw_s3b, u_tr.password_hash)
+
+            # ── Scenario 4: Cleanup vs. Two Concurrent Outbox Workers ──
+            adapter.clear()
+            now_s4 = utcnow()
+            with Session(db_engine) as seed_db:
+                # Valid deliverable items across 2 accounts
+                _, s4_valid_tok_1, _ = _seed_token_and_outbox(
+                    seed_db,
+                    user_id=settings.default_pm_id,
+                    org_id=settings.default_org_id,
+                    email="pm@tmu.local",
+                    created_at=now_s4 - timedelta(seconds=30),
+                    expires_at=now_s4 + timedelta(minutes=29),
+                    outbox_status="pending",
+                )
+                _, s4_valid_tok_2, _ = _seed_token_and_outbox(
+                    seed_db,
+                    user_id=settings.default_client_id,
+                    org_id=settings.default_org_id,
+                    email="client@tmu.local",
+                    created_at=now_s4 - timedelta(seconds=30),
+                    expires_at=now_s4 + timedelta(minutes=29),
+                    outbox_status="pending",
+                )
+                # Overdue pending item + retention-stale item on the SAME accounts
+                _, s4_overdue_tok, s4_overdue_ob = _seed_token_and_outbox(
+                    seed_db,
+                    user_id=settings.default_pm_id,
+                    org_id=settings.default_org_id,
+                    email="pm@tmu.local",
+                    created_at=now_s4 - timedelta(minutes=45),
+                    expires_at=now_s4 - timedelta(minutes=5),
+                    outbox_status="pending",
+                )
+                _, s4_stale_tok, s4_stale_ob = _seed_token_and_outbox(
+                    seed_db,
+                    user_id=settings.default_client_id,
+                    org_id=settings.default_org_id,
+                    email="client@tmu.local",
+                    created_at=now_s4 - timedelta(hours=5),
+                    expires_at=now_s4 - timedelta(hours=4),
+                    outbox_status="sent",
+                    updated_at=now_s4 - timedelta(hours=4),
+                )
+                seed_db.commit()
+
+            barrier_s4 = threading.Barrier(3)
+
+            def _s4_worker(wid: str):
+                barrier_s4.wait(timeout=10.0)
+                return process_password_reset_outbox_batch(
+                    sess_factory,
+                    settings,
+                    adapter,
+                    worker_id=wid,
+                )
+
+            def _s4_cleanup():
+                barrier_s4.wait(timeout=10.0)
+                return run_password_reset_maintenance_cleanup(
+                    sess_factory,
+                    settings,
+                    force=True,
+                    skip_locked_users=False,
+                )
+
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                fw1 = pool.submit(_s4_worker, "s4-worker-1")
+                fw2 = pool.submit(_s4_worker, "s4-worker-2")
+                fcl = pool.submit(_s4_cleanup)
+                rw1, rw2, rcl = fw1.result(timeout=20), fw2.result(timeout=20), fcl.result(timeout=20)
+
+            # Drain any item that had not yet run if contended, then verify exact single delivery!
+            app.state.password_reset_outbox_worker.drain_now()
+            assert len(adapter.outbox) == 2
+            assert {m.recipient_email for m in adapter.outbox} == {
+                "pm@tmu.local",
+                "client@tmu.local",
+            }
+            with Session(db_engine) as chk_db:
+                assert chk_db.get(PasswordResetToken, s4_stale_tok) is None
+                assert chk_db.get(PasswordResetDeliveryOutbox, s4_stale_ob) is None
+                ov_ob = chk_db.scalars(
+                    select(PasswordResetDeliveryOutbox)
+                    .options(undefer(PasswordResetDeliveryOutbox.envelope_ciphertext))
+                    .where(PasswordResetDeliveryOutbox.id == s4_overdue_ob)
+                ).one()
+                assert ov_ob.status == "expired"
+                assert ov_ob.envelope_ciphertext is None
+
+            # ── Scenario 5: Cross-User Isolation Under Held `User` Row Lock ──
+            adapter.clear()
+            now_s5 = utcnow()
+            with Session(db_engine) as seed_db:
+                # Seed retention-stale records on BOTH `admin@tmu.local` (will be locked!) AND `reviewer@tmu.local`
+                _, s5_adm_stale_tok, _ = _seed_token_and_outbox(
+                    seed_db,
+                    user_id=settings.default_admin_id,
+                    org_id=settings.default_org_id,
+                    email="admin@tmu.local",
+                    created_at=now_s5 - timedelta(hours=4),
+                    expires_at=now_s5 - timedelta(hours=3),
+                    outbox_status="expired",
+                    updated_at=now_s5 - timedelta(hours=3),
+                )
+                _, s5_rev_stale_tok, s5_rev_stale_ob = _seed_token_and_outbox(
+                    seed_db,
+                    user_id=settings.default_reviewer_id,
+                    org_id=settings.default_org_id,
+                    email="reviewer@tmu.local",
+                    created_at=now_s5 - timedelta(hours=4),
+                    expires_at=now_s5 - timedelta(hours=3),
+                    outbox_status="expired",
+                    updated_at=now_s5 - timedelta(hours=3),
+                )
+                seed_db.commit()
+
+            with db_engine.connect() as hold_conn:
+                hold_tx = hold_conn.begin()
+                try:
+                    held_uid = hold_conn.execute(
+                        text("SELECT id FROM users WHERE id = :uid FOR UPDATE"),
+                        {"uid": settings.default_admin_id},
+                    ).scalar_one()
+                    assert held_uid == settings.default_admin_id
+
+                    t0 = time.perf_counter()
+                    # Maintenance cleanup (`skip_locked_users=True`) cleans `reviewer@tmu.local`
+                    # immediately while skipping locked `admin@tmu.local` without blocking!
+                    maint_s5 = run_password_reset_maintenance_cleanup(
+                        sess_factory,
+                        settings,
+                        force=True,
+                        skip_locked_users=True,
+                    )
+                    assert maint_s5["purged_tokens"] >= 1
+                    assert maint_s5["purged_outbox"] >= 1
+
+                    # Complete password-reset lifecycle for `reviewer@tmu.local` while `admin` lock is STILL held!
+                    rv_login = _login(client, "reviewer@tmu.local", bootstrap_pw)
+                    assert (
+                        client.post(
+                            "/api/v1/auth/password-reset/request",
+                            json={"email": "reviewer@tmu.local"},
+                        ).status_code
+                        == 200
+                    )
+                    app.state.password_reset_outbox_worker.drain_now()
+                    assert len(adapter.outbox) == 1
+                    rv_tok_s5 = adapter.outbox[-1].raw_token
+                    rv_new_pw = "Pg16S5CrossUserIsolatedPass#2026!"
+                    assert (
+                        client.post(
+                            "/api/v1/auth/password-reset/confirm",
+                            json={"token": rv_tok_s5, "new_password": rv_new_pw},
+                        ).status_code
+                        == 200
+                    )
+                    assert client.get("/api/v1/auth/me", headers=rv_login).status_code == 401
+                    assert _login(client, "reviewer@tmu.local", rv_new_pw)["Authorization"]
+                    elapsed_s5 = time.perf_counter() - t0
+                    assert elapsed_s5 < 5.0
+
+                    with Session(db_engine) as chk_db:
+                        # Reviewer's stale records were cleaned; locked Admin's stale record was safely deferred
+                        assert chk_db.get(PasswordResetToken, s5_rev_stale_tok) is None
+                        assert chk_db.get(PasswordResetDeliveryOutbox, s5_rev_stale_ob) is None
+                        assert chk_db.get(PasswordResetToken, s5_adm_stale_tok) is not None
+                finally:
+                    hold_tx.rollback()
+
+            # Once `admin@tmu.local`'s lock is released, the next sweep cleans `s5_adm_stale_tok` cleanly!
+            post_hold_maint = run_password_reset_maintenance_cleanup(
+                sess_factory,
+                settings,
+                force=True,
+            )
+            assert post_hold_maint["purged_tokens"] >= 1
+            with Session(db_engine) as chk_db:
+                assert chk_db.get(PasswordResetToken, s5_adm_stale_tok) is None
+
+            # Verify ZERO SQL lock-hierarchy inversions and ZERO PostgreSQL deadlocks across the entire run!
+            assert deadlock_errors == []
+            assert hierarchy_violations == []
+        finally:
+            event.remove(db_engine, "before_cursor_execute", _audit_sql_lock_order)
+            event.remove(db_engine, "commit", _clear_conn_locks)
+            event.remove(db_engine, "rollback", _clear_conn_locks)
+            event.remove(db_engine, "handle_error", _on_handle_error)
+
+
+def test_pg16_wp3_f05_live_deadlock_40p01_surfaced_across_cleanup_worker_and_cli(
+    pg16_admin_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WP3-F05 on live PostgreSQL 16.2: genuine `DeadlockDetected` (`SQLSTATE 40P01`) is surfaced, logged sanitized, and fails `--once`."""
+    from contextlib import contextmanager
+    from datetime import datetime, timedelta
+    import logging
+
+    import psycopg
+    import psycopg.errors
+    from sqlalchemy import event
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.orm import undefer
+
+    import app.services.password_reset_outbox as outbox_mod
+    from app.db.models import (
+        PasswordResetDeliveryOutbox,
+        PasswordResetToken,
+        utcnow,
+    )
+    from app.services.password_reset_delivery import InMemoryTestPasswordResetDeliveryAdapter
+    from app.services.password_reset_outbox import (
+        PasswordResetOutboxWorker,
+        encrypt_outbox_envelope,
+    )
+    from app.services.password_reset_service import (
+        compute_reset_token_hmac,
+        run_password_reset_maintenance_cleanup,
+    )
+
+    db_url = _create_isolated_pg_database(pg16_admin_url, "p0b_wp3_f05_deadlock")
+    raw_pg_dsn = (
+        "postgresql://" + db_url.split("://", 1)[1]
+        if db_url.startswith("postgresql+psycopg://")
+        else db_url
+    )
+    bootstrap_pw = "Pg16Wp3F05BootstrapPassphrase!2026"
+    SECRET_PG_RAW_TOKEN = "tmucat_pwr_Pg16LiveDeadlockSecretSentinel999777"
+    SECRET_PG_EMAIL = "admin@tmu.local"
+
+    adapter = InMemoryTestPasswordResetDeliveryAdapter()
+    settings = Settings(
+        environment="development",
+        database_url=db_url,
+        storage_backend="local",
+        storage_root=tmp_path / f"storage_wp3_f05_{uuid.uuid4().hex[:6]}",
+        require_authenticated_session=True,
+        allow_dev_actor_header=False,
+        session_secret="pg16-wp3-f05-session-secret-0123456789abcdef0123456789",
+        security_audit_hmac_secret="pg16-wp3-f05-audit-hmac-secret-0123456789abcdef0123456789",
+        password_reset_hmac_secret="pg16-wp3-f05-reset-hmac-secret-0123456789abcdef0123456789",
+        password_reset_outbox_secret="pg16-wp3-f05-outbox-aead-secret-0123456789abcdef0123456789",
+        default_demo_password=bootstrap_pw,
+        password_reset_delivery_backend="dev_safe_log",
+        password_reset_outbox_worker_enabled=False,
+        password_reset_retention_seconds=3600,
+        password_reset_cleanup_batch_size=20,
+    )
+    app = create_app(settings, password_reset_delivery_adapter=adapter)
+
+    with TestClient(app) as client:
+        assert client.get("/api/v1/health").status_code == 200
+        db_engine = app.state.db_manager.engine
+        sess_factory = app.state.db_manager.session_factory
+        now: datetime = utcnow()
+
+        with Session(db_engine) as lookup_db:
+            admin_user = lookup_db.get(User, settings.default_admin_id)
+            assert admin_user is not None
+            org_id = admin_user.organisation_id
+
+        admin_stale_tok_id = str(uuid.uuid4())
+        admin_stale_ob_id = str(uuid.uuid4())
+        admin_overdue_tok_id = str(uuid.uuid4())
+        admin_overdue_ob_id = str(uuid.uuid4())
+        trans_stale_tok_id = str(uuid.uuid4())
+        trans_stale_ob_id = str(uuid.uuid4())
+
+        nonce_ov, ct_ov = encrypt_outbox_envelope(
+            settings,
+            outbox_id=admin_overdue_ob_id,
+            token_id=admin_overdue_tok_id,
+            organisation_id=org_id,
+            user_id=settings.default_admin_id,
+            raw_token=SECRET_PG_RAW_TOKEN,
+            recipient_email=SECRET_PG_EMAIL,
+            recipient_display_name="Admin User",
+        )
+
+        with Session(db_engine) as seed_db:
+            seed_db.add_all(
+                [
+                    PasswordResetToken(
+                        id=admin_stale_tok_id,
+                        organisation_id=org_id,
+                        user_id=settings.default_admin_id,
+                        token_hmac=compute_reset_token_hmac("tmucat_pwr_pg16_f05_admin_stale", settings),
+                        expires_at=now - timedelta(hours=4),
+                        revoked_at=now - timedelta(hours=4),
+                        revoked_reason="expired",
+                        created_at=now - timedelta(hours=5),
+                    ),
+                    PasswordResetToken(
+                        id=admin_overdue_tok_id,
+                        organisation_id=org_id,
+                        user_id=settings.default_admin_id,
+                        token_hmac=compute_reset_token_hmac(SECRET_PG_RAW_TOKEN, settings),
+                        expires_at=now - timedelta(minutes=20),
+                        created_at=now - timedelta(minutes=50),
+                    ),
+                    PasswordResetToken(
+                        id=trans_stale_tok_id,
+                        organisation_id=org_id,
+                        user_id=settings.default_translator_id,
+                        token_hmac=compute_reset_token_hmac("tmucat_pwr_pg16_f05_trans_stale", settings),
+                        expires_at=now - timedelta(hours=4),
+                        revoked_at=now - timedelta(hours=4),
+                        revoked_reason="expired",
+                        created_at=now - timedelta(hours=5),
+                    ),
+                ]
+            )
+            seed_db.flush()
+            seed_db.add_all(
+                [
+                    PasswordResetDeliveryOutbox(
+                        id=admin_stale_ob_id,
+                        token_id=admin_stale_tok_id,
+                        organisation_id=org_id,
+                        user_id=settings.default_admin_id,
+                        status="expired",
+                        envelope_nonce=None,
+                        envelope_ciphertext=None,
+                        attempt_count=0,
+                        max_attempts=3,
+                        available_at=now - timedelta(hours=5),
+                        expires_at=now - timedelta(hours=4),
+                        created_at=now - timedelta(hours=5),
+                        updated_at=now - timedelta(hours=4),
+                    ),
+                    PasswordResetDeliveryOutbox(
+                        id=admin_overdue_ob_id,
+                        token_id=admin_overdue_tok_id,
+                        organisation_id=org_id,
+                        user_id=settings.default_admin_id,
+                        status="pending",
+                        envelope_nonce=nonce_ov,
+                        envelope_ciphertext=ct_ov,
+                        attempt_count=0,
+                        max_attempts=3,
+                        available_at=now - timedelta(minutes=50),
+                        expires_at=now - timedelta(minutes=20),
+                        created_at=now - timedelta(minutes=50),
+                        updated_at=now - timedelta(minutes=50),
+                    ),
+                    PasswordResetDeliveryOutbox(
+                        id=trans_stale_ob_id,
+                        token_id=trans_stale_tok_id,
+                        organisation_id=org_id,
+                        user_id=settings.default_translator_id,
+                        status="sent",
+                        envelope_nonce=None,
+                        envelope_ciphertext=None,
+                        attempt_count=1,
+                        max_attempts=3,
+                        available_at=now - timedelta(hours=5),
+                        expires_at=now - timedelta(hours=4),
+                        sent_at=now - timedelta(hours=5),
+                        created_at=now - timedelta(hours=5),
+                        updated_at=now - timedelta(hours=4),
+                    ),
+                ]
+            )
+            seed_db.commit()
+
+        @contextmanager
+        def _provoke_genuine_pg16_deadlock_on_admin(target_engine):
+            """Deterministically close a real PostgreSQL 16.2 lock cycle (`40P01`) on `admin`'s cleanup tx."""
+            maint_locked_admin_user_evt = threading.Event()
+            rogue_waiting_on_admin_user_evt = threading.Event()
+            stop_rogue_evt = threading.Event()
+            hook_triggered = {"done": False}
+            rogue_errors: list[BaseException] = []
+
+            def _rogue_worker() -> None:
+                try:
+                    if not maint_locked_admin_user_evt.wait(timeout=10.0) or stop_rogue_evt.is_set():
+                        return
+                    with psycopg.connect(raw_pg_dsn, autocommit=False) as rogue_conn, psycopg.connect(
+                        raw_pg_dsn, autocommit=True
+                    ) as obs_conn:
+                        with rogue_conn.cursor() as rcur:
+                            rcur.execute("SET LOCAL deadlock_timeout = '10s'")
+                            rcur.execute("SELECT pg_backend_pid()")
+                            rogue_pid = rcur.fetchone()[0]
+                            # Rogue out-of-band lock order: Outbox FIRST, then Users!
+                            rcur.execute(
+                                "SELECT id FROM password_reset_delivery_outbox WHERE id = %s FOR UPDATE",
+                                (admin_stale_ob_id,),
+                            )
+
+                            def _watch_pg_locks() -> None:
+                                deadline = time.monotonic() + 10.0
+                                with obs_conn.cursor() as ocur:
+                                    while time.monotonic() < deadline and not stop_rogue_evt.is_set():
+                                        ocur.execute(
+                                            "SELECT count(*) FROM pg_locks WHERE pid = %s AND NOT granted",
+                                            (rogue_pid,),
+                                        )
+                                        if ocur.fetchone()[0] >= 1:
+                                            rogue_waiting_on_admin_user_evt.set()
+                                            return
+                                        time.sleep(0.005)
+                                rogue_waiting_on_admin_user_evt.set()
+
+                            watcher = threading.Thread(target=_watch_pg_locks, daemon=True)
+                            watcher.start()
+                            # Blocks on `users(admin_id)` already held by maintenance `acct_session`!
+                            rcur.execute(
+                                "SELECT id FROM users WHERE id = %s FOR UPDATE",
+                                (settings.default_admin_id,),
+                            )
+                            watcher.join(timeout=2.0)
+                        rogue_conn.rollback()
+                except BaseException as exc:  # pragma: no cover
+                    rogue_errors.append(exc)
+                    rogue_waiting_on_admin_user_evt.set()
+
+            def _before_exec(conn, cursor, statement, parameters, context, executemany):
+                if hook_triggered["done"]:
+                    return
+                sql_norm = " ".join(statement.lower().split())
+                if (
+                    "from password_reset_delivery_outbox" in sql_norm
+                    and "for update" in sql_norm
+                    and admin_stale_ob_id in str(parameters)
+                ):
+                    hook_triggered["done"] = True
+                    cursor.execute("SET LOCAL deadlock_timeout = '50ms'")
+                    maint_locked_admin_user_evt.set()
+                    rogue_waiting_on_admin_user_evt.wait(timeout=10.0)
+
+            rogue_thread = threading.Thread(target=_rogue_worker, daemon=True)
+            rogue_thread.start()
+            event.listen(target_engine, "before_cursor_execute", _before_exec)
+            try:
+                yield rogue_errors
+            finally:
+                stop_rogue_evt.set()
+                maint_locked_admin_user_evt.set()
+                rogue_waiting_on_admin_user_evt.set()
+                event.remove(target_engine, "before_cursor_execute", _before_exec)
+                rogue_thread.join(timeout=5.0)
+
+        def _assert_no_pg_secrets(blobs: list[str]) -> None:
+            joined = "\n".join(blobs)
+            for forbidden in (SECRET_PG_RAW_TOKEN, SECRET_PG_EMAIL, bootstrap_pw, raw_pg_dsn):
+                assert forbidden not in joined, f"Sensitive value leaked: {forbidden}"
+
+        # ── Run 1: `run_password_reset_maintenance_cleanup` surfaces genuine PG16 `40P01` deadlock ──
+        caplog.clear()
+        with _provoke_genuine_pg16_deadlock_on_admin(db_engine) as rogue_errs:
+            with caplog.at_level(logging.ERROR):
+                res_dl = run_password_reset_maintenance_cleanup(
+                    sess_factory,
+                    settings,
+                    force=True,
+                    skip_locked_users=False,
+                )
+        assert rogue_errs == []
+        assert res_dl.ok is False
+        assert res_dl.status == "failed"
+        assert res_dl.bucket_cleanup_succeeded is True
+        assert res_dl.discovery_succeeded is True
+        assert res_dl.discovered_accounts == 2
+        assert res_dl.cleaned_accounts == 1
+        assert res_dl.failed_accounts == 1
+        assert res_dl.failure_count == 1
+        assert res_dl.deadlock_count == 1
+        assert res_dl.failures[0].stage == "account_cleanup"
+        assert res_dl.failures[0].error_class == "OperationalError"
+        assert res_dl.failures[0].orig_error_class == "DeadlockDetected"
+        assert res_dl.failures[0].sqlstate == "40P01"
+        assert res_dl.failures[0].is_deadlock is True
+        assert "sqlstate=40P01" in caplog.text
+        assert "deadlock=true" in caplog.text
+        _assert_no_pg_secrets([caplog.text, str(dict(res_dl))])
+
+        # Admin rolled back 100% atomically; independent Translator account succeeded!
+        with Session(db_engine) as chk_db:
+            assert chk_db.get(PasswordResetToken, admin_stale_tok_id) is not None
+            assert chk_db.get(PasswordResetDeliveryOutbox, admin_stale_ob_id) is not None
+            ov_row = chk_db.scalars(
+                select(PasswordResetDeliveryOutbox)
+                .options(undefer(PasswordResetDeliveryOutbox.envelope_ciphertext))
+                .where(PasswordResetDeliveryOutbox.id == admin_overdue_ob_id)
+            ).one()
+            assert ov_row.status == "pending"
+            assert ov_row.envelope_ciphertext is not None
+            assert chk_db.get(PasswordResetToken, trans_stale_tok_id) is None
+            assert chk_db.get(PasswordResetDeliveryOutbox, trans_stale_ob_id) is None
+
+        # ── Run 2: `raise_on_error=True` surfaces authentic `psycopg.errors.DeadlockDetected` (`40P01`) ──
+        with _provoke_genuine_pg16_deadlock_on_admin(db_engine) as rogue_errs_2:
+            with pytest.raises(OperationalError) as exc_info:
+                run_password_reset_maintenance_cleanup(
+                    sess_factory,
+                    settings,
+                    force=True,
+                    skip_locked_users=False,
+                    raise_on_error=True,
+                )
+        assert rogue_errs_2 == []
+        assert isinstance(exc_info.value.orig, psycopg.errors.DeadlockDetected)
+        assert getattr(exc_info.value.orig, "sqlstate", None) == "40P01"
+
+        # ── Run 3: Worker `drain_now(run_maintenance=True)` & CLI `--once` report `40P01` and exit nonzero ──
+        worker = PasswordResetOutboxWorker(
+            session_factory=sess_factory,
+            settings=settings,
+            delivery_adapter=adapter,
+        )
+        caplog.clear()
+        with _provoke_genuine_pg16_deadlock_on_admin(db_engine):
+            with caplog.at_level(logging.ERROR):
+                worker.drain_now(run_maintenance=True, force_maintenance=True)
+        assert worker.maintenance_failure_runs == 1
+        assert worker.maintenance_deadlock_total == 1
+        assert worker.last_maintenance_result is not None
+        assert worker.last_maintenance_result.ok is False
+        assert worker.last_maintenance_result.deadlock_count == 1
+        assert "password_reset.worker_maintenance_failed" in caplog.text
+        assert "sqlstates=40P01" in caplog.text
+        _assert_no_pg_secrets([caplog.text, str(worker.get_operational_status())])
+
+        # CLI `--once` against live PostgreSQL 16.2 (`DatabaseManager` creates its own engine -> hook via `SaEngine`)
+        from sqlalchemy.engine import Engine as SaEngine
+
+        monkeypatch.setenv("TMU_CAT_ENVIRONMENT", "development")
+        monkeypatch.setenv("TMU_CAT_DATABASE_URL", db_url)
+        monkeypatch.setenv("TMU_CAT_PASSWORD_RESET_DELIVERY_BACKEND", "dev_safe_log")
+        monkeypatch.setenv("TMU_CAT_SESSION_SECRET", settings.session_secret)
+        monkeypatch.setenv("TMU_CAT_SECURITY_AUDIT_HMAC_SECRET", settings.security_audit_hmac_secret)
+        monkeypatch.setenv("TMU_CAT_PASSWORD_RESET_HMAC_SECRET", settings.password_reset_hmac_secret)
+        monkeypatch.setenv("TMU_CAT_PASSWORD_RESET_OUTBOX_SECRET", settings.password_reset_outbox_secret)
+        monkeypatch.setenv("TMU_CAT_DEFAULT_DEMO_PASSWORD", bootstrap_pw)
+        monkeypatch.setenv("TMU_CAT_PASSWORD_RESET_RETENTION_SECONDS", "3600")
+
+        capsys.readouterr()
+        caplog.clear()
+        with _provoke_genuine_pg16_deadlock_on_admin(SaEngine):
+            with caplog.at_level(logging.ERROR):
+                rc_cli_dl = outbox_mod.main(["--once"])
+        captured_dl = capsys.readouterr()
+        assert rc_cli_dl == 1
+        assert "ERROR: password_reset.cli_once_failed" in captured_dl.err
+        assert "maintenance_ok=false" in captured_dl.err
+        assert "deadlock_count=1" in captured_dl.err
+        assert "sqlstates=40P01" in captured_dl.err
+        assert "OperationalError:DeadlockDetected" in captured_dl.err
+        _assert_no_pg_secrets([captured_dl.out, captured_dl.err, caplog.text])
+
+        # ── Run 4: Healthy CLI `--once` on PostgreSQL 16.2 exits `0` and completes cleanup ──
+        capsys.readouterr()
+        rc_cli_ok = outbox_mod.main(["--once"])
+        captured_ok = capsys.readouterr()
+        assert rc_cli_ok == 0
+        assert captured_ok.err == ""
+
+        with Session(db_engine) as chk_final:
+            assert chk_final.get(PasswordResetToken, admin_stale_tok_id) is None
+            assert chk_final.get(PasswordResetDeliveryOutbox, admin_stale_ob_id) is None
+            ov_final = chk_final.scalars(
+                select(PasswordResetDeliveryOutbox)
+                .options(
+                    undefer(PasswordResetDeliveryOutbox.envelope_nonce),
+                    undefer(PasswordResetDeliveryOutbox.envelope_ciphertext),
+                )
+                .where(PasswordResetDeliveryOutbox.id == admin_overdue_ob_id)
+            ).one()
+            assert ov_final.status == "expired"
+            assert ov_final.envelope_nonce is None
+            assert ov_final.envelope_ciphertext is None
+
+
+
+
 

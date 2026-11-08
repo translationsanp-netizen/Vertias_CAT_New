@@ -421,7 +421,7 @@ def test_threaded_comments_mentions_governance_separation_of_duties_qa_overrides
     """Verify threaded comments/reopen/@mentions, separation-of-duties self-approval prevention,
     QA blocking vs audited QA overrides, return-for-revision reasons, and cross-org isolation.
     """
-    pw = "GovInc2!2026"
+    pw = "GovInc2Review!2026"
     settings = _make_settings(tmp_path, "r2_inc2_gov.db", pw)
     app = create_app(settings)
 
@@ -748,7 +748,7 @@ def test_hyperlinks_placeholders_images_and_non_overridable_tag_qa_during_review
     """Verify OOXML hyperlinks, placeholders, embedded media images, and non-overridable tag QA."""
     import base64
 
-    pw = "MediaInc2!2026"
+    pw = "MediaInc2Review!2026"
     settings = _make_settings(tmp_path, "r2_inc2_media.db", pw)
     app = create_app(settings)
 

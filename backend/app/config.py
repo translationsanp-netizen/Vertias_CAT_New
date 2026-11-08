@@ -25,7 +25,8 @@ def _resolve_repo_root() -> Path:
 
 REPO_ROOT = _resolve_repo_root()
 DEFAULT_DEV_SESSION_SECRET = "tmu-cat-standalone-dev-hmac-secret-change-in-prod"
-DEFAULT_DEV_DEMO_PASSWORD = "TmuCat!2026"
+LEGACY_DEV_DEMO_PASSWORD = "TmuCat!2026"
+DEFAULT_DEV_DEMO_PASSWORD = "TmuCatDevBootstrap!2026"
 # WP2-F06: Enforceable upper bound on global cross-IP `account` restrictions (2 minutes max)
 # so targeted distributed floods can never impose prolonged legitimate-user account DoS.
 MAX_GLOBAL_ACCOUNT_LOCKOUT_SECONDS = 120
@@ -151,6 +152,40 @@ class Settings(BaseSettings):
     login_rate_limit_cleanup_batch_size: int = 200
     login_blocked_audit_interval_seconds: int = 60
     login_in_flight_ttl_seconds: int = 30
+
+    # Enterprise password policy & secure password reset (P0-B WP-3)
+    password_reset_hmac_secret: str = ""  # Optional dedicated >=32-char secret; otherwise domain-derived from session_secret
+    password_reset_token_ttl_seconds: int = 1800  # 30-minute default single-use reset token TTL
+    password_reset_max_active_tokens_per_user: int = 1  # Supersede prior active tokens by default
+    password_reset_request_window_seconds: int = 900  # 15-minute reset request rate-limit window
+    password_reset_max_requests_per_email: int = 3  # Max reset emails issued per account per window
+    password_reset_max_requests_per_ip: int = 10  # Max reset requests per client IP per window
+    password_reset_max_requests_per_email_ip: int = 3  # Max reset requests per (email, IP) pair per window
+    password_reset_cooldown_seconds: int = 900  # Cooldown duration once reset request rate limit triggers
+    password_reset_confirm_max_attempts_per_ip: int = 15  # Max reset confirmation attempts per IP per window
+    password_reset_retention_seconds: int = 86400  # Retention window for expired/consumed/revoked reset metadata
+    password_reset_cleanup_interval_seconds: int = 60
+    password_reset_cleanup_batch_size: int = 200
+    password_reset_blocked_audit_interval_seconds: int = 60
+
+    # Reset email delivery abstraction & durable outbox ("auto" -> "dev_safe_log" in dev, "disabled" fail-closed in hardened envs)
+    password_reset_delivery_backend: str = "auto"  # "auto" | "disabled" | "dev_safe_log" | "memory_test" | "smtp"
+    password_reset_url_template: str = "http://localhost:5173/reset-password?token={token}"
+    password_reset_outbox_secret: str = ""  # Optional dedicated >=32-char secret for AES-256-GCM outbox envelope key derivation
+    password_reset_outbox_worker_enabled: bool = True
+    password_reset_outbox_poll_interval_seconds: float = 1.0
+    password_reset_outbox_batch_size: int = 20
+    password_reset_outbox_max_attempts: int = 3
+    password_reset_outbox_retry_base_seconds: int = 5
+    password_reset_outbox_lease_seconds: int = 60
+    password_reset_smtp_host: str = ""
+    password_reset_smtp_port: int = 587
+    password_reset_smtp_username: str = ""
+    password_reset_smtp_password: str = ""
+    password_reset_smtp_from_address: str = ""
+    password_reset_smtp_use_tls: bool = False
+    password_reset_smtp_use_starttls: bool = True
+    password_reset_smtp_timeout_seconds: int = 10
 
     # Default standalone tenant/user bootstrap
     default_org_id: str = "00000000-0000-4000-8000-000000000001"
@@ -347,13 +382,184 @@ class Settings(BaseSettings):
                 "non-placeholder, non-default characters when set."
             )
 
+    def effective_password_reset_delivery_backend(self) -> str:
+        raw = self.password_reset_delivery_backend.strip().lower()
+        if raw == "auto":
+            return "disabled" if self.is_hardened_environment() else "dev_safe_log"
+        return raw
+
+    def validate_password_reset_configuration(self) -> None:
+        """Eagerly reject unsafe, negative, inverted, or weak WP-3 password-reset settings."""
+        bounds: tuple[tuple[str, int, int, int], ...] = (
+            ("TMU_CAT_PASSWORD_RESET_TOKEN_TTL_SECONDS", self.password_reset_token_ttl_seconds, 60, 7_200),
+            (
+                "TMU_CAT_PASSWORD_RESET_MAX_ACTIVE_TOKENS_PER_USER",
+                self.password_reset_max_active_tokens_per_user,
+                1,
+                5,
+            ),
+            (
+                "TMU_CAT_PASSWORD_RESET_REQUEST_WINDOW_SECONDS",
+                self.password_reset_request_window_seconds,
+                5,
+                86_400,
+            ),
+            (
+                "TMU_CAT_PASSWORD_RESET_MAX_REQUESTS_PER_EMAIL",
+                self.password_reset_max_requests_per_email,
+                1,
+                1_000,
+            ),
+            (
+                "TMU_CAT_PASSWORD_RESET_MAX_REQUESTS_PER_IP",
+                self.password_reset_max_requests_per_ip,
+                1,
+                10_000,
+            ),
+            (
+                "TMU_CAT_PASSWORD_RESET_MAX_REQUESTS_PER_EMAIL_IP",
+                self.password_reset_max_requests_per_email_ip,
+                1,
+                1_000,
+            ),
+            ("TMU_CAT_PASSWORD_RESET_COOLDOWN_SECONDS", self.password_reset_cooldown_seconds, 1, 86_400),
+            (
+                "TMU_CAT_PASSWORD_RESET_CONFIRM_MAX_ATTEMPTS_PER_IP",
+                self.password_reset_confirm_max_attempts_per_ip,
+                1,
+                10_000,
+            ),
+            (
+                "TMU_CAT_PASSWORD_RESET_RETENTION_SECONDS",
+                self.password_reset_retention_seconds,
+                60,
+                30 * 86_400,
+            ),
+            (
+                "TMU_CAT_PASSWORD_RESET_CLEANUP_INTERVAL_SECONDS",
+                self.password_reset_cleanup_interval_seconds,
+                1,
+                86_400,
+            ),
+            (
+                "TMU_CAT_PASSWORD_RESET_CLEANUP_BATCH_SIZE",
+                self.password_reset_cleanup_batch_size,
+                1,
+                10_000,
+            ),
+            (
+                "TMU_CAT_PASSWORD_RESET_BLOCKED_AUDIT_INTERVAL_SECONDS",
+                self.password_reset_blocked_audit_interval_seconds,
+                1,
+                86_400,
+            ),
+            ("TMU_CAT_PASSWORD_RESET_SMTP_PORT", self.password_reset_smtp_port, 1, 65_535),
+            (
+                "TMU_CAT_PASSWORD_RESET_SMTP_TIMEOUT_SECONDS",
+                self.password_reset_smtp_timeout_seconds,
+                1,
+                120,
+            ),
+            (
+                "TMU_CAT_PASSWORD_RESET_OUTBOX_BATCH_SIZE",
+                self.password_reset_outbox_batch_size,
+                1,
+                500,
+            ),
+            (
+                "TMU_CAT_PASSWORD_RESET_OUTBOX_MAX_ATTEMPTS",
+                self.password_reset_outbox_max_attempts,
+                1,
+                10,
+            ),
+            (
+                "TMU_CAT_PASSWORD_RESET_OUTBOX_RETRY_BASE_SECONDS",
+                self.password_reset_outbox_retry_base_seconds,
+                1,
+                3_600,
+            ),
+            (
+                "TMU_CAT_PASSWORD_RESET_OUTBOX_LEASE_SECONDS",
+                self.password_reset_outbox_lease_seconds,
+                5,
+                3_600,
+            ),
+        )
+        for env_name, val, min_val, max_val in bounds:
+            if type(val) is bool or not isinstance(val, int) or val < min_val or val > max_val:
+                raise ValueError(
+                    f"Invalid {env_name}={val!r}: must be an integer between {min_val} and {max_val}."
+                )
+
+        if (
+            type(self.password_reset_outbox_poll_interval_seconds) is bool
+            or not isinstance(self.password_reset_outbox_poll_interval_seconds, (int, float))
+            or self.password_reset_outbox_poll_interval_seconds < 0.05
+            or self.password_reset_outbox_poll_interval_seconds > 300.0
+        ):
+            raise ValueError(
+                "Invalid TMU_CAT_PASSWORD_RESET_OUTBOX_POLL_INTERVAL_SECONDS="
+                f"{self.password_reset_outbox_poll_interval_seconds!r}: must be between 0.05 and 300.0."
+            )
+
+        if self.password_reset_max_requests_per_email_ip > self.password_reset_max_requests_per_ip:
+            raise ValueError(
+                "TMU_CAT_PASSWORD_RESET_MAX_REQUESTS_PER_EMAIL_IP cannot exceed "
+                "TMU_CAT_PASSWORD_RESET_MAX_REQUESTS_PER_IP."
+            )
+        min_retention = max(
+            self.password_reset_token_ttl_seconds,
+            self.password_reset_request_window_seconds,
+            self.password_reset_cooldown_seconds,
+        )
+        if self.password_reset_retention_seconds < min_retention:
+            raise ValueError(
+                "TMU_CAT_PASSWORD_RESET_RETENTION_SECONDS must be >= token TTL, request window, and cooldown."
+            )
+        if self.password_reset_hmac_secret and self._is_placeholder_or_weak_secret(
+            self.password_reset_hmac_secret
+        ):
+            raise ValueError(
+                "Invalid TMU_CAT_PASSWORD_RESET_HMAC_SECRET: must be at least 32 random, "
+                "non-placeholder, non-default characters when set."
+            )
+        if self.password_reset_outbox_secret and self._is_placeholder_or_weak_secret(
+            self.password_reset_outbox_secret
+        ):
+            raise ValueError(
+                "Invalid TMU_CAT_PASSWORD_RESET_OUTBOX_SECRET: must be at least 32 random, "
+                "non-placeholder, non-default characters when set."
+            )
+        backend_raw = self.password_reset_delivery_backend.strip().lower()
+        if backend_raw not in {"auto", "disabled", "dev_safe_log", "memory_test", "smtp"}:
+            raise ValueError(
+                f"Unsupported TMU_CAT_PASSWORD_RESET_DELIVERY_BACKEND={self.password_reset_delivery_backend!r}."
+            )
+        url_tmpl = self.password_reset_url_template.strip()
+        if "{token}" not in url_tmpl or any(ch.isspace() for ch in url_tmpl):
+            raise ValueError(
+                "TMU_CAT_PASSWORD_RESET_URL_TEMPLATE must contain '{token}' and contain no whitespace."
+            )
+        if self.password_reset_smtp_use_tls and self.password_reset_smtp_use_starttls:
+            raise ValueError(
+                "Configure either TMU_CAT_PASSWORD_RESET_SMTP_USE_TLS=true or "
+                "TMU_CAT_PASSWORD_RESET_SMTP_USE_STARTTLS=true, not both simultaneously."
+            )
+
     @model_validator(mode="after")
     def _validate_eager_invariants(self) -> Settings:
         self.validate_login_abuse_configuration()
+        self.validate_password_reset_configuration()
         return self
 
     def validate_deployment_security(self) -> None:
         """Fail fast if staging/production boots with insecure dev defaults or invalid proxy/R2 config."""
+        from app.services.password_policy_service import (
+            PASSWORD_MIN_LENGTH,
+            PasswordPolicyViolationError,
+            validate_password_policy,
+        )
+
         if self.session_ttl_hours < 1:
             raise ValueError("TMU_CAT_SESSION_TTL_HOURS must be at least 1 hour.")
         if self.session_idle_timeout_seconds < 1:
@@ -362,6 +568,7 @@ class Settings(BaseSettings):
             raise ValueError("TMU_CAT_SESSION_ACTIVITY_TOUCH_INTERVAL_SECONDS must be positive.")
 
         self.validate_login_abuse_configuration()
+        self.validate_password_reset_configuration()
 
         # Validate all configured trusted proxy CIDRs eagerly at startup in every environment.
         trusted_networks = self.parsed_trusted_proxy_networks()
@@ -386,7 +593,21 @@ class Settings(BaseSettings):
                 raise ValueError(
                     f"Cloudflare R2 storage backend requires environment variables: {', '.join(missing)}"
                 )
-        if self.is_hardened_environment():
+
+        is_hardened = self.is_hardened_environment()
+        if not is_hardened:
+            try:
+                validate_password_policy(
+                    self.default_demo_password,
+                    allow_dev_bootstrap_default=True,
+                    dev_bootstrap_default_value=DEFAULT_DEV_DEMO_PASSWORD,
+                )
+            except PasswordPolicyViolationError as exc:
+                raise ValueError(
+                    f"Invalid TMU_CAT_DEFAULT_DEMO_PASSWORD: {exc.safe_message}"
+                ) from None
+
+        if is_hardened:
             if (
                 self.session_secret == DEFAULT_DEV_SESSION_SECRET
                 or len(self.session_secret.strip()) < 32
@@ -403,14 +624,21 @@ class Settings(BaseSettings):
                 raise ValueError(
                     f"Refusing to start in '{self.environment}' with TMU_CAT_ALLOW_DEV_ACTOR_HEADER=true."
                 )
-            if (
-                self.default_demo_password == DEFAULT_DEV_DEMO_PASSWORD
-                or len(self.default_demo_password.strip()) < 12
-            ):
+            if self.default_demo_password in {
+                DEFAULT_DEV_DEMO_PASSWORD,
+                LEGACY_DEV_DEMO_PASSWORD,
+            }:
                 raise ValueError(
-                    f"Refusing to start in '{self.environment}' with public default or short "
-                    "TMU_CAT_DEFAULT_DEMO_PASSWORD (minimum 12 random characters required)."
+                    f"Refusing to start in '{self.environment}' with public default "
+                    f"TMU_CAT_DEFAULT_DEMO_PASSWORD (minimum {PASSWORD_MIN_LENGTH} random characters required)."
                 )
+            try:
+                validate_password_policy(self.default_demo_password)
+            except PasswordPolicyViolationError as exc:
+                raise ValueError(
+                    f"Refusing to start in '{self.environment}' with weak or policy-noncompliant "
+                    f"TMU_CAT_DEFAULT_DEMO_PASSWORD ({exc.safe_message})."
+                ) from None
             origins = self.parsed_cors_origins()
             if not origins or "*" in origins:
                 raise ValueError(
@@ -430,6 +658,13 @@ class Settings(BaseSettings):
                     f"Refusing to start in '{self.environment}' with weak or placeholder "
                     "TMU_CAT_LOGIN_RATE_LIMIT_HMAC_SECRET (minimum 32 random characters required when set)."
                 )
+            if self.password_reset_hmac_secret and self._is_placeholder_or_weak_secret(
+                self.password_reset_hmac_secret
+            ):
+                raise ValueError(
+                    f"Refusing to start in '{self.environment}' with weak or placeholder "
+                    "TMU_CAT_PASSWORD_RESET_HMAC_SECRET (minimum 32 random characters required when set)."
+                )
             if self._is_placeholder_or_weak_secret(self.session_secret):
                 raise ValueError(
                     f"Refusing to start in '{self.environment}' with placeholder or weak TMU_CAT_SESSION_SECRET."
@@ -440,6 +675,28 @@ class Settings(BaseSettings):
                     "and empty TMU_CAT_TRUSTED_PROXY_CIDRS. Configure explicit proxy CIDR ranges or keep "
                     "TMU_CAT_TRUST_PROXY_HEADERS=false."
                 )
+            eff_reset_backend = self.effective_password_reset_delivery_backend()
+            if eff_reset_backend in {"dev_safe_log", "memory_test"}:
+                raise ValueError(
+                    f"Refusing to start in '{self.environment}' with development/test password reset "
+                    f"delivery backend '{eff_reset_backend}'. Use 'disabled' or 'smtp'."
+                )
+            if eff_reset_backend == "smtp":
+                if not self.password_reset_smtp_host.strip() or not self.password_reset_smtp_from_address.strip():
+                    raise ValueError(
+                        f"Refusing to start in '{self.environment}' with TMU_CAT_PASSWORD_RESET_DELIVERY_BACKEND='smtp' "
+                        "without TMU_CAT_PASSWORD_RESET_SMTP_HOST and TMU_CAT_PASSWORD_RESET_SMTP_FROM_ADDRESS."
+                    )
+                if not (self.password_reset_smtp_use_tls or self.password_reset_smtp_use_starttls):
+                    raise ValueError(
+                        f"Refusing to start in '{self.environment}' with unencrypted SMTP password reset delivery. "
+                        "Enable TMU_CAT_PASSWORD_RESET_SMTP_USE_TLS or TMU_CAT_PASSWORD_RESET_SMTP_USE_STARTTLS."
+                    )
+                if not self.password_reset_url_template.strip().lower().startswith("https://"):
+                    raise ValueError(
+                        f"Refusing to start in '{self.environment}' with non-HTTPS "
+                        "TMU_CAT_PASSWORD_RESET_URL_TEMPLATE."
+                    )
 
 
 def get_settings() -> Settings:

@@ -1495,8 +1495,8 @@ def _run_retention_and_migration_0010_assertions(
     finally:
         engine_0009.dispose()
 
-    # 7A. Upgrade `0009 -> 0010` (`head`)
-    command.upgrade(cfg, "head")
+    # 7A. Upgrade `0009 -> 0010`
+    command.upgrade(cfg, "0010_p0b_wp2_login_abuse_protection")
     engine_0010 = create_db_engine(db_url)
     try:
         with engine_0010.connect() as conn:

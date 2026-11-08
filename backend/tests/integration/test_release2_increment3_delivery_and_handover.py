@@ -914,7 +914,7 @@ def test_cross_org_isolation_rbac_and_corrupted_or_missing_artifact_safety(
 def test_large_streaming_bulk_package_and_delivery_reporting_query_budget(
     tmp_path: Path,
 ) -> None:
-    pw = "PerfInc3!2026"
+    pw = "PerfInc3Handover!2026"
     settings = _make_settings(tmp_path, "inc3_perf.db", pw)
     app = create_app(settings)
 
