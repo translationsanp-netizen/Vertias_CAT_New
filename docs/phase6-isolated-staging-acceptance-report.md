@@ -838,3 +838,59 @@ print(
        --expect-r2 `
        --expect-auth-required
    ```
+
+---
+
+## 7. Revision 8 — Credential Rotation, MFA Startup Enforcement & Render Recovery (2026-11-09)
+
+**Revision 8 supersedes the earlier Revision 7 blocker statements in Sections 1.6, 2, and 6 where they describe the Neon credential as unrotated or MFA startup enforcement as disabled.** The historical evidence and commands above are retained as an audit trail; the following is the current Gate 0 reassessment.
+
+### 7.1 Neon Credential Rotation — `SEC-HOLD-01` (`PASS`)
+
+- The operator confirmed the target remained the dedicated Neon staging project `tmu-cat-staging`, branch `production`, database `neondb`, endpoint `ep-cold-tree-b54hmlfi`.
+- The exposed database-role credential was reset in Neon. The replacement connection string was entered locally and was never shared in chat or included in this report.
+- A local Psycopg connection using the replacement credential succeeded and returned the expected identity: current user `neondb_owner`, database `neondb`.
+- Render's `TMU_CAT_DATABASE_URL` was updated with the replacement credential. The operator verified that the service environment contains `TMU_CAT_DATABASE_URL` and not a competing `DATABASE_URL`.
+- After the authorized Render restart, startup logs showed Alembic connecting to PostgreSQL and completing its migration phase, followed by `Application startup complete`; the live health endpoint returned HTTP `200` with `status=healthy`, `environment=staging`, `database_dialect=postgresql`, and `storage_backend=r2`.
+- **Verdict: `SEC-HOLD-01 = PASS`.** This closes the exposed-credential rotation precondition for isolated staging only. The accepted bounded exception `SEC-RISK-DB-ROLE-01` remains in force: `neondb_owner` is an elevated owner role, accepted only for isolated synthetic staging; it is not least privilege and is not approved for production or Phase 13.
+
+### 7.2 MFA Encryption Keyring & Fail-Closed Startup — `G0-06` (`PASS` for configuration/startup validation)
+
+- The operator confirmed `TMU_CAT_MFA_ENCRYPTION_KEYS` is present and non-empty in Render, with active key version `v1`.
+- A new independent 32-byte cryptographically random key was generated locally in PowerShell and entered directly into Render as the `v1` keyring entry. The key material is intentionally omitted from this report and must never be copied into source control, chat, logs, or screenshots.
+- The operator confirmed `TMU_CAT_MFA_REQUIRE_ENCRYPTION_KEY=true` in Render.
+- Source inspection confirms `Settings.model_config` uses `env_prefix="TMU_CAT_"`; `mfa_encryption_keys`, `mfa_encryption_active_key_version`, and `mfa_require_encryption_key` therefore map to the three Render variables above. The settings model validator calls `validate_mfa_configuration()`, which parses the keyring and raises when enforcement is enabled but no valid keyring exists.
+- Following the environment update and authorized restart, Render logs showed successful application startup with no MFA keyring/configuration validation error; the live health endpoint returned HTTP `200`.
+- **Verdict: `G0-06 = PASS` for Render environment presence, keyring parsing/validation, and fail-closed startup enforcement.** This is not an end-to-end MFA enrollment, authenticator challenge, recovery-code, or step-up verification result; those functional checks remain part of a separately authorized test scope.
+- Password-reset delivery remains fail-closed/disabled in hardened staging because the delivery backend and URL template remain absent and no SMTP delivery is configured.
+
+### 7.3 Current Gate 0 Decision & Part B Boundary
+
+| Item | Revision 8 status | Evidence / limitation |
+| :--- | :---: | :--- |
+| `PS-RO-01`–`PS-RO-05` | `PASS` | Previously verified read-only operator checks retained without rerun. |
+| `G0-01`–`G0-07` | `PASS` | Earlier gate evidence retained; `G0-06` and `SEC-HOLD-01` updated by this revision. `G0-07` remains snapshot-bounded and requires account-wide R2 usage monitoring. |
+| `SEC-HOLD-01` | `PASS` | Exposed Neon credential rotated; replacement identity verified locally and Render startup/health verified. |
+| `SEC-RISK-DB-ROLE-01` | `ACCEPTED — ISOLATED STAGING ONLY` | Elevated `neondb_owner` role risk accepted as a bounded exception; separate migration/runtime roles remain mandatory before production/Phase 13. |
+| `G0-06` | `PASS — STARTUP CONFIGURATION VALIDATED` | Non-empty independent AES-256 keyring, active version `v1`, enforcement `true`, and successful post-change startup. No end-to-end MFA workflow claimed. |
+| Phase 6 Gate 0 | `GO TO PART B — PENDING EXPLICIT WRITE AUTHORIZATION` | Gate 0 technical/security preconditions are satisfied for isolated staging. Part B has not been executed and requires explicit operator authorization for synthetic-only writes. |
+| Phase 13 / production | `NOT AUTHORIZED` | No production, ANP, TMU, client, or legacy VeritasCAT systems/data may be accessed or modified. |
+
+### 7.4 Controlled Part B Preconditions
+
+Before executing `scripts/smoke_test_staging.py` or any write-enabled acceptance step:
+
+1. Confirm account-wide Cloudflare R2 Standard usage immediately before testing; the 2026-11-09 snapshot is not a billing-period audit or full-month projection.
+2. Use synthetic-only identities, credentials, documents, segments, terms, and project content.
+3. Keep all PostgreSQL test records exclusively in the dedicated Neon staging database `tmu-cat-staging` / `production` / `neondb`.
+4. Keep all R2 test objects strictly under `tmu-cat-staging/` in private bucket `tmu-cat-staging-artifacts`.
+5. Do not run manual Alembic migrations; current revision `0012_p0b_wp4_enterprise_mfa` was already verified and Render startup runs migrations automatically.
+6. Do not connect production TMU/ANP systems, import real client data, use personal data, or change the accepted staging architecture.
+7. Obtain explicit operator authorization for Part B write-enabled testing. This revision records no assumption that broad "proceed" language overrides the separate write-authorization gate.
+
+### 7.5 Revision 8 Operator Evidence
+
+- **2026-11-09:** Neon password reset completed; replacement URI verified locally with Psycopg against the expected staging user/database; Render `TMU_CAT_DATABASE_URL` updated.
+- **2026-11-09:** Render MFA environment confirmed: non-empty `TMU_CAT_MFA_ENCRYPTION_KEYS`, active version `v1`, and `TMU_CAT_MFA_REQUIRE_ENCRYPTION_KEY=true`; key material excluded.
+- **2026-11-09:** Authorized Render restart completed; Alembic startup phase and application startup succeeded; repeated health checks returned HTTP `200`; direct PowerShell health response reported `healthy`, `staging`, `postgresql`, and `r2`.
+- **Evidence boundary:** The health endpoint is an operational health check, not a direct MFA workflow test. Successful settings initialization plus the source validator and post-change startup are the basis for the G0-06 startup-configuration verdict.
