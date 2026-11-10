@@ -58,11 +58,11 @@ References:
 5. Keep backup credentials separate, least-privileged, and outside the application runtime. Never paste secrets into chat, source control, or command history.
 6. Define retention, encryption, access review, deletion protection and restore ownership before enabling any recurring process.
 
-No secondary backup bucket or offsite destination is currently recorded as provisioned. Do not imply that R2 replication or versioning is active.
+No secondary backup bucket or offsite destination is currently recorded as provisioned. The approved zero-cost interim destination is the operator's Windows computer. This is not offsite protection, and no R2 replication or versioning is active.
 
 ## 5. PostgreSQL logical backup and isolated restore procedure
 
-The SQLite utility in `backend/app/storage/backup.py` must not be used for Neon. A cloud-capable PostgreSQL backup implementation/runbook must use PostgreSQL-native tooling (for example, `pg_dump` in custom format) and verify the resulting archive before use.
+The SQLite utility in `backend/app/storage/backup.py` must not be used for Neon. The Windows operator implementation is prepared in `scripts/backup_cloud_staging.ps1` with instructions in `docs/windows-local-cloud-backup-guide.md`. It uses PostgreSQL-native tooling (`pg_dump` custom format + `pg_restore --list`) and AWS CLI read-only copy/list operations against the R2 S3-compatible endpoint. The script is reviewable but has **not yet been executed**; implementation availability is not backup evidence.
 
 Approved procedure to implement and rehearse in an isolated recovery target:
 
@@ -96,8 +96,8 @@ Never restore Neon and R2 independently to arbitrary timestamps and then assume 
 | Gate | Required outcome | Current status |
 |---|---|---|
 | G-OPS-01: Backup scope | PostgreSQL + R2 + metadata checkpoint defined | **Documented; implementation pending** |
-| G-OPS-02: PostgreSQL export | Repeatable Neon logical backup with integrity manifest | **Not evidenced** |
-| G-OPS-03: R2 offsite copy | Independent object copy and per-object SHA-256 reconciliation | **Not provisioned / not evidenced** |
+| G-OPS-02: PostgreSQL export | Repeatable Neon logical backup with integrity manifest | **Windows script prepared; execution and evidence pending** |
+| G-OPS-03: R2 copy | Local R2 prefix export with key inventory and per-object SHA-256; independent offsite copy remains required | **Windows script prepared; execution pending; not offsite** |
 | G-OPS-04: Isolated restore | Restore DB and objects together into isolated recovery target | **Not evidenced; no drill claimed** |
 | G-OPS-05: Recovery objectives | Operator-approved RPO/RTO, retention, ownership and escalation | **Not set** |
 | G-OPS-06: Monitoring and audit | Defined alerts, ownership, retention and incident review | **Partially documented; production sign-off pending** |
