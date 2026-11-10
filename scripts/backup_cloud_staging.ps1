@@ -92,13 +92,6 @@ try {
     $dbUrl = $null
 
     $endpoint = "https://$CloudflareAccountId.r2.cloudflarestorage.com"
-    Write-Host "Enter the R2 staging access key ID (input is hidden)."
-    $r2KeySecure = Read-Host "R2 access key ID" -AsSecureString
-    $env:AWS_ACCESS_KEY_ID = ConvertFrom-SecurePrompt $r2KeySecure
-    $r2SecretSecure = Read-Host "R2 secret access key" -AsSecureString
-    $env:AWS_SECRET_ACCESS_KEY = ConvertFrom-SecurePrompt $r2SecretSecure
-    $env:AWS_DEFAULT_REGION = "auto"
-
     $started = [DateTime]::UtcNow
     $dumpPath = Join-Path $dbDir "neon-staging.dump"
     Write-Host "Exporting PostgreSQL database (read-only logical dump)..."
@@ -112,6 +105,16 @@ try {
     if ($LASTEXITCODE -ne 0 -or -not $restoreList) {
         throw "pg_restore could not read the dump archive."
     }
+    # Do not expose the database password to the AWS CLI child process.
+    $env:PGPASSWORD = $null
+    $env:PGSSLMODE = $null
+
+    Write-Host "Enter the R2 staging access key ID (input is hidden)."
+    $r2KeySecure = Read-Host "R2 access key ID" -AsSecureString
+    $env:AWS_ACCESS_KEY_ID = ConvertFrom-SecurePrompt $r2KeySecure
+    $r2SecretSecure = Read-Host "R2 secret access key" -AsSecureString
+    $env:AWS_SECRET_ACCESS_KEY = ConvertFrom-SecurePrompt $r2SecretSecure
+    $env:AWS_DEFAULT_REGION = "auto"
 
     Write-Host "Reading the R2 object-key inventory (read-only)..."
     $remoteJson = & $aws.Source s3api list-objects-v2 --bucket $Bucket --prefix $Prefix --query "Contents[].Key" --output json --endpoint-url $endpoint --region auto
