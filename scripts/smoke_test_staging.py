@@ -232,11 +232,26 @@ def main() -> int:
         tr_hdrs = {"Authorization": f"Bearer {tr_login.json()['access_token']}"}
         rbac_block = client.get("/api/v1/admin/diagnostics", headers=tr_hdrs)
         assert rbac_block.status_code == 403, f"Expected 403 for translator on /admin/diagnostics, got {rbac_block.status_code}"
-        client.patch(f"/api/v1/admin/users/{synth_tr_id}", headers=headers, json={"is_active": False})
+        deactivate_res = client.patch(
+            f"/api/v1/admin/users/{synth_tr_id}",
+            headers=headers,
+            json={"is_active": False},
+        )
+        assert deactivate_res.status_code == 200, (
+            f"Synthetic translator deactivation failed: {deactivate_res.status_code} {deactivate_res.text}"
+        )
         deactivated_check = client.get("/api/v1/projects", headers=tr_hdrs)
         assert deactivated_check.status_code in (401, 403), (
             f"Deactivated user session should be rejected, got {deactivated_check.status_code}"
         )
+        users_res = client.get("/api/v1/admin/users", headers=headers)
+        assert users_res.status_code == 200, (
+            f"Could not verify synthetic translator status: {users_res.status_code} {users_res.text}"
+        )
+        users = users_res.json().get("items", [])
+        synth_user = next((user for user in users if str(user.get("id")) == str(synth_tr_id)), None)
+        assert synth_user is not None, "Synthetic translator account missing from admin user list"
+        assert synth_user.get("is_active") is False, "Synthetic translator account is still active"
 
         diag_res = client.get("/api/v1/admin/diagnostics", headers=headers)
         assert diag_res.status_code == 200, f"Admin diagnostics failed: {diag_res.status_code}"
@@ -426,15 +441,53 @@ def main() -> int:
 
         finally:
             if not args.keep_synthetic_data:
-                client.post(f"/api/v1/projects/{proj['id']}/archive", headers=headers)
-                client.delete(
-                    f"/api/v1/projects/{proj['id']}",
-                    params={"confirm_name": proj_name},
+                cleanup_errors: list[str] = []
+
+                archive_res = client.post(
+                    f"/api/v1/projects/{proj['id']}/archive",
                     headers=headers,
                 )
-                client.delete(f"/api/v1/tms/{tm['id']}", headers=headers)
-                client.delete(f"/api/v1/termbases/{tb['id']}", headers=headers)
-                print(f"[CLEANUP] Removed synthetic project '{proj_name}', TM, and Termbase.")
+                if archive_res.status_code != 200:
+                    cleanup_errors.append(
+                        f"project archive: HTTP {archive_res.status_code} {archive_res.text[:300]}"
+                    )
+                else:
+                    project_delete = client.delete(
+                        f"/api/v1/projects/{proj['id']}",
+                        params={"confirm_name": proj_name},
+                        headers=headers,
+                    )
+                    if project_delete.status_code != 200:
+                        cleanup_errors.append(
+                            f"project delete: HTTP {project_delete.status_code} {project_delete.text[:300]}"
+                        )
+                    elif project_delete.json().get("deleted_project_id") != proj["id"]:
+                        cleanup_errors.append("project delete: response did not confirm the expected project ID")
+
+                tm_delete = client.delete(f"/api/v1/tms/{tm['id']}", headers=headers)
+                if tm_delete.status_code != 200:
+                    cleanup_errors.append(
+                        f"TM delete: HTTP {tm_delete.status_code} {tm_delete.text[:300]}"
+                    )
+                elif tm_delete.json().get("deleted_tm_id") != tm["id"]:
+                    cleanup_errors.append("TM delete: response did not confirm the expected TM ID")
+
+                tb_delete = client.delete(f"/api/v1/termbases/{tb['id']}", headers=headers)
+                if tb_delete.status_code != 200:
+                    cleanup_errors.append(
+                        f"termbase delete: HTTP {tb_delete.status_code} {tb_delete.text[:300]}"
+                    )
+                elif tb_delete.json().get("deleted_termbase_id") != tb["id"]:
+                    cleanup_errors.append("termbase delete: response did not confirm the expected termbase ID")
+
+                if cleanup_errors:
+                    print("[CLEANUP] FAILED — " + " | ".join(cleanup_errors), file=sys.stderr)
+                    raise RuntimeError("Synthetic staging cleanup was incomplete; inspect the cleanup errors above.")
+
+                print(
+                    f"[CLEANUP] Confirmed project, TM, and termbase deletion for synthetic run {run_tag}. "
+                    f"Translator account {synth_tr_id} remains deactivated (the API has no user-delete route)."
+                )
 
     print("\nALL 11 STAGING VERIFICATION GATES PASSED.")
     print(json.dumps({"base_url": base, "gates_passed": len(results)}, indent=2))
