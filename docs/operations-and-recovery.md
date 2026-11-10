@@ -13,7 +13,8 @@ TMU CAT Studio is engineered as a standalone modular monolith with clean storage
 - **Database:** PostgreSQL 15+ (`TMU_CAT_DATABASE_URL=postgresql+psycopg://...`) with `pg_trgm` fuzzy candidate indexing and row-level `SELECT ... FOR UPDATE` segment locking.
 - **Migrations:** Managed via Alembic (`cd backend && ./.venv/bin/alembic upgrade head`).
 
----
+### Deployed Cloud Staging Profile
+The currently deployed staging topology is Cloudflare Pages + Render + Neon PostgreSQL + Cloudflare R2. Render's container filesystem is ephemeral; Neon is authoritative for relational data and R2 is authoritative for document/artifact bytes. The SQLite/local backup instructions below do **not** back up this deployed cloud profile.
 
 ## 2. Environment Variables (`TMU_CAT_*`)
 
@@ -32,12 +33,13 @@ TMU CAT Studio is engineered as a standalone modular monolith with clean storage
 
 ---
 
-## 3. Online Backup & Verified Disaster Recovery
+## 3. Local SQLite Backup & Verified Restore
 
-Both the relational database (`segments`, `segment_revisions`, `tm_entries`, `qa_findings`, `audit_events`) **and** the immutable artifact store (`objects/` containing original `.docx` packages required for byte-preserving reconstruction) must be backed up together.
+**Scope warning:** `backend/app/storage/backup.py` is specifically a SQLite + local filesystem backup utility. It uses SQLite's online `Connection.backup()` API and archives the local `objects/` directory. It does not support PostgreSQL/Neon, Cloudflare R2, or the deployed Render staging topology. Do not point this utility at the live cloud deployment or treat its success as a staging backup.
 
-### 3.1 Creating an Online Consistent Backup
-`app.storage.backup` uses SQLite's online `Connection.backup()` API so WAL readers/writers are never corrupted, records SHA-256 hashes of the database snapshot and every immutable artifact in `manifest.json`, and writes a compressed `.tar.gz` bundle:
+Both the SQLite database (`segments`, `segment_revisions`, `tm_entries`, `qa_findings`, `audit_events`) and local immutable artifact store (`objects/`) must be backed up together.
+
+### 3.1 Creating an Online Consistent Local Backup
 
 ```bash
 cd backend
@@ -47,8 +49,9 @@ cd backend
   --out ../data/backups/tmu_cat_$(date -u +%Y%m%dT%H%M%SZ).tar.gz
 ```
 
-### 3.2 Verifying and Restoring from Backup
-Before overwriting or promoting any restored file, `restore` validates archive member paths against traversal/symlink attacks and checks every file's SHA-256 digest against `manifest.json`:
+### 3.2 Verifying and Restoring a Local Backup
+
+Before promoting restored files, `restore` validates archive member paths and checks every file's SHA-256 digest against `manifest.json`:
 
 ```bash
 cd backend
@@ -57,6 +60,10 @@ cd backend
   --db ../data/runtime/tmu_cat.sqlite3 \
   --storage ../data/runtime/storage
 ```
+
+### 3.3 Cloud Staging / Production Recovery
+
+For Neon PostgreSQL + R2, use the separate [Stage G Cloud Backup, Recovery & Operational Readiness Runbook](stage-g-cloud-backup-recovery-runbook.md). That runbook defines the required PostgreSQL logical export, independent R2 object copy, SHA-256 reconciliation, isolated restore and open operational gates. A successful SQLite backup is not evidence for those cloud gates.
 
 ---
 

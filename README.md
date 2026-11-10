@@ -72,7 +72,8 @@ npm run dev --prefix frontend
 - [`docs/testing-strategy.md`](docs/testing-strategy.md) — Multi-layer test pyramid & honest verification boundaries
 - [`docs/decision-log.md`](docs/decision-log.md) — ADR-001 through ADR-010
 - [`docs/risk-register.md`](docs/risk-register.md) — Technical/security risk register & mitigations
-- [`docs/operations-and-recovery.md`](docs/operations-and-recovery.md) — Deployment profiles, online backup & verified disaster recovery
+- [`docs/operations-and-recovery.md`](docs/operations-and-recovery.md) — Deployment profiles, SQLite backup & recovery boundaries
+- [`docs/stage-g-cloud-backup-recovery-runbook.md`](docs/stage-g-cloud-backup-recovery-runbook.md) — Neon PostgreSQL + Cloudflare R2 backup/recovery gates and isolated restore procedure
 - [`docs/deploy-render.md`](docs/deploy-render.md) — Turnkey Render (`onrender.com`) Docker & Blueprint deployment guide
 - [`docs/tmu-integration.md`](docs/tmu-integration.md) — Phase 2 gated TMU integration specification
 - [`docs/release2-enterprise-cat-increment1.md`](docs/release2-enterprise-cat-increment1.md) — Release 2 Increment 1 research mapping, multi-TM/TB cascade, QA profiles, and editor workflow specification
