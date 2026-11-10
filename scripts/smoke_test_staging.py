@@ -108,6 +108,11 @@ def _build_synthetic_staging_docx() -> bytes:
 def main() -> int:
     parser = argparse.ArgumentParser(description="TMU CAT Studio Staging Acceptance Smoke Runner")
     parser.add_argument("--base-url", required=True, help="Staging base URL (e.g. https://cat-staging.example.org)")
+    parser.add_argument(
+        "--frontend-origin",
+        default="https://tmu-cat-staging-frontend.pages.dev",
+        help="Expected browser frontend origin allowed by the staging API CORS policy",
+    )
     parser.add_argument("--email", default="admin@tmu.local", help="Staging admin email")
     parser.add_argument(
         "--password",
@@ -155,15 +160,39 @@ def main() -> int:
         )
 
         # Gate 2: CORS preflight & Origin Protection
+        frontend_origin = args.frontend_origin.strip().rstrip("/")
+        assert frontend_origin.startswith(("https://", "http://")), (
+            f"Invalid --frontend-origin: {args.frontend_origin!r}"
+        )
         cors_res = client.options(
             "/api/v1/projects",
             headers={
-                "Origin": base,
+                "Origin": frontend_origin,
                 "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "authorization,content-type",
             },
         )
         assert cors_res.status_code in (200, 204), f"CORS preflight unexpected status: {cors_res.status_code}"
-        untrusted_cors = client.options(
+        allowed_origin = cors_res.headers.get("access-control-allow-origin", "").rstrip("/")
+        assert allowed_origin == frontend_origin, (
+            f"Expected CORS to allow frontend origin {frontend_origin!r}, got {allowed_origin!r}"
+        )
+        allowed_methods = {
+            method.strip().upper()
+            for method in cors_res.headers.get("access-control-allow-methods", "").split(",")
+        }
+        assert "GET" in allowed_methods, (
+            f"CORS preflight did not allow GET; allow-methods={cors_res.headers.get('access-control-allow-methods', '')!r}"
+        )
+        allowed_headers = {
+            header.strip().lower()
+            for header in cors_res.headers.get("access-control-allow-headers", "").split(",")
+        }
+        assert {"authorization", "content-type"}.issubset(allowed_headers), (
+            "CORS preflight did not allow Authorization and Content-Type; "
+            f"allow-headers={cors_res.headers.get('access-control-allow-headers', '')!r}"
+        )
+                untrusted_cors = client.options(
             "/api/v1/projects",
             headers={
                 "Origin": "https://untrusted-attacker-origin.invalid",
@@ -183,7 +212,7 @@ def main() -> int:
                 )
         record_pass(
             "2. CORS & Origin Protection",
-            f"preflight=HTTP {cors_res.status_code}, untrusted_origin_blocked=True, origin_lock={'verified' if args.origin_token.strip() else 'via-gateway'}",
+            f"frontend_origin={frontend_origin}, preflight=HTTP {cors_res.status_code}, GET+auth/content-type allowed, untrusted_origin_blocked=True, origin_lock={'verified' if args.origin_token.strip() else 'via-gateway'}",
         )
 
         # Gate 3: Session enforcement & forged header rejection
