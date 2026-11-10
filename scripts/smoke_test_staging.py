@@ -192,7 +192,7 @@ def main() -> int:
             "CORS preflight did not allow Authorization and Content-Type; "
             f"allow-headers={cors_res.headers.get('access-control-allow-headers', '')!r}"
         )
-                untrusted_cors = client.options(
+        untrusted_cors = client.options(
             "/api/v1/projects",
             headers={
                 "Origin": "https://untrusted-attacker-origin.invalid",
