@@ -78,6 +78,7 @@ try {
     $dbUser = [Uri]::UnescapeDataString($userinfo[0])
     $dbPassword = [Uri]::UnescapeDataString($userinfo[1])
     $dbName = [Uri]::UnescapeDataString($dbUri.AbsolutePath.TrimStart("/"))
+    $dbPort = if ($dbUri.Port -lt 1) { 5432 } else { $dbUri.Port }
     $sslMode = "require"
     if ($dbUri.Query -match '(?:^|[?&])sslmode=([^&]+)') {
         $sslMode = [Uri]::UnescapeDataString($Matches[1])
@@ -102,7 +103,7 @@ try {
     $dumpPath = Join-Path $dbDir "neon-staging.dump"
     Write-Host "Exporting PostgreSQL database (read-only logical dump)..."
     Invoke-NativeChecked $pgDump.Source @(
-        "--host=$($dbUri.DnsSafeHost)", "--port=$($dbUri.Port)", "--username=$dbUser",
+        "--host=$($dbUri.DnsSafeHost)", "--port=$dbPort", "--username=$dbUser",
         "--dbname=$dbName", "--no-password", "--format=custom", "--compress=6",
         "--file=$dumpPath"
     )
@@ -110,6 +111,21 @@ try {
     $restoreList = & $pgRestore.Source --list $dumpPath 2>&1
     if ($LASTEXITCODE -ne 0 -or -not $restoreList) {
         throw "pg_restore could not read the dump archive."
+    }
+
+    Write-Host "Reading the R2 object-key inventory (read-only)..."
+    $remoteJson = & $aws.Source s3api list-objects-v2 --bucket $Bucket --prefix $Prefix --query "Contents[].Key" --output json --endpoint-url $endpoint --region auto
+    if ($LASTEXITCODE -ne 0) { throw "Could not list the R2 staging prefix." }
+    $remoteKeys = @($remoteJson | ConvertFrom-Json)
+    $remoteKeys = @($remoteKeys | Where-Object { $_ })
+    if ($remoteKeys.Count -eq 0) {
+        throw "The configured R2 prefix contains no objects. Refusing to create an incomplete backup."
+    }
+    foreach ($key in $remoteKeys) {
+        $relativeKey = $key.Substring($Prefix.Length)
+        if ([string]::IsNullOrWhiteSpace($relativeKey) -or $relativeKey.Split("/") -contains ".." -or $relativeKey.StartsWith("/")) {
+            throw "R2 inventory contains an unsafe or unexpected object key; refusing to copy."
+        }
     }
 
     Write-Host "Copying R2 objects under s3://$Bucket/$Prefix (copy-only; no cloud writes)..."
@@ -120,8 +136,14 @@ try {
     )
 
     $localObjects = @(Get-ChildItem -LiteralPath $objectsDir -File -Recurse)
-    if ($localObjects.Count -eq 0) {
-        throw "No R2 objects were downloaded. Refusing to create a misleading empty-artifact backup."
+    if ($localObjects.Count -ne $remoteKeys.Count) {
+        throw "R2 copy count does not match the source inventory (source=$($remoteKeys.Count), local=$($localObjects.Count)). Backup is incomplete."
+    }
+    $expectedRelative = @($remoteKeys | ForEach-Object { $_.Substring($Prefix.Length) } | Sort-Object)
+    $actualRelative = @($localObjects | ForEach-Object { [IO.Path]::GetRelativePath($objectsDir,$_.FullName).Replace("\\","/") } | Sort-Object)
+    $keyDiff = Compare-Object -ReferenceObject $expectedRelative -DifferenceObject $actualRelative
+    if ($keyDiff) {
+        throw "R2 source and local object-key inventories differ. Backup is incomplete."
     }
 
     $objectEntries = @(
