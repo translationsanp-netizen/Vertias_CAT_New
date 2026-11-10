@@ -143,7 +143,7 @@ try {
         throw "R2 copy count does not match the source inventory (source=$($remoteKeys.Count), local=$($localObjects.Count)). Backup is incomplete."
     }
     $expectedRelative = @($remoteKeys | ForEach-Object { $_.Substring($Prefix.Length) } | Sort-Object)
-    $actualRelative = @($localObjects | ForEach-Object { [IO.Path]::GetRelativePath($objectsDir,$_.FullName).Replace("\\","/") } | Sort-Object)
+    $actualRelative = @($localObjects | ForEach-Object { [IO.Path]::GetRelativePath($objectsDir,$_.FullName).Replace("\","/") } | Sort-Object)
     $keyDiff = Compare-Object -ReferenceObject $expectedRelative -DifferenceObject $actualRelative -CaseSensitive
     if ($keyDiff) {
         throw "R2 source and local object-key inventories differ. Backup is incomplete."
