@@ -52,7 +52,7 @@ LEGACY_BINARY_OFFICE_EXTENSIONS = {
 }
 
 _DOCTYPE_OR_ENTITY_RE = re.compile(
-    rb"<!\s*(?:ENTITY\b|DOCTYPE\b[^>]*\[|DOCTYPE\b[^>]*\bSYSTEM\b)",
+    rb"<!\s*(?:ENTITY\b|DOCTYPE\b[^>]*\[|DOCTYPE\b[^>]*\b(?:SYSTEM|PUBLIC)\b)",
     re.IGNORECASE,
 )
 _HTML_DANGEROUS_DTD_RE = re.compile(

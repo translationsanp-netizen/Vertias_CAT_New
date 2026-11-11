@@ -3326,12 +3326,14 @@ def test_pg16_migration_0013_multiformat_constraints_and_native_pipeline(
                 organisation_id=settings.default_org_id,
                 project_id=proj_id,
                 job_type="export_pdf",
-                state="failed",
+                state="failed_final",
                 current_stage="validate_export_package",
+                idempotency_key="pg16-bad-job-pdf-1",
             )
             db.add(bad_job)
-            with pytest.raises(IntegrityError):
+            with pytest.raises(IntegrityError) as exc_job:
                 db.commit()
+            assert "ck_jobs_type" in str(exc_job.value)
             db.rollback()
 
             existing_deliv = db.scalars(select(ExportDelivery)).first()
@@ -3348,9 +3350,22 @@ def test_pg16_migration_0013_multiformat_constraints_and_native_pipeline(
                 size_bytes=123,
             )
             db.add(bad_deliv)
-            with pytest.raises(IntegrityError):
+            with pytest.raises(IntegrityError) as exc_deliv:
                 db.commit()
+            assert "ck_deliveries_format" in str(exc_deliv.value)
             db.rollback()
+
+        # Verify PostgreSQL 16 migration 0013 downgrade fails closed and never rewrites history to docx
+        with pytest.raises(RuntimeError, match="Refusing to downgrade migration 0013_multiformat_document_pipeline"):
+            command.downgrade(cfg, "0012_p0b_wp4_enterprise_mfa")
+
+        with Session(app.state.db_manager.engine) as db:
+            formats_preserved = set(db.scalars(select(ExportDelivery.export_format)).all())
+            assert {"xlsx", "json"}.issubset(formats_preserved)
+            assert "docx" not in formats_preserved
+            job_types_preserved = set(db.scalars(select(ProcessingJob.job_type)).all())
+            assert {"export_xlsx", "export_json"}.issubset(job_types_preserved)
+            assert "export_docx" not in job_types_preserved
 
 
 

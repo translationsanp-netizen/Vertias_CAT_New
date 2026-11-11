@@ -30,7 +30,7 @@
 
 ## 3. Environment Testing Disclosures (`Directive §4`, `§12`)
 
-- **Executed in this Sandbox:** Python `pytest` suites (`178 passed` across unit, integration, security, concurrency, multi-format fidelity, performance, E2E, and live embedded PostgreSQL 16.2), reversible Alembic migrations (`0001`–`0013` forward/downgrade/re-upgrade on both SQLite and PostgreSQL 16.2), TypeScript `tsc --noEmit` strict type checks, Vite production bundle build, Vitest + React Testing Library (`54 passed` across `12` test files including unmocked HTTP E2E against a live Uvicorn server), and independent `python-docx`, `openpyxl`, and `python-pptx` reader verification of reconstructed Office deliverables.
+- **Executed in this Sandbox:** Python `pytest` suites (`183 passed` across unit, integration, security, concurrency, multi-format fidelity, performance, E2E, and live embedded PostgreSQL 16.2), Alembic migrations (`0001`–`0013` forward/downgrade/re-upgrade on both SQLite and PostgreSQL 16.2, plus fail-closed `0013` downgrade guard preserving post-v1 multi-format history), TypeScript `tsc --noEmit` strict type checks, Vite production bundle build, Vitest + React Testing Library (`55 passed` across `12` test files including unmocked HTTP E2E against a live Uvicorn server), and independent `python-docx`, `openpyxl`, and `python-pptx` reader verification of reconstructed Office deliverables.
 - **Not Executed in this Sandbox (Explicitly Reported):**
   - Opening exported `.docx`/`.xlsx`/`.pptx` files inside Microsoft Word/Excel/PowerPoint desktop (Windows/macOS proprietary binaries unavailable on Linux) or LibreOffice `soffice` (not installed in container; apt outbound blocked). Mitigated via strict 7-layer OPC/XML/relationship validation + independent `python-docx`, `openpyxl`, and `python-pptx` verification oracles.
   - Native Chromium pixel rasterization via Playwright (no Chromium binary pre-installed in container; CDN outbound blocked). Mitigated via unmocked Vitest + Testing Library + `jsdom` interactive tests hitting a live FastAPI server.
@@ -46,6 +46,6 @@
 # 2. Verify live PostgreSQL 16 migrations, SQL constraints, RBAC, and multi-format pipeline
 ./scripts/verify_postgres16.sh
 
-# 3. Execute full backend pytest suite (178 tests) + TypeScript check + live FastAPI/React Vitest suites (54 tests)
+# 3. Execute full backend pytest suite (183 tests) + TypeScript check + live FastAPI/React Vitest suites (55 tests)
 ./scripts/run_all_tests.sh
 ```

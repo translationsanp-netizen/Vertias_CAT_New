@@ -921,6 +921,11 @@ def create_app(
                 path=verified_path,
                 media_type=art.media_type,
                 filename=art.original_filename,
+                headers={
+                    "X-Content-Type-Options": "nosniff",
+                    "Content-Security-Policy": "default-src 'none'; sandbox",
+                    "Cache-Control": "private, no-store",
+                },
                 background=BackgroundTask(artifact_store.release_verified_path, verified_path),
             )
         except Exception:

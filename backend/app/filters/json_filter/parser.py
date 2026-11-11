@@ -66,7 +66,27 @@ _JSON_INLINE_PAIRED_RE = re.compile(
     re.DOTALL,
 )
 _JSON_INLINE_VOID_RE = re.compile(r"<(?P<vtag>br|hr|wbr)(?P<vattrs>\s*/?)>", re.IGNORECASE)
-_INDENT_DETECT_RE = re.compile(r"\n([ \t]+)\"")
+_INDENT_DETECT_RE = re.compile(r"\n([ \t]+)\S")
+
+
+def _load_json_rejecting_duplicate_keys(text: str, filename: str) -> Any:
+    """Parse JSON while failing closed if any object contains duplicate keys."""
+
+    def _no_duplicates_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise CatDomainError(
+                    DiagnosticErrorCode.JSON_MALFORMED,
+                    f"Duplicate JSON object key '{k}' detected in '{filename}'; duplicate keys risk silent localization data loss.",
+                    stage=ProcessingStage.XML_PARSE,
+                    recovery_hint="Deduplicate keys in the JSON object before uploading.",
+                    diagnostics={"filename": filename, "duplicate_key": k},
+                )
+            out[k] = v
+        return out
+
+    return json.loads(text, object_pairs_hook=_no_duplicates_hook)
 
 
 def detect_json_formatting(text: str) -> dict[str, Any]:
@@ -211,7 +231,7 @@ def parse_json_document(
     text, had_bom, _raw = validate_utf8_text_document_safety(file_path, filename, settings)
 
     try:
-        data = json.loads(text)
+        data = _load_json_rejecting_duplicate_keys(text, filename)
     except json.JSONDecodeError as exc:
         raise CatDomainError(
             DiagnosticErrorCode.JSON_MALFORMED,

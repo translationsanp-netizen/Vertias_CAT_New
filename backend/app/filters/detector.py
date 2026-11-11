@@ -140,17 +140,26 @@ def _inspect_opc_content_types_and_inventory(
             max_depth=settings.max_xml_depth,
         )
         found_main = False
+        override_types: dict[str, str] = {}
+        default_types: dict[str, str] = {}
         for elem in ct_root:
-            ctype = (elem.attrib.get("ContentType") or "").strip().lower()
-            if ctype in MACRO_CONTENT_TYPES:
+            ctype = (elem.attrib.get("ContentType") or "").strip()
+            ctype_low = ctype.lower()
+            if ctype_low in MACRO_CONTENT_TYPES:
                 raise CatDomainError(
                     DiagnosticErrorCode.MACRO_FORMAT_DISALLOWED,
                     "Macro-enabled content type detected inside [Content_Types].xml.",
                     stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
                     recovery_hint=f"Save the document as a standard macro-free {expected_label} file.",
                 )
-            if ctype in expected_main_types:
+            if ctype_low in expected_main_types:
                 found_main = True
+            part_attr = (elem.attrib.get("PartName") or "").lstrip("/")
+            ext_attr = (elem.attrib.get("Extension") or "").lstrip(".").lower()
+            if part_attr and ctype:
+                override_types[part_attr] = ctype
+            elif ext_attr and ctype:
+                default_types[ext_attr] = ctype
 
         if not found_main:
             raise CatDomainError(
@@ -170,11 +179,30 @@ def _inspect_opc_content_types_and_inventory(
             if info.is_dir():
                 continue
             pname = info.filename
+            p_ext = pname.rsplit(".", 1)[-1].lower() if "." in pname else ""
+            resolved_ctype = override_types.get(pname) or default_types.get(p_ext) or "OOXML Package Part"
+            is_translatable_part = (
+                pname
+                in {
+                    "word/document.xml",
+                    "word/footnotes.xml",
+                    "word/endnotes.xml",
+                    "word/comments.xml",
+                    "xl/sharedStrings.xml",
+                }
+                or (pname.startswith(("word/header", "word/footer")) and pname.endswith(".xml"))
+                or (pname.startswith("xl/worksheets/sheet") and pname.endswith(".xml"))
+                or (pname.startswith("xl/comments") and pname.endswith(".xml"))
+                or (pname.startswith("ppt/slides/slide") and pname.endswith(".xml"))
+                or (pname.startswith("ppt/notesSlides/notesSlide") and pname.endswith(".xml"))
+            )
             part_inventory.append(
                 {
                     "part_name": pname,
                     "size_bytes": info.file_size,
                     "compress_size": info.compress_size,
+                    "content_type": resolved_ctype,
+                    "translatable": is_translatable_part,
                 }
             )
             if pname.startswith(("word/charts/", "xl/charts/", "ppt/charts/")) and pname.endswith(".xml"):
@@ -447,6 +475,8 @@ def detect_and_validate_document(
                 "part_name": filename,
                 "size_bytes": len(raw),
                 "compress_size": len(raw),
+                "content_type": FORMAT_MEDIA_TYPES[fmt],
+                "translatable": True,
             }
         ],
         package_warnings=[],

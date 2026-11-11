@@ -30,7 +30,7 @@ from app.filters.base import (
     serialize_tag_registry,
 )
 from app.filters.detector import detect_and_validate_pptx
-from app.filters.docx.constants import PKG_REL_NS, R
+from app.filters.docx.constants import MC, PKG_REL_NS, R
 from app.filters.docx.parser import ExtractedNodeData, ParsedDocxResult
 from app.security.archive_guard import safe_xml_fromstring
 from app.segmentation.srx_segmenter import PROFILE_VERSION_DEFAULT
@@ -306,9 +306,11 @@ def parse_pptx_package(
                         is_bullet = True
 
                 leading_ws = tagged_str[: len(tagged_str) - len(tagged_str.lstrip())]
+                trailing_ws = tagged_str[len(tagged_str.rstrip()) :]
+                core_tagged = tagged_str.strip()
                 structural_path = f"{path_prefix}/p[{p_idx}]"
                 segs, glue_plan, global_seg_ordinal = build_segments_for_tagged_block(
-                    tagged_block_text=tagged_str,
+                    tagged_block_text=core_tagged,
                     tag_registry=tag_reg,
                     part_name=part_name,
                     structural_path=structural_path,
@@ -325,6 +327,7 @@ def parse_pptx_package(
                     "index_path": _dom_index_path(part_root, ap_el),
                     "base_rpr_xml": base_rpr_xml,
                     "leading_ws": leading_ws,
+                    "trailing_ws": trailing_ws,
                     "glue_plan": glue_plan,
                     "tag_registry": serialize_tag_registry(tag_reg),
                     "is_list_item": is_bullet,
@@ -349,6 +352,19 @@ def parse_pptx_package(
                     )
                 )
 
+        def _iter_effective_shape_children(container: etree._Element) -> list[etree._Element]:
+            """Unwrap `<mc:AlternateContent>` selecting `<mc:Choice>` (skipping `<mc:Fallback>` duplicates)."""
+            effective: list[etree._Element] = []
+            for ch in container:
+                if ch.tag == MC + "AlternateContent":
+                    choice = ch.find(MC + "Choice")
+                    branch = choice if choice is not None else ch.find(MC + "Fallback")
+                    if branch is not None:
+                        effective.extend(_iter_effective_shape_children(branch))
+                else:
+                    effective.append(ch)
+            return effective
+
         def _walk_shape_tree(
             *,
             part_root: etree._Element,
@@ -362,7 +378,7 @@ def parse_pptx_package(
             sp_i = 0
             grp_i = 0
             gf_i = 0
-            for child in sp_tree:
+            for child in _iter_effective_shape_children(sp_tree):
                 if child.tag == P + "sp":
                     nv_sp_pr = child.find(P + "nvSpPr")
                     shape_name = f"Shape {sp_i + 1}"

@@ -217,7 +217,10 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
           className={`tab-btn ${mode === "structure" ? "active" : ""}`}
           onClick={() => setMode("structure")}
         >
-          <Layers size={14} /> OOXML Package & Part Integrity ({preview.artifact_verification.part_inventory.length})
+          <Layers size={14} />{" "}
+          {["docx", "xlsx", "pptx"].includes((preview.format || "docx").toLowerCase())
+            ? `OOXML Package & Part Integrity (${preview.artifact_verification.part_inventory.length})`
+            : `Source Artifact & Structure Integrity (${preview.artifact_verification.part_inventory.length})`}
         </button>
       </div>
 
@@ -249,7 +252,17 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
               </span>
             ));
 
-            if (block.story_kind !== "body") {
+            const isPrimaryFlow = [
+              "body",
+              "markdown",
+              "xml_body",
+              "slide",
+              "worksheet",
+              "json",
+              "table",
+            ].includes(block.story_kind);
+
+            if (!isPrimaryFlow) {
               return (
                 <div
                   key={block.node_id}
@@ -396,11 +409,15 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
         </div>
       )}
 
-      {/* MODE 3: OOXML PACKAGE & ARTIFACT VERIFICATION */}
+      {/* MODE 3: PACKAGE & ARTIFACT VERIFICATION */}
       {mode === "structure" && (
         <div className="card">
           <div className="card-header">
-            <h2 className="card-title">Verified Source OOXML Package Inventory</h2>
+            <h2 className="card-title">
+              {["docx", "xlsx", "pptx"].includes((preview.format || "docx").toLowerCase())
+                ? "Verified Source OOXML Package Inventory"
+                : "Verified Source Artifact Inventory"}
+            </h2>
             <span className="badge badge-success">
               SHA-256: {preview.artifact_verification.sha256.slice(0, 16)}… (
               {preview.artifact_verification.size_bytes.toLocaleString()} bytes)
@@ -410,7 +427,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>ZIP Part Path</th>
+                  <th>Part / File Path</th>
                   <th>Content Type / Role</th>
                   <th>Preservation Policy</th>
                 </tr>
@@ -421,7 +438,13 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                     <td>
                       <code>{part.part_name}</code>
                     </td>
-                    <td>{part.content_type || part.role || "OOXML Package Part"}</td>
+                    <td>
+                      {part.content_type ||
+                        part.role ||
+                        (["docx", "xlsx", "pptx"].includes((preview.format || "docx").toLowerCase())
+                          ? "OOXML Package Part"
+                          : preview.artifact_verification.media_type)}
+                    </td>
                     <td>
                       {part.translatable ? (
                         <span className="badge badge-blue">Segmented & Reconstructed</span>

@@ -370,4 +370,106 @@ describe("Multi-Format Workspace, Preview, and Export UI", () => {
     const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
     expect(fileInput.accept).toBe(SUPPORTED_SOURCE_ACCEPT);
   });
+
+  it("renders multi-format Markdown heading typography and accurate non-OOXML structure inventory", async () => {
+    const user = userEvent.setup();
+    const mdPreviewFixture: VerifiedDocumentPreview = {
+      document_id: "doc-md-1",
+      source_file_version_id: "sfv-md-1",
+      version_number: 1,
+      filename: "guide.md",
+      format: "md",
+      workflow_status: "in_translation",
+      source_locale: "en-US",
+      target_locale: "fa-AF",
+      source_rtl: false,
+      target_rtl: true,
+      fidelity_tier: 1,
+      fidelity_label: "Verified Structural Preview (.md)",
+      artifact_verification: {
+        verified: true,
+        artifact_id: "art-md-1",
+        original_filename: "guide.md",
+        sha256: "99887766554433221100ffeeddccbbaa",
+        size_bytes: 512,
+        media_type: "text/markdown",
+        part_inventory: [
+          {
+            part_name: "guide.md",
+            content_type: "text/markdown",
+            translatable: true,
+          },
+        ],
+      },
+      summary: {
+        total_blocks: 1,
+        total_segments: 1,
+        translated_segments: 1,
+        confirmed_segments: 1,
+        blocking_qa_segments: 0,
+        completion_pct: 100,
+      },
+      blocks: [
+        {
+          node_id: "node-md-h1",
+          story_kind: "markdown",
+          part_name: "guide.md",
+          breadcrumb: "Markdown > H1",
+          style_name: "Heading 1",
+          heading_level: 1,
+          table_coords: null,
+          block_kind: "heading",
+          segments: [
+            {
+              segment_id: "seg-md-1",
+              ordinal: 1,
+              status: "confirmed",
+              source_text: "Registration Guide",
+              target_text: "رهنمای ثبت‌نام",
+              source_plain: "Registration Guide",
+              target_plain: "رهنمای ثبت‌نام",
+              display_plain: "رهنمای ثبت‌نام",
+              display_tagged: "رهنمای ثبت‌نام",
+              is_translated: true,
+              has_blocking_qa: false,
+              qa_warning_count: 0,
+              inline_tags: [],
+            },
+          ],
+        },
+      ],
+    };
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/documents/doc-md-1/preview") {
+        return jsonResponse(mdPreviewFixture);
+      }
+      if (url === "/api/v1/documents/doc-md-1/deliveries") {
+        return jsonResponse({ items: [] });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    render(
+      <RouterProvider>
+        <DocumentPreviewView projectId="proj-1" documentId="doc-md-1" />
+      </RouterProvider>
+    );
+
+    const headingEl = await screen.findByText(/رهنمای ثبت‌نام/i);
+    expect(headingEl.parentElement?.style.fontWeight).toBe("700");
+    expect(headingEl.parentElement?.style.fontSize).toBe("21px");
+    expect(screen.queryByText("markdown")).toBeNull();
+
+    const structureTab = screen.getByRole("tab", {
+      name: /Source Artifact & Structure Integrity \(1\)/i,
+    });
+    await user.click(structureTab);
+
+    await screen.findByText("Verified Source Artifact Inventory");
+    expect(screen.getByText("text/markdown")).toBeTruthy();
+    expect(screen.getByText("Segmented & Reconstructed")).toBeTruthy();
+  });
 });
+

@@ -60,6 +60,7 @@ def _reconstruct_ap_element(
 ) -> str:
     loc = node.locator_json or {}
     leading_ws = str(loc.get("leading_ws") or "")
+    trailing_ws = str(loc.get("trailing_ws") or "")
     glue_map = {
         int(item["ordinal_in_node"]): str(item.get("following_glue") or "")
         for item in (loc.get("glue_plan") or [])
@@ -72,6 +73,7 @@ def _reconstruct_ap_element(
         chosen = tgt_tagged if (rev_no > 0 and bool(tgt_tagged.strip())) else src_tagged
         pieces.append(chosen)
         pieces.append(glue_map.get(ord_in_node, ""))
+    pieces.append(trailing_ws)
 
     full_tagged = "".join(pieces)
     ast_nodes, issues = parse_tagged_text_to_ast(full_tagged)
@@ -101,6 +103,7 @@ def _reconstruct_ap_element(
         rpr_node.set("lang", target_locale)
         r_el.append(rpr_node)
         t_el = etree.SubElement(r_el, A + "t")
+        # ECMA-376 DrawingML CT_RegularTextRun (<a:t>) preserves whitespace natively without xml:space
         t_el.text = text_val
         return r_el
 

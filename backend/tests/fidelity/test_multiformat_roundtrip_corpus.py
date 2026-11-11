@@ -635,3 +635,322 @@ def test_json_i18next_arb_webext_placeholders_key_order_types_and_bom(tmp_path: 
     assert re_obj["chromeAction"]["message"] == "ارسال داوطلبی %1$s"
     assert re_obj["chromeAction"]["description"] == "Primary submit button"
     assert re_obj["navigation"] == ["صفحه اصلی", "https://tmu.example.org/docs", "پروژه‌های فعال"]
+
+
+def test_xlsx_excel_desktop_shared_strings_formula_str_hyperlinks_calcchain_and_missing_sheetviews_rtl(
+    tmp_path: Path,
+) -> None:
+    """Verify real Excel Desktop OOXML parts: sharedStrings (t='s'), t='str' formula caches,
+    calcChain.xml, hyperlink @display sync, and RTL <sheetViews> injection without index shift."""
+    settings = Settings(storage_root=tmp_path / "store")
+    xlsx_path = tmp_path / "excel_desktop.xlsx"
+
+    calc_chain_bytes = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b'<c r="B2" i="1" l="1"/></calcChain>'
+    )
+    with zipfile.ZipFile(xlsx_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
+            '<Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/>'
+            "</Types>",
+        )
+        zf.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            "</Relationships>",
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="Summary" sheetId="1" r:id="rId1"/></sheets>'
+            "</workbook>",
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>'
+            '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" Target="calcChain.xml"/>'
+            "</Relationships>",
+        )
+        zf.writestr(
+            "xl/sharedStrings.xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="3" uniqueCount="2">'
+            "<si><t>Finance Portal</t></si>"
+            '<si><r><rPr><b/></rPr><t xml:space="preserve">Quarterly </t></r>'
+            '<r><t xml:space="preserve">Report </t></r></si>'
+            "</sst>",
+        )
+        # Note: NO <sheetViews> element present before <cols> and <sheetData>, plus t="s", t="str" formula, and <hyperlink display=...>!
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<cols><col min="1" max="2" width="24" customWidth="1"/></cols>'
+            "<sheetData>"
+            '<row r="1">'
+            '<c r="A1" t="s"><v>0</v></c>'
+            '<c r="B1" t="s"><v>1</v></c>'
+            '<c r="C1" t="s"><v>0</v></c>'
+            "</row>"
+            '<row r="2">'
+            '<c r="A2"><v>500</v></c>'
+            '<c r="B2" t="str"><f>CONCAT("Total: ",A2)</f><v>Total: 500</v></c>'
+            "</row>"
+            "</sheetData>"
+            '<hyperlinks><hyperlink ref="A1" r:id="rId1" display="Finance Portal"/></hyperlinks>'
+            "</worksheet>",
+        )
+        zf.writestr(
+            "xl/worksheets/_rels/sheet1.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
+            'Target="https://mof.example.org/portal" TargetMode="External"/>'
+            "</Relationships>",
+        )
+        zf.writestr("xl/calcChain.xml", calc_chain_bytes)
+
+    parsed = parse_document_package(xlsx_path, "excel_desktop.xlsx", source_locale="en-US", settings=settings)
+    # Formula cell B2 (t="str") must NEVER be extracted as translatable prose!
+    extracted_refs = {nd.locator_json.get("cell_ref") for nd in parsed.nodes}
+    assert extracted_refs == {"A1", "B1", "C1"}
+
+    a1_node = next(nd for nd in parsed.nodes if nd.locator_json.get("cell_ref") == "A1")
+    b1_node = next(nd for nd in parsed.nodes if nd.locator_json.get("cell_ref") == "B1")
+    c1_node = next(nd for nd in parsed.nodes if nd.locator_json.get("cell_ref") == "C1")
+
+    # Verify trailing space on B1 was NOT kept inside core segment text
+    assert b1_node.locator_json.get("trailing_ws") == " "
+
+    out = reconstruct_document_package(
+        xlsx_path,
+        _build_export_inputs_from_parsed(
+            parsed,
+            {
+                a1_node.structural_path: ["پورتال مالیه"],
+                b1_node.structural_path: ["<g1>گزارش ربع‌وار</g1>"],
+                c1_node.structural_path: ["پورتال عمومی"],
+            },
+        ),
+        detected_format="xlsx",
+        filename="excel_desktop.xlsx",
+        target_locale="fa-AF",
+        settings=settings,
+    )
+
+    with zipfile.ZipFile(io.BytesIO(out.output_bytes), "r") as zf:
+        assert zf.read("xl/calcChain.xml") == calc_chain_bytes
+        ws_root = etree.fromstring(zf.read("xl/worksheets/sheet1.xml"))
+        sst_root = etree.fromstring(zf.read("xl/sharedStrings.xml"))
+
+    ns = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    # 1. <sheetViews><sheetView rightToLeft="1"/></sheetViews> inserted BEFORE <cols>/<sheetData>
+    tag_order = [etree.QName(ch.tag).localname for ch in ws_root]
+    assert tag_order.index("sheetViews") < tag_order.index("cols") < tag_order.index("sheetData")
+    assert ws_root.xpath(".//s:sheetView/@rightToLeft", namespaces=ns) == ["1"]
+
+    # 2. Cells A1, B1, C1 still got their exact translations despite <sheetViews> insertion!
+    si_texts = ["".join(si.xpath(".//s:t/text()", namespaces=ns)) for si in sst_root.findall("s:si", ns)]
+    a1_idx = int(ws_root.xpath(".//s:c[@r='A1']/s:v/text()", namespaces=ns)[0])
+    b1_idx = int(ws_root.xpath(".//s:c[@r='B1']/s:v/text()", namespaces=ns)[0])
+    c1_idx = int(ws_root.xpath(".//s:c[@r='C1']/s:v/text()", namespaces=ns)[0])
+    assert si_texts[a1_idx] == "پورتال مالیه"
+    assert si_texts[b1_idx] == "گزارش ربع‌وار "
+    assert si_texts[c1_idx] == "پورتال عمومی"
+    # count = 3 active t="s" cell references (A1, B1, C1); uniqueCount = 5 <si> entries (2 source + 3 copy-on-write)
+    assert sst_root.get("count") == "3" and sst_root.get("uniqueCount") == "5"
+
+    # 3. Formula cell B2 (t="str") kept both <f> and cached <v> untouched!
+    assert ws_root.xpath(".//s:c[@r='B2']/@t", namespaces=ns) == ["str"]
+    assert ws_root.xpath(".//s:c[@r='B2']/s:f/text()", namespaces=ns) == ['CONCAT("Total: ",A2)']
+    assert ws_root.xpath(".//s:c[@r='B2']/s:v/text()", namespaces=ns) == ["Total: 500"]
+
+    # 4. <hyperlink display="..."> updated to match translated A1!
+    assert ws_root.xpath(".//s:hyperlink[@ref='A1']/@display", namespaces=ns) == ["پورتال مالیه"]
+
+
+def test_pptx_mc_alternate_content_choice_unwrapping_without_fallback_duplication(tmp_path: Path) -> None:
+    """Verify PowerPoint <mc:AlternateContent> shapes extract <mc:Choice> once without <mc:Fallback> duplication."""
+    settings = Settings(storage_root=tmp_path / "store")
+    base_pptx = tmp_path / "base_ac.pptx"
+    prs = Presentation()
+    prs.slides.add_slide(prs.slide_layouts[6])
+    prs.save(base_pptx)
+
+    ac_pptx = tmp_path / "alternate_content.pptx"
+    ac_fragment = (
+        '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        '<mc:Choice Requires="p14">'
+        '<p:sp><p:nvSpPr><p:cNvPr id="99" name="ModernCallout"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+        "<p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>"
+        "<a:p><a:r><a:t>Modern Callout Banner </a:t></a:r></a:p>"
+        "</p:txBody></p:sp>"
+        "</mc:Choice>"
+        "<mc:Fallback>"
+        '<p:sp><p:nvSpPr><p:cNvPr id="99" name="ModernCallout"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+        "<p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>"
+        "<a:p><a:r><a:t>Legacy Fallback Duplicate</a:t></a:r></a:p>"
+        "</p:txBody></p:sp>"
+        "</mc:Fallback>"
+        "</mc:AlternateContent>"
+    )
+    with zipfile.ZipFile(base_pptx, "r") as zin, zipfile.ZipFile(ac_pptx, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            raw = zin.read(item.filename)
+            if item.filename == "ppt/slides/slide1.xml":
+                s_root = etree.fromstring(raw)
+                sp_tree = s_root.find(".//{http://schemas.openxmlformats.org/presentationml/2006/main}spTree")
+                sp_tree.append(etree.fromstring(ac_fragment))
+                raw = etree.tostring(s_root, encoding="utf-8", xml_declaration=True)
+            zout.writestr(item, raw)
+
+    parsed = parse_document_package(ac_pptx, "alternate_content.pptx", source_locale="en-US", settings=settings)
+    plains = [seg.source_plain for nd in parsed.nodes for seg in nd.segments]
+    assert plains == ["Modern Callout Banner"]
+
+    out = reconstruct_document_package(
+        ac_pptx,
+        _build_export_inputs_from_parsed(parsed, {parsed.nodes[0].structural_path: ["بنر مدرن"]}),
+        detected_format="pptx",
+        filename="alternate_content.pptx",
+        target_locale="fa-AF",
+        settings=settings,
+    )
+    with zipfile.ZipFile(io.BytesIO(out.output_bytes), "r") as zf:
+        s_xml = zf.read("ppt/slides/slide1.xml").decode("utf-8")
+    assert "بنر مدرن " in s_xml
+    assert "بنر مدرن  " not in s_xml
+
+
+def test_xml_root_comments_pis_and_namespaced_inline_tags_and_markdown_escapes_and_json_tag_collision(
+    tmp_path: Path,
+) -> None:
+    """Verify F-04/F-06/F-07/F-08 fixes across XML, Markdown, and JSON."""
+    settings = Settings(storage_root=tmp_path / "store")
+
+    # 1. XML with top-level processing instruction, root comment, and namespaced inline protected element
+    xml_path = tmp_path / "catalog.xml"
+    xml_bytes = (
+        b'<?xml version="1.0" encoding="UTF-8"?>\n'
+        b'<?xml-stylesheet type="text/xsl" href="style.xsl"?>\n'
+        b"<!-- Confidential Header Comment -->\n"
+        b'<catalog xmlns:xlf="urn:oasis:names:tc:xliff:document:1.2">'
+        b'<message id="m1">Approve <xlf:ph id="p1" translate="no">{count}</xlf:ph> items</message>'
+        b"</catalog>"
+    )
+    xml_path.write_bytes(xml_bytes)
+    parsed_xml = parse_document_package(xml_path, "catalog.xml", source_locale="en-US", settings=settings)
+    out_xml = reconstruct_document_package(
+        xml_path,
+        _build_export_inputs_from_parsed(
+            parsed_xml,
+            {parsed_xml.nodes[0].structural_path: ["تایید <ph1/> فقره"]},
+        ),
+        detected_format="xml",
+        filename="catalog.xml",
+        target_locale="fa-AF",
+        settings=settings,
+    ).output_bytes.decode("utf-8")
+    assert '<?xml-stylesheet type="text/xsl" href="style.xsl"?>' in out_xml
+    assert "<!-- Confidential Header Comment -->" in out_xml
+    assert '<xlf:ph id="p1" translate="no">{count}</xlf:ph>' in out_xml
+    assert "تایید " in out_xml
+
+    # 2. Markdown with YAML block-scalar indicator (`>-`), escaped punctuation (`\*`, `\[`, `\|`), and trailing spaces
+    md_path = tmp_path / "escapes.md"
+    md_src = (
+        "---\n"
+        "title: Escaped Guide\n"
+        "summary: >-\n"
+        "empty_note: ~\n"
+        "enabled: true\n"
+        "---\n\n"
+        "Keep \\*literal asterisks\\* and \\[literal brackets\\](not-a-link).  \n\n"
+        "| Label | Code |\n"
+        "| --- | --- |\n"
+        "| Alpha \\| Beta | `X1` |\n"
+    )
+    md_path.write_text(md_src, encoding="utf-8")
+    parsed_md = parse_document_package(md_path, "escapes.md", source_locale="en-US", settings=settings)
+    md_paths = [nd.structural_path for nd in parsed_md.nodes]
+    assert "frontmatter/summary" not in md_paths
+    assert "frontmatter/empty_note" not in md_paths
+    assert "frontmatter/enabled" not in md_paths
+
+    noop_md = reconstruct_document_package(
+        md_path,
+        _build_export_inputs_from_parsed(parsed_md, {}),
+        detected_format="md",
+        filename="escapes.md",
+        target_locale="fa-AF",
+        settings=settings,
+    )
+    assert noop_md.output_bytes == md_path.read_bytes()
+
+    p_node = next(nd for nd in parsed_md.nodes if nd.structural_path == "md/p[0]")
+    cell_node = next(nd for nd in parsed_md.nodes if "Alpha" in nd.segments[0].source_plain)
+    # Translate paragraph keeping escaped punctuation <ph1/>..<ph4/> and hard-break trailing spaces,
+    # and verify GFM cell does NOT double-escape `\|` into `\\|`!
+    p_src_tagged = p_node.segments[0].source_text
+    assert "<ph1/>" in p_src_tagged and "<g1>" not in p_src_tagged
+    out_md = reconstruct_document_package(
+        md_path,
+        _build_export_inputs_from_parsed(
+            parsed_md,
+            {
+                p_node.structural_path: [p_src_tagged.replace("Keep", "نگهدارید")],
+                cell_node.structural_path: ["الفا | بتا"],
+            },
+        ),
+        detected_format="md",
+        filename="escapes.md",
+        target_locale="fa-AF",
+        settings=settings,
+    ).output_bytes.decode("utf-8")
+    assert "نگهدارید \\*literal asterisks\\* and \\[literal brackets\\](not-a-link).  \n" in out_md
+    assert "| الفا \\| بتا |" in out_md
+    assert "\\\\|" not in out_md
+
+    # 3. Top-level JSON array 4-space indentation + unbalanced literal CAT-tag-like strings (<g1>, <ph1/>, <x>)
+    json_arr_path = tmp_path / "array_tags.json"
+    json_arr_src = (
+        '[\n    {\n        "label": "Literal <g1> without close, <ph1/>, and <x> operators"\n    }\n]\n'
+    )
+    json_arr_path.write_text(json_arr_src, encoding="utf-8")
+    parsed_j = parse_document_package(json_arr_path, "array_tags.json", source_locale="en-US", settings=settings)
+    seg_j = parsed_j.nodes[0].segments[0]
+    assert seg_j.source_plain == "Literal <g1> without close, <ph1/>, and <x> operators"
+
+    out_j = reconstruct_document_package(
+        json_arr_path,
+        _build_export_inputs_from_parsed(
+            parsed_j,
+            {"#/0/label": [seg_j.source_text.replace("Literal", "عبارت")]},
+        ),
+        detected_format="json",
+        filename="array_tags.json",
+        target_locale="fa-AF",
+        settings=settings,
+    ).output_bytes.decode("utf-8")
+    assert '\n    {\n        "label":' in out_j
+    assert json.loads(out_j) == [{"label": "عبارت <g1> without close, <ph1/>, and <x> operators"}]
+

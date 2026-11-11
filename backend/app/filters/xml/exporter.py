@@ -159,8 +159,13 @@ def reconstruct_xml_document(
                             uid_element_index[str(uid)] = sub
                     elif xkind in {"protected_el", "raw_special"} and nref.get("raw_xml"):
                         raw_xml = str(nref["raw_xml"])
+                        ns_decls = " ".join(
+                            f'xmlns:{pfx}="{uri}"' if pfx else f'xmlns="{uri}"'
+                            for pfx, uri in (root.nsmap or {}).items()
+                        )
+                        open_wrap = f"<_wrap {ns_decls}>" if ns_decls else "<_wrap>"
                         wrapper = safe_xml_fromstring(
-                            f"<_wrap>{raw_xml}</_wrap>".encode("utf-8"),
+                            f"{open_wrap}{raw_xml}</_wrap>".encode("utf-8"),
                             filename,
                             max_bytes=settings.max_single_xml_bytes,
                             max_depth=settings.max_xml_depth,
@@ -237,8 +242,10 @@ def reconstruct_xml_document(
     if target_is_rtl and "dir" in root.attrib:
         root.set("dir", "rtl")
 
+    # Serialize the full ElementTree (`root.getroottree()`) so top-level XML comments and
+    # processing instructions outside the root element are preserved intact.
     xml_out_bytes = etree.tostring(
-        root,
+        root.getroottree(),
         encoding="utf-8",
         xml_declaration=has_xml_decl,
     )

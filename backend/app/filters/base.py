@@ -41,6 +41,10 @@ UNIVERSAL_PLACEHOLDER_RE = re.compile(
 )
 
 _CANONICAL_TAG_TOKEN_RE = re.compile(r"<(/?)(g\d+|x\d+|ph\d+)(\s*/?)>")
+_LITERAL_CAT_TAG_COLLISION_RE = re.compile(
+    r"</?(?:g|x|ph)\d*[^>]*>|<(?:/?(?:g|x|ph)\b)[^>]*",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -72,7 +76,7 @@ def protect_placeholders_in_text(
     *,
     escape_literal_angles: bool = False,
 ) -> tuple[str, int]:
-    """Replace interpolation placeholders with `<phN/>` tokens and register TagSpec blueprints."""
+    """Replace interpolation placeholders (and literal CAT-tag collisions) with `<phN/>` tokens."""
     if not raw_text:
         return "", next_ph_index
 
@@ -81,11 +85,36 @@ def protect_placeholders_in_text(
     cur_idx = next_ph_index
 
     def _sanitize_chunk(chunk: str) -> str:
+        nonlocal cur_idx
         if not chunk:
             return ""
-        if not escape_literal_angles:
+        _ = escape_literal_angles
+        if "<" not in chunk:
             return chunk
-        return chunk
+        sub_parts: list[str] = []
+        sub_pos = 0
+        for cm in _LITERAL_CAT_TAG_COLLISION_RE.finditer(chunk):
+            cs, ce = cm.span()
+            if cs > sub_pos:
+                sub_parts.append(chunk[sub_pos:cs])
+            raw_lit = cm.group(0)
+            code = f"ph{cur_idx}"
+            cur_idx += 1
+            tag_registry[code] = TagSpec(
+                tag_code=code,
+                kind="placeholder",
+                pair_code=None,
+                display_label=raw_lit[:32],
+                native_ref={"kind": "literal_tag_like", "raw": raw_lit},
+                protected_text=raw_lit,
+            )
+            sub_parts.append(f"<{code}/>")
+            sub_pos = ce
+        if sub_pos == 0:
+            return chunk
+        if sub_pos < len(chunk):
+            sub_parts.append(chunk[sub_pos:])
+        return "".join(sub_parts)
 
     for match in UNIVERSAL_PLACEHOLDER_RE.finditer(raw_text):
         start, end = match.span()

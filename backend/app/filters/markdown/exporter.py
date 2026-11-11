@@ -12,6 +12,7 @@ Guarantees:
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,7 @@ def _reconstruct_markdown_from_ast(
     """Return `(markdown_text, plain_text)` for one translated Markdown span."""
     loc = node.locator_json or {}
     leading_ws = str(loc.get("leading_ws") or "")
+    trailing_ws = str(loc.get("trailing_ws") or "")
     glue_map = {
         int(item["ordinal_in_node"]): str(item.get("following_glue") or "")
         for item in (loc.get("glue_plan") or [])
@@ -47,6 +49,7 @@ def _reconstruct_markdown_from_ast(
         chosen = tgt_tagged if (rev_no > 0 and bool(tgt_tagged.strip())) else src_tagged
         pieces.append(chosen)
         pieces.append(glue_map.get(ord_in_node, ""))
+    pieces.append(trailing_ws)
 
     full_tagged = "".join(pieces)
     ast_nodes, issues = parse_tagged_text_to_ast(full_tagged)
@@ -69,7 +72,7 @@ def _reconstruct_markdown_from_ast(
                 meta = tag_reg_raw.get(item.tag_code) or {}
                 nref = meta.get("native_ref") or {}
                 mkind = nref.get("md_kind")
-                if mkind in {"code_span", "raw_image", "autolink", "html_br"} and nref.get("raw"):
+                if mkind in {"escaped", "code_span", "raw_image", "autolink", "html_br"} and nref.get("raw"):
                     raw_tok = str(nref["raw"])
                     buf.append(raw_tok)
                     plain_parts.append(raw_tok)
@@ -99,7 +102,8 @@ def _reconstruct_markdown_from_ast(
     kind = str(loc.get("kind") or "")
     if kind == "md_table_cell":
         # Protect GFM pipe table columns against unescaped vertical bars or newlines
-        md_rendered = md_rendered.replace("\r\n", " ").replace("\n", " ").replace("|", "\\|")
+        md_rendered = md_rendered.replace("\r\n", " ").replace("\n", " ")
+        md_rendered = re.sub(r"(?<!\\)\|", r"\\|", md_rendered)
     elif kind == "md_frontmatter":
         qchar = str(loc.get("quote_char") or "")
         md_rendered = md_rendered.replace("\r\n", " ").replace("\n", " ")

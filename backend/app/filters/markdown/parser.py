@@ -46,8 +46,13 @@ _BLOCKQUOTE_RE = re.compile(r"^(\s*>\s?)(.*)$")
 _REF_LINK_DEF_RE = re.compile(r'^\s*\[[^\]]+\]:\s*\S+(?:\s+["\x27(].*["\x27)])?\s*$')
 _TABLE_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
 _YAML_KV_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.+?)\s*$")
+_YAML_NON_PROSE_SCALAR_RE = re.compile(
+    r"^(?:[|>][-+]?\d*|null|~|true|false|\[\]|\{\})$",
+    re.IGNORECASE,
+)
 
 # Ordered inline Markdown patterns:
+# 0. Backslash-escaped CommonMark punctuation (\*, \[, \], \`, \_, \|, \\, etc.)
 # 1. Code span (`...` or ``...``)
 # 2. Image ![alt](url)
 # 3. Link [text](url)
@@ -57,7 +62,8 @@ _YAML_KV_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.+?)\s*$")
 # 7. Strikethrough ~~...~~
 # 8. Italic *...* or word-bounded _..._
 _INLINE_MD_TOKEN_RE = re.compile(
-    r"(?P<codespan>`+[^`\n]+?`+)"
+    r"(?P<escaped>\\[\\`*{}\[\]()#+\-.!_~|<>])"
+    r"|(?P<codespan>`+[^`\n]+?`+)"
     r"|(?P<image>!\[(?P<img_alt>[^\]]*)\](?P<img_dest>\([^)\n]+\)))"
     r"|(?P<link>\[(?P<link_txt>[^\]]+)\](?P<link_dest>\([^)\n]+\)))"
     r"|(?P<autolink><https?://[^>\s]+>)"
@@ -117,7 +123,21 @@ def convert_markdown_inline_to_tagged(
             )
             out.append(plain_chunk)
 
-        if match.group("codespan"):
+        if match.group("escaped"):
+            raw_esc = match.group("escaped")
+            code = f"ph{counters[2]}"
+            counters[2] += 1
+            tag_registry[code] = TagSpec(
+                tag_code=code,
+                kind="placeholder",
+                pair_code=None,
+                display_label=raw_esc,
+                native_ref={"md_kind": "escaped", "raw": raw_esc},
+                protected_text=raw_esc,
+            )
+            out.append(f"<{code}/>")
+
+        elif match.group("codespan"):
             raw_cs = match.group("codespan")
             code = f"ph{counters[2]}"
             counters[2] += 1
@@ -361,8 +381,10 @@ def parse_markdown_document(
             return
 
         leading_ws = tagged_str[: len(tagged_str) - len(tagged_str.lstrip())]
+        trailing_ws = tagged_str[len(tagged_str.rstrip()) :]
+        core_tagged = tagged_str.strip()
         segs, glue_plan, global_seg_ordinal = build_segments_for_tagged_block(
-            tagged_block_text=tagged_str,
+            tagged_block_text=core_tagged,
             tag_registry=tag_reg,
             part_name=filename,
             structural_path=structural_path,
@@ -380,6 +402,7 @@ def parse_markdown_document(
             "span_end": span_end,
             "had_bom": had_bom,
             "leading_ws": leading_ws,
+            "trailing_ws": trailing_ws,
             "glue_plan": glue_plan,
             "tag_registry": serialize_tag_registry(tag_reg),
         }
@@ -421,6 +444,8 @@ def parse_markdown_document(
                 if key_name.lower() not in TRANSLATABLE_FRONTMATTER_KEYS:
                     continue
                 val_raw = m_kv.group(2)
+                if _YAML_NON_PROSE_SCALAR_RE.match(val_raw.strip()):
+                    continue
                 val_offset_in_line = m_kv.start(2)
                 quote_char = ""
                 if len(val_raw) >= 2 and val_raw[0] == val_raw[-1] and val_raw[0] in {'"', "'"}:
@@ -432,6 +457,8 @@ def parse_markdown_document(
                     inner_val = val_raw
                     v_start = abs_s + val_offset_in_line
                     v_end = abs_s + val_offset_in_line + len(val_raw)
+                if not any(ch.isalpha() for ch in inner_val):
+                    continue
                 _emit_md_span(
                     raw_span=inner_val,
                     span_start=v_start,

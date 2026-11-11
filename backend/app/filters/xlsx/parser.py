@@ -211,6 +211,7 @@ def parse_xlsx_package(
 
     with zipfile.ZipFile(archive_path, "r") as zf:
         entry_set = set(detected.entry_names)
+        visited_comment_parts: set[str] = set()
 
         # Load sharedStrings table if present
         sst_items: list[etree._Element] = []
@@ -303,10 +304,12 @@ def parse_xlsx_package(
                             continue
 
                         leading_ws = tagged_str[: len(tagged_str) - len(tagged_str.lstrip())]
+                        trailing_ws = tagged_str[len(tagged_str.rstrip()) :]
+                        core_tagged = tagged_str.strip()
                         structural_path = f"sheet[{sheet_idx}]/cell[{cell_ref}]"
 
                         segs, glue_plan, global_seg_ordinal = build_segments_for_tagged_block(
-                            tagged_block_text=tagged_str,
+                            tagged_block_text=core_tagged,
                             tag_registry=tag_reg,
                             part_name=sheet_part,
                             structural_path=structural_path,
@@ -337,6 +340,7 @@ def parse_xlsx_package(
                                     "index_path": _dom_index_path(sh_root, c_el),
                                     "base_rpr_xml": base_rpr_xml,
                                     "leading_ws": leading_ws,
+                                    "trailing_ws": trailing_ws,
                                     "glue_plan": glue_plan,
                                     "tag_registry": serialize_tag_registry(tag_reg),
                                     "in_table": True,
@@ -353,10 +357,12 @@ def parse_xlsx_package(
             # Extract worksheet comments if present and enabled
             if translate_comments:
                 for _rid, rtype, target_part in _load_rels_map(zf, sheet_part, settings):
-                    if target_part in entry_set and (
-                        "comments" in rtype.lower() or target_part.startswith("xl/comments")
+                    if (
+                        target_part in entry_set
+                        and target_part not in visited_comment_parts
+                        and ("comments" in rtype.lower() or target_part.startswith("xl/comments"))
                     ):
-                        # Skip ThreadedComments metadata-only or already processed? Only classic/XML comments with <commentList>
+                        visited_comment_parts.add(target_part)
                         comm_root = safe_xml_fromstring(
                             zf.read(target_part),
                             target_part,
@@ -375,9 +381,11 @@ def parse_xlsx_package(
                             if not tagged_c.strip():
                                 continue
                             leading_ws_c = tagged_c[: len(tagged_c) - len(tagged_c.lstrip())]
+                            trailing_ws_c = tagged_c[len(tagged_c.rstrip()) :]
+                            core_tagged_c = tagged_c.strip()
                             c_path = f"commentList/comment[{cref}]"
                             segs_c, glue_c, global_seg_ordinal = build_segments_for_tagged_block(
-                                tagged_block_text=tagged_c,
+                                tagged_block_text=core_tagged_c,
                                 tag_registry=tag_reg_c,
                                 part_name=target_part,
                                 structural_path=c_path,
@@ -404,6 +412,7 @@ def parse_xlsx_package(
                                         "index_path": _dom_index_path(comm_root, txt_el),
                                         "base_rpr_xml": base_rpr_c,
                                         "leading_ws": leading_ws_c,
+                                        "trailing_ws": trailing_ws_c,
                                         "glue_plan": glue_c,
                                         "tag_registry": serialize_tag_registry(tag_reg_c),
                                     },

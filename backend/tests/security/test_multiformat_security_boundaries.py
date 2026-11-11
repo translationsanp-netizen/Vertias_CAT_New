@@ -19,10 +19,13 @@ from pathlib import Path
 import openpyxl
 import pytest
 
+from fastapi.testclient import TestClient
+
 from app.config import Settings
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode
 from app.filters.docx.sample_generator import generate_tmu_sample_docx_bytes
 from app.filters.registry import parse_document_package
+from app.main import create_app
 from app.security.archive_guard import OLE2_MAGIC, PDF_MAGIC, PNG_MAGIC
 
 
@@ -166,3 +169,70 @@ def test_rejects_disguised_binaries_invalid_utf8_xxe_depth_and_malformed_json(tm
     with pytest.raises(CatDomainError) as exc_empty:
         parse_document_package(formula_only, "formulas_only.xlsx", source_locale="en-US", settings=settings)
     assert exc_empty.value.code == DiagnosticErrorCode.DOCUMENT_NO_TRANSLATABLE_CONTENT
+
+    # XML external PUBLIC DTD rejected with XML_ENTITY_OR_DTD_DISALLOWED, while legacy HTML4 PUBLIC doctype works
+    public_dtd_xml = tmp_path / "public_dtd.xml"
+    public_dtd_xml.write_bytes(
+        b'<?xml version="1.0"?>'
+        b'<!DOCTYPE root PUBLIC "-//OASIS//DTD DocBook XML V4.5//EN" "http://example.org/docbookx.dtd">'
+        b"<root><item>Hello</item></root>"
+    )
+    with pytest.raises(CatDomainError) as exc_pub_xml:
+        parse_document_package(public_dtd_xml, "public_dtd.xml", source_locale="en-US", settings=settings)
+    assert exc_pub_xml.value.code == DiagnosticErrorCode.XML_ENTITY_OR_DTD_DISALLOWED
+
+    html4_public = tmp_path / "legacy_html4.html"
+    html4_public.write_bytes(
+        b'<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">'
+        b"<html><body><p>Legacy HTML4 Paragraph</p></body></html>"
+    )
+    parsed_html4 = parse_document_package(html4_public, "legacy_html4.html", source_locale="en-US", settings=settings)
+    assert parsed_html4.nodes[0].segments[0].source_plain == "Legacy HTML4 Paragraph"
+
+    # Duplicate JSON object keys rejected fail-closed with JSON_MALFORMED
+    dup_json = tmp_path / "dup_keys.json"
+    dup_json.write_text('{"welcome": "First value", "welcome": "Silent overwrite"}', encoding="utf-8")
+    with pytest.raises(CatDomainError) as exc_dup:
+        parse_document_package(dup_json, "dup_keys.json", source_locale="en-US", settings=settings)
+    assert exc_dup.value.code == DiagnosticErrorCode.JSON_MALFORMED
+
+
+def test_html_artifact_download_enforces_sandbox_csp_and_nosniff_headers(tmp_path: Path) -> None:
+    """Verify /api/v1/artifacts/{id}/download serves HTML/XML artifacts with strict anti-XSS headers."""
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'dl_headers.db'}",
+        storage_root=tmp_path / "store",
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        login_res = client.post(
+            "/api/v1/auth/login",
+            json={"email": "pm@tmu.local", "password": settings.default_demo_password},
+        )
+        assert login_res.status_code == 200, login_res.text
+        pm_hdr = {"Authorization": f"Bearer {login_res.json()['access_token']}"}
+        proj = client.post(
+            "/api/v1/projects",
+            headers=pm_hdr,
+            json={"name": "HTML Header Sec", "source_locale": "en-US", "target_locale": "fa-AF"},
+        ).json()
+        up = client.post(
+            f"/api/v1/projects/{proj['id']}/documents",
+            headers=pm_hdr,
+            files={"file": ("landing.html", b"<!DOCTYPE html><html><body><p>Hello</p></body></html>", "text/html")},
+        )
+        assert up.status_code in {200, 201}, up.text
+        doc_id = up.json()["id"]
+        exp = client.post(
+            f"/api/v1/documents/{doc_id}/export",
+            headers=pm_hdr,
+            json={"require_all_confirmed": False},
+        )
+        assert exp.status_code == 200, exp.text
+        dl = client.get(exp.json()["download_url"], headers=pm_hdr)
+        assert dl.status_code == 200
+        assert dl.headers.get("x-content-type-options") == "nosniff"
+        assert "sandbox" in (dl.headers.get("content-security-policy") or "")
+        assert "default-src 'none'" in (dl.headers.get("content-security-policy") or "")
+        assert "no-store" in (dl.headers.get("cache-control") or "")
+

@@ -100,6 +100,7 @@ def _resolve_by_index_path(root: etree._Element, index_path: list[int]) -> etree
 def _reconstruct_full_tagged_string(node: NodeExportInput) -> tuple[str, list[str]]:
     loc = node.locator_json or {}
     leading_ws = str(loc.get("leading_ws") or "")
+    trailing_ws = str(loc.get("trailing_ws") or "")
     glue_map = {
         int(item["ordinal_in_node"]): str(item.get("following_glue") or "")
         for item in (loc.get("glue_plan") or [])
@@ -113,6 +114,7 @@ def _reconstruct_full_tagged_string(node: NodeExportInput) -> tuple[str, list[st
         pieces.append(chosen)
         pieces.append(glue_map.get(ord_in_node, ""))
 
+    pieces.append(trailing_ws)
     return "".join(pieces), expected_snippets
 
 
@@ -280,6 +282,7 @@ def reconstruct_xlsx_package(
         sst_existing_count = len(sst_root.findall(S + "si"))
 
     target_is_rtl = is_rtl_locale(target_locale)
+    modified_worksheets: set[str] = set()
 
     for nd in translated_nodes:
         loc = nd.locator_json or {}
@@ -303,6 +306,23 @@ def reconstruct_xlsx_package(
                 expected_snippets.setdefault(nd.part_name, []).append(plain_out.strip()[:32])
             reconstructed_count += 1
             continue
+
+        # Verify resolved node is the expected <c> element (or resolve by cell_ref fallback)
+        cell_ref = str(loc.get("cell_ref") or "")
+        if target_el.tag != S + "c" or (cell_ref and target_el.attrib.get("r") not in {None, cell_ref}):
+            fallback_el = None
+            if cell_ref:
+                for cand in part_root.findall(f".//{S}c"):
+                    if cand.attrib.get("r") == cell_ref:
+                        fallback_el = cand
+                        break
+            if fallback_el is None:
+                raise CatDomainError(
+                    DiagnosticErrorCode.EXPORT_RECONSTRUCTION_FAILED,
+                    f"SpreadsheetML cell locator '{cell_ref}' did not resolve to a valid <c> element.",
+                    stage=ProcessingStage.RECONSTRUCT_DOCUMENT,
+                )
+            target_el = fallback_el
 
         # Worksheet cell reconstruction
         if target_el.find(S + "f") is not None:
@@ -332,8 +352,32 @@ def reconstruct_xlsx_package(
             target_el.set("t", "s")
             modified_parts.add("xl/sharedStrings.xml")
             modified_parts.add(nd.part_name)
+            modified_worksheets.add(nd.part_name)
             if plain_out.strip():
                 expected_snippets.setdefault("xl/sharedStrings.xml", []).append(plain_out.strip()[:32])
+        elif cell_type == "str":
+            # Non-formula literal string cell (<c t="str"><v>...</v></c>): preserve t="str" in-place
+            temp_si = etree.Element(S + "si")
+            plain_out = _build_si_like_children(
+                temp_si,
+                full_tagged=full_tagged,
+                tag_registry_raw=tag_reg_raw,
+                base_rpr_xml=base_rpr_xml,
+            )
+            target_el.set("t", "str")
+            is_old = target_el.find(S + "is")
+            if is_old is not None:
+                target_el.remove(is_old)
+            v_el = target_el.find(S + "v")
+            if v_el is None:
+                v_el = etree.SubElement(target_el, S + "v")
+            v_el.text = plain_out
+            if _needs_preserve_space(plain_out):
+                v_el.set(XML + "space", "preserve")
+            modified_parts.add(nd.part_name)
+            modified_worksheets.add(nd.part_name)
+            if plain_out.strip():
+                expected_snippets.setdefault(nd.part_name, []).append(plain_out.strip()[:32])
         else:
             # Reconstruct as inlineStr (<is>)
             target_el.set("t", "inlineStr")
@@ -350,21 +394,35 @@ def reconstruct_xlsx_package(
                 base_rpr_xml=base_rpr_xml,
             )
             modified_parts.add(nd.part_name)
+            modified_worksheets.add(nd.part_name)
             if plain_out.strip():
                 expected_snippets.setdefault(nd.part_name, []).append(plain_out.strip()[:32])
 
-        if target_is_rtl and nd.part_name.startswith("xl/worksheets/"):
-            _apply_rtl_to_worksheet(part_root)
+        # Synchronize stale <hyperlink display="..."> on this cell if present while keeping r:id untouched
+        if cell_ref:
+            hl_parent = part_root.find(S + "hyperlinks")
+            if hl_parent is not None:
+                for hl_el in hl_parent.findall(S + "hyperlink"):
+                    if hl_el.attrib.get("ref") == cell_ref and "display" in hl_el.attrib:
+                        hl_el.set("display", plain_out)
 
         reconstructed_count += 1
+
+    # Apply RTL <sheetViews> AFTER all cell index_path resolutions complete on each worksheet
+    # so inserting <sheetViews> never shifts <sheetData> sibling indices mid-loop.
+    if target_is_rtl:
+        for ws_part in sorted(modified_worksheets):
+            _apply_rtl_to_worksheet(parsed_parts[ws_part])
 
     if sst_root is not None and "xl/sharedStrings.xml" in modified_parts:
         total_si = len(sst_root.findall(S + "si"))
         sst_root.set("uniqueCount", str(total_si))
+        # Keep `count` equal to total worksheet <c t="s"> references (unchanged by de-aliasing)
         if "count" in sst_root.attrib:
             try:
                 old_count = int(sst_root.attrib["count"])
-                sst_root.set("count", str(max(old_count, total_si)))
+                if old_count <= 0:
+                    sst_root.set("count", str(total_si))
             except ValueError:
                 sst_root.set("count", str(total_si))
 
