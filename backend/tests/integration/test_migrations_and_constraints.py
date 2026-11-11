@@ -15,7 +15,9 @@ from app.config import Settings
 from app.db.models import (
     DocumentModel,
     DocumentNode,
+    ExportDelivery,
     Organisation,
+    ProcessingJob,
     Project,
     Segment,
     SegmentRevision,
@@ -352,6 +354,107 @@ def test_postgresql_alembic_sql_widens_version_num_and_enables_pg_trgm() -> None
     assert widen_idx != -1, "Missing PostgreSQL alembic_version VARCHAR(128) widening DDL"
     assert widen_idx < rev3_idx, "alembic_version must be widened before writing 42-char revision 0003"
     assert trgm_ext_idx != -1 and trgm_gin_idx != -1 and trgm_ext_idx < trgm_gin_idx
+
+
+def test_migration_0013_downgrade_fails_closed_preserving_multiformat_history_and_succeeds_when_clean(
+    tmp_path: Path,
+) -> None:
+    """Verify 0013 downgrade never rewrites multi-format history to docx and fails closed cleanly."""
+    db_file = tmp_path / "downgrade_0013_guard.db"
+    db_url = f"sqlite:///{db_file}"
+    cfg = _make_alembic_cfg(db_url)
+    command.upgrade(cfg, "head")
+
+    settings = Settings(database_url=db_url, storage_root=tmp_path / "storage")
+    engine = create_db_engine(db_url)
+    store = LocalImmutableArtifactStore(settings.storage_root, max_upload_bytes=settings.max_upload_bytes)
+
+    with Session(engine) as session:
+        seed_default_identities(session, settings)
+        proj = Project(
+            organisation_id=settings.default_org_id,
+            name="Multiformat History Guard",
+            source_locale="en-US",
+            target_locale="fa-AF",
+        )
+        session.add(proj)
+        session.flush()
+
+        staged = store.stage_bytes(b"PK\x03\x04xlsx", "budget.xlsx")
+        art = store.promote_staged_blob(
+            session,
+            staged,
+            organisation_id=settings.default_org_id,
+            project_id=proj.id,
+            kind="source",
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        sfv = SourceFileVersion(
+            organisation_id=settings.default_org_id,
+            project_id=proj.id,
+            source_artifact_id=art.id,
+            logical_filename="budget.xlsx",
+            version_number=1,
+            detected_format="xlsx",
+            filter_id="xlsx-ooxml",
+            filter_version="1.0.0",
+            segmentation_profile_version="srx-default-v1",
+            source_locale="en-US",
+            target_locale="fa-AF",
+            state="ready",
+        )
+        session.add(sfv)
+        session.flush()
+
+        doc = DocumentModel(source_file_version_id=sfv.id, format="xlsx")
+        session.add(doc)
+        session.flush()
+
+        job = ProcessingJob(
+            organisation_id=settings.default_org_id,
+            project_id=proj.id,
+            source_file_version_id=sfv.id,
+            job_type="export_xlsx",
+            state="succeeded",
+            current_stage="complete",
+            idempotency_key="exp-xlsx-guard-1",
+        )
+        deliv = ExportDelivery(
+            organisation_id=settings.default_org_id,
+            project_id=proj.id,
+            document_id=doc.id,
+            source_file_version_id=sfv.id,
+            artifact_id=art.id,
+            export_format="xlsx",
+            filename="budget_fa-AF.xlsx",
+            sha256=art.sha256,
+            size_bytes=art.size_bytes,
+        )
+        session.add_all([job, deliv])
+        session.commit()
+        sfv_id, doc_id, job_id, deliv_id = sfv.id, doc.id, job.id, deliv.id
+
+    # Downgrade MUST fail closed and leave every multi-format record untouched!
+    with pytest.raises(RuntimeError, match="Refusing to downgrade migration 0013_multiformat_document_pipeline"):
+        command.downgrade(cfg, "0012_p0b_wp4_enterprise_mfa")
+
+    with Session(engine) as session:
+        assert session.get(SourceFileVersion, sfv_id).detected_format == "xlsx"
+        assert session.get(DocumentModel, doc_id).format == "xlsx"
+        assert session.get(ProcessingJob, job_id).job_type == "export_xlsx"
+        assert session.get(ExportDelivery, deliv_id).export_format == "xlsx"
+
+        # Removing the incompatible post-0012 records allows clean downgrade + re-upgrade
+        session.delete(session.get(ExportDelivery, deliv_id))
+        session.delete(session.get(ProcessingJob, job_id))
+        session.delete(session.get(DocumentModel, doc_id))
+        session.delete(session.get(SourceFileVersion, sfv_id))
+        session.commit()
+
+    engine.dispose()
+    command.downgrade(cfg, "0012_p0b_wp4_enterprise_mfa")
+    command.upgrade(cfg, "head")
+
 
 
 

@@ -66,7 +66,7 @@ from app.security.permissions import (
 )
 from app.services.audit_service import record_audit_event
 from app.services.document_service import (
-    export_document_docx,
+    export_document_native,
     export_document_xliff_package,
     get_document_details,
     resolve_document_and_version,
@@ -77,10 +77,15 @@ ALLOWED_SUPPORTING_EXTENSIONS = {
     ".pdf": "application/pdf",
     ".txt": "text/plain; charset=utf-8",
     ".md": "text/markdown; charset=utf-8",
+    ".markdown": "text/markdown; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".xml": "application/xml; charset=utf-8",
     ".csv": "text/csv; charset=utf-8",
-    ".json": "application/json",
+    ".json": "application/json; charset=utf-8",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 }
 DISALLOWED_MACRO_OR_EXEC_EXTENSIONS = {
     ".docm",
@@ -806,7 +811,7 @@ def create_delivery_package(
     pkg_items: list[DeliveryPackageItem] = []
 
     for doc, sfv, dec_row, live_digest, seg_snap, doc_words in resolved_docs:
-        export_art, _docx_bytes, export_meta = export_document_docx(
+        export_art, _native_bytes, export_meta = export_document_native(
             session,
             document_id=doc.id,
             actor=actor,
@@ -821,7 +826,8 @@ def create_delivery_package(
             if dec_row.reviewer_id and dec_row.reviewer_id in users_map
             else "Approved Reviewer"
         )
-        docx_item = DeliveryPackageItem(
+        resolved_fmt = str(export_meta.get("export_format") or sfv.detected_format or doc.format or "docx")
+        deliverable_item = DeliveryPackageItem(
             organisation_id=actor.organisation_id,
             package_id=pkg.id,
             project_id=proj.id,
@@ -834,7 +840,7 @@ def create_delivery_package(
             logical_filename=sfv.logical_filename,
             deliverable_filename=export_art.original_filename,
             archive_member_path=f"deliverables/{member_fname}",
-            file_format="docx",
+            file_format=resolved_fmt,
             source_locale=sfv.source_locale,
             target_locale=sfv.target_locale,
             version_number=sfv.version_number,
@@ -850,8 +856,8 @@ def create_delivery_package(
             size_bytes=export_art.size_bytes,
             created_at=now_ts,
         )
-        session.add(docx_item)
-        pkg_items.append(docx_item)
+        session.add(deliverable_item)
+        pkg_items.append(deliverable_item)
 
         if include_xliff:
             xliff_art, _xlf_bytes = export_document_xliff_package(

@@ -3577,7 +3577,10 @@ def build_enterprise_router(
                 },
                 {
                     "domain": "Linguistic Interchange",
-                    "interface": "OASIS XLIFF 1.2, TMX 1.4b, ISO 30042 TBX, and validated OOXML .docx",
+                    "interface": (
+                        "OASIS XLIFF 1.2, TMX 1.4b, ISO 30042 TBX, and validated native document "
+                        "filters (.docx, .xlsx, .pptx, .html, .xml, .md, .json)"
+                    ),
                     "status": "verified",
                 },
             ],

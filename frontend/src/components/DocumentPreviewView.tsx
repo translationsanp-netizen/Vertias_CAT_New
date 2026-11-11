@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { api, downloadAuthenticatedFile } from "../api/client";
 import { useRouter } from "../router";
+import { resolveFormatExtension } from "../types/cat";
 import type { ExportDocxResponse, VerifiedDocumentPreview } from "../types/cat";
 
 interface DocumentPreviewViewProps {
@@ -68,6 +69,8 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
     }
   };
 
+  const docExt = resolveFormatExtension(preview?.format, preview?.filename);
+
   const handleDownloadExport = async () => {
     if (!exportRes) return;
     setDownloading(true);
@@ -75,7 +78,10 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
     try {
       await downloadAuthenticatedFile(exportRes.download_url, {
         fallbackFilename: exportRes.export_filename,
-        expectedExtension: ".docx",
+        expectedExtension: resolveFormatExtension(
+          exportRes.export_format ?? preview?.format,
+          exportRes.export_filename || preview?.filename
+        ),
       });
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Download failed.");
@@ -152,7 +158,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
             onClick={handleExport}
           >
             <FileCheck2 size={14} />{" "}
-            {exporting ? "Reconstructing…" : "Export Validated .docx"}
+            {exporting ? "Reconstructing…" : `Export Validated ${docExt}`}
           </button>
         </div>
       </div>
@@ -162,7 +168,15 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
       {exportRes && (
         <div className="banner banner-success">
           <span>
-            <CheckCircle2 size={14} /> Validated <code>{exportRes.export_filename}</code> ({exportRes.validation.xml_parts_checked} XML parts verified).
+            <CheckCircle2 size={14} /> Validated <code>{exportRes.export_filename}</code> (
+            {(exportRes.validation.xml_parts_checked ??
+              exportRes.validation.checked_xml_parts) !== undefined
+              ? `${
+                  exportRes.validation.xml_parts_checked ??
+                  exportRes.validation.checked_xml_parts
+                } XML parts verified`
+              : "structural integrity verified"}
+            ).
           </span>
           <button
             type="button"
@@ -171,7 +185,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
             disabled={downloading}
             onClick={() => void handleDownloadExport()}
           >
-            <Download size={12} /> Download .docx
+            <Download size={12} /> Download {docExt}
           </button>
         </div>
       )}
@@ -203,7 +217,10 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
           className={`tab-btn ${mode === "structure" ? "active" : ""}`}
           onClick={() => setMode("structure")}
         >
-          <Layers size={14} /> OOXML Package & Part Integrity ({preview.artifact_verification.part_inventory.length})
+          <Layers size={14} />{" "}
+          {["docx", "xlsx", "pptx"].includes((preview.format || "docx").toLowerCase())
+            ? `OOXML Package & Part Integrity (${preview.artifact_verification.part_inventory.length})`
+            : `Source Artifact & Structure Integrity (${preview.artifact_verification.part_inventory.length})`}
         </button>
       </div>
 
@@ -235,7 +252,17 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
               </span>
             ));
 
-            if (block.story_kind !== "body") {
+            const isPrimaryFlow = [
+              "body",
+              "markdown",
+              "xml_body",
+              "slide",
+              "worksheet",
+              "json",
+              "table",
+            ].includes(block.story_kind);
+
+            if (!isPrimaryFlow) {
               return (
                 <div
                   key={block.node_id}
@@ -382,11 +409,15 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
         </div>
       )}
 
-      {/* MODE 3: OOXML PACKAGE & ARTIFACT VERIFICATION */}
+      {/* MODE 3: PACKAGE & ARTIFACT VERIFICATION */}
       {mode === "structure" && (
         <div className="card">
           <div className="card-header">
-            <h2 className="card-title">Verified Source OOXML Package Inventory</h2>
+            <h2 className="card-title">
+              {["docx", "xlsx", "pptx"].includes((preview.format || "docx").toLowerCase())
+                ? "Verified Source OOXML Package Inventory"
+                : "Verified Source Artifact Inventory"}
+            </h2>
             <span className="badge badge-success">
               SHA-256: {preview.artifact_verification.sha256.slice(0, 16)}… (
               {preview.artifact_verification.size_bytes.toLocaleString()} bytes)
@@ -396,7 +427,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>ZIP Part Path</th>
+                  <th>Part / File Path</th>
                   <th>Content Type / Role</th>
                   <th>Preservation Policy</th>
                 </tr>
@@ -407,7 +438,13 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                     <td>
                       <code>{part.part_name}</code>
                     </td>
-                    <td>{part.content_type || part.role || "OOXML Package Part"}</td>
+                    <td>
+                      {part.content_type ||
+                        part.role ||
+                        (["docx", "xlsx", "pptx"].includes((preview.format || "docx").toLowerCase())
+                          ? "OOXML Package Part"
+                          : preview.artifact_verification.media_type)}
+                    </td>
                     <td>
                       {part.translatable ? (
                         <span className="badge badge-blue">Segmented & Reconstructed</span>

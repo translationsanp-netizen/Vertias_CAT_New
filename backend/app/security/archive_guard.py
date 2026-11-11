@@ -1,10 +1,12 @@
-"""Archive, ZIP-bomb, path-traversal, and hardened XML parser guards.
+"""Archive, ZIP-bomb, path-traversal, UTF-8 text, and hardened XML parser guards.
 
-Implements Report §7, §8.1, §24.1, and §29.1:
-- Validates binary file signatures before archive opening
+Implements Report §7, §8.1, §11.1–11.5, §24.1, and §29.1:
+- Validates binary file signatures before archive or text opening
 - Enforces entry count, uncompressed byte total, per-entry compression ratio,
   AND streaming read byte verification (defeating spoofed ZIP headers)
 - Rejects path traversal ('..', leading '/', '\\', drive letters, NUL bytes) and symlinks
+- Rejects macro-enabled Office formats (.docm, .xlsm, .pptm, .dotm, .xltm, .potm, vbaProject.bin)
+- Validates UTF-8 text documents (.html, .xml, .md, .json) and rejects disguised binaries
 - Blocks XML DTDs/entities (XXE & billion-laughs) and enforces max XML tree depth
 """
 
@@ -22,61 +24,45 @@ from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, Processi
 OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 ZIP_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 PDF_MAGIC = b"%PDF-"
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+JPEG_MAGIC = b"\xff\xd8\xff"
+GIF_MAGICS = (b"GIF87a", b"GIF89a")
+UTF8_BOM = b"\xef\xbb\xbf"
+UTF16_BOMS = (b"\xff\xfe", b"\xfe\xff")
 
-_DOCTYPE_OR_ENTITY_RE = re.compile(rb"<!\s*(?:ENTITY|DOCTYPE\b[^>]*\[)", re.IGNORECASE)
+MACRO_EXTENSIONS = {
+    ".docm",
+    ".dotm",
+    ".xlsm",
+    ".xltm",
+    ".xlam",
+    ".pptm",
+    ".potm",
+    ".ppsm",
+    ".ppam",
+}
+LEGACY_BINARY_OFFICE_EXTENSIONS = {
+    ".doc",
+    ".dot",
+    ".xls",
+    ".xlt",
+    ".ppt",
+    ".pot",
+    ".pps",
+}
+
+_DOCTYPE_OR_ENTITY_RE = re.compile(
+    rb"<!\s*(?:ENTITY\b|DOCTYPE\b[^>]*\[|DOCTYPE\b[^>]*\b(?:SYSTEM|PUBLIC)\b)",
+    re.IGNORECASE,
+)
+_HTML_DANGEROUS_DTD_RE = re.compile(
+    rb"<!\s*(?:ENTITY\b|DOCTYPE\b[^>]*\[|DOCTYPE\b[^>]*\bSYSTEM\b)",
+    re.IGNORECASE,
+)
 
 
-def validate_zip_archive_safety(archive_path: Path, filename: str, settings: Settings) -> list[str]:
-    """Inspect a candidate OPC/ZIP package safely and return its validated entry list."""
-    ext = Path(filename).suffix.lower()
-    if ext == ".docm":
-        raise CatDomainError(
-            DiagnosticErrorCode.MACRO_FORMAT_DISALLOWED,
-            "Macro-enabled Word documents (.docm) are rejected by security policy.",
-            stage=ProcessingStage.FORMAT_DETECT,
-            recovery_hint="Save the document as a macro-free .docx file in Microsoft Word and upload again.",
-            diagnostics={"filename": filename, "extension": ext},
-        )
-    if ext == ".doc":
-        raise CatDomainError(
-            DiagnosticErrorCode.LEGACY_BINARY_DOC_UNSUPPORTED,
-            "Legacy binary Word (.doc) format is not supported in v1.0.",
-            stage=ProcessingStage.FORMAT_DETECT,
-            recovery_hint="Convert the .doc file to .docx in Microsoft Word before uploading.",
-            diagnostics={"filename": filename, "extension": ext},
-        )
-
-    with archive_path.open("rb") as f:
-        header = f.read(16)
-
-    if header.startswith(OLE2_MAGIC):
-        raise CatDomainError(
-            DiagnosticErrorCode.LEGACY_BINARY_DOC_UNSUPPORTED,
-            "Uploaded file is a legacy OLE2 binary Office document, not a .docx OOXML package.",
-            stage=ProcessingStage.FORMAT_DETECT,
-            recovery_hint="Open the document in Word and save it as .docx (Strict/Transitional OOXML).",
-            diagnostics={"filename": filename},
-        )
-
-    if header.startswith(PDF_MAGIC) or ext in {".pdf", ".xlsx", ".pptx", ".idml", ".rtf", ".odt"}:
-        if ext in {".pdf", ".xlsx", ".pptx", ".idml", ".rtf", ".odt"} or header.startswith(PDF_MAGIC):
-            raise CatDomainError(
-                DiagnosticErrorCode.UNSUPPORTED_FORMAT_V1,
-                f"Format '{ext or 'pdf'}' is outside the initial standalone v1.0 DOCX scope.",
-                stage=ProcessingStage.FORMAT_DETECT,
-                recovery_hint="Upload a valid .docx document (see Compatibility Matrix in docs/requirements.md).",
-                diagnostics={"filename": filename, "extension": ext},
-            )
-
-    if not header.startswith(ZIP_MAGICS):
-        raise CatDomainError(
-            DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,
-            "Uploaded file does not have a valid OOXML/ZIP binary signature.",
-            stage=ProcessingStage.FORMAT_DETECT,
-            recovery_hint="Ensure the file is a genuine .docx document and has not been renamed from another format.",
-            diagnostics={"filename": filename, "extension": ext},
-        )
-
+def _check_zip_archive_entries(archive_path: Path, settings: Settings) -> list[str]:
+    """Open a ZIP archive and enforce entry, path, symlink, macro, ratio, and stream-size guards."""
     try:
         zf_ctx = zipfile.ZipFile(archive_path, "r")
     except (zipfile.BadZipFile, OSError) as exc:
@@ -84,7 +70,7 @@ def validate_zip_archive_safety(archive_path: Path, filename: str, settings: Set
             DiagnosticErrorCode.ARCHIVE_CORRUPT_ZIP,
             f"Archive is corrupt or unreadable as a ZIP package: {exc}",
             stage=ProcessingStage.ARCHIVE_SAFETY_CHECK,
-            recovery_hint="Re-save the document in Word and verify the file was not truncated in transit.",
+            recovery_hint="Re-save the document in its authoring application and verify the file was not truncated.",
         ) from exc
 
     with zf_ctx as zf:
@@ -135,7 +121,7 @@ def validate_zip_archive_safety(archive_path: Path, filename: str, settings: Set
                     DiagnosticErrorCode.MACRO_FORMAT_DISALLOWED,
                     "Package contains embedded VBA macros (vbaProject.bin), which are disallowed.",
                     stage=ProcessingStage.ARCHIVE_SAFETY_CHECK,
-                    recovery_hint="Remove VBA macros and save as a clean .docx file.",
+                    recovery_hint="Remove VBA macros and save as a clean macro-free OOXML file (.docx, .xlsx, or .pptx).",
                 )
 
             if lower_entry.endswith((".zip", ".jar", ".tar", ".gz", ".7z")):
@@ -192,6 +178,208 @@ def validate_zip_archive_safety(archive_path: Path, filename: str, settings: Set
         return names
 
 
+def validate_zip_archive_safety(archive_path: Path, filename: str, settings: Settings) -> list[str]:
+    """Inspect a candidate Word .docx OPC/ZIP package safely and return its validated entry list."""
+    ext = Path(filename).suffix.lower()
+    if ext in MACRO_EXTENSIONS:
+        raise CatDomainError(
+            DiagnosticErrorCode.MACRO_FORMAT_DISALLOWED,
+            f"Macro-enabled Office documents ({ext}) are rejected by security policy.",
+            stage=ProcessingStage.FORMAT_DETECT,
+            recovery_hint="Save the document as a macro-free .docx file in Microsoft Word and upload again.",
+            diagnostics={"filename": filename, "extension": ext},
+        )
+    if ext in LEGACY_BINARY_OFFICE_EXTENSIONS:
+        raise CatDomainError(
+            DiagnosticErrorCode.LEGACY_BINARY_DOC_UNSUPPORTED,
+            f"Legacy binary Office ({ext}) format is not supported.",
+            stage=ProcessingStage.FORMAT_DETECT,
+            recovery_hint="Convert the legacy binary Office file to OOXML (.docx, .xlsx, or .pptx) before uploading.",
+            diagnostics={"filename": filename, "extension": ext},
+        )
+
+    with archive_path.open("rb") as f:
+        header = f.read(16)
+
+    if header.startswith(OLE2_MAGIC):
+        raise CatDomainError(
+            DiagnosticErrorCode.LEGACY_BINARY_DOC_UNSUPPORTED,
+            "Uploaded file is a legacy OLE2 binary Office document, not a .docx OOXML package.",
+            stage=ProcessingStage.FORMAT_DETECT,
+            recovery_hint="Open the document in Word and save it as .docx (Strict/Transitional OOXML).",
+            diagnostics={"filename": filename},
+        )
+
+    if header.startswith(PDF_MAGIC) or ext in {".pdf", ".xlsx", ".pptx", ".idml", ".rtf", ".odt"}:
+        raise CatDomainError(
+            DiagnosticErrorCode.UNSUPPORTED_FORMAT_V1,
+            f"Format '{ext or 'pdf'}' is outside the standalone DOCX validator scope.",
+            stage=ProcessingStage.FORMAT_DETECT,
+            recovery_hint="Upload a valid .docx document or use the multi-format ingestion pipeline.",
+            diagnostics={"filename": filename, "extension": ext},
+        )
+
+    if not header.startswith(ZIP_MAGICS):
+        raise CatDomainError(
+            DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,
+            "Uploaded file does not have a valid OOXML/ZIP binary signature.",
+            stage=ProcessingStage.FORMAT_DETECT,
+            recovery_hint="Ensure the file is a genuine .docx document and has not been renamed from another format.",
+            diagnostics={"filename": filename, "extension": ext},
+        )
+
+    return _check_zip_archive_entries(archive_path, settings)
+
+
+def validate_ooxml_zip_archive_safety(archive_path: Path, filename: str, settings: Settings) -> list[str]:
+    """Inspect a candidate OOXML (.docx, .xlsx, .pptx) ZIP package safely and return its entry list."""
+    ext = Path(filename).suffix.lower()
+    if ext in MACRO_EXTENSIONS:
+        raise CatDomainError(
+            DiagnosticErrorCode.MACRO_FORMAT_DISALLOWED,
+            f"Macro-enabled Office files ({ext}) are rejected by security policy.",
+            stage=ProcessingStage.FORMAT_DETECT,
+            recovery_hint="Save the file as a macro-free OOXML package (.docx, .xlsx, or .pptx) and upload again.",
+            diagnostics={"filename": filename, "extension": ext},
+        )
+    if ext in LEGACY_BINARY_OFFICE_EXTENSIONS:
+        raise CatDomainError(
+            DiagnosticErrorCode.LEGACY_BINARY_DOC_UNSUPPORTED,
+            f"Legacy binary Office format ({ext}) is not supported directly.",
+            stage=ProcessingStage.FORMAT_DETECT,
+            recovery_hint="Convert the file to modern OOXML (.docx, .xlsx, or .pptx) before uploading.",
+            diagnostics={"filename": filename, "extension": ext},
+        )
+
+    with archive_path.open("rb") as f:
+        header = f.read(16)
+
+    if header.startswith(OLE2_MAGIC):
+        raise CatDomainError(
+            DiagnosticErrorCode.LEGACY_BINARY_DOC_UNSUPPORTED,
+            "Uploaded file is a legacy OLE2 binary Office document rather than an OOXML package.",
+            stage=ProcessingStage.FORMAT_DETECT,
+            recovery_hint="Open the file in Office/LibreOffice and save it as .docx, .xlsx, or .pptx.",
+            diagnostics={"filename": filename, "extension": ext},
+        )
+
+    if header.startswith(PDF_MAGIC):
+        raise CatDomainError(
+            DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH if ext in {".docx", ".xlsx", ".pptx"} else DiagnosticErrorCode.UNSUPPORTED_FORMAT_V1,
+            "Uploaded file has a PDF binary header rather than an OOXML ZIP archive.",
+            stage=ProcessingStage.FORMAT_DETECT,
+            recovery_hint="PDF extraction/OCR is outside native CAT scope; upload an editable source file (.docx, .xlsx, .pptx, .html, .xml, .md, or .json).",
+            diagnostics={"filename": filename, "extension": ext},
+        )
+
+    if not header.startswith(ZIP_MAGICS):
+        raise CatDomainError(
+            DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,
+            f"Uploaded '{ext}' file does not have a valid OOXML/ZIP binary signature.",
+            stage=ProcessingStage.FORMAT_DETECT,
+            recovery_hint=f"Ensure '{filename}' is a genuine {ext} OOXML archive and has not been renamed from another format.",
+            diagnostics={"filename": filename, "extension": ext},
+        )
+
+    return _check_zip_archive_entries(archive_path, settings)
+
+
+def validate_utf8_text_document_safety(
+    file_path: Path,
+    filename: str,
+    settings: Settings,
+    *,
+    check_html_dtd: bool = False,
+) -> tuple[str, bool, bytes]:
+    """Validate that a text-based source document (.html, .xml, .md, .json) is genuine UTF-8 text.
+
+    Returns `(decoded_text_without_bom, had_utf8_bom, raw_bytes)`.
+    """
+    ext = Path(filename).suffix.lower()
+    raw = file_path.read_bytes()
+    if len(raw) == 0:
+        raise CatDomainError(
+            DiagnosticErrorCode.UPLOAD_EMPTY_FILE,
+            "Uploaded file is empty (0 bytes).",
+            stage=ProcessingStage.UPLOAD_STREAM,
+            recovery_hint="Select a non-empty supported document and upload again.",
+        )
+
+    if len(raw) > settings.max_single_xml_bytes:
+        raise CatDomainError(
+            DiagnosticErrorCode.XML_PART_TOO_LARGE,
+            f"Text document '{filename}' ({len(raw)} bytes) exceeds max allowed size ({settings.max_single_xml_bytes} bytes).",
+            stage=ProcessingStage.FORMAT_DETECT,
+            diagnostics={"filename": filename, "size_bytes": len(raw)},
+        )
+
+    header = raw[:16]
+    if header.startswith(OLE2_MAGIC):
+        raise CatDomainError(
+            DiagnosticErrorCode.LEGACY_BINARY_DOC_UNSUPPORTED,
+            f"Uploaded '{filename}' contains a legacy OLE2 binary signature instead of UTF-8 text.",
+            stage=ProcessingStage.FORMAT_DETECT,
+            diagnostics={"filename": filename, "extension": ext},
+        )
+
+    if (
+        header.startswith(ZIP_MAGICS)
+        or header.startswith(PDF_MAGIC)
+        or header.startswith(PNG_MAGIC)
+        or header.startswith(JPEG_MAGIC)
+        or header.startswith(GIF_MAGICS)
+    ):
+        raise CatDomainError(
+            DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,
+            f"Uploaded '{filename}' has a binary file signature inconsistent with '{ext}' UTF-8 text.",
+            stage=ProcessingStage.FORMAT_DETECT,
+            recovery_hint=f"Ensure '{filename}' is a genuine UTF-8 '{ext}' file and has not been renamed from a binary format.",
+            diagnostics={"filename": filename, "extension": ext},
+        )
+
+    if raw.startswith(UTF16_BOMS):
+        raise CatDomainError(
+            DiagnosticErrorCode.TEXT_ENCODING_INVALID,
+            f"Document '{filename}' is encoded as UTF-16 rather than UTF-8.",
+            stage=ProcessingStage.FORMAT_DETECT,
+            recovery_hint="Re-save the file encoded as UTF-8 before uploading.",
+            diagnostics={"filename": filename, "extension": ext},
+        )
+
+    if b"\x00" in raw:
+        raise CatDomainError(
+            DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,
+            f"Uploaded '{filename}' contains NUL binary bytes and is not valid UTF-8 text.",
+            stage=ProcessingStage.FORMAT_DETECT,
+            recovery_hint=f"Ensure '{filename}' is a valid UTF-8 text document.",
+            diagnostics={"filename": filename, "extension": ext},
+        )
+
+    if check_html_dtd and _HTML_DANGEROUS_DTD_RE.search(raw):
+        raise CatDomainError(
+            DiagnosticErrorCode.XML_ENTITY_OR_DTD_DISALLOWED,
+            f"HTML document '{filename}' contains disallowed ENTITY or external DTD declarations.",
+            stage=ProcessingStage.XML_PARSE,
+            recovery_hint="Remove custom XML/SGML ENTITY declarations before uploading.",
+            diagnostics={"filename": filename},
+        )
+
+    had_bom = raw.startswith(UTF8_BOM)
+    payload = raw[len(UTF8_BOM) :] if had_bom else raw
+    try:
+        text = payload.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise CatDomainError(
+            DiagnosticErrorCode.TEXT_ENCODING_INVALID,
+            f"Document '{filename}' is not valid UTF-8 text (invalid byte sequence at offset {exc.start}).",
+            stage=ProcessingStage.FORMAT_DETECT,
+            recovery_hint="Convert or save the document with UTF-8 character encoding before uploading.",
+            diagnostics={"filename": filename, "offset": exc.start},
+        ) from exc
+
+    return text, had_bom, raw
+
+
 def safe_xml_fromstring(
     xml_bytes: bytes,
     part_name: str,
@@ -208,9 +396,8 @@ def safe_xml_fromstring(
             diagnostics={"part_name": part_name, "size_bytes": len(xml_bytes)},
         )
 
-    # Reject internal/external ENTITY declarations and inline DOCTYPE subsets (XXE & billion-laughs guard)
-    head_window = xml_bytes[:65536]
-    if _DOCTYPE_OR_ENTITY_RE.search(head_window):
+    # Reject internal/external ENTITY declarations and inline/SYSTEM DOCTYPE subsets across entire payload
+    if _DOCTYPE_OR_ENTITY_RE.search(xml_bytes):
         raise CatDomainError(
             DiagnosticErrorCode.XML_ENTITY_OR_DTD_DISALLOWED,
             f"XML part '{part_name}' contains disallowed DOCTYPE subset or ENTITY declarations.",

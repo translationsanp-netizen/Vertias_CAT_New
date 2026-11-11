@@ -935,7 +935,7 @@ export const CreateDeliveryPackageModal: React.FC<{
                 checked={includeXliff}
                 onChange={(e) => setIncludeXliff(e.target.checked)}
               />
-              Include bilingual OASIS XLIFF 1.2 (<code>.xlf</code>) alongside native <code>.docx</code>
+              Include bilingual OASIS XLIFF 1.2 (<code>.xlf</code>) alongside native reconstructed deliverables
             </label>
             <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
               <input
@@ -1831,7 +1831,7 @@ export const DeliveryManagementView: React.FC<{ currentRole: UserRole }> = ({ cu
                               ref={supportFileInputRef}
                               type="file"
                               style={{ display: "none" }}
-                              accept=".pdf,.txt,.md,.csv,.json,.docx,.xlsx"
+                              accept=".pdf,.txt,.md,.markdown,.html,.htm,.xml,.csv,.json,.docx,.xlsx,.pptx"
                               onChange={handleAttachSupporting}
                             />
                             <button

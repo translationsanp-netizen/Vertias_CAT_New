@@ -73,17 +73,23 @@ This specification defines the initial standalone release (`v1.0`) of **TMU CAT 
 
 ## 3. Initial Format & Feature Compatibility Matrix (`Directive §6 & §7`)
 
-### 3.1 File Format Matrix (Standalone v1.0)
+### 3.1 File Format Matrix (Current Implemented Baseline — Migration `0013`)
 
-| Format | Extension / Signature | Support Status in v1.0 | Scope & Fidelity Guarantee |
+| Format | Extension / Signature | Support Status | Scope & Fidelity Guarantee |
 |---|---|---|---|
-| **Word OOXML Document** | `.docx` (ZIP + `word/document.xml`, standard content type) | **Full End-to-End** | Ingest, segment, inline tag preservation, edit, TM/Term/QA, reconstruct, package-validate, export. Untouched package parts preserved byte-for-byte. |
+| **Word OOXML Document** | `.docx` (ZIP + `word/document.xml`) | **Full End-to-End** | Ingest, segment, inline tag preservation, edit, TM/Term/QA, reconstruct, 7-layer OPC validate, export. Untouched package parts preserved byte-for-byte. |
+| **Excel OOXML Workbook** | `.xlsx` (ZIP + `xl/workbook.xml`) | **Full End-to-End** | Visible sheets in workbook tab order; de-aliased `sharedStrings.xml` + rich-text runs + inline strings + comments; strict `<f>` formula & numeric preservation; RTL `<sheetView rightToLeft="1">`; 7-layer OPC validation. |
+| **PowerPoint OOXML Presentation** | `.pptx` (ZIP + `ppt/presentation.xml`) | **Full End-to-End** | `<p:sldIdLst>` slide presentation order; coalesced shattered proofing runs; DrawingML tables (`a:tbl`), group shapes, & speaker notes; RTL `<a:pPr rtl="1">`; untouched slides/masters/themes/media byte-identical. |
+| **HTML5 / XHTML Document & Fragment** | `.html`, `.htm` (UTF-8 HTML/XHTML) | **Full End-to-End** | Full documents & fragments; `<script>`, `<style>`, `translate="no"`, & `.notranslate` excluded and preserved verbatim; inline tag blueprints + translatable attributes (`alt`, `title`, `placeholder`, `aria-label`, `<meta content>`); RTL `lang`/`dir="rtl"`. |
+| **Generic & Localization XML** | `.xml` (UTF-8 XML 1.0) | **Full End-to-End** | Namespaced prose & mixed-content elements; W3C ITS `its:translate="no"` & Android `translatable="false"` honored; translatable attributes; hardened `lxml` reconstruction & well-formedness verification. |
+| **CommonMark / GFM Markdown** | `.md`, `.markdown` (UTF-8 Markdown) | **Full End-to-End** | Exact line-offset replacement preserving fenced code blocks & non-prose YAML keys byte-for-byte; YAML frontmatter prose keys, ATX headings, lists/task-lists, blockquotes, GFM pipe tables (`\|` escaped), links/images, & protected inline code spans. |
+| **Structured Localization JSON** | `.json` (UTF-8 / UTF-8 BOM JSON) | **Full End-to-End** | RFC 6901 JSON Pointer extraction across nested JSON, i18next, Flutter ARB (`@meta` preserved, `@@locale` updated), & Chrome WebExtension `{message, description}`; preserves key order, primitive types, indentation, & BOM. |
 | **Translation Memory eXchange** | `.tmx` (TMX 1.4b XML) | **Full Interchange** | Import into TM (with duplicate/conflict governance report) and export from TM. |
 | **TermBase eXchange / Glossary CSV** | `.tbx` (ISO 30042 XML), `.csv` | **Full Interchange** | Concept-oriented import/export preserving `preferred`/`admitted`/`forbidden` term statuses. |
-| **XLIFF Bilingual Audit Package** | `.xliff` / `.xlf` (OASIS XLIFF 1.2) | **Export Supported** | Bilingual segment + inline `<g>`/`<x>`/`<ph>` + state export for external audit/archive. |
-| **Macro-Enabled Word** | `.docm` | **Explicitly Rejected (Safe Diagnostic)** | Rejected by security policy (`MACRO_FORMAT_DISALLOWED`) so macros are never ingested or redistributed silently (`Report §24.1`). |
-| **Legacy Binary Word** | `.doc` (OLE2 `D0 CF 11 E0`) | **Unsupported in v1 (Safe Diagnostic)** | Rejected with actionable message advising conversion to `.docx` in Word prior to upload. |
-| **XLSX / PPTX / IDML / PDF** | `.xlsx`, `.pptx`, `.idml`, `.pdf` | **Deferred to Post-v1** | Rejected cleanly with `UNSUPPORTED_FORMAT_V1`; architecture filter registry prepared for Phase 2+. |
+| **XLIFF Bilingual Audit Package** | `.xliff` / `.xlf` (OASIS XLIFF 1.2) | **Export Supported** | Bilingual segment + inline `<g>`/`<x>`/`<ph>` + state export for all 7 native source formats (including Delivery Package sidecars). |
+| **Macro-Enabled Office Packages** | `.docm`, `.xlsm`, `.pptm`, `.dotm`, `.xltm`, `.potm` / `vbaProject.bin` | **Explicitly Rejected (Safe Diagnostic)** | Rejected by security policy (`MACRO_FORMAT_DISALLOWED`) on both extension and internal ZIP inspection so macros are never ingested or redistributed (`Report §24.1`). |
+| **Legacy Binary Office** | `.doc`, `.xls`, `.ppt` (OLE2 `D0 CF 11 E0`) | **Explicitly Rejected (Safe Diagnostic)** | Rejected with `LEGACY_BINARY_DOC_UNSUPPORTED` advising conversion to `.docx`/`.xlsx`/`.pptx` prior to upload. |
+| **PDF / IDML** | `.pdf`, `.idml` | **Deferred to Post-v1 Phases 3–4** | Rejected cleanly with `UNSUPPORTED_FORMAT_V1`. |
 
 ### 3.2 DOCX Internal Feature Compatibility Matrix (`Report §9.1–9.4`)
 

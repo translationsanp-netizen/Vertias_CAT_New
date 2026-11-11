@@ -292,7 +292,7 @@ def create_app(
             "database_dialect": db_manager.engine.dialect.name,
             "storage_backend": artifact_store.backend_kind,
             "supported_formats_v1": {
-                "documents": ["docx"],
+                "documents": ["docx", "xlsx", "pptx", "html", "xml", "md", "json"],
                 "interchange": ["tmx (1.4b)", "tbx (ISO 30042)", "csv (glossary)", "xliff (1.2 export)"],
             },
             "limits": {
@@ -921,6 +921,11 @@ def create_app(
                 path=verified_path,
                 media_type=art.media_type,
                 filename=art.original_filename,
+                headers={
+                    "X-Content-Type-Options": "nosniff",
+                    "Content-Security-Policy": "default-src 'none'; sandbox",
+                    "Cache-Control": "private, no-store",
+                },
                 background=BackgroundTask(artifact_store.release_verified_path, verified_path),
             )
         except Exception:

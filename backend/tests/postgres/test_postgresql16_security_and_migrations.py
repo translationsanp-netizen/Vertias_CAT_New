@@ -179,7 +179,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0012_p0b_wp4_enterprise_mfa"
+            assert rev == "0013_multiformat_document_pipeline"
 
             tables = set(inspect(conn).get_table_names())
             assert len(tables - {"alembic_version"}) == 42
@@ -270,7 +270,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0012_p0b_wp4_enterprise_mfa"
+            assert rev2 == "0013_multiformat_document_pipeline"
             assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 42
     finally:
         engine3.dispose()
@@ -3222,6 +3222,151 @@ def test_pg16_wp3_f05_live_deadlock_40p01_surfaced_across_cleanup_worker_and_cli
             assert ov_final.status == "expired"
             assert ov_final.envelope_nonce is None
             assert ov_final.envelope_ciphertext is None
+
+
+def test_pg16_migration_0013_multiformat_constraints_and_native_pipeline(
+    pg16_admin_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify migration 0013 check constraints (`ck_jobs_type`, `ck_deliveries_format`) and multi-format pipeline on PostgreSQL 16."""
+    import io
+    import json
+    import openpyxl
+    from app.db.models import ExportDelivery, ProcessingJob
+
+    pg_url = _create_isolated_pg_database(pg16_admin_url, "multiformat_pg16")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+
+    # Upgrade to 0012 first, then 0013 -> downgrade 0012 -> upgrade head (0013)
+    command.upgrade(cfg, "0012_p0b_wp4_enterprise_mfa")
+    command.upgrade(cfg, "0013_multiformat_document_pipeline")
+    command.downgrade(cfg, "0012_p0b_wp4_enterprise_mfa")
+    command.upgrade(cfg, "head")
+
+    pw = "Pg16MultiFormat!2026"
+    settings = _make_pg_settings(tmp_path, pg_url, pw)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        pm_hdr = _login(client, "pm@tmu.local", pw)
+        tr_hdr = _login(client, "translator@tmu.local", pw)
+
+        proj = client.post(
+            "/api/v1/projects",
+            headers=pm_hdr,
+            json={
+                "name": "PG16 Multi-Format Verification",
+                "client_name": "MoF",
+                "domain": "Finance",
+                "source_locale": "en-US",
+                "target_locale": "fa-AF",
+            },
+        ).json()
+        proj_id = proj["id"]
+
+        # Upload real .xlsx and .json on PostgreSQL 16
+        wb = openpyxl.Workbook()
+        wb.active["A1"] = "Fiscal Allocation"
+        wb.active["B1"] = "=SUM(10,20)"
+        xbuf = io.BytesIO()
+        wb.save(xbuf)
+
+        r_xlsx = client.post(
+            f"/api/v1/projects/{proj_id}/documents",
+            headers=pm_hdr,
+            files={"file": ("pg_budget.xlsx", xbuf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        assert r_xlsx.status_code in {200, 201}, r_xlsx.text
+        xlsx_doc_id = r_xlsx.json()["id"]
+
+        r_json = client.post(
+            f"/api/v1/projects/{proj_id}/documents",
+            headers=pm_hdr,
+            files={"file": ("pg_ui.json", json.dumps({"title": "Approve Budget"}).encode("utf-8"), "application/json")},
+        )
+        assert r_json.status_code in {200, 201}, r_json.text
+        json_doc_id = r_json.json()["id"]
+
+        # Confirm & export both on PostgreSQL 16 -> exercises ProcessingJob('export_xlsx'/'export_json') & ExportDelivery('xlsx'/'json')
+        for did, dari_txt, expected_fmt in (
+            (xlsx_doc_id, "تخصیص مالی", "xlsx"),
+            (json_doc_id, "تصویب بودجه", "json"),
+        ):
+            # Assign translator so RBAC isolation permits translator confirm/export
+            users_list = client.get("/api/v1/actors", headers=pm_hdr).json()["items"]
+            tr_id = next(u["id"] for u in users_list if u["role"] == "translator")
+            client.patch(
+                f"/api/v1/documents/{did}",
+                headers=pm_hdr,
+                json={"assigned_translator_id": tr_id},
+            )
+            seg = client.get(f"/api/v1/documents/{did}/segments", headers=tr_hdr).json()["items"][0]
+            client.put(
+                f"/api/v1/segments/{seg['id']}/target",
+                headers=tr_hdr,
+                json={
+                    "target_text": dari_txt,
+                    "status": "confirmed",
+                    "based_on_revision_no": 0,
+                    "idempotency_key": f"pg16-{expected_fmt}",
+                },
+            )
+            exp = client.post(
+                f"/api/v1/documents/{did}/export",
+                headers=tr_hdr,
+                json={"require_all_confirmed": True},
+            )
+            assert exp.status_code == 200, exp.text
+            assert exp.json()["export_format"] == expected_fmt
+
+        # Verify native PostgreSQL 16 CHECK constraints reject invalid job_type / export_format
+        with Session(app.state.db_manager.engine) as db:
+            bad_job = ProcessingJob(
+                organisation_id=settings.default_org_id,
+                project_id=proj_id,
+                job_type="export_pdf",
+                state="failed_final",
+                current_stage="validate_export_package",
+                idempotency_key="pg16-bad-job-pdf-1",
+            )
+            db.add(bad_job)
+            with pytest.raises(IntegrityError) as exc_job:
+                db.commit()
+            assert "ck_jobs_type" in str(exc_job.value)
+            db.rollback()
+
+            existing_deliv = db.scalars(select(ExportDelivery)).first()
+            assert existing_deliv is not None
+            bad_deliv = ExportDelivery(
+                organisation_id=settings.default_org_id,
+                project_id=proj_id,
+                document_id=existing_deliv.document_id,
+                source_file_version_id=existing_deliv.source_file_version_id,
+                artifact_id=existing_deliv.artifact_id,
+                export_format="pdf",
+                filename="illegal.pdf",
+                sha256="a" * 64,
+                size_bytes=123,
+            )
+            db.add(bad_deliv)
+            with pytest.raises(IntegrityError) as exc_deliv:
+                db.commit()
+            assert "ck_deliveries_format" in str(exc_deliv.value)
+            db.rollback()
+
+        # Verify PostgreSQL 16 migration 0013 downgrade fails closed and never rewrites history to docx
+        with pytest.raises(RuntimeError, match="Refusing to downgrade migration 0013_multiformat_document_pipeline"):
+            command.downgrade(cfg, "0012_p0b_wp4_enterprise_mfa")
+
+        with Session(app.state.db_manager.engine) as db:
+            formats_preserved = set(db.scalars(select(ExportDelivery.export_format)).all())
+            assert {"xlsx", "json"}.issubset(formats_preserved)
+            assert "docx" not in formats_preserved
+            job_types_preserved = set(db.scalars(select(ProcessingJob.job_type)).all())
+            assert {"export_xlsx", "export_json"}.issubset(job_types_preserved)
+            assert "export_docx" not in job_types_preserved
+
 
 
 
