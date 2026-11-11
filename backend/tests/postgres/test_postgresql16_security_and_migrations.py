@@ -179,10 +179,10 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0013_multiformat_document_pipeline"
+            assert rev == "0014_visual_rendering_sidecar"
 
             tables = set(inspect(conn).get_table_names())
-            assert len(tables - {"alembic_version"}) == 42
+            assert len(tables - {"alembic_version"}) == 44
             assert {
                 "organisations",
                 "users",
@@ -270,8 +270,8 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0013_multiformat_document_pipeline"
-            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 42
+            assert rev2 == "0014_visual_rendering_sidecar"
+            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 44
     finally:
         engine3.dispose()
 
@@ -3366,6 +3366,106 @@ def test_pg16_migration_0013_multiformat_constraints_and_native_pipeline(
             job_types_preserved = set(db.scalars(select(ProcessingJob.job_type)).all())
             assert {"export_xlsx", "export_json"}.issubset(job_types_preserved)
             assert "export_docx" not in job_types_preserved
+
+
+def test_pg16_migration_0014_visual_rendering_sidecar_constraints_and_downgrade_guard(
+    pg16_admin_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify PostgreSQL 16 migration 0014 DDL, CHECK/FK constraints on visual_preview_renders/pages, and fail-closed downgrade."""
+    from app.db.models import ProcessingJob, VisualPreviewRender
+
+    pg_url = _create_isolated_pg_database(pg16_admin_url, "phase3_vp0014")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+
+    command.upgrade(cfg, "0013_multiformat_document_pipeline")
+    command.upgrade(cfg, "0014_visual_rendering_sidecar")
+    command.downgrade(cfg, "0013_multiformat_document_pipeline")
+    command.upgrade(cfg, "head")
+
+    pw = "Pg16VisualPreview#2026"
+    settings = _make_pg_settings(tmp_path, pg_url, pw)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        pm_hdr = _login(client, "pm@tmu.local", pw)
+        pr = client.post(
+            "/api/v1/projects",
+            headers=pm_hdr,
+            json={"name": "PG16 Phase3 Project", "source_locale": "en-US", "target_locale": "ps-AF"},
+        )
+        assert pr.status_code in (200, 201), pr.text
+        proj_id = pr.json()["id"]
+
+        # Unconfigured sidecar returns 503 honestly while Tier-1 works
+        sample_resp = client.post(f"/api/v1/projects/{proj_id}/sample-docx", headers=pm_hdr)
+        assert sample_resp.status_code in (200, 201), sample_resp.text
+        doc_id = sample_resp.json()["id"]
+
+        vp_state = client.get(f"/api/v1/documents/{doc_id}/visual-preview", headers=pm_hdr)
+        assert vp_state.status_code == 200
+        assert vp_state.json()["sidecar_configured"] is False
+        assert vp_state.json()["capability"]["support_status"] == "supported_native"
+
+        vp_trig = client.post(
+            f"/api/v1/documents/{doc_id}/visual-preview",
+            headers=pm_hdr,
+            json={"mode": "target"},
+        )
+        assert vp_trig.status_code == 503
+        assert vp_trig.json()["error_code"] == "VISUAL_PREVIEW_SIDECAR_UNAVAILABLE"
+
+        # Verify native PostgreSQL 16 CHECK constraint on VisualPreviewRender.dpi and ProcessingJob('render_preview')
+        with Session(app.state.db_manager.engine) as db:
+            sfv_id = sample_resp.json()["source_file_version_id"]
+            job = ProcessingJob(
+                organisation_id=settings.default_org_id,
+                project_id=proj_id,
+                source_file_version_id=sfv_id,
+                job_type="render_preview",
+                state="queued",
+                current_stage="visual_render_queued",
+                idempotency_key="pg16-vp-job-1",
+            )
+            db.add(job)
+            db.flush()
+
+            bad_render = VisualPreviewRender(
+                organisation_id=settings.default_org_id,
+                project_id=proj_id,
+                document_id=doc_id,
+                source_file_version_id=sfv_id,
+                processing_job_id=job.id,
+                render_mode="target",
+                source_format="docx",
+                support_status="supported_native",
+                content_watermark_sha256="b" * 64,
+                status="queued",
+                dpi=999,  # Violates ck_vp_renders_dpi (72..300)
+            )
+            db.add(bad_render)
+            with pytest.raises(IntegrityError) as exc_dpi:
+                db.commit()
+            assert "ck_vp_renders_dpi" in str(exc_dpi.value)
+            db.rollback()
+
+            # Insert a valid render_preview ProcessingJob and verify fail-closed downgrade guard on PG16
+            valid_job = ProcessingJob(
+                organisation_id=settings.default_org_id,
+                project_id=proj_id,
+                source_file_version_id=sfv_id,
+                job_type="render_preview",
+                state="failed_final",
+                current_stage="visual_render_sidecar",
+                idempotency_key="pg16-vp-job-valid",
+            )
+            db.add(valid_job)
+            db.commit()
+
+        with pytest.raises(RuntimeError, match="Refusing to downgrade migration 0014_visual_rendering_sidecar"):
+            command.downgrade(cfg, "0013_multiformat_document_pipeline")
+
 
 
 

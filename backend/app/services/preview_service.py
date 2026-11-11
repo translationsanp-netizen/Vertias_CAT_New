@@ -20,6 +20,7 @@ from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, Processi
 from app.domain.identifiers import is_rtl_locale
 from app.security.auth import ActorContext
 from app.services.document_service import resolve_document_and_version
+from app.services.visual_preview_service import get_backend_visual_format_capability
 from app.storage.artifacts import ArtifactStore
 
 
@@ -193,6 +194,7 @@ def build_verified_document_preview(
         "target_rtl": is_rtl_locale(sfv.target_locale),
         "fidelity_tier": 1,
         "fidelity_label": format_labels.get(detected_fmt, format_labels["docx"]),
+        "visual_preview_capability": get_backend_visual_format_capability(detected_fmt),
         "artifact_verification": {
             "verified": True,
             "artifact_id": artifact.id,

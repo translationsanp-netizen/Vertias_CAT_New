@@ -1,0 +1,57 @@
+name: Phase 3 Docker & LibreOffice Sidecar Verification
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  docker-sidecar-runtime-verify:
+    name: Isolated Docker + Headless LibreOffice Runtime Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+
+      - name: Run static Compose & volume safety checks
+        run: ./scripts/verify_sidecar_docker.sh --check-static
+
+      - name: Build isolated Docker Compose stack & verify live LibreOffice DOCX/XLSX/PPTX/RTL rendering
+        run: |
+          set -o pipefail
+          ./scripts/verify_sidecar_docker.sh 2>&1 | tee /tmp/phase3_docker_verify.log
+
+      - name: Publish runtime verification evidence summary
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os, pathlib
+          p = pathlib.Path("/tmp/phase3_docker_verify.log")
+          if p.is_file():
+              raw = p.read_text(encoding="utf-8", errors="replace")
+              # Filter out verbose docker build progress lines so all check outputs & JSON report fit cleanly
+              kept = [
+                  ln for ln in raw.splitlines()
+                  if not ln.startswith("#") and not ln.strip().startswith("=>")
+              ]
+              tail_txt = "\n".join(kept[-220:])
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as sf:
+                      sf.write("## Phase 3 Isolated Docker + LibreOffice Runtime Evidence\n\n```text\n")
+                      sf.write(tail_txt)
+                      sf.write("\n```\n")
+              chunk_size = 3400
+              for idx in range(0, len(tail_txt), chunk_size):
+                  part = tail_txt[idx : idx + chunk_size]
+                  escaped = part.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  part_no = (idx // chunk_size) + 1
+                  print(f"::notice title=Phase3RuntimeVerificationEvidence_Part{part_no}::{escaped}")
+          PY

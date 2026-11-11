@@ -285,3 +285,10 @@ class QuickAddProjectTermRequest(BaseModel):
     part_of_speech: str = Field(default="", max_length=64)
     note: str = Field(default="", max_length=500)
     termbase_id: str | None = None
+
+
+class RequestVisualPreviewRequest(BaseModel):
+    mode: str = Field(default="target", min_length=4, max_length=16)
+    dpi: int | None = Field(default=None, ge=72, le=200)
+    force_refresh: bool = False
+

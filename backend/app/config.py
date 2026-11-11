@@ -258,6 +258,15 @@ class Settings(BaseSettings):
     mfa_cleanup_batch_size: int = 200
     mfa_blocked_audit_interval_seconds: int = 60
 
+    # Phase 3 Tier-2 Visual Rendering Sidecar configuration (Report §5.6 & §18.2)
+    render_sidecar_url: str = ""
+    render_sidecar_shared_token: str = ""
+    render_sidecar_timeout_seconds: float = 45.0
+    render_sidecar_default_dpi: int = 144
+    render_worker_enabled: bool = Field(default_factory=lambda: not is_serverless_environment())
+    render_worker_poll_seconds: float = 0.75
+    render_worker_stale_running_seconds: int = 120
+
     # Default standalone tenant/user bootstrap
     default_org_id: str = "00000000-0000-4000-8000-000000000001"
     default_org_slug: str = "tmu-standalone"
@@ -980,6 +989,13 @@ class Settings(BaseSettings):
                     raise ValueError(
                         f"Refusing to start in '{self.environment}' with non-HTTPS "
                         "TMU_CAT_PASSWORD_RESET_URL_TEMPLATE."
+                    )
+            if self.render_sidecar_url.strip():
+                if self._is_placeholder_or_weak_secret(self.render_sidecar_shared_token):
+                    raise ValueError(
+                        f"Refusing to start in '{self.environment}' with configured TMU_CAT_RENDER_SIDECAR_URL "
+                        "and missing, placeholder, or short TMU_CAT_RENDER_SIDECAR_SHARED_TOKEN "
+                        "(minimum 32 random characters required)."
                     )
 
 

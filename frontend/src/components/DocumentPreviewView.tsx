@@ -1,38 +1,124 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Columns2,
+  Cpu,
   Download,
   Edit3,
+  Eye,
   FileCheck2,
   FileText,
+  Info,
   Layers,
+  Loader2,
+  RefreshCw,
   ShieldCheck,
+  Type,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
-import { api, downloadAuthenticatedFile } from "../api/client";
+import { api, downloadAuthenticatedFile, fetchAuthenticatedBlob } from "../api/client";
 import { useRouter } from "../router";
 import { resolveFormatExtension } from "../types/cat";
-import type { ExportDocxResponse, VerifiedDocumentPreview } from "../types/cat";
+import type {
+  DocumentVisualPreviewState,
+  ExportDocxResponse,
+  VerifiedDocumentPreview,
+  VisualFormatCapabilityDto,
+} from "../types/cat";
 
 interface DocumentPreviewViewProps {
   projectId: string;
   documentId: string;
 }
 
+type PreviewTabMode = "target_flow" | "comparison" | "structure" | "visual_layout";
+
+const ZOOM_PRESETS = [75, 100, 125, 150, 200] as const;
+
+const FALLBACK_UNSUPPORTED_FORMATS = new Set(["xml", "md", "markdown", "json"]);
+
+function resolveInitialCapability(
+  preview: VerifiedDocumentPreview | null,
+  visualState: DocumentVisualPreviewState | null
+): VisualFormatCapabilityDto | null {
+  if (visualState?.capability) return visualState.capability;
+  if (preview?.visual_preview_capability) return preview.visual_preview_capability;
+  if (!preview) return null;
+  const fmt = (preview.format || "docx").toLowerCase();
+  if (FALLBACK_UNSUPPORTED_FORMATS.has(fmt)) {
+    return {
+      format: fmt,
+      support_status: "unsupported",
+      supported: false,
+      adapter_id: null,
+      fidelity_tier: 1,
+      fidelity_label: "Unsupported for Tier-2 Visual Rendering (Tier-1 Structural Preview Active)",
+      honest_explanation:
+        "This structured/plain-text format has no authoritative visual page geometry for LibreOffice rendering; use the verified Tier-1 Structural Preview.",
+    };
+  }
+  return {
+    format: fmt,
+    support_status: fmt === "html" ? "supported_via_adapter" : "supported_native",
+    supported: true,
+    adapter_id: fmt === "html" ? "html-offline-sanitized-v1" : null,
+    fidelity_tier: 2,
+    fidelity_label:
+      fmt === "html"
+        ? "Tier 2 — Sanitized Offline Print Adapter"
+        : "Tier 2 — Visual Layout Preview (Headless LibreOffice)",
+    honest_explanation:
+      "Rendered via isolated headless LibreOffice worker into PDF and rasterized page PNGs.",
+  };
+}
+
 export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
   projectId,
   documentId,
 }) => {
-  const { navigate } = useRouter();
+  const { navigate, searchParams } = useRouter();
+  const initialTab: PreviewTabMode =
+    searchParams.get("tab") === "visual" ? "visual_layout" : "target_flow";
+
   const [preview, setPreview] = useState<VerifiedDocumentPreview | null>(null);
-  const [mode, setMode] = useState<"target_flow" | "comparison" | "structure">("target_flow");
+  const [mode, setMode] = useState<PreviewTabMode>(initialTab);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [exportRes, setExportRes] = useState<ExportDocxResponse | null>(null);
+
+  // Tier-2 Visual Preview state
+  const [visualMode, setVisualMode] = useState<"target" | "source">("target");
+  const [visualState, setVisualState] = useState<DocumentVisualPreviewState | null>(null);
+  const [visualLoading, setVisualLoading] = useState(false);
+  const [visualTriggering, setVisualTriggering] = useState(false);
+  const [visualError, setVisualError] = useState<string | null>(null);
+  const [activePage, setActivePage] = useState<number>(1);
+  const [zoomPct, setZoomPct] = useState<number | "fit">("fit");
+  const [pageBlobUrls, setPageBlobUrls] = useState<Record<string, string>>({});
+  const [pageImageLoading, setPageImageLoading] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const createdObjectUrlsRef = useRef<Record<string, string>>({});
+
+  // Revoke any created Blob object URLs on unmount to avoid browser memory leaks
+  useEffect(() => {
+    const refMap = createdObjectUrlsRef;
+    return () => {
+      Object.values(refMap.current).forEach((url) => {
+        if (typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(url);
+        }
+      });
+      refMap.current = {};
+    };
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -55,6 +141,132 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
   useEffect(() => {
     void load();
   }, [load]);
+
+  const loadVisualState = useCallback(
+    async (targetMode: "target" | "source", silent = false) => {
+      if (!silent) {
+        setVisualLoading(true);
+      }
+      try {
+        const state = await api.getDocumentVisualPreview(documentId, targetMode);
+        setVisualState(state);
+        setVisualError(null);
+        const pageTotal = state.latest_render?.pages?.length || 0;
+        if (pageTotal > 0) {
+          setActivePage((prev) => (prev >= 1 && prev <= pageTotal ? prev : 1));
+        } else {
+          setActivePage(1);
+        }
+      } catch (err) {
+        setVisualError(
+          err instanceof Error ? err.message : "Could not load Tier-2 visual preview status."
+        );
+      } finally {
+        if (!silent) {
+          setVisualLoading(false);
+        }
+      }
+    },
+    [documentId]
+  );
+
+  useEffect(() => {
+    if (mode === "visual_layout") {
+      void loadVisualState(visualMode);
+    }
+  }, [mode, visualMode, loadVisualState]);
+
+  // Poll while a visual render job is queued or running
+  const renderStatus = visualState?.latest_render?.status;
+  useEffect(() => {
+    if (mode !== "visual_layout") return;
+    if (renderStatus !== "queued" && renderStatus !== "running") return;
+
+    const timer = window.setInterval(() => {
+      void loadVisualState(visualMode, true);
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [mode, visualMode, renderStatus, loadVisualState]);
+
+  // Load authenticated PNG blob for active page (and prefetch thumbnails if small)
+  const latestRender = visualState?.latest_render ?? null;
+  const activePageMeta =
+    latestRender?.status === "succeeded"
+      ? latestRender.pages.find((p) => p.page_number === activePage) ?? latestRender.pages[0] ?? null
+      : null;
+
+  useEffect(() => {
+    if (mode !== "visual_layout" || !activePageMeta) return;
+    const cacheKey = `${latestRender?.render_id}:${activePageMeta.page_number}:${activePageMeta.sha256}`;
+    if (createdObjectUrlsRef.current[cacheKey]) {
+      setPageBlobUrls((prev) =>
+        prev[cacheKey] ? prev : { ...prev, [cacheKey]: createdObjectUrlsRef.current[cacheKey] }
+      );
+      return;
+    }
+
+    let cancelled = false;
+    setPageImageLoading(true);
+    void (async () => {
+      try {
+        const blob = await fetchAuthenticatedBlob(activePageMeta.image_url);
+        if (cancelled) return;
+        const objUrl = URL.createObjectURL(blob);
+        createdObjectUrlsRef.current[cacheKey] = objUrl;
+        setPageBlobUrls((prev) => ({ ...prev, [cacheKey]: objUrl }));
+      } catch (err) {
+        if (!cancelled) {
+          setVisualError(
+            err instanceof Error ? err.message : "Failed to load rendered page image."
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setPageImageLoading(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, latestRender?.render_id, activePageMeta]);
+
+  const handleRequestVisualRender = async (forceRefresh = false) => {
+    setVisualTriggering(true);
+    setVisualError(null);
+    try {
+      const next = await api.requestDocumentVisualPreview(documentId, {
+        mode: visualMode,
+        force_refresh: forceRefresh,
+      });
+      setVisualState(next);
+      setActivePage(1);
+    } catch (err) {
+      setVisualError(
+        err instanceof Error ? err.message : "Failed to enqueue Tier-2 visual preview render."
+      );
+    } finally {
+      setVisualTriggering(false);
+    }
+  };
+
+  const handleDownloadPreviewPdf = async () => {
+    if (!latestRender?.pdf_download_url || !preview) return;
+    setDownloadingPdf(true);
+    setVisualError(null);
+    try {
+      const stem = preview.filename.replace(/\.[^.]+$/, "");
+      await downloadAuthenticatedFile(latestRender.pdf_download_url, {
+        fallbackFilename: `${stem}_${visualMode}_preview.pdf`,
+        expectedExtension: ".pdf",
+      });
+    } catch (err) {
+      setVisualError(err instanceof Error ? err.message : "PDF download failed.");
+    } finally {
+      setDownloadingPdf(false);
+    }
+  };
 
   const handleExport = async () => {
     setExporting(true);
@@ -116,6 +328,14 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
       </div>
     );
   }
+
+  const resolvedCap = resolveInitialCapability(preview, visualState);
+  const activePageCacheKey =
+    latestRender && activePageMeta
+      ? `${latestRender.render_id}:${activePageMeta.page_number}:${activePageMeta.sha256}`
+      : "";
+  const activePageSrc = activePageCacheKey ? pageBlobUrls[activePageCacheKey] : undefined;
+  const fontTelemetry = latestRender?.font_telemetry;
 
   return (
     <div className="page-container">
@@ -190,7 +410,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
         </div>
       )}
 
-      {/* Mode Switcher */}
+      {/* Mode Switcher — Preserves all 3 Tier-1 Structural tabs + adds Tier-2 Visual Layout tab */}
       <div className="tabs-bar" role="tablist">
         <button
           type="button"
@@ -222,9 +442,37 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
             ? `OOXML Package & Part Integrity (${preview.artifact_verification.part_inventory.length})`
             : `Source Artifact & Structure Integrity (${preview.artifact_verification.part_inventory.length})`}
         </button>
+        <button
+          type="button"
+          role="tab"
+          data-testid="tab-tier2-visual-preview"
+          aria-selected={mode === "visual_layout"}
+          className={`tab-btn ${mode === "visual_layout" ? "active" : ""}`}
+          onClick={() => setMode("visual_layout")}
+        >
+          <Eye size={14} /> Tier-2 Visual Layout Preview{" "}
+          {resolvedCap && (
+            <span
+              className={
+                resolvedCap.support_status === "supported_native"
+                  ? "badge badge-blue"
+                  : resolvedCap.support_status === "supported_via_adapter"
+                    ? "badge"
+                    : "badge"
+              }
+              style={{ marginLeft: 4, fontSize: 10 }}
+            >
+              {resolvedCap.support_status === "supported_native"
+                ? "Native"
+                : resolvedCap.support_status === "supported_via_adapter"
+                  ? "Adapter"
+                  : "Tier-1 Only"}
+            </span>
+          )}
+        </button>
       </div>
 
-      {/* MODE 1: FORMATTED TARGET RECONSTRUCTION SHEET */}
+      {/* MODE 1: FORMATTED TARGET RECONSTRUCTION SHEET (TIER-1) */}
       {mode === "target_flow" && (
         <div className="preview-paper" dir={preview.target_rtl ? "rtl" : "ltr"}>
           {preview.blocks.map((block) => {
@@ -349,7 +597,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
         </div>
       )}
 
-      {/* MODE 2: SIDE-BY-SIDE SOURCE / TARGET STRUCTURAL COMPARISON */}
+      {/* MODE 2: SIDE-BY-SIDE SOURCE / TARGET STRUCTURAL COMPARISON (TIER-1) */}
       {mode === "comparison" && (
         <div className="card">
           <div className="data-table-wrap">
@@ -409,7 +657,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
         </div>
       )}
 
-      {/* MODE 3: PACKAGE & ARTIFACT VERIFICATION */}
+      {/* MODE 3: PACKAGE & ARTIFACT VERIFICATION (TIER-1) */}
       {mode === "structure" && (
         <div className="card">
           <div className="card-header">
@@ -457,6 +705,518 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+
+      {/* MODE 4: TIER-2 HEADLESS LIBREOFFICE VISUAL LAYOUT PREVIEW */}
+      {mode === "visual_layout" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          {/* Tier-1 vs Tier-2 Honest Fidelity Distinction Banner */}
+          <div
+            className="card"
+            data-testid="tier2-fidelity-banner"
+            style={{
+              padding: "12px 16px",
+              borderLeft: "4px solid var(--blue-600)",
+              background: "var(--bg-subtle)",
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+              <div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
+                  <strong style={{ fontSize: 13.5 }}>
+                    {resolvedCap?.fidelity_label || "Tier 2 — Visual Layout Preview"}
+                  </strong>
+                  {resolvedCap?.support_status === "supported_via_adapter" && resolvedCap.adapter_id && (
+                    <span className="badge" data-testid="visual-preview-adapter-badge">
+                      Adapter: {resolvedCap.adapter_id}
+                    </span>
+                  )}
+                </div>
+                <p style={{ margin: 0, fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                  {resolvedCap?.honest_explanation}{" "}
+                  <strong>Tier-1 Structural Preview</strong> remains authoritative for segment boundaries,
+                  inline tags, and QA verification.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {visualError && (
+            <div className="banner banner-error" data-testid="visual-preview-error-banner">
+              <span>{visualError}</span>
+            </div>
+          )}
+
+          {/* Unsupported Format Card (XML / Markdown / JSON) */}
+          {resolvedCap && !resolvedCap.supported ? (
+            <div className="card" data-testid="visual-preview-unsupported-card" style={{ padding: 20 }}>
+              <div style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
+                <Info size={20} style={{ color: "var(--blue-600)", flexShrink: 0, marginTop: 2 }} />
+                <div>
+                  <h3 style={{ margin: "0 0 6px", fontSize: 15 }}>
+                    Tier-2 Paginated Visual Rendering Not Applicable for{" "}
+                    <code>.{(resolvedCap.format || "").toUpperCase()}</code>
+                  </h3>
+                  <p style={{ margin: "0 0 12px", fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+                    {resolvedCap.honest_explanation}
+                  </p>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-xs"
+                    onClick={() => setMode("target_flow")}
+                  >
+                    <FileText size={12} /> View Tier-1 Reconstructed Target Flow
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Controls Bar: Candidate Target vs Source, Status, Generate / Refresh, PDF Download */}
+              <div
+                className="card"
+                style={{
+                  padding: "10px 14px",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <div style={{ display: "inline-flex", gap: 4 }} role="group" aria-label="Visual render target mode">
+                    <button
+                      type="button"
+                      data-testid="visual-mode-target"
+                      className={`btn btn-xs ${visualMode === "target" ? "btn-primary" : ""}`}
+                      onClick={() => setVisualMode("target")}
+                    >
+                      Candidate Target ({preview.target_locale})
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="visual-mode-source"
+                      className={`btn btn-xs ${visualMode === "source" ? "btn-primary" : ""}`}
+                      onClick={() => setVisualMode("source")}
+                    >
+                      Original Source ({preview.source_locale})
+                    </button>
+                  </div>
+
+                  {latestRender && (
+                    <span
+                      data-testid="visual-preview-status-badge"
+                      className={
+                        latestRender.status === "succeeded"
+                          ? "badge badge-success"
+                          : latestRender.status === "failed"
+                            ? "badge badge-danger"
+                            : "badge badge-blue"
+                      }
+                    >
+                      {latestRender.status === "queued"
+                        ? "Queued"
+                        : latestRender.status === "running"
+                          ? `Rendering (${latestRender.processing_stage})`
+                          : latestRender.status === "succeeded"
+                            ? `Completed · ${latestRender.page_count} page${latestRender.page_count === 1 ? "" : "s"}`
+                            : "Render Failed"}
+                    </span>
+                  )}
+
+                  {latestRender?.is_stale && latestRender.status === "succeeded" && (
+                    <span
+                      className="badge"
+                      data-testid="visual-preview-stale-badge"
+                      style={{ background: "var(--warning-bg)", color: "var(--text-primary)" }}
+                    >
+                      <AlertTriangle size={11} /> Outdated — segments edited since render
+                    </span>
+                  )}
+                </div>
+
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  {latestRender?.status === "succeeded" && latestRender.pdf_download_url && (
+                    <button
+                      type="button"
+                      data-testid="visual-preview-download-pdf"
+                      className="btn btn-xs"
+                      disabled={downloadingPdf}
+                      onClick={() => void handleDownloadPreviewPdf()}
+                    >
+                      <Download size={12} /> {downloadingPdf ? "Downloading…" : "Download Preview PDF"}
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    data-testid="visual-preview-generate-btn"
+                    className="btn btn-primary btn-xs"
+                    disabled={
+                      visualTriggering ||
+                      visualState?.sidecar_configured === false ||
+                      latestRender?.status === "queued" ||
+                      latestRender?.status === "running"
+                    }
+                    onClick={() =>
+                      void handleRequestVisualRender(
+                        Boolean(latestRender && (latestRender.status === "succeeded" || latestRender.status === "failed"))
+                      )
+                    }
+                  >
+                    <RefreshCw size={12} />{" "}
+                    {visualTriggering
+                      ? "Submitting…"
+                      : latestRender?.status === "succeeded"
+                        ? latestRender.is_stale
+                          ? "Re-render Updated Target"
+                          : "Re-render Preview"
+                        : latestRender?.status === "failed"
+                          ? "Retry Visual Render"
+                          : "Generate Tier-2 Visual Preview"}
+                  </button>
+                </div>
+              </div>
+
+              {/* Sidecar Unconfigured Honest Operational Notice */}
+              {visualState && !visualState.sidecar_configured && (
+                <div
+                  className="card"
+                  data-testid="visual-preview-sidecar-unconfigured"
+                  style={{ padding: 18, borderLeft: "4px solid var(--warning-border, #d97706)" }}
+                >
+                  <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
+                    <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+                    <div>
+                      <strong style={{ display: "block", marginBottom: 4 }}>
+                        Headless LibreOffice Sidecar Worker Not Configured in This Runtime
+                      </strong>
+                      <p style={{ margin: 0, fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+                        Headless LibreOffice requires an isolated container with ≥1.5 GiB RAM and never runs inside
+                        the 512 MiB CAT API process. Start the local sidecar stack (
+                        <code>docker compose -f docker-compose.sidecar.yml up</code>) and set{" "}
+                        <code>TMU_CAT_RENDER_SIDECAR_URL</code> to enable Tier-2 page rendering. Tier-1 Structural
+                        Preview remains 100% active.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Loading / Queued / Running State */}
+              {(visualLoading ||
+                latestRender?.status === "queued" ||
+                latestRender?.status === "running") && (
+                <div
+                  className="card"
+                  data-testid="visual-preview-progress-card"
+                  style={{ padding: 24, textAlign: "center" }}
+                >
+                  <Loader2 size={22} style={{ marginBottom: 8 }} />
+                  <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 4 }}>
+                    {visualLoading
+                      ? "Checking Tier-2 visual preview status…"
+                      : latestRender?.status === "queued"
+                        ? "Queued for Sandboxed Headless LibreOffice Conversion…"
+                        : "Rendering PDF & Rasterizing Page PNGs in Isolated Sidecar…"}
+                  </div>
+                  {latestRender && (
+                    <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                      Job <code>{latestRender.processing_job_id.slice(0, 8)}</code> · Stage:{" "}
+                      <code>{latestRender.processing_stage}</code>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Failed Render Diagnostic + Retry */}
+              {latestRender?.status === "failed" && (
+                <div
+                  className="card"
+                  data-testid="visual-preview-failed-card"
+                  style={{ padding: 18, borderLeft: "4px solid var(--danger, #dc2626)" }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                    <div>
+                      <strong style={{ display: "block", marginBottom: 4 }}>
+                        Visual Render Failed ({latestRender.error_code || "RENDER_ERROR"})
+                      </strong>
+                      <p style={{ margin: 0, fontSize: 13, color: "var(--text-secondary)" }}>
+                        {latestRender.error_message || "The rendering worker rejected or could not convert this document."}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="visual-preview-retry-btn"
+                      className="btn btn-primary btn-xs"
+                      disabled={visualTriggering}
+                      onClick={() => void handleRequestVisualRender(true)}
+                    >
+                      <RefreshCw size={12} /> Retry Render
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Empty Initial Prompt when Sidecar is Configured */}
+              {!visualLoading && visualState?.sidecar_configured && !latestRender && (
+                <div className="card" data-testid="visual-preview-empty-card" style={{ padding: 24, textAlign: "center" }}>
+                  <p style={{ margin: "0 0 12px", fontSize: 13.5, color: "var(--text-secondary)" }}>
+                    No Tier-2 visual layout render has been generated for{" "}
+                    <strong>{visualMode === "target" ? "Candidate Target" : "Original Source"}</strong> yet.
+                  </p>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={visualTriggering}
+                    onClick={() => void handleRequestVisualRender(false)}
+                  >
+                    <Eye size={14} /> Generate Tier-2 Visual Preview
+                  </button>
+                </div>
+              )}
+
+              {/* Succeeded Multi-Page PNG Viewer + Navigation + Zoom */}
+              {latestRender?.status === "succeeded" && latestRender.pages.length > 0 && (
+                <div className="card" data-testid="visual-preview-viewer" style={{ padding: 14 }}>
+                  {/* Page & Zoom Toolbar */}
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 12,
+                      flexWrap: "wrap",
+                      paddingBottom: 12,
+                      marginBottom: 12,
+                      borderBottom: "1px solid var(--border-subtle, #e5e7eb)",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <button
+                        type="button"
+                        data-testid="visual-preview-prev-page"
+                        className="btn btn-xs"
+                        disabled={activePage <= 1}
+                        onClick={() => setActivePage((p) => Math.max(1, p - 1))}
+                      >
+                        <ChevronLeft size={13} /> Prev
+                      </button>
+                      <span
+                        data-testid="visual-preview-page-indicator"
+                        style={{ fontSize: 12.5, fontWeight: 600, padding: "0 6px" }}
+                      >
+                        Page {activePage} of {latestRender.pages.length}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="visual-preview-next-page"
+                        className="btn btn-xs"
+                        disabled={activePage >= latestRender.pages.length}
+                        onClick={() =>
+                          setActivePage((p) => Math.min(latestRender.pages.length, p + 1))
+                        }
+                      >
+                        Next <ChevronRight size={13} />
+                      </button>
+
+                      {latestRender.pages.length > 1 && (
+                        <div style={{ display: "inline-flex", gap: 4, marginLeft: 8, flexWrap: "wrap" }}>
+                          {latestRender.pages.map((pg) => (
+                            <button
+                              key={pg.page_number}
+                              type="button"
+                              data-testid={`visual-preview-page-btn-${pg.page_number}`}
+                              className={`btn btn-xs ${pg.page_number === activePage ? "btn-primary" : ""}`}
+                              onClick={() => setActivePage(pg.page_number)}
+                            >
+                              {pg.page_number}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                      <ZoomOut size={13} style={{ color: "var(--text-muted)" }} />
+                      <button
+                        type="button"
+                        data-testid="visual-zoom-fit"
+                        className={`btn btn-xs ${zoomPct === "fit" ? "btn-primary" : ""}`}
+                        onClick={() => setZoomPct("fit")}
+                      >
+                        Fit
+                      </button>
+                      {ZOOM_PRESETS.map((z) => (
+                        <button
+                          key={z}
+                          type="button"
+                          data-testid={`visual-zoom-${z}`}
+                          className={`btn btn-xs ${zoomPct === z ? "btn-primary" : ""}`}
+                          onClick={() => setZoomPct(z)}
+                        >
+                          {z}%
+                        </button>
+                      ))}
+                      <ZoomIn size={13} style={{ color: "var(--text-muted)" }} />
+                    </div>
+                  </div>
+
+                  {/*Warnings emitted during sanitization or font substitution*/}
+                  {latestRender.warnings.length > 0 && (
+                    <div
+                      data-testid="visual-preview-warnings"
+                      style={{
+                        marginBottom: 12,
+                        padding: "8px 12px",
+                        borderRadius: 6,
+                        background: "var(--warning-bg, #fef3c7)",
+                        fontSize: 12,
+                      }}
+                    >
+                      <strong style={{ display: "block", marginBottom: 4 }}>
+                        Rendering & Sanitization Notices ({latestRender.warnings.length}):
+                      </strong>
+                      <ul style={{ margin: 0, paddingInlineStart: 18 }}>
+                        {latestRender.warnings.map((w, idx) => (
+                          <li key={idx}>{w}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {/* Rendered Page Canvas */}
+                  <div
+                    style={{
+                      background: "#e2e8f0",
+                      padding: 20,
+                      borderRadius: 6,
+                      overflowX: "auto",
+                      display: "flex",
+                      justifyContent: "center",
+                      minHeight: 320,
+                    }}
+                  >
+                    {pageImageLoading && !activePageSrc ? (
+                      <div style={{ alignSelf: "center", fontSize: 13 }}>
+                        Verifying SHA-256 & loading page {activePage} PNG…
+                      </div>
+                    ) : activePageSrc && activePageMeta ? (
+                      <img
+                        data-testid="visual-preview-page-img"
+                        src={activePageSrc}
+                        alt={`Rendered visual preview page ${activePageMeta.page_number} of ${latestRender.pages.length}`}
+                        style={{
+                          display: "block",
+                          background: "#ffffff",
+                          boxShadow: "0 4px 16px rgba(15, 23, 42, 0.18)",
+                          maxWidth: zoomPct === "fit" ? "100%" : "none",
+                          width:
+                            zoomPct === "fit"
+                              ? "auto"
+                              : `${Math.round((activePageMeta.width_px * zoomPct) / 150)}px`,
+                          height: "auto",
+                        }}
+                      />
+                    ) : (
+                      <div style={{ alignSelf: "center", fontSize: 13, color: "var(--text-muted)" }}>
+                        Rendered image unavailable.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Font Availability & Rendering Environment Telemetry Panel (§3.E) */}
+              {latestRender?.status === "succeeded" && fontTelemetry && (
+                <div className="card" data-testid="visual-preview-font-telemetry" style={{ padding: 16 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+                    <h3 style={{ margin: 0, fontSize: 14, display: "flex", alignItems: "center", gap: 6 }}>
+                      <Type size={15} /> Font Availability & Rendering Environment Telemetry
+                    </h3>
+                    <span className="badge" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <Cpu size={11} />{" "}
+                      {latestRender.environment?.libreoffice_version || "Headless LibreOffice"} ·{" "}
+                      {latestRender.dpi} DPI · {latestRender.duration_ms ?? 0} ms
+                    </span>
+                  </div>
+
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+                      gap: 12,
+                      fontSize: 12.5,
+                    }}
+                  >
+                    <div>
+                      <strong>Requested Document Fonts:</strong>
+                      <div style={{ marginTop: 4, color: "var(--text-secondary)" }}>
+                        {fontTelemetry.requested_document_fonts?.length
+                          ? fontTelemetry.requested_document_fonts.join(", ")
+                          : "None explicitly declared (uses default style fonts)"}
+                      </div>
+                    </div>
+
+                    <div>
+                      <strong>Unavailable / Likely Substituted Fonts:</strong>
+                      <div
+                        data-testid="font-telemetry-missing"
+                        style={{
+                          marginTop: 4,
+                          color: fontTelemetry.missing_document_fonts?.length
+                            ? "var(--danger, #b91c1c)"
+                            : "var(--text-secondary)",
+                          fontWeight: fontTelemetry.missing_document_fonts?.length ? 600 : 400,
+                        }}
+                      >
+                        {fontTelemetry.missing_document_fonts?.length
+                          ? fontTelemetry.missing_document_fonts.join(", ")
+                          : "None detected"}
+                      </div>
+                    </div>
+
+                    <div>
+                      <strong>PDF Embedded Font Subsets:</strong>
+                      <div style={{ marginTop: 4, color: "var(--text-secondary)" }}>
+                        {fontTelemetry.pdf_embedded_fonts?.length
+                          ? fontTelemetry.pdf_embedded_fonts.join(", ")
+                          : "Standard PDF fonts"}
+                      </div>
+                    </div>
+
+                    <div>
+                      <strong>Dari / Pashto Open Fonts Available ({fontTelemetry.installed_families_count ?? 0} total):</strong>
+                      <div style={{ marginTop: 4, color: "var(--text-secondary)" }}>
+                        {fontTelemetry.rtl_dari_pashto_capable_families?.length
+                          ? fontTelemetry.rtl_dari_pashto_capable_families.join(", ")
+                          : "None detected in worker font directories"}
+                      </div>
+                    </div>
+                  </div>
+
+                  {fontTelemetry.detection_limitations && fontTelemetry.detection_limitations.length > 0 && (
+                    <div
+                      data-testid="font-telemetry-limitations"
+                      style={{
+                        margin: "12px 0 0",
+                        paddingTop: 8,
+                        borderTop: "1px solid var(--border-subtle, #e5e7eb)",
+                        fontSize: 11.5,
+                        color: "var(--text-muted)",
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      <strong>Telemetry Honesty Notes:</strong>{" "}
+                      {fontTelemetry.detection_limitations.join(" ")}
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
         </div>
       )}
     </div>

@@ -43,6 +43,8 @@ from app.db.models import (
     SegmentTrackedChange,
     SourceFileVersion,
     User,
+    VisualPreviewPage,
+    VisualPreviewRender,
     ensure_utc,
     utcnow,
 )
@@ -1616,6 +1618,31 @@ def authorize_artifact_download(
             proj = session.get(Project, sfv.project_id)
             if proj is not None and is_sfv_accessible_to_actor(sfv, proj, actor):
                 return
+
+        # Tier-2 visual preview artifacts (PDF or page PNG): allowed only when the parent
+        # SourceFileVersion is accessible/assigned to this translator or reviewer
+        if artifact.kind == "preview":
+            vp_renders = list(
+                session.scalars(
+                    select(VisualPreviewRender).where(
+                        VisualPreviewRender.organisation_id == actor.organisation_id,
+                        or_(
+                            VisualPreviewRender.pdf_artifact_id == artifact.id,
+                            VisualPreviewRender.id.in_(
+                                select(VisualPreviewPage.render_id).where(
+                                    VisualPreviewPage.organisation_id == actor.organisation_id,
+                                    VisualPreviewPage.image_artifact_id == artifact.id,
+                                )
+                            ),
+                        ),
+                    )
+                ).all()
+            )
+            for vp in vp_renders:
+                sfv = session.get(SourceFileVersion, vp.source_file_version_id)
+                proj = session.get(Project, vp.project_id)
+                if sfv is not None and proj is not None and is_sfv_accessible_to_actor(sfv, proj, actor):
+                    return
 
         # Exported deliverable (.docx / .xliff): allowed only on assigned document AND
         # either exported by this linguist themselves OR inspected by the assigned reviewer

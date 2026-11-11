@@ -1,0 +1,205 @@
+"""Explicit Tier-2 Visual Rendering Format Capability Matrix (`Assignment §3.B`, `Report §18.1–18.2`).
+
+Evaluates every format supported by the Phase 2 CAT pipeline against real headless
+LibreOffice capabilities and document-security boundaries:
+- `supported_native`: `.docx`, `.xlsx`, `.pptx`
+- `supported_via_adapter`: `.html` (strictly offline-sanitized HTML print adapter)
+- `unsupported`: `.xml`, `.md`, `.json` (never silently rendered as misleading plain text)
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class VisualFormatCapability:
+    format: str
+    support_status: str  # "supported_native" | "supported_via_adapter" | "unsupported"
+    supported: bool
+    fidelity_tier: int | None
+    libreoffice_component: str | None
+    pdf_export_filter: str | None
+    adapter_id: str | None
+    canonical_extension: str
+    fidelity_label: str
+    honest_explanation: str
+    limitations: tuple[str, ...]
+    structural_preview_available: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["limitations"] = list(self.limitations)
+        return payload
+
+
+VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, VisualFormatCapability] = {
+    "docx": VisualFormatCapability(
+        format="docx",
+        support_status="supported_native",
+        supported=True,
+        fidelity_tier=2,
+        libreoffice_component="LibreOffice Writer",
+        pdf_export_filter="pdf:writer_pdf_Export",
+        adapter_id=None,
+        canonical_extension=".docx",
+        fidelity_label="Tier 2 — Approximate Rendered Page Preview (LibreOffice Writer)",
+        honest_explanation=(
+            "Renders WordprocessingML (.docx) pages, tables, headers/footers, footnotes, and RTL paragraph "
+            "flow via headless LibreOffice Writer into paginated PDF and page PNGs."
+        ),
+        limitations=(
+            "LibreOffice Writer's line-breaking and pagination engine is not Microsoft Word desktop; page breaks may shift by 1–3 lines.",
+            "Missing proprietary Windows/macOS fonts (e.g., Calibri, Cambria, B Nazanin) trigger metric/fallback substitution reported in Font Telemetry.",
+            "External linked images, DDE/INCLUDEPICTURE fields, and macros are stripped or blocked for security.",
+        ),
+    ),
+    "xlsx": VisualFormatCapability(
+        format="xlsx",
+        support_status="supported_native",
+        supported=True,
+        fidelity_tier=2,
+        libreoffice_component="LibreOffice Calc",
+        pdf_export_filter="pdf:calc_pdf_Export",
+        adapter_id=None,
+        canonical_extension=".xlsx",
+        fidelity_label="Tier 2 — Approximate Rendered Workbook Preview (LibreOffice Calc)",
+        honest_explanation=(
+            "Renders SpreadsheetML (.xlsx) visible worksheets, cell borders/styles, merged cells, cached formula values, "
+            "and RTL sheet layouts across print page boundaries via headless LibreOffice Calc."
+        ),
+        limitations=(
+            "Wide worksheets split across print pages according to the workbook's OOXML pageSetup / print-area settings.",
+            "Hidden worksheets remain hidden in print/PDF output just as in desktop spreadsheet print preview.",
+            "External workbook links and macros are blocked in the isolated rendering sandbox.",
+        ),
+    ),
+    "pptx": VisualFormatCapability(
+        format="pptx",
+        support_status="supported_native",
+        supported=True,
+        fidelity_tier=2,
+        libreoffice_component="LibreOffice Impress",
+        pdf_export_filter="pdf:impress_pdf_Export",
+        adapter_id=None,
+        canonical_extension=".pptx",
+        fidelity_label="Tier 2 — Approximate Rendered Slide Preview (LibreOffice Impress)",
+        honest_explanation=(
+            "Renders PresentationML (.pptx) slides in presentation order, including masters/themes, shapes, "
+            "DrawingML tables, grouped shapes, embedded media, and RTL text boxes via headless LibreOffice Impress."
+        ),
+        limitations=(
+            "PowerPoint auto-fit text shrink (`normAutofit`) and SmartArt/3D DrawingML fallbacks can differ from PowerPoint desktop.",
+            "Speaker notes are inspected in Tier-1 Structural Preview rather than slide-face PDF export.",
+            "Font substitution affects tight slide callouts; inspect Font Telemetry warnings.",
+        ),
+    ),
+    "html": VisualFormatCapability(
+        format="html",
+        support_status="supported_via_adapter",
+        supported=True,
+        fidelity_tier=2,
+        libreoffice_component="LibreOffice Writer/Web",
+        pdf_export_filter="pdf:writer_web_pdf_Export",
+        adapter_id="html-offline-sanitized-v1",
+        canonical_extension=".html",
+        fidelity_label="Tier 2 — Offline-Sanitized HTML Print Adapter Preview (LibreOffice Writer/Web)",
+        honest_explanation=(
+            "Supported via a safe offline HTML sanitization adapter (`html-offline-sanitized-v1`) that strips scripts, "
+            "iframes, event handlers, and external network URLs (`http://`, `https://`, CSS `@import`/`url()`) before "
+            "rendering paginated print flow in LibreOffice Writer/Web."
+        ),
+        limitations=(
+            "LibreOffice Writer/Web is a print-oriented HTML renderer, NOT a Chromium/Gecko CSS Grid/Flexbox browser engine.",
+            "External stylesheets, web fonts, and remote images are intentionally stripped to enforce zero-egress security.",
+            "Use Tier-1 Structural & Attribute Preview alongside target export for interactive web DOM verification.",
+        ),
+    ),
+    "xml": VisualFormatCapability(
+        format="xml",
+        support_status="unsupported",
+        supported=False,
+        fidelity_tier=None,
+        libreoffice_component=None,
+        pdf_export_filter=None,
+        adapter_id=None,
+        canonical_extension=".xml",
+        fidelity_label="Unsupported for Tier-2 Visual Rendering (Use Tier-1 Structural XML Preview)",
+        honest_explanation=(
+            "Generic and localization XML files (Android resources, W3C ITS catalogs, custom schemas) define "
+            "hierarchical data without page geometry or visual presentation rules; rendering raw XML tags in "
+            "LibreOffice would produce misleading plain-text dumps rather than an authoritative layout preview."
+        ),
+        limitations=(
+            "Tier-1 Verified Structured XML Preview remains available with full element/attribute hierarchy and inline tag audit.",
+        ),
+    ),
+    "md": VisualFormatCapability(
+        format="md",
+        support_status="unsupported",
+        supported=False,
+        fidelity_tier=None,
+        libreoffice_component=None,
+        pdf_export_filter=None,
+        adapter_id=None,
+        canonical_extension=".md",
+        fidelity_label="Unsupported for Tier-2 Visual Rendering (Use Tier-1 Structural Markdown Preview)",
+        honest_explanation=(
+            "CommonMark / GFM Markdown files with YAML frontmatter have no intrinsic page dimensions or bound stylesheet, "
+            "and LibreOffice opens `.md` as unformatted plain text exposing raw frontmatter and syntax markers. "
+            "Rather than fabricating an arbitrary CSS theme, Tier-2 LibreOffice rendering is disabled for Markdown."
+        ),
+        limitations=(
+            "Tier-1 Verified Markdown Preview remains available with rendered headings, lists, blockquotes, and GFM tables.",
+        ),
+    ),
+    "json": VisualFormatCapability(
+        format="json",
+        support_status="unsupported",
+        supported=False,
+        fidelity_tier=None,
+        libreoffice_component=None,
+        pdf_export_filter=None,
+        adapter_id=None,
+        canonical_extension=".json",
+        fidelity_label="Unsupported for Tier-2 Visual Rendering (Use Tier-1 Structural JSON Preview)",
+        honest_explanation=(
+            "Localization JSON bundles (i18next, Flutter ARB, WebExtension messages) are structured key-value trees "
+            "without visual document layout or pagination; LibreOffice cannot meaningfully render JSON."
+        ),
+        limitations=(
+            "Tier-1 Verified JSON Key/Pointer Preview remains available with RFC 6901 pointer paths and developer notes.",
+        ),
+    ),
+}
+
+
+def get_visual_format_capability(fmt: str) -> VisualFormatCapability:
+    norm = (fmt or "").strip().lower().lstrip(".")
+    if norm in {"htm", "xhtml"}:
+        norm = "html"
+    elif norm == "markdown":
+        norm = "md"
+    if norm in VISUAL_FORMAT_CAPABILITY_MATRIX:
+        return VISUAL_FORMAT_CAPABILITY_MATRIX[norm]
+    return VisualFormatCapability(
+        format=norm or "unknown",
+        support_status="unsupported",
+        supported=False,
+        fidelity_tier=None,
+        libreoffice_component=None,
+        pdf_export_filter=None,
+        adapter_id=None,
+        canonical_extension=f".{norm}" if norm else ".bin",
+        fidelity_label="Unsupported Format for Tier-2 Visual Rendering",
+        honest_explanation=(
+            f"Format '{norm or 'unknown'}' is not supported by the headless LibreOffice visual rendering sidecar. "
+            "Use the Tier-1 Verified Structural Preview instead."
+        ),
+        limitations=("Tier-1 Structural Preview remains available for supported CAT formats.",),
+    )
+
+
+def list_visual_format_capabilities() -> list[dict[str, Any]]:
+    return [cap.to_dict() for cap in VISUAL_FORMAT_CAPABILITY_MATRIX.values()]
