@@ -1,0 +1,73 @@
+# ==============================================================================
+# Local Multi-Container Stack: TMU CAT Studio API + Isolated LibreOffice Sidecar
+# ==============================================================================
+# Usage:
+#   TMU_RENDER_SHARED_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')" \
+#     docker compose -f docker-compose.sidecar.yml up --build
+#
+# Minimum recommended host allocation for the sidecar container:
+#   - 1.5 vCPU, 1,536 MiB RAM, 512 MiB `/tmp` tmpfs
+#   - Do NOT co-locate `soffice` inside a 512 MiB free-tier web container.
+# ==============================================================================
+
+services:
+  tmu-cat-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      TMU_CAT_ENVIRONMENT: development
+      TMU_CAT_DATABASE_URL: sqlite:////var/data/tmu_cat.db
+      TMU_CAT_STORAGE_ROOT: /var/data/artifacts
+      TMU_CAT_RENDER_SIDECAR_ENABLED: "true"
+      TMU_CAT_RENDER_SIDECAR_URL: "http://tmu-render-sidecar:8090"
+      TMU_CAT_RENDER_SIDECAR_SHARED_TOKEN: "${TMU_RENDER_SHARED_SECRET:-dev-local-render-sidecar-secret-change-me-32chars}"
+      TMU_CAT_RENDER_WORKER_ENABLED: "true"
+    volumes:
+      - tmu_cat_local_data:/var/data
+    networks:
+      - public_ingress
+      - render_internal
+    depends_on:
+      tmu-render-sidecar:
+        condition: service_healthy
+
+  tmu-render-sidecar:
+    build:
+      context: .
+      dockerfile: sidecar/Dockerfile
+    read_only: true
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    cpus: 1.5
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=512m,uid=10001,gid=10001,mode=0700
+    environment:
+      TMU_RENDER_SHARED_TOKEN: "${TMU_RENDER_SHARED_SECRET:-dev-local-render-sidecar-secret-change-me-32chars}"
+      TMU_RENDER_REQUIRE_AUTH: "true"
+      TMU_RENDER_CONVERSION_TIMEOUT_SECONDS: "45"
+      TMU_RENDER_MAX_INPUT_BYTES: "26214400"
+      TMU_RENDER_MAX_PDF_BYTES: "52428800"
+      TMU_RENDER_MAX_TOTAL_OUTPUT_BYTES: "104857600"
+      TMU_RENDER_MAX_PAGES: "50"
+      TMU_RENDER_DEFAULT_DPI: "144"
+    networks:
+      - render_internal
+
+networks:
+  public_ingress:
+    driver: bridge
+  render_internal:
+    driver: bridge
+    internal: true
+
+volumes:
+  tmu_cat_local_data:

@@ -1267,7 +1267,7 @@ class ProcessingJob(Base):
     __tablename__ = "processing_jobs"
     __table_args__ = (
         CheckConstraint(
-            "job_type IN ('ingest','export_docx','export_document','export_xlsx','export_pptx','export_html','export_xml','export_md','export_json','export_xliff','tm_import','term_import')",
+            "job_type IN ('ingest','export_docx','export_document','export_xlsx','export_pptx','export_html','export_xml','export_md','export_json','export_xliff','tm_import','term_import','render_preview')",
             name="ck_jobs_type",
         ),
         CheckConstraint(
@@ -1766,4 +1766,116 @@ class DeliveryLifecycleEvent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
     package: Mapped["DeliveryPackage | None"] = relationship("DeliveryPackage", back_populates="events")
+
+
+class VisualPreviewRender(Base):
+    """Tier-2 visual layout preview render record backed by ProcessingJob and ArtifactStore."""
+
+    __tablename__ = "visual_preview_renders"
+    __table_args__ = (
+        CheckConstraint("render_mode IN ('target','source')", name="ck_vp_renders_mode"),
+        CheckConstraint(
+            "support_status IN ('supported_native','supported_via_adapter')",
+            name="ck_vp_renders_support_status",
+        ),
+        CheckConstraint(
+            "status IN ('queued','running','succeeded','failed')",
+            name="ck_vp_renders_status",
+        ),
+        CheckConstraint("dpi >= 72 AND dpi <= 300", name="ck_vp_renders_dpi"),
+        CheckConstraint("page_count >= 0", name="ck_vp_renders_page_count"),
+        Index("ix_vp_renders_doc_mode_created", "document_id", "render_mode", "created_at"),
+        Index("ix_vp_renders_status_created", "status", "created_at"),
+        Index("ix_vp_renders_org_created", "organisation_id", "created_at"),
+        Index("ix_vp_renders_pdf_artifact", "pdf_artifact_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="RESTRICT"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("document_models.id", ondelete="CASCADE"), nullable=False
+    )
+    source_file_version_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("source_file_versions.id", ondelete="CASCADE"), nullable=False
+    )
+    processing_job_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("processing_jobs.id", ondelete="CASCADE"), nullable=False, unique=True
+    )
+    requested_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    render_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="target")
+    source_format: Mapped[str] = mapped_column(String(32), nullable=False)
+    support_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    adapter_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    content_watermark_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    input_candidate_sha256: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")
+    dpi: Mapped[int] = mapped_column(Integer, nullable=False, default=144)
+    page_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    pdf_artifact_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("artifacts.id", ondelete="SET NULL"), nullable=True
+    )
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    retryable: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    warnings_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    font_telemetry_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    environment_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    diagnostics_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    pages: Mapped[list["VisualPreviewPage"]] = relationship(
+        "VisualPreviewPage",
+        back_populates="render",
+        cascade="all, delete-orphan",
+        order_by="VisualPreviewPage.page_number",
+    )
+
+
+class VisualPreviewPage(Base):
+    """Ordered rasterized PNG page belonging to a VisualPreviewRender."""
+
+    __tablename__ = "visual_preview_pages"
+    __table_args__ = (
+        CheckConstraint("page_number >= 1", name="ck_vp_pages_number_pos"),
+        CheckConstraint("width_px >= 1", name="ck_vp_pages_width_pos"),
+        CheckConstraint("height_px >= 1", name="ck_vp_pages_height_pos"),
+        CheckConstraint("size_bytes >= 0", name="ck_vp_pages_size_nonneg"),
+        UniqueConstraint("render_id", "page_number", name="uq_vp_pages_render_number"),
+        Index("ix_vp_pages_image_artifact", "image_artifact_id"),
+        Index("ix_vp_pages_org_render", "organisation_id", "render_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    render_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("visual_preview_renders.id", ondelete="CASCADE"), nullable=False
+    )
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="RESTRICT"), nullable=False
+    )
+    page_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    image_artifact_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("artifacts.id", ondelete="RESTRICT"), nullable=False
+    )
+    width_px: Mapped[int] = mapped_column(Integer, nullable=False)
+    height_px: Mapped[int] = mapped_column(Integer, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), nullable=False, default=0
+    )
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    render: Mapped["VisualPreviewRender"] = relationship("VisualPreviewRender", back_populates="pages")
+
 

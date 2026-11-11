@@ -141,3 +141,11 @@ During export (`backend/app/filters/docx/exporter.py`):
   3. Runs segment-level QA rules (`tag.*`, `placeholder.*`, `xml.*`, `term.*`, `number.*`, etc.). If `status` requested is `confirmed` or `reviewed` and blocking `error` findings exist without a permitted override, rejects confirmation (`422 Unprocessable Entity` with structured `qa_findings`) while allowing `draft` saves only if configured or returning actionable tag repair diagnostics. (Note: per `Report §30.2 Phase 3` — *"no save path can persist an unpaired critical tag without an error or explicit audited override"* — unpaired/corrupt tag syntax cannot be confirmed, and even drafts flag `has_blocking_qa=True` immediately so export is gated!).
   4. Inserts `SegmentRevision(revision_no = current + 1)`, updates `segments`, updates writable TM when `status in ('confirmed', 'reviewed')` and `has_blocking_qa == False`, writes `AuditEvent`, and commits atomically.
 - **Stage-Specific Diagnostics (`Report §8.3`):** Every `ProcessingJob` records `current_stage`, `error_code` (from a typed enum: `ARCHIVE_CORRUPT_ZIP`, `ARCHIVE_BOMB_LIMIT_EXCEEDED`, `ARCHIVE_PATH_TRAVERSAL`, `XML_MALFORMED_OR_XXE`, `DOCX_MISSING_REQUIRED_PART`, `MACRO_FORMAT_DISALLOWED`, `LEGACY_BINARY_DOC_UNSUPPORTED`, `EXPORT_BLOCKED_BY_QA`, `EXPORT_PACKAGE_VALIDATION_FAILED`), user-friendly recovery guidance, and artifact verification hashes.
+
+---
+
+## 6. Isolated Tier-2 Visual Rendering Sidecar (`Report §5.6 & §18.2`, Migration `0014`)
+
+- **Strict Process & Memory Boundary:** Headless LibreOffice never runs inside the FastAPI modular monolith (`backend/`). Instead, `sidecar/` (`tmu-render-sidecar`) executes as an independent non-root (`UID=10001`), read-only, zero-egress container (`docker-compose.sidecar.yml`) reached solely over an internal bridge (`X-TMU-Render-Token`).
+- **Job & Artifact Reuse:** `VisualPreviewRender` and `VisualPreviewPage` (`0014_visual_rendering_sidecar`) bind directly to `ProcessingJob` (`job_type='render_preview'`) and `ArtifactStore` (`kind='preview'`), assembling transient source/target candidate packages without mutating `SourceFileVersion` or `ExportDelivery`. See [`docs/phase3-visual-rendering-sidecar.md`](phase3-visual-rendering-sidecar.md).
+

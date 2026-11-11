@@ -61,6 +61,7 @@ import {
   UserProfile,
   UserSessionListResponse,
   VerifiedDocumentPreview,
+  DocumentVisualPreviewState,
 } from "../types/cat";
 
 export function normalizeApiBaseUrl(raw: string | undefined): string {
@@ -315,6 +316,29 @@ export function resolveDownloadFilename(
   }
 
   return resolved;
+}
+
+export async function fetchAuthenticatedBlob(path: string): Promise<Blob> {
+  const headers = buildAuthHeaders();
+  const res = await fetch(resolveApiUrl(path), {
+    method: "GET",
+    headers,
+  });
+
+  if (!res.ok) {
+    const errBody = await parseErrorPayload(res);
+    if (res.status === 401) {
+      handleUnauthorizedResponse(path);
+      throw new ApiClientError(
+        401,
+        errBody,
+        "Your session has expired or authentication is required. Please sign in again."
+      );
+    }
+    throw new ApiClientError(res.status, errBody, `Binary fetch failed with HTTP ${res.status}`);
+  }
+
+  return res.blob();
 }
 
 export async function downloadAuthenticatedFile(
@@ -900,6 +924,28 @@ export const api = {
 
   getDocumentPreview: (documentId: string) =>
     requestJson<VerifiedDocumentPreview>(`/api/v1/documents/${documentId}/preview`),
+
+  getDocumentVisualPreview: (documentId: string, mode: "target" | "source" = "target") =>
+    requestJson<DocumentVisualPreviewState>(
+      `/api/v1/documents/${documentId}/visual-preview?mode=${encodeURIComponent(mode)}`
+    ),
+
+  requestDocumentVisualPreview: (
+    documentId: string,
+    payload: {
+      mode?: "target" | "source";
+      dpi?: number;
+      force_refresh?: boolean;
+    } = {}
+  ) =>
+    requestJson<DocumentVisualPreviewState>(`/api/v1/documents/${documentId}/visual-preview`, {
+      method: "POST",
+      body: JSON.stringify({
+        mode: payload.mode ?? "target",
+        dpi: payload.dpi,
+        force_refresh: payload.force_refresh ?? false,
+      }),
+    }),
 
   getDocumentQa: (documentId: string) =>
     requestJson<DocumentQaSummary>(`/api/v1/documents/${documentId}/qa`),

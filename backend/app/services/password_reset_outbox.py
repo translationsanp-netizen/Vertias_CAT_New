@@ -900,6 +900,7 @@ class PasswordResetOutboxWorker:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._lifecycle_lock = threading.Lock()
+        self._batch_lock = threading.Lock()
         self._telemetry_lock = threading.Lock()
         self._last_maintenance_result: PasswordResetMaintenanceCleanupResult | None = None
         self._last_outbox_summary: OutboxBatchSummary | None = None
@@ -1036,13 +1037,14 @@ class PasswordResetOutboxWorker:
         """Deterministically process due outbox batches synchronously (for CLI/cron/tests)."""
         totals = OutboxBatchSummary()
         for _ in range(max(1, max_batches)):
-            batch = process_password_reset_outbox_batch(
-                self._session_factory,
-                self._settings,
-                self._delivery_adapter,
-                worker_id=f"{self._worker_id}-sync-{uuid.uuid4().hex[:6]}",
-                now_fn=now_fn,
-            )
+            with self._batch_lock:
+                batch = process_password_reset_outbox_batch(
+                    self._session_factory,
+                    self._settings,
+                    self._delivery_adapter,
+                    worker_id=f"{self._worker_id}-sync-{uuid.uuid4().hex[:6]}",
+                    now_fn=now_fn,
+                )
             totals = OutboxBatchSummary(
                 claimed=totals.claimed + batch.claimed,
                 sent=totals.sent + batch.sent,
@@ -1089,12 +1091,13 @@ class PasswordResetOutboxWorker:
             try:
                 had_outbox_db_error = False
                 while not self._stop_event.is_set():
-                    summary = process_password_reset_outbox_batch(
-                        self._session_factory,
-                        self._settings,
-                        self._delivery_adapter,
-                        worker_id=self._worker_id,
-                    )
+                    with self._batch_lock:
+                        summary = process_password_reset_outbox_batch(
+                            self._session_factory,
+                            self._settings,
+                            self._delivery_adapter,
+                            worker_id=self._worker_id,
+                        )
                     with self._telemetry_lock:
                         self._last_outbox_summary = summary
                     if not summary.ok:

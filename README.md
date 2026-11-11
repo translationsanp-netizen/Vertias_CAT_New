@@ -79,4 +79,6 @@ npm run dev --prefix frontend
 - [`docs/release2-enterprise-cat-increment1.md`](docs/release2-enterprise-cat-increment1.md) — Release 2 Increment 1 research mapping, multi-TM/TB cascade, QA profiles, and editor workflow specification
 - [`docs/release2-enterprise-cat-increment2.md`](docs/release2-enterprise-cat-increment2.md) — Release 2 Increment 2 professional review workspace, AST-preserving tracked changes, revision comparison/restore, threaded comments, and approval governance
 - [`docs/release2-enterprise-cat-increment3.md`](docs/release2-enterprise-cat-increment3.md) — Release 2 Increment 3 controlled delivery packages, sanitized client handover portal, exact revision watermarks, and document lifecycle governance
+- [`docs/phase3-visual-rendering-sidecar.md`](docs/phase3-visual-rendering-sidecar.md) — Post-v1 Phase 3 isolated headless LibreOffice Tier-2 visual rendering sidecar, format capability matrix, defense-in-depth security model, font availability telemetry, and Docker runbook
+
 

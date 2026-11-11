@@ -28,6 +28,7 @@ from app.api.schemas import (
     ExportDocxRequest,
     OverrideQaFindingRequest,
     PretranslateDocumentRequest,
+    RequestVisualPreviewRequest,
     SaveSegmentTargetRequest,
 )
 from app.config import REPO_ROOT, Settings, get_settings, is_serverless_environment
@@ -122,6 +123,15 @@ from app.services.password_reset_delivery import (
     create_password_reset_delivery_adapter,
 )
 from app.services.password_reset_outbox import PasswordResetOutboxWorker
+from app.services.visual_preview_service import (
+    HttpRenderSidecarClient,
+    RenderSidecarClient,
+    VisualPreviewRenderWorker,
+    get_visual_preview_state,
+    request_visual_preview_render,
+    resolve_authorized_visual_preview_page,
+    resolve_authorized_visual_preview_pdf,
+)
 from app.storage.artifacts import create_artifact_store
 
 
@@ -129,6 +139,7 @@ def create_app(
     custom_settings: Settings | None = None,
     *,
     password_reset_delivery_adapter: PasswordResetDeliveryAdapter | None = None,
+    render_sidecar_client: RenderSidecarClient | None = None,
 ) -> FastAPI:
     settings = custom_settings or get_settings()
     settings.validate_deployment_security()
@@ -142,14 +153,29 @@ def create_app(
         settings=settings,
         delivery_adapter=reset_delivery_adapter,
     )
+    default_sidecar_client = render_sidecar_client or HttpRenderSidecarClient(
+        base_url=settings.render_sidecar_url,
+        shared_token=settings.render_sidecar_shared_token,
+        timeout_seconds=settings.render_sidecar_timeout_seconds,
+    )
+    visual_preview_worker = VisualPreviewRenderWorker(
+        session_factory=db_manager.session_factory,
+        store=artifact_store,
+        settings=settings,
+        sidecar_client_getter=lambda: app.state.render_sidecar_client,
+        poll_seconds=settings.render_worker_poll_seconds,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         db_manager.initialize_for_runtime(create_tables_if_missing=True)
         reset_outbox_worker.start()
+        if settings.render_worker_enabled and _app.state.render_sidecar_client is not None:
+            visual_preview_worker.start()
         try:
             yield
         finally:
+            visual_preview_worker.stop()
             reset_outbox_worker.stop()
             db_manager.engine.dispose()
 
@@ -166,6 +192,8 @@ def create_app(
     app.state.artifact_store = artifact_store
     app.state.password_reset_delivery_adapter = reset_delivery_adapter
     app.state.password_reset_outbox_worker = reset_outbox_worker
+    app.state.render_sidecar_client = default_sidecar_client
+    app.state.visual_preview_worker = visual_preview_worker
 
     app.add_middleware(
         CORSMiddleware,
@@ -780,6 +808,111 @@ def create_app(
             actor=actor,
             store=artifact_store,
         )
+
+    @app.get("/api/v1/documents/{document_id}/visual-preview")
+    def read_document_visual_preview(
+        document_id: str,
+        mode: str = Query(default="target"),
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return get_visual_preview_state(
+            session,
+            document_or_version_id=document_id,
+            actor=actor,
+            store=artifact_store,
+            sidecar_client=app.state.render_sidecar_client,
+            mode=mode,
+        )
+
+    @app.post("/api/v1/documents/{document_id}/visual-preview")
+    def trigger_document_visual_preview(
+        document_id: str,
+        payload: RequestVisualPreviewRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> JSONResponse:
+        ensure_sqlite_immediate_write_tx(session)
+        actor = revalidate_live_actor(session, actor, settings)
+        state_payload, newly_enqueued = request_visual_preview_render(
+            session,
+            document_or_version_id=document_id,
+            actor=actor,
+            store=artifact_store,
+            settings=settings,
+            sidecar_client=app.state.render_sidecar_client,
+            mode=payload.mode,
+            dpi=payload.dpi,
+            force_refresh=payload.force_refresh,
+        )
+        if newly_enqueued and settings.render_worker_enabled:
+            visual_preview_worker.notify()
+        status_code = 202 if newly_enqueued else 200
+        return JSONResponse(status_code=status_code, content=state_payload)
+
+    @app.get("/api/v1/documents/{document_id}/visual-preview/renders/{render_id}/pdf")
+    def download_visual_preview_pdf(
+        document_id: str,
+        render_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> FileResponse:
+        _render, pdf_art = resolve_authorized_visual_preview_pdf(
+            session,
+            document_or_version_id=document_id,
+            render_id=render_id,
+            actor=actor,
+        )
+        authorize_artifact_download(session, actor=actor, artifact=pdf_art)
+        verified_path = artifact_store.acquire_verified_path(pdf_art)
+        try:
+            return FileResponse(
+                path=verified_path,
+                media_type="application/pdf",
+                filename=pdf_art.original_filename,
+                headers={
+                    "X-Content-Type-Options": "nosniff",
+                    "Content-Security-Policy": "default-src 'none'; sandbox",
+                    "Cache-Control": "private, no-store",
+                },
+                background=BackgroundTask(artifact_store.release_verified_path, verified_path),
+            )
+        except Exception:
+            artifact_store.release_verified_path(verified_path)
+            raise
+
+    @app.get("/api/v1/documents/{document_id}/visual-preview/renders/{render_id}/pages/{page_number}.png")
+    def read_visual_preview_page_png(
+        document_id: str,
+        render_id: str,
+        page_number: int,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> FileResponse:
+        _render, _page, img_art = resolve_authorized_visual_preview_page(
+            session,
+            document_or_version_id=document_id,
+            render_id=render_id,
+            page_number=page_number,
+            actor=actor,
+        )
+        authorize_artifact_download(session, actor=actor, artifact=img_art)
+        verified_path = artifact_store.acquire_verified_path(img_art)
+        try:
+            return FileResponse(
+                path=verified_path,
+                media_type="image/png",
+                filename=img_art.original_filename,
+                headers={
+                    "X-Content-Type-Options": "nosniff",
+                    "Content-Security-Policy": "default-src 'none'; sandbox",
+                    "Cache-Control": "private, no-store",
+                },
+                background=BackgroundTask(artifact_store.release_verified_path, verified_path),
+            )
+        except Exception:
+            artifact_store.release_verified_path(verified_path)
+            raise
 
     @app.get("/api/v1/documents/{document_id}/qa")
     def read_document_qa_summary(

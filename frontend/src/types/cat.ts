@@ -883,6 +883,111 @@ export interface VerifiedPreviewBlock {
   }>;
 }
 
+export type VisualFormatSupportStatus =
+  | "supported_native"
+  | "supported_via_adapter"
+  | "unsupported";
+
+export interface VisualFormatCapabilityDto {
+  format: string;
+  support_status: VisualFormatSupportStatus;
+  supported: boolean;
+  canonical_extension?: string;
+  pdf_export_filter?: string | null;
+  adapter_id: string | null;
+  fidelity_tier: number | null;
+  fidelity_label: string;
+  honest_explanation: string;
+  security_notes?: string[];
+}
+
+export interface VisualPreviewPageDto {
+  page_number: number;
+  artifact_id: string;
+  width_px: number;
+  height_px: number;
+  sha256: string;
+  size_bytes: number;
+  pdf_width_pt?: number | null;
+  pdf_height_pt?: number | null;
+  image_url: string;
+}
+
+export interface VisualPreviewFontTelemetryDto {
+  requested_document_fonts?: string[];
+  available_document_fonts?: string[];
+  missing_document_fonts?: string[];
+  pdf_embedded_fonts?: string[];
+  inferred_fallback_fonts?: string[];
+  substitution_likely?: boolean;
+  installed_families_count?: number;
+  installed_families_sample?: string[];
+  rtl_dari_pashto_font_available?: boolean;
+  rtl_dari_pashto_capable_families?: string[];
+  warnings?: string[];
+  detection_limitations?: string[];
+}
+
+export interface VisualPreviewEnvironmentDto {
+  sidecar_service?: string;
+  sidecar_version?: string;
+  libreoffice_available?: boolean;
+  libreoffice_version?: string;
+  pdf_rasterizer?: string;
+  pdf_inspector?: string;
+  platform?: string;
+  running_as_non_root?: boolean;
+}
+
+export interface VisualPreviewRenderDto {
+  render_id: string;
+  processing_job_id: string;
+  processing_job_state: string;
+  processing_stage: string;
+  document_id: string;
+  source_file_version_id: string;
+  render_mode: "target" | "source";
+  source_format: string;
+  support_status: VisualFormatSupportStatus;
+  adapter_id: string | null;
+  status: "queued" | "running" | "succeeded" | "failed";
+  is_stale: boolean;
+  content_watermark_sha256: string;
+  input_candidate_sha256: string;
+  dpi: number;
+  page_count: number;
+  duration_ms: number | null;
+  pdf_artifact_id: string | null;
+  pdf_download_url: string | null;
+  pages: VisualPreviewPageDto[];
+  warnings: string[];
+  font_telemetry: VisualPreviewFontTelemetryDto;
+  environment: VisualPreviewEnvironmentDto;
+  error_code: string | null;
+  error_message: string;
+  retryable: boolean;
+  created_at: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+}
+
+export interface DocumentVisualPreviewState {
+  document_id: string;
+  source_file_version_id: string;
+  filename: string;
+  format: string;
+  source_locale: string;
+  target_locale: string;
+  source_rtl: boolean;
+  target_rtl: boolean;
+  mode: "target" | "source";
+  tier1_preserved: boolean;
+  sidecar_configured: boolean;
+  capability: VisualFormatCapabilityDto;
+  current_content_watermark_sha256: string;
+  latest_render: VisualPreviewRenderDto | null;
+}
+
 export interface VerifiedDocumentPreview {
   document_id: string;
   source_file_version_id: string;
@@ -896,6 +1001,7 @@ export interface VerifiedDocumentPreview {
   target_rtl: boolean;
   fidelity_tier: number;
   fidelity_label: string;
+  visual_preview_capability?: VisualFormatCapabilityDto;
   artifact_verification: {
     verified: boolean;
     artifact_id: string;

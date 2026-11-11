@@ -996,6 +996,18 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
 
           <button
             type="button"
+            data-testid="editor-open-visual-preview-btn"
+            className="btn btn-xs"
+            onClick={() =>
+              navigate(`/projects/${projectId}/documents/${documentId}/preview?tab=visual`)
+            }
+            title="Open Tier-2 Visual Layout Preview (Headless LibreOffice Sidecar)"
+          >
+            <Eye size={12} /> Visual Layout
+          </button>
+
+          <button
+            type="button"
             className="btn btn-xs"
             onClick={() => setShortcutsOpen(true)}
             title="Keyboard shortcuts reference (?)"
