@@ -979,6 +979,8 @@ if "exec" in args:
     if service == "tmu-cat-api" and "tmu-render-sidecar:8090/health" in " ".join(cmd):
         sys.stdout.write("    Sidecar healthy: LibreOffice 7.4 fonts: ok\\n")
         sys.exit(0)
+    if service == "tmu-cat-api" and "/var/data" in " ".join(cmd):
+        sys.exit(0)
     sys.stderr.write(f"Unexpected docker exec: service={{service}} cmd={{cmd}}\\n")
     sys.exit(99)
 sys.exit(0)
@@ -1011,7 +1013,7 @@ sys.exit(0)
         for line in docker_log.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    assert len(calls) == 6  # up, exec uid, exec ro_probe, exec egress, exec sidecar health, down
+    assert len(calls) == 7  # up, exec uid, exec ro_probe, exec egress, exec sidecar health, exec scratch clean, down
 
     # Every call used an isolated disposable bind-mount directory (NOT `tmu_cat_local_data`)
     data_mounts = {c["data_mount"] for c in calls}

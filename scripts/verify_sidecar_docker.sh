@@ -213,6 +213,17 @@ cleanup() {
     docker compose -p "${VERIFY_PROJECT_NAME}" -f "${COMPOSE_FILE}" logs --no-color --tail=80 "${SIDECAR_SERVICE}" "${API_SERVICE}" >&2 || true
   fi
   if [ "${KEEP_RUNNING:-0}" != "1" ]; then
+    if [ -n "${VERIFY_DATA_DIR:-}" ] && [ -d "${VERIFY_DATA_DIR}" ]; then
+      case "${VERIFY_DATA_DIR}" in
+        */tmu-cat-sidecar-verify.*)
+          # Clear container-created files inside the isolated bind mount before `down`
+          # so non-root host users can `rm -rf "${VERIFY_DATA_DIR}"` without `sudo`.
+          docker compose -p "${VERIFY_PROJECT_NAME}" -f "${COMPOSE_FILE}" exec -T "${API_SERVICE}" \
+            python3 -c "import pathlib, shutil; p=pathlib.Path('/var/data'); [shutil.rmtree(x, ignore_errors=True) if x.is_dir() else x.unlink(missing_ok=True) for x in p.iterdir()]" \
+            >/dev/null 2>&1 || true
+          ;;
+      esac
+    fi
     echo "==> Stopping isolated verification containers (named volumes preserved)..."
     docker compose -p "${VERIFY_PROJECT_NAME}" -f "${COMPOSE_FILE}" down --remove-orphans
     if [ -n "${VERIFY_DATA_DIR:-}" ] && [ -d "${VERIFY_DATA_DIR}" ]; then

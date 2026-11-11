@@ -48,6 +48,10 @@ jobs:
                       sf.write("## Phase 3 Isolated Docker + LibreOffice Runtime Evidence\n\n```text\n")
                       sf.write(tail_txt)
                       sf.write("\n```\n")
-              escaped = tail_txt.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-              print(f"::notice title=Phase3RuntimeVerificationEvidence::{escaped[:60000]}")
+              chunk_size = 3400
+              for idx in range(0, len(tail_txt), chunk_size):
+                  part = tail_txt[idx : idx + chunk_size]
+                  escaped = part.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  part_no = (idx // chunk_size) + 1
+                  print(f"::notice title=Phase3RuntimeVerificationEvidence_Part{part_no}::{escaped}")
           PY
