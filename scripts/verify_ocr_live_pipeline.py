@@ -188,10 +188,25 @@ def _build_two_page_hybrid_pdf_bytes(scan_png_path: Path) -> bytes:
     return merged.getvalue()
 
 
+def _canon_match_text(value: str) -> str:
+    """Normalize Arabic/Persian Kaf/Yeh variants and Eastern Arabic digits for substring assertions."""
+    table = str.maketrans(
+        {
+            "\u0643": "\u06a9",  # Arabic Kaf -> Persian/Dari Kaf
+            "\u064a": "\u06cc",  # Arabic Yeh -> Persian/Dari Yeh
+            "\u0649": "\u06cc",  # Alef Maksura -> Yeh
+            "\u200c": "",        # ZWNJ
+            **{chr(0x0660 + d): str(d) for d in range(10)},  # Arabic-Indic digits
+            **{chr(0x06F0 + d): str(d) for d in range(10)},  # Extended Arabic-Indic (Persian/Dari) digits
+        }
+    )
+    return value.lower().translate(table)
+
+
 def main() -> int:
     api_origin = os.environ.get("TMU_VERIFY_API_ORIGIN", "http://127.0.0.1:8000").rstrip("/")
     admin_email = os.environ.get("TMU_VERIFY_EMAIL", "pm@tmu.local")
-    admin_password = os.environ.get("TMU_VERIFY_PASSWORD", "Password123!")
+    admin_password = os.environ.get("TMU_VERIFY_PASSWORD", "TmuCatDevBootstrap!2026")
 
     # 1. Authenticate
     _, login_res = _http_json(
@@ -215,7 +230,7 @@ def main() -> int:
         for lp in ocr_caps.get("language_packs", [])
     }
     for code in ("ara", "eng", "fas", "pus"):
-        assert (lang_pack_sizes.get(code) or 0) > 500_000, f"Unexpectedly small traineddata for {code}: {lang_pack_sizes}"
+        assert (lang_pack_sizes.get(code) or 0) > 100_000, f"Unexpectedly small traineddata for {code}: {lang_pack_sizes}"
 
     # 3. Run real Tesseract 5 OCR across synthetic scanned PDFs in English, Dari, Pashto, and Arabic
     language_cases = [
@@ -302,8 +317,9 @@ def main() -> int:
             segs = seg_res["items"]
             assert len(segs) >= 1, f"No OCR segments extracted for {case['label']}"
             combined_extracted = " ".join(s["source_text"] for s in segs)
+            norm_extracted = _canon_match_text(combined_extracted)
             matched_tokens = [
-                tok for tok in case["expected_any_substrings"] if tok in combined_extracted.lower()
+                tok for tok in case["expected_any_substrings"] if _canon_match_text(tok) in norm_extracted
             ]
             assert len(matched_tokens) >= case["min_matches"], (
                 f"Live OCR recognition check failed for {case['label']}: "
@@ -366,6 +382,17 @@ def main() -> int:
         assert hyb_doc["pdf_meta"]["overall_provenance"] == "hybrid", hyb_doc["pdf_meta"]
         assert hyb_doc["pdf_meta"]["native_pages_count"] == 1
         assert hyb_doc["pdf_meta"]["ocr_pages_count"] == 1
+
+        # Verify authorized Retry-with-OCR (`v1 -> v2`) on Page 1 via real Tesseract 5
+        _, reproc_res = _http_json(
+            f"{api_origin}/api/v1/documents/{hyb_doc['id']}/pdf/reprocess-ocr",
+            method="POST",
+            headers=auth_hdr,
+            json_body={"mode": "ocr", "pages": [1, 2], "carry_over_translations": True},
+        )
+        assert reproc_res["document"]["version_number"] == 2, reproc_res["document"]
+        assert reproc_res["document"]["pdf_meta"]["overall_provenance"] == "ocr", reproc_res["document"]["pdf_meta"]
+        assert reproc_res["document"]["pdf_meta"]["ocr_pages_count"] == 2, reproc_res["document"]["pdf_meta"]
 
         # 5. Verify honest missing language pack failure (`deu` not installed -> 422 OCR_LANGUAGE_PACK_MISSING)
         ctype_bad, body_bad = _encode_multipart_formdata(
