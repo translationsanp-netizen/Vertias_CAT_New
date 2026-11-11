@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { api, downloadAuthenticatedFile } from "../api/client";
 import { useRouter } from "../router";
+import { resolveFormatExtension } from "../types/cat";
 import type { ExportDocxResponse, VerifiedDocumentPreview } from "../types/cat";
 
 interface DocumentPreviewViewProps {
@@ -68,6 +69,8 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
     }
   };
 
+  const docExt = resolveFormatExtension(preview?.format, preview?.filename);
+
   const handleDownloadExport = async () => {
     if (!exportRes) return;
     setDownloading(true);
@@ -75,7 +78,10 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
     try {
       await downloadAuthenticatedFile(exportRes.download_url, {
         fallbackFilename: exportRes.export_filename,
-        expectedExtension: ".docx",
+        expectedExtension: resolveFormatExtension(
+          exportRes.export_format ?? preview?.format,
+          exportRes.export_filename || preview?.filename
+        ),
       });
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Download failed.");
@@ -152,7 +158,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
             onClick={handleExport}
           >
             <FileCheck2 size={14} />{" "}
-            {exporting ? "Reconstructing…" : "Export Validated .docx"}
+            {exporting ? "Reconstructing…" : `Export Validated ${docExt}`}
           </button>
         </div>
       </div>
@@ -162,7 +168,15 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
       {exportRes && (
         <div className="banner banner-success">
           <span>
-            <CheckCircle2 size={14} /> Validated <code>{exportRes.export_filename}</code> ({exportRes.validation.xml_parts_checked} XML parts verified).
+            <CheckCircle2 size={14} /> Validated <code>{exportRes.export_filename}</code> (
+            {(exportRes.validation.xml_parts_checked ??
+              exportRes.validation.checked_xml_parts) !== undefined
+              ? `${
+                  exportRes.validation.xml_parts_checked ??
+                  exportRes.validation.checked_xml_parts
+                } XML parts verified`
+              : "structural integrity verified"}
+            ).
           </span>
           <button
             type="button"
@@ -171,7 +185,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
             disabled={downloading}
             onClick={() => void handleDownloadExport()}
           >
-            <Download size={12} /> Download .docx
+            <Download size={12} /> Download {docExt}
           </button>
         </div>
       )}

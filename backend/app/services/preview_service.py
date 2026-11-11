@@ -79,12 +79,17 @@ def build_verified_document_preview(
             digits = "".join(ch for ch in p_style if ch.isdigit())
             heading_level = int(digits) if digits.isdigit() else 1
             block_kind = "heading"
-        elif loc.get("is_list_item"):
+        elif nd.node_type == "heading":
+            heading_level = 1
+            block_kind = "heading"
+        elif loc.get("is_list_item") or nd.node_type == "list_item":
             block_kind = "list_item"
-        elif loc.get("in_table"):
+        elif loc.get("in_table") or nd.node_type in {"cell", "table_cell"}:
             block_kind = "table_cell"
-        elif loc.get("in_textbox"):
+        elif loc.get("in_textbox") or nd.node_type == "blockquote":
             block_kind = "textbox"
+        elif nd.node_type in {"attribute", "metadata", "json_value"}:
+            block_kind = "paragraph"
 
         seg_items: list[dict[str, Any]] = []
         for s in node_segs:
@@ -141,22 +146,53 @@ def build_verified_document_preview(
             }
         )
 
+    detected_fmt = (sfv.detected_format or doc.format or "docx").strip().lower()
+    format_labels = {
+        "docx": (
+            "Tier 1 — Verified Structural & Formatting Preview: Renders exact logical reading order, "
+            "headings, tables, lists, headers/footers, footnotes, comments, and inline formatting spans "
+            "backed by SHA-256-verified OOXML package metadata. Final pagination is computed by Word/LibreOffice upon opening exported .docx."
+        ),
+        "xlsx": (
+            "Tier 1 — Verified Workbook Grid & Rich-Cell Preview: Renders worksheets in tab order, "
+            "cell coordinates, comments, and rich-text runs backed by SHA-256-verified SpreadsheetML (.xlsx) "
+            "metadata while preserving formulas and styles untouched."
+        ),
+        "pptx": (
+            "Tier 1 — Verified Slide Deck & Speaker Notes Preview: Renders slides in presentation order, "
+            "shapes, DrawingML tables, speaker notes, and inline formatting backed by SHA-256-verified PresentationML (.pptx) metadata."
+        ),
+        "html": (
+            "Tier 1 — Verified HTML5 DOM & Attribute Preview: Renders document metadata, headings, lists, "
+            "tables, inline links/tags, and translatable attributes backed by SHA-256-verified UTF-8 HTML source."
+        ),
+        "xml": (
+            "Tier 1 — Verified Structured XML Preview: Renders mixed-content elements, inline XML tags, "
+            "placeholders, and translatable attributes backed by SHA-256-verified XML source."
+        ),
+        "md": (
+            "Tier 1 — Verified Markdown & Frontmatter Preview: Renders YAML frontmatter, ATX headings, "
+            "lists, blockquotes, GFM tables, and protected code/link spans backed by SHA-256-verified Markdown source."
+        ),
+        "json": (
+            "Tier 1 — Verified Structured JSON Key/Pointer Preview: Renders RFC 6901 JSON Pointer paths, "
+            "developer descriptions, and protected placeholders backed by SHA-256-verified JSON source."
+        ),
+    }
+
     return {
         "document_id": doc.id,
         "source_file_version_id": sfv.id,
         "version_number": sfv.version_number,
         "filename": sfv.logical_filename,
+        "format": detected_fmt,
         "workflow_status": sfv.workflow_status,
         "source_locale": sfv.source_locale,
         "target_locale": sfv.target_locale,
         "source_rtl": is_rtl_locale(sfv.source_locale),
         "target_rtl": is_rtl_locale(sfv.target_locale),
         "fidelity_tier": 1,
-        "fidelity_label": (
-            "Tier 1 — Verified Structural & Formatting Preview: Renders exact logical reading order, "
-            "headings, tables, lists, headers/footers, footnotes, comments, and inline formatting spans "
-            "backed by SHA-256-verified OOXML package metadata. Final pagination is computed by Word/LibreOffice upon opening exported .docx."
-        ),
+        "fidelity_label": format_labels.get(detected_fmt, format_labels["docx"]),
         "artifact_verification": {
             "verified": True,
             "artifact_id": artifact.id,

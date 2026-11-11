@@ -1007,8 +1007,8 @@ def _run_migration_0012_roundtrip_and_constraints(
         "mfa_rate_limit_buckets",
     }
 
-    # 2. Upgrade `0011 -> 0012 (head)` and verify all 7 additive tables + native SQL constraints
-    command.upgrade(cfg, "head")
+    # 2. Upgrade `0011 -> 0012` and verify all 7 additive tables + native SQL constraints
+    command.upgrade(cfg, "0012_p0b_wp4_enterprise_mfa")
     eng_12 = create_db_engine(db_url)
     try:
         with eng_12.connect() as conn:

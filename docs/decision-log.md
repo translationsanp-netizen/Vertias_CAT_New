@@ -96,5 +96,21 @@ Each decision below records context, alternatives evaluated, evidence from *The 
 - **Context:**OmegaT (`GPLv3+`) and `translate-toolkit` (`GPL-3.0-or-later`) were studied in the research report as behavioral references, not permissively licensed libraries (`Report §5.1`, `§5.4`, `§7.1`).
 - **Decision:** Copy zero GPL/AGPL code. Select exclusively permissive, well-maintained libraries for the runtime stack:
   - Backend: `fastapi` (MIT), `uvicorn` (BSD-3), `sqlalchemy` (MIT), `alembic` (MIT), `pydantic` (MIT), `python-multipart` (Apache-2.0), `lxml` (BSD-3), `rapidfuzz` (MIT).
-  - Test-only dependencies: `pytest` (MIT), `httpx` (BSD-3), `python-docx` (MIT — test oracle only).
+  - Test-only dependencies: `pytest` (MIT), `httpx` (BSD-3), `python-docx` (MIT — test oracle only), `openpyxl` (MIT — test oracle only), `python-pptx` (MIT — test oracle only).
   - Frontend: `react` / `react-dom` (MIT), `@tanstack/react-virtual` (MIT), `lucide-react` (ISC), `vite` (MIT), `vitest` / `@testing-library/*` (MIT).
+
+---
+
+## ADR-011: Unified Lossless Multi-Format Filter Architecture (`.xlsx`, `.pptx`, `.html`, `.xml`, `.md`, `.json`)
+
+- **Status:** Accepted (`2026-11-11`, Migration `0013_multiformat_document_pipeline`)
+- **Context:** Post-v1 evaluation compared four deferred roadmap tracks: (1) Multi-format native filters (`XLSX`, `PPTX`, `HTML`, `XML`, `Markdown`, `JSON`), (2) LibreOffice visual rendering sidecar, (3) PDF/OCR pipeline, and (4) cloud MT/LLM gateway. Tracks 2 and 3 require heavy native system binaries (`soffice`, `tesseract`, `poppler`) absent from `python:3.11-slim` and incompatible with Render free/starter memory budgets without paid worker infrastructure; Track 4 requires external paid LLM/MT API keys and egress outside strict air-gapped/tenant policies. Track 1 unlocks immediate localization workflows across spreadsheets, slide decks, web pages, XML bundles, technical docs, and software JSON catalogs for all roles while preserving Render + Neon + Cloudflare Pages (+ R2) deployment architecture intact.
+- **Evidence:** `Report §7`, `§9.6–9.8`, `§11.1–11.4`, `§22.2`, `§24.1`.
+- **Alternatives Considered:**
+  1. *Use `openpyxl` / `python-pptx` / `markdown-it` re-serializers in production:* Rejected for the production write path because high-level Office/Markdown writers normalize styles, strip custom extensions/charts, or reformat untouched code blocks. Instead, `openpyxl` (MIT) and `python-pptx` (MIT) are added strictly to `[project.optional-dependencies].dev` as independent test verification oracles (mirroring `ADR-002`'s treatment of `python-docx`).
+  2. *Mutate `xl/sharedStrings.xml` in-place by shared index:* Rejected (`Report §9.6`) because two cells referencing the same English shared string often require distinct context-specific Dari/Pashto translations; mutating in-place silently corrupts aliased cells across sheets.
+- **Decision:**
+  1. Implement six dedicated format filters (`filters/xlsx`, `filters/pptx`, `filters/html`, `filters/xml`, `filters/markdown`, `filters/json_filter`) behind a unified `filters/registry.py` dispatcher using **only Python stdlib (`zipfile`, `json`, `re`) + hardened `lxml`** in production (`0` extra runtime dependencies).
+  2. Guarantee **100% byte-for-byte identity** on zero-change exports across all 7 formats, de-alias `sharedStrings.xml` per cell `(sheet, cell_ref)` while preserving `<f>` formulas untouched in `.xlsx`, coalesce shattered proofing runs while preserving `<p:sldIdLst>` slide order and media in `.pptx`, preserve `<script>`/`<style>`/`translate="no"` and reconstruct inline + attribute translations via `inline_uid` in `.html`/`.xml`, perform exact line-offset surgery preserving fenced code blocks byte-for-byte in `.md`, and preserve key order, primitive types, indentation, ARB `@meta`, and UTF-8 BOM in `.json`.
+  3. Apply format-native RTL metadata (`<sheetView rightToLeft="1">` in `.xlsx`, `<a:pPr rtl="1">` in `.pptx`, `lang`/`dir="rtl"` in `.html`, `xml:lang` in `.xml`, and `@@locale` in `.json`) when exporting to RTL target locales (`fa-AF`, `prs-AF`, `ps-AF`, `ar`).
+  4. Extend `processing_jobs.ck_jobs_type` and `export_deliveries.ck_deliveries_format` via reversible Alembic migration `0013_multiformat_document_pipeline` verified on both SQLite and PostgreSQL 16.2.

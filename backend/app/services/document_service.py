@@ -43,8 +43,10 @@ from app.domain.tags import (
     render_plain_text,
     validate_target_tags,
 )
+from app.filters.detector import FORMAT_CANONICAL_EXTENSIONS, FORMAT_MEDIA_TYPES
 from app.filters.docx.exporter import NodeExportInput, reconstruct_docx_package
 from app.filters.docx.parser import parse_docx_package
+from app.filters.registry import parse_document_package, reconstruct_document_package
 from app.interchange.xliff import export_document_xliff12
 from app.qa.engine import evaluate_document_inconsistencies, evaluate_segment_qa, normalize_qa_profile
 from app.security.auth import (
@@ -126,7 +128,7 @@ def resolve_document_and_version(
     return doc, sfv
 
 
-def ingest_docx_into_project(
+def ingest_document_into_project(
     session: Session,
     *,
     project_id: str,
@@ -138,8 +140,9 @@ def ingest_docx_into_project(
     store: ArtifactStore,
     settings: Settings,
 ) -> dict[str, Any]:
-    """Validate, parse, segment, and persist a .docx document transactionally.
+    """Validate, parse, segment, and persist a supported native document transactionally.
 
+    Supports `.docx`, `.xlsx`, `.pptx`, `.html`/`.htm`, `.xml`, `.md`/`.markdown`, and `.json`.
     If parsing or validation fails at any stage, partial document/segment state is rolled
     back and a structured failed ProcessingJob record is persisted with stage + error_code.
     """
@@ -175,7 +178,7 @@ def ingest_docx_into_project(
 
     try:
         staged = store.stage_bytes(file_bytes, safe_filename)
-        parsed = parse_docx_package(
+        parsed = parse_document_package(
             staged.temp_path,
             safe_filename,
             source_locale=project.source_locale,
@@ -184,6 +187,8 @@ def ingest_docx_into_project(
             settings=settings,
         )
 
+        source_media_type = FORMAT_MEDIA_TYPES.get(parsed.detected.detected_format, DOCX_MEDIA_TYPE)
+
         # Promote immutable source artifact
         source_artifact = store.promote_staged_blob(
             session,
@@ -191,7 +196,7 @@ def ingest_docx_into_project(
             organisation_id=actor.organisation_id,
             project_id=project.id,
             kind="source",
-            media_type=DOCX_MEDIA_TYPE,
+            media_type=source_media_type,
             lifecycle_state="stored",
         )
         staged = None  # Promoted into permanent immutable store
@@ -232,8 +237,8 @@ def ingest_docx_into_project(
 
         doc_model = DocumentModel(
             source_file_version_id=sfv.id,
-            skeleton_artifact_id=source_artifact.id,  # Original immutable OPC package IS the lossless skeleton
-            format="docx",
+            skeleton_artifact_id=source_artifact.id,  # Original immutable source artifact IS the lossless skeleton
+            format=parsed.detected.detected_format,
             part_inventory_json=parsed.detected.part_inventory,
             warnings_json=parsed.warnings,
             stats_json=parsed.stats,
@@ -468,6 +473,10 @@ def ingest_docx_into_project(
         store.cleanup_staged(staged)
         session.rollback()
         raise
+
+
+# Backward-compatible alias for callers importing `ingest_docx_into_project`
+ingest_docx_into_project = ingest_document_into_project
 
 
 def serialize_project_summaries_batch(
@@ -1071,7 +1080,7 @@ def override_qa_finding(
     }
 
 
-def export_document_docx(
+def export_document_native(
     session: Session,
     *,
     document_id: str,
@@ -1081,13 +1090,14 @@ def export_document_docx(
     store: ArtifactStore,
     settings: Settings,
 ) -> tuple[Artifact, bytes, dict[str, Any]]:
-    """Gate QA, verify source hash, reconstruct .docx, validate OPC package, and persist artifact."""
+    """Gate QA, verify source hash, reconstruct native format deliverable, validate, and persist artifact."""
     doc, sfv = resolve_document_and_version(session, document_id, actor)
 
     source_artifact = session.get(Artifact, sfv.source_artifact_id)
     assert source_artifact is not None
 
     started = utcnow()
+    detected_fmt = (sfv.detected_format or doc.format or "docx").strip().lower()
 
     # Load consistent snapshot of nodes & segments
     nodes = session.scalars(
@@ -1158,23 +1168,26 @@ def export_document_docx(
 
     # Verify and pin immutable source artifact SHA-256 on disk across full package reconstruction
     with store.pinned_verified_path(source_artifact) as verified_src_path:
-        summary = reconstruct_docx_package(
+        summary = reconstruct_document_package(
             verified_src_path,
             export_inputs,
+            detected_format=detected_fmt,
+            filename=sfv.logical_filename,
             target_locale=sfv.target_locale,
             settings=settings,
         )
 
-    stem = sfv.logical_filename.rsplit(".", 1)[0]
-    export_filename = f"{stem}_{sfv.target_locale}.docx"
-    staged_out = store.stage_bytes(summary.docx_bytes, export_filename)
+    stem = sfv.logical_filename.rsplit(".", 1)[0] if "." in sfv.logical_filename else sfv.logical_filename
+    out_ext = summary.canonical_extension or FORMAT_CANONICAL_EXTENSIONS.get(detected_fmt, ".docx")
+    export_filename = f"{stem}_{sfv.target_locale}{out_ext}"
+    staged_out = store.stage_bytes(summary.output_bytes, export_filename)
     export_artifact = store.promote_staged_blob(
         session,
         staged_out,
         organisation_id=actor.organisation_id,
         project_id=sfv.project_id,
         kind="export",
-        media_type=DOCX_MEDIA_TYPE,
+        media_type=summary.media_type,
         lifecycle_state="stored",
     )
 
@@ -1185,10 +1198,10 @@ def export_document_docx(
         document_id=doc.id,
         source_file_version_id=sfv.id,
         artifact_id=export_artifact.id,
-        export_format="docx",
+        export_format=summary.export_format,
         filename=export_filename,
         sha256=export_artifact.sha256,
-        size_bytes=len(summary.docx_bytes),
+        size_bytes=len(summary.output_bytes),
         exported_by=actor.user_id,
         qa_errors_count=0,
         qa_warnings_count=open_warnings_total,
@@ -1200,6 +1213,7 @@ def export_document_docx(
 
     report_meta = {
         "delivery_id": delivery.id,
+        "export_format": summary.export_format,
         "export_artifact_id": export_artifact.id,
         "export_filename": export_filename,
         "export_sha256": export_artifact.sha256,
@@ -1210,11 +1224,18 @@ def export_document_docx(
         "validation": summary.validation_report,
     }
 
+    job_type_name = f"export_{summary.export_format}"
+    audit_action_name = (
+        "document.exported_docx"
+        if summary.export_format == "docx"
+        else f"document.exported_{summary.export_format}"
+    )
+
     job = ProcessingJob(
         organisation_id=actor.organisation_id,
         project_id=sfv.project_id,
         source_file_version_id=sfv.id,
-        job_type="export_docx",
+        job_type=job_type_name,
         state="succeeded",
         current_stage=str(ProcessingStage.COMPLETED),
         attempt_count=1,
@@ -1233,14 +1254,18 @@ def export_document_docx(
         organisation_id=actor.organisation_id,
         project_id=sfv.project_id,
         actor_id=actor.user_id,
-        action="document.exported_docx",
+        action=audit_action_name,
         entity_type="artifact",
         entity_id=export_artifact.id,
         summary=f"Exported validated deliverable '{export_filename}'.",
         metadata=report_meta,
     )
     session.commit()
-    return export_artifact, summary.docx_bytes, report_meta
+    return export_artifact, summary.output_bytes, report_meta
+
+
+# Backward-compatible alias for callers importing `export_document_docx`
+export_document_docx = export_document_native
 
 
 def export_document_xliff_package(

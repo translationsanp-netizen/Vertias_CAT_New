@@ -34,7 +34,13 @@ import {
   formatDeliveryStatusLabel,
   formatLifecycleStageLabel,
 } from "./DeliveryAndHandoverViews";
-import { isOrgAdminRole, isOrgManagerRole } from "../types/cat";
+import {
+  SUPPORTED_SOURCE_ACCEPT,
+  formatExportFormatLabel,
+  isOrgAdminRole,
+  isOrgManagerRole,
+  resolveFormatExtension,
+} from "../types/cat";
 import type {
   ActorSummary,
   DeliveryPackageDto,
@@ -821,12 +827,12 @@ export const ProjectDetailView: React.FC<{
               onClick={() => fileInputRef.current?.click()}
               disabled={Boolean(busyMessage) || project.status === "archived"}
             >
-              <Upload size={14} /> Upload .docx
+              <Upload size={14} /> Upload Document
             </button>
             <input
               ref={fileInputRef}
               type="file"
-              accept=".docx"
+              accept={SUPPORTED_SOURCE_ACCEPT}
               style={{ display: "none" }}
               onChange={(e) => {
                 const f = e.target.files?.[0];
@@ -914,13 +920,10 @@ export const ProjectDetailView: React.FC<{
               }}
             >
               <div style={{ fontWeight: 600, marginBottom: 4 }}>
-                Drop a Microsoft Word <code>.docx</code> file here to parse & segment, or re-upload an updated version to auto-leverage confirmed segments
+                Drop a source document (<code>.docx</code>, <code>.xlsx</code>, <code>.pptx</code>, <code>.html</code>, <code>.xml</code>, <code>.md</code>, or <code>.json</code>) here to parse &amp; segment, or re-upload an updated version to auto-leverage confirmed segments
               </div>
               <div style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 10 }}>
-                Full OOXML structural preservation: headings, tables, merged cells, lists, inline formatting tags, headers/footers, footnotes, and comments.{" "}
-                <span>
-                  (v1 native format: <code>.docx</code> only; <code>.pptx</code>, <code>.xlsx</code>, <code>.idml</code>, and scanned PDF OCR require future format filters.)
-                </span>
+                Lossless multi-format structural preservation: WordprocessingML, Excel workbooks (protecting formulas &amp; styles), PowerPoint slide decks + speaker notes, HTML5 DOM &amp; attributes, XML, CommonMark/GFM Markdown, and structured localization JSON.
               </div>
               <div style={{ display: "inline-flex", gap: 14, flexWrap: "wrap", fontSize: 12 }}>
                 <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
@@ -962,7 +965,7 @@ export const ProjectDetailView: React.FC<{
             <div className="data-table-wrap">
               {project.documents.length === 0 ? (
                 <div className="card-body" style={{ color: "var(--text-secondary)" }}>
-                  No active documents in this project yet. Upload a <code>.docx</code> or click{" "}
+                  No active documents in this project yet. Upload a supported source file (<code>.docx</code>, <code>.xlsx</code>, <code>.pptx</code>, <code>.html</code>, <code>.xml</code>, <code>.md</code>, <code>.json</code>) or click{" "}
                   <strong>Generate Rich Sample DOCX</strong> above.
                 </div>
               ) : (
@@ -984,6 +987,11 @@ export const ProjectDetailView: React.FC<{
                           <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
                             <FileText size={14} style={{ color: "var(--blue-600)" }} />
                             <span>{doc.filename}</span>
+                            {doc.format && (
+                              <span className="badge" style={{ textTransform: "uppercase" }}>
+                                {doc.format}
+                              </span>
+                            )}
                             <span className="badge badge-blue">v{doc.version_number}</span>
                           </div>
                           <div style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 2 }}>
@@ -1860,7 +1868,7 @@ export const ProjectDetailView: React.FC<{
             <div className="card-header">
               <h2 className="card-title">Verified Export & Delivery Packages</h2>
               <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                Distinguishes native reconstructed <code>.docx</code> deliverables from OASIS XLIFF 1.2 interchange packages
+                Distinguishes native reconstructed deliverables (<code>.docx</code>, <code>.xlsx</code>, <code>.pptx</code>, <code>.html</code>, <code>.xml</code>, <code>.md</code>, <code>.json</code>) from OASIS XLIFF 1.2 interchange packages
               </span>
             </div>
             <div className="data-table-wrap">
@@ -1887,13 +1895,11 @@ export const ProjectDetailView: React.FC<{
                         <td>
                           <span
                             className={
-                              d.export_format === "docx" ? "badge badge-blue" : "badge"
+                              d.export_format !== "xliff12" ? "badge badge-blue" : "badge"
                             }
                           >
                             <FileSpreadsheet size={11} />{" "}
-                            {d.export_format === "docx"
-                              ? "Native Word (.docx)"
-                              : "XLIFF 1.2 (.xlf)"}
+                            {formatExportFormatLabel(d.export_format)}
                           </span>
                         </td>
                         <td>
@@ -1913,7 +1919,7 @@ export const ProjectDetailView: React.FC<{
                                 `delivery:${d.id}`,
                                 d.download_url,
                                 d.filename,
-                                d.export_format === "docx" ? ".docx" : ".xlf"
+                                resolveFormatExtension(d.export_format, d.filename)
                               )
                             }
                           >

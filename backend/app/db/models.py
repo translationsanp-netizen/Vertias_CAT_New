@@ -1267,7 +1267,7 @@ class ProcessingJob(Base):
     __tablename__ = "processing_jobs"
     __table_args__ = (
         CheckConstraint(
-            "job_type IN ('ingest','export_docx','export_xliff','tm_import','term_import')",
+            "job_type IN ('ingest','export_docx','export_document','export_xlsx','export_pptx','export_html','export_xml','export_md','export_json','export_xliff','tm_import','term_import')",
             name="ck_jobs_type",
         ),
         CheckConstraint(
@@ -1381,7 +1381,10 @@ class SegmentComment(Base):
 class ExportDelivery(Base):
     __tablename__ = "export_deliveries"
     __table_args__ = (
-        CheckConstraint("export_format IN ('docx','xliff12')", name="ck_deliveries_format"),
+        CheckConstraint(
+            "export_format IN ('docx','xlsx','pptx','html','xml','md','json','xliff12')",
+            name="ck_deliveries_format",
+        ),
         Index("ix_deliveries_project_created", "project_id", "created_at"),
         Index("ix_deliveries_doc_created", "document_id", "created_at"),
     )

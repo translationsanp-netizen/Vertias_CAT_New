@@ -474,24 +474,36 @@ describe.runIf(Boolean(liveOrigin && e2ePassword))(
         });
         await user.click(prepBtns[0]);
 
-        // Select the Increment 2 approved project in the modal project dropdown if needed
+        // Select the Increment 2 approved project in the modal project dropdown once loaded
+        let targetProjValue = "";
+        await waitFor(
+          () => {
+            const projSelect = screen.queryByLabelText(/^Project$/i) as HTMLSelectElement | null;
+            if (projSelect) {
+              const opt = Array.from(projSelect.options).find((o) =>
+                /Increment 2|Review/i.test(o.textContent || "")
+              );
+              expect(opt).toBeDefined();
+              targetProjValue = opt!.value;
+            }
+          },
+          { timeout: 4000 }
+        );
         const projSelect = screen.queryByLabelText(/^Project$/i) as HTMLSelectElement | null;
-        if (projSelect) {
-          const opt = Array.from(projSelect.options).find((o) =>
-            /Increment 2|Review/i.test(o.textContent || "")
-          );
-          if (opt) {
-            await user.selectOptions(projSelect, opt.value);
-          }
+        if (projSelect && targetProjValue) {
+          await user.selectOptions(projSelect, targetProjValue);
         }
 
         // Wait for approved document checkbox to be auto-selected & choose Client Portal Recipient
-        await waitFor(() => {
-          const recipSelect = screen.getByLabelText(
-            /Client Portal Recipient Account/i
-          ) as HTMLSelectElement;
-          expect(recipSelect.options.length).toBeGreaterThan(1);
-        });
+        await waitFor(
+          () => {
+            const recipSelect = screen.getByLabelText(
+              /Client Portal Recipient Account/i
+            ) as HTMLSelectElement;
+            expect(recipSelect.options.length).toBeGreaterThan(1);
+          },
+          { timeout: 4000 }
+        );
         const recipSelect = screen.getByLabelText(
           /Client Portal Recipient Account/i
         ) as HTMLSelectElement;

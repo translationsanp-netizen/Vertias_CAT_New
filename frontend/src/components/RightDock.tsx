@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { api, downloadAuthenticatedFile } from "../api/client";
+import { resolveFormatExtension } from "../types/cat";
 import type {
   ActorSummary,
   DocumentQaSummary,
@@ -47,6 +48,8 @@ interface RightDockProps {
   projectId?: string;
   primaryTmId: string | null;
   documentId: string;
+  documentFormat?: string | null;
+  documentFilename?: string | null;
   currentRole: UserRole;
   quickTermOpen?: boolean;
   onToggleQuickTerm?: (open: boolean) => void;
@@ -66,6 +69,8 @@ export const RightDock: React.FC<RightDockProps> = ({
   projectId,
   primaryTmId,
   documentId,
+  documentFormat,
+  documentFilename,
   currentRole,
   quickTermOpen = false,
   onToggleQuickTerm,
@@ -1215,7 +1220,7 @@ export const RightDock: React.FC<RightDockProps> = ({
                     checked={requireAllConfirmed}
                     onChange={(e) => setRequireAllConfirmed(e.target.checked)}
                   />
-                  Require 100% of segments confirmed before DOCX export
+                  Require 100% of segments confirmed before native export
                 </label>
 
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -1227,7 +1232,12 @@ export const RightDock: React.FC<RightDockProps> = ({
                     onClick={handleExportDocx}
                   >
                     <FileCheck2 size={14} />{" "}
-                    {exporting ? "Reconstructing…" : "Export Reconstructed .docx"}
+                    {exporting
+                      ? "Reconstructing…"
+                      : `Export Reconstructed ${resolveFormatExtension(
+                          documentFormat,
+                          documentFilename
+                        )}`}
                   </button>
                   <button
                     type="button"
@@ -1242,7 +1252,15 @@ export const RightDock: React.FC<RightDockProps> = ({
                 {exportResult && (
                   <div className="banner banner-success" style={{ marginTop: 10, marginBottom: 0, flexDirection: "column" }}>
                     <div style={{ fontWeight: 600 }}>
-                      <CheckCircle2 size={13} /> Validated OOXML Reconstructed ({exportResult.validation.xml_parts_checked} XML parts verified)
+                      <CheckCircle2 size={13} /> Validated Deliverable Reconstructed (
+                      {(exportResult.validation.xml_parts_checked ??
+                        exportResult.validation.checked_xml_parts) !== undefined
+                        ? `${
+                            exportResult.validation.xml_parts_checked ??
+                            exportResult.validation.checked_xml_parts
+                          } XML parts verified`
+                        : "structural integrity verified"}
+                      )
                     </div>
                     <button
                       type="button"
@@ -1254,7 +1272,10 @@ export const RightDock: React.FC<RightDockProps> = ({
                           `docx:${exportResult.download_url}`,
                           exportResult.download_url,
                           exportResult.export_filename,
-                          ".docx"
+                          resolveFormatExtension(
+                            exportResult.export_format ?? documentFormat,
+                            exportResult.export_filename || documentFilename
+                          )
                         )
                       }
                     >
@@ -1303,7 +1324,7 @@ export const RightDock: React.FC<RightDockProps> = ({
                               `ledger:${d.id}`,
                               d.download_url,
                               d.filename,
-                              d.export_format === "docx" ? ".docx" : ".xlf"
+                              resolveFormatExtension(d.export_format, d.filename)
                             )
                           }
                         >

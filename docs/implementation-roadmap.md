@@ -92,8 +92,21 @@ This roadmap translates the phased engineering model from *The Real-World Engine
 
 ---
 
-## Post-v1 Expansion Roadmap (Deferred per `Report §30.2 Phases 6–8`)
-1. **Phase 2 Formats:** `.xlsx` (`sharedStrings.xml` + cell reference tracking, formula protection), `.pptx` (slide relationship order + text overflow warnings), `.html`/`.xml`, `.md`, `.json`.
-2. **Phase 3 Visual Rendering Sidecar:** Sandboxed headless LibreOffice container worker for Tier-2 rendered PDF/image previews with explicit font-availability telemetry (`Report §18.2`).
-3. **Phase 4 Tiered PDF & OCR:** Native PDF coordinate extraction + Tesseract/PaddleOCR worker with page-level provenance (`native` vs `ocr`) and translated-DOCX output tier (`Report §10.2–10.4`).
-4. **Phase 5 Enterprise MT/LLM Gateway:** Tag-token-protected MT provider connectors (Argos offline / Language Weaver / DeepL / LLM) governed by per-project confidentiality policy (`Report §23.1–23.2`).
+## Post-v1 Expansion Roadmap (`Report §30.2 Phases 6–8`)
+
+### Implemented Post-v1 Releases on Repository Baseline
+- **Release 2 Increments 1–3 (`0005`–`0007`):** Multi-TM & Multi-Termbase cascades, batch pre-translation, Find & Replace, segment-AST tracked changes (`propose`/`accept`/`reject`), revision compare & non-destructive audited restore, threaded `@mention` comments, Separation-of-Duties reviewer approval governance, watermarked controlled Delivery Packages (`DLV-YYYY-NNNN` streaming ZIP + SHA-256 `delivery_manifest.json`), and dedicated Client Handover Portal.
+- **Phase 0 Security Hardening (`0008`–`0012`):** Strict RBAC & assignment-level tenant isolation, `platform_admin` governance separation, revocable server-validated Bearer sessions, HMAC login abuse protection, encrypted-outbox password policy/reset, and AES-256-GCM RFC 6238 TOTP MFA + step-up grants.
+- **Post-v1 Phase 2 — Multi-Format Document Pipeline (`0013_multiformat_document_pipeline` — IMPLEMENTED):**
+  - End-to-end native ingestion, deterministic `natural_key` identity, SRX/single-unit segmentation, inline tag & placeholder (`<gN>`, `<xN/>`, `<phN/>`) preservation, Dari/Pashto/Arabic (`fa-AF`, `ps-AF`, `ar`) RTL adaptation, zero-change byte-identity, verified Tier-1 structural preview, native export validation, and multi-format Delivery Package bundling across:
+    1. **Excel OOXML (`.xlsx`):** De-aliased `xl/sharedStrings.xml` + rich-text cell runs + inline strings + comments, strict `<f>` formula protection, hidden-sheet warning/skip policy, RTL `<sheetView rightToLeft="1">`, and 7-layer OPC validation (`filters/xlsx/`).
+    2. **PowerPoint OOXML (`.pptx`):** `<p:sldIdLst>` slide presentation order, coalesced shattered proofing runs, DrawingML tables (`a:tbl`), group shapes (`p:grpSp`), speaker notes (`ppt/notesSlides/`), RTL `<a:pPr rtl="1">`, and byte-identical preservation of slide masters/layouts/themes/media (`filters/pptx/`).
+    3. **HTML5 / XHTML (`.html`, `.htm`):** Full documents & fragments, `<script>`/`<style>`/`translate="no"`/`.notranslate` exclusion, inline paired/void tag blueprints, translatable attributes (`alt`, `title`, `placeholder`, `aria-label`, `<meta content>`), and RTL `lang`/`dir="rtl"` (`filters/html/`).
+    4. **Generic & Localization XML (`.xml`):** Namespaced element & mixed-content extraction, W3C ITS `its:translate="no"` & Android `translatable="false"` support, translatable attribute extraction, and hardened `lxml` reconstruction (`filters/xml/`).
+    5. **CommonMark / GFM Markdown (`.md`, `.markdown`):** Line-offset surgery preserving fenced code blocks and non-translatable YAML keys byte-for-byte while extracting YAML prose frontmatter, ATX headings, lists/task-lists, blockquotes, GFM pipe tables (with `\|` escaping), inline formatting, links/images, and protected backtick code spans (`filters/markdown/`).
+    6. **Structured Localization JSON (`.json`):** RFC 6901 JSON Pointer hierarchy supporting nested key-value JSON, i18next plural suffixes, Flutter ARB (`@key` developer notes preserved untouched, `@@locale` updated on export), and Chrome WebExtension `{message, description}` bundles while preserving key order, non-string types, indentation, and UTF-8 BOM (`filters/json_filter/`).
+
+### Remaining Deferred Post-v1 Roadmap Tracks
+1. **Phase 3 Visual Rendering Sidecar:** Sandboxed headless LibreOffice container worker for Tier-2 rendered PDF/image previews with explicit font-availability telemetry (`Report §18.2`).
+2. **Phase 4 Tiered PDF & OCR:** Native PDF coordinate extraction + Tesseract/PaddleOCR worker with page-level provenance (`native` vs `ocr`) and translated-DOCX output tier (`Report §10.2–10.4`).
+3. **Phase 5 Enterprise MT/LLM Gateway:** Tag-token-protected MT provider connectors (Argos offline / Language Weaver / DeepL / LLM) governed by per-project confidentiality policy (`Report §23.1–23.2`).

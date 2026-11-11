@@ -1,0 +1,201 @@
+"""Unified Multi-Format CAT Filter Registry (`docx`, `xlsx`, `pptx`, `html`, `xml`, `md`, `json`).
+
+Dispatches source document parsing and deterministic native reconstruction across all
+supported CAT formats while enforcing archive/UTF-8/XML security invariants.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from app.config import Settings
+from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
+from app.filters.base import DocumentExportSummary, NodeExportInput
+from app.filters.detector import (
+    FORMAT_CANONICAL_EXTENSIONS,
+    FORMAT_MEDIA_TYPES,
+    SUPPORTED_DOCUMENT_FORMATS,
+    detect_and_validate_document,
+)
+from app.filters.docx.exporter import reconstruct_docx_package
+from app.filters.docx.parser import ParsedDocxResult, parse_docx_package
+from app.filters.html import parse_html_document, reconstruct_html_document
+from app.filters.json_filter import parse_json_document, reconstruct_json_document
+from app.filters.markdown import parse_markdown_document, reconstruct_markdown_document
+from app.filters.pptx import parse_pptx_package, reconstruct_pptx_package
+from app.filters.xlsx import parse_xlsx_package, reconstruct_xlsx_package
+from app.filters.xml import parse_xml_document, reconstruct_xml_document
+from app.segmentation.srx_segmenter import PROFILE_VERSION_DEFAULT
+
+
+def parse_document_package(
+    file_path: Path,
+    filename: str,
+    *,
+    source_locale: str,
+    segmentation_profile_version: str = PROFILE_VERSION_DEFAULT,
+    extraction_options: dict[str, Any] | None = None,
+    settings: Settings,
+) -> ParsedDocxResult:
+    """Detect format, enforce security boundaries, and parse into canonical IDR nodes & segments."""
+    detected = detect_and_validate_document(file_path, filename, settings)
+    fmt = detected.detected_format
+
+    if fmt == "docx":
+        return parse_docx_package(
+            file_path,
+            filename,
+            source_locale=source_locale,
+            segmentation_profile_version=segmentation_profile_version,
+            extraction_options=extraction_options,
+            settings=settings,
+        )
+    if fmt == "xlsx":
+        return parse_xlsx_package(
+            file_path,
+            filename,
+            source_locale=source_locale,
+            segmentation_profile_version=segmentation_profile_version,
+            extraction_options=extraction_options,
+            settings=settings,
+        )
+    if fmt == "pptx":
+        return parse_pptx_package(
+            file_path,
+            filename,
+            source_locale=source_locale,
+            segmentation_profile_version=segmentation_profile_version,
+            extraction_options=extraction_options,
+            settings=settings,
+        )
+    if fmt == "html":
+        return parse_html_document(
+            file_path,
+            filename,
+            source_locale=source_locale,
+            segmentation_profile_version=segmentation_profile_version,
+            extraction_options=extraction_options,
+            settings=settings,
+        )
+    if fmt == "xml":
+        return parse_xml_document(
+            file_path,
+            filename,
+            source_locale=source_locale,
+            segmentation_profile_version=segmentation_profile_version,
+            extraction_options=extraction_options,
+            settings=settings,
+        )
+    if fmt == "md":
+        return parse_markdown_document(
+            file_path,
+            filename,
+            source_locale=source_locale,
+            segmentation_profile_version=segmentation_profile_version,
+            extraction_options=extraction_options,
+            settings=settings,
+        )
+    if fmt == "json":
+        return parse_json_document(
+            file_path,
+            filename,
+            source_locale=source_locale,
+            segmentation_profile_version=segmentation_profile_version,
+            extraction_options=extraction_options,
+            settings=settings,
+        )
+
+    raise CatDomainError(
+        DiagnosticErrorCode.UNSUPPORTED_FORMAT_V1,
+        f"Unsupported document format '{fmt}'.",
+        stage=ProcessingStage.FORMAT_DETECT,
+        diagnostics={"format": fmt, "supported_formats": list(SUPPORTED_DOCUMENT_FORMATS)},
+    )
+
+
+def reconstruct_document_package(
+    source_path: Path,
+    export_nodes: list[NodeExportInput],
+    *,
+    detected_format: str,
+    filename: str,
+    target_locale: str,
+    settings: Settings,
+) -> DocumentExportSummary:
+    """Reconstruct a native deliverable in its original format and run post-export validation."""
+    fmt = detected_format.strip().lower()
+
+    if fmt == "docx":
+        docx_summary = reconstruct_docx_package(
+            source_path,
+            export_nodes,
+            target_locale=target_locale,
+            settings=settings,
+        )
+        return DocumentExportSummary(
+            output_bytes=docx_summary.docx_bytes,
+            export_format="docx",
+            media_type=FORMAT_MEDIA_TYPES["docx"],
+            canonical_extension=".docx",
+            modified_parts=docx_summary.modified_parts,
+            reconstructed_nodes=docx_summary.reconstructed_paragraphs,
+            untouched_parts_count=docx_summary.untouched_parts_count,
+            validation_report=docx_summary.validation_report,
+        )
+    if fmt == "xlsx":
+        return reconstruct_xlsx_package(
+            source_path,
+            export_nodes,
+            target_locale=target_locale,
+            settings=settings,
+        )
+    if fmt == "pptx":
+        return reconstruct_pptx_package(
+            source_path,
+            export_nodes,
+            target_locale=target_locale,
+            settings=settings,
+        )
+    if fmt == "html":
+        return reconstruct_html_document(
+            source_path,
+            export_nodes,
+            filename=filename,
+            target_locale=target_locale,
+            settings=settings,
+        )
+    if fmt == "xml":
+        return reconstruct_xml_document(
+            source_path,
+            export_nodes,
+            filename=filename,
+            target_locale=target_locale,
+            settings=settings,
+        )
+    if fmt == "md":
+        return reconstruct_markdown_document(
+            source_path,
+            export_nodes,
+            filename=filename,
+            target_locale=target_locale,
+            settings=settings,
+        )
+    if fmt == "json":
+        return reconstruct_json_document(
+            source_path,
+            export_nodes,
+            filename=filename,
+            target_locale=target_locale,
+            settings=settings,
+        )
+
+    raise CatDomainError(
+        DiagnosticErrorCode.EXPORT_RECONSTRUCTION_FAILED,
+        f"No native reconstructor registered for document format '{detected_format}'.",
+        stage=ProcessingStage.RECONSTRUCT_DOCUMENT,
+        diagnostics={
+            "format": detected_format,
+            "supported_formats": list(FORMAT_CANONICAL_EXTENSIONS.keys()),
+        },
+    )

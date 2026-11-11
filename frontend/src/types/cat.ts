@@ -225,6 +225,74 @@ export interface SecurityAuditListResponse {
   offset: number;
 }
 
+export type NativeDocumentFormat =
+  | "docx"
+  | "xlsx"
+  | "pptx"
+  | "html"
+  | "xml"
+  | "md"
+  | "json";
+
+export const SUPPORTED_SOURCE_ACCEPT =
+  ".docx,.xlsx,.pptx,.html,.htm,.xml,.md,.markdown,.json";
+
+export function resolveFormatExtension(
+  format?: string | null,
+  filename?: string | null
+): string {
+  const cleanFmt = (format || "").trim().toLowerCase();
+  const lowerName = (filename || "").trim().toLowerCase();
+
+  if (cleanFmt === "xliff12" || cleanFmt === "xliff") return ".xlf";
+  if (cleanFmt === "xlsx") return ".xlsx";
+  if (cleanFmt === "pptx") return ".pptx";
+  if (cleanFmt === "html") return lowerName.endsWith(".htm") ? ".htm" : ".html";
+  if (cleanFmt === "xml") return ".xml";
+  if (cleanFmt === "md") return lowerName.endsWith(".markdown") ? ".markdown" : ".md";
+  if (cleanFmt === "json") return ".json";
+  if (cleanFmt === "docx") return ".docx";
+
+  for (const ext of [
+    ".xlsx",
+    ".pptx",
+    ".html",
+    ".htm",
+    ".xml",
+    ".markdown",
+    ".md",
+    ".json",
+    ".xlf",
+    ".docx",
+  ]) {
+    if (lowerName.endsWith(ext)) return ext;
+  }
+  return ".docx";
+}
+
+export function formatExportFormatLabel(format: string): string {
+  switch ((format || "").trim().toLowerCase()) {
+    case "docx":
+      return "Native Word (.docx)";
+    case "xlsx":
+      return "Native Excel (.xlsx)";
+    case "pptx":
+      return "Native PowerPoint (.pptx)";
+    case "html":
+      return "Native HTML5 (.html)";
+    case "xml":
+      return "Native XML (.xml)";
+    case "md":
+      return "Native Markdown (.md)";
+    case "json":
+      return "Native JSON (.json)";
+    case "xliff12":
+      return "XLIFF 1.2 (.xlf)";
+    default:
+      return format.toUpperCase();
+  }
+}
+
 export function formatUserRoleLabel(role: UserRole | string): string {
   switch (role) {
     case "platform_admin":
@@ -301,6 +369,8 @@ export interface DocumentSummary {
   client_name?: string;
   domain?: string;
   filename: string;
+  format?: NativeDocumentFormat | string;
+  filter_id?: string;
   version_number: number;
   version_state: string;
   workflow_status: DocumentWorkflowStatus;
@@ -772,7 +842,17 @@ export interface VerifiedPreviewBlock {
   part_name: string;
   breadcrumb: string;
   style_name: string | null;
-  block_kind: "paragraph" | "heading" | "list_item" | "table_cell" | "textbox";
+  block_kind:
+    | "paragraph"
+    | "heading"
+    | "list_item"
+    | "table_cell"
+    | "textbox"
+    | "sheet_cell"
+    | "slide_text"
+    | "key_value"
+    | "attribute"
+    | "blockquote";
   heading_level: number | null;
   table_coords: {
     table_index: number;
@@ -808,6 +888,7 @@ export interface VerifiedDocumentPreview {
   source_file_version_id: string;
   version_number: number;
   filename: string;
+  format?: NativeDocumentFormat | string;
   workflow_status: DocumentWorkflowStatus;
   source_locale: string;
   target_locale: string;
@@ -860,16 +941,20 @@ export interface DocumentQaSummary {
 }
 
 export interface ExportDocxResponse {
+  export_format?: NativeDocumentFormat | string;
   export_artifact_id: string;
   export_filename: string;
-  sha256: string;
+  sha256?: string;
+  export_sha256?: string;
   download_url: string;
   validation: {
-    zip_valid: boolean;
-    xml_parts_checked: number;
-    segments_reconstructed: number;
-    untranslated_fallback_segments: number;
-    warnings: string[];
+    valid?: boolean;
+    zip_valid?: boolean;
+    xml_parts_checked?: number;
+    checked_xml_parts?: number;
+    segments_reconstructed?: number;
+    untranslated_fallback_segments?: number;
+    warnings?: string[];
   };
 }
 
@@ -878,7 +963,7 @@ export interface ExportDeliveryItem {
   document_id: string;
   project_id: string;
   artifact_id: string;
-  export_format: "docx" | "xliff12";
+  export_format: NativeDocumentFormat | "xliff12" | string;
   filename: string;
   sha256: string;
   size_bytes: number;

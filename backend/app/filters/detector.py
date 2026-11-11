@@ -1,4 +1,17 @@
-"""OPC package inspection and format detector for DOCX v1.0."""
+"""Multi-format package inspection and format detector for TMU VeritasCAT.
+
+Supports lossless native document formats:
+- `docx` (`.docx` — WordprocessingML OPC)
+- `xlsx` (`.xlsx` — SpreadsheetML OPC)
+- `pptx` (`.pptx` — PresentationML OPC)
+- `html` (`.html`, `.htm` — HTML5 / XHTML DOM)
+- `xml`  (`.xml` — Hardened Generic / Localization XML)
+- `md`   (`.md`, `.markdown` — CommonMark + GFM + Frontmatter)
+- `json` (`.json` — Structured Localization JSON)
+
+Preserves `detect_and_validate_docx` intact for direct WordprocessingML callers while
+exposing `detect_and_validate_document` for unified multi-format ingestion.
+"""
 
 from __future__ import annotations
 
@@ -9,56 +22,113 @@ from typing import Any
 
 from app.config import Settings
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
-from app.security.archive_guard import safe_xml_fromstring, validate_zip_archive_safety
+from app.security.archive_guard import (
+    LEGACY_BINARY_OFFICE_EXTENSIONS,
+    MACRO_EXTENSIONS,
+    OLE2_MAGIC,
+    PDF_MAGIC,
+    safe_xml_fromstring,
+    validate_ooxml_zip_archive_safety,
+    validate_utf8_text_document_safety,
+    validate_zip_archive_safety,
+)
 
 CT_NS = "{http://schemas.openxmlformats.org/package/2006/content-types}"
+
 MACRO_CONTENT_TYPES = {
     "application/vnd.ms-word.document.macroenabled.main+xml",
     "application/vnd.ms-word.template.macroenabledtemplate.main+xml",
+    "application/vnd.ms-excel.sheet.macroenabled.main+xml",
+    "application/vnd.ms-excel.template.macroenabled.main+xml",
+    "application/vnd.ms-powerpoint.presentation.macroenabled.main+xml",
+    "application/vnd.ms-powerpoint.template.macroenabled.main+xml",
+    "application/vnd.ms-powerpoint.slideshow.macroenabled.main+xml",
     "application/vnd.ms-office.vbaproject",
 }
 DOCX_MAIN_CONTENT_TYPES = {
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
 }
+XLSX_MAIN_CONTENT_TYPES = {
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml",
+}
+PPTX_MAIN_CONTENT_TYPES = {
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+    "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml",
+    "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml",
+}
+
 REQUIRED_DOCX_PARTS = {"[Content_Types].xml", "_rels/.rels", "word/document.xml"}
+REQUIRED_XLSX_PARTS = {"[Content_Types].xml", "_rels/.rels", "xl/workbook.xml"}
+REQUIRED_PPTX_PARTS = {"[Content_Types].xml", "_rels/.rels", "ppt/presentation.xml"}
+
+SUPPORTED_DOCUMENT_FORMATS: tuple[str, ...] = (
+    "docx",
+    "xlsx",
+    "pptx",
+    "html",
+    "xml",
+    "md",
+    "json",
+)
+
+FORMAT_MEDIA_TYPES: dict[str, str] = {
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "html": "text/html; charset=utf-8",
+    "xml": "application/xml; charset=utf-8",
+    "md": "text/markdown; charset=utf-8",
+    "json": "application/json; charset=utf-8",
+}
+
+FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
+    "docx": ".docx",
+    "xlsx": ".xlsx",
+    "pptx": ".pptx",
+    "html": ".html",
+    "xml": ".xml",
+    "md": ".md",
+    "json": ".json",
+}
+
+EXTENSION_TO_FORMAT: dict[str, str] = {
+    ".docx": "docx",
+    ".xlsx": "xlsx",
+    ".pptx": "pptx",
+    ".html": "html",
+    ".htm": "html",
+    ".xml": "xml",
+    ".md": "md",
+    ".markdown": "md",
+    ".json": "json",
+}
 
 
 @dataclass(frozen=True)
-class DetectedDocxPackage:
+class DetectedDocumentPackage:
     detected_format: str
     filter_id: str
     filter_version: str
     entry_names: list[str]
     part_inventory: list[dict[str, Any]]
     package_warnings: list[dict[str, Any]]
+    media_type: str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    canonical_extension: str = ".docx"
 
 
-def detect_and_validate_docx(archive_path: Path, filename: str, settings: Settings) -> DetectedDocxPackage:
-    """Validate archive safety and OPC structure for a Word .docx package."""
-    entry_names = validate_zip_archive_safety(archive_path, filename, settings)
-    name_set = set(entry_names)
+# Backward-compatible alias for DOCX callers/tests
+DetectedDocxPackage = DetectedDocumentPackage
 
-    if "xl/workbook.xml" in name_set or "ppt/presentation.xml" in name_set:
-        kind = "xlsx" if "xl/workbook.xml" in name_set else "pptx"
-        raise CatDomainError(
-            DiagnosticErrorCode.UNSUPPORTED_FORMAT_V1,
-            f"Uploaded OOXML package is a '{kind}' file rather than a Word .docx document.",
-            stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
-            recovery_hint="Upload a Word .docx document for v1.0 translation workflows.",
-            diagnostics={"detected_ooxml_package": kind},
-        )
 
-    missing_required = sorted(REQUIRED_DOCX_PARTS - name_set)
-    if missing_required:
-        raise CatDomainError(
-            DiagnosticErrorCode.DOCX_MISSING_REQUIRED_PART,
-            f"Malformed .docx package is missing required OPC part(s): {', '.join(missing_required)}.",
-            stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
-            recovery_hint="Ensure the file is a valid Word .docx archive containing word/document.xml.",
-            diagnostics={"missing_parts": missing_required},
-        )
-
+def _inspect_opc_content_types_and_inventory(
+    archive_path: Path,
+    *,
+    expected_main_types: set[str],
+    expected_label: str,
+    settings: Settings,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     warnings: list[dict[str, Any]] = []
     part_inventory: list[dict[str, Any]] = []
 
@@ -69,7 +139,7 @@ def detect_and_validate_docx(archive_path: Path, filename: str, settings: Settin
             max_bytes=settings.max_single_xml_bytes,
             max_depth=settings.max_xml_depth,
         )
-        found_docx_main = False
+        found_main = False
         for elem in ct_root:
             ctype = (elem.attrib.get("ContentType") or "").strip().lower()
             if ctype in MACRO_CONTENT_TYPES:
@@ -77,19 +147,18 @@ def detect_and_validate_docx(archive_path: Path, filename: str, settings: Settin
                     DiagnosticErrorCode.MACRO_FORMAT_DISALLOWED,
                     "Macro-enabled content type detected inside [Content_Types].xml.",
                     stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
-                    recovery_hint="Save the document as a standard macro-free .docx file.",
+                    recovery_hint=f"Save the document as a standard macro-free {expected_label} file.",
                 )
-            if ctype in DOCX_MAIN_CONTENT_TYPES:
-                found_docx_main = True
+            if ctype in expected_main_types:
+                found_main = True
 
-        if not found_docx_main:
+        if not found_main:
             raise CatDomainError(
                 DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,
-                "[Content_Types].xml does not declare a WordprocessingML main document part.",
+                f"[Content_Types].xml does not declare a {expected_label} main document part.",
                 stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
             )
 
-        # Validate _rels/.rels XML syntax upfront
         safe_xml_fromstring(
             zf.read("_rels/.rels"),
             "_rels/.rels",
@@ -108,28 +177,62 @@ def detect_and_validate_docx(archive_path: Path, filename: str, settings: Settin
                     "compress_size": info.compress_size,
                 }
             )
-            if pname.startswith("word/charts/") and pname.endswith(".xml"):
+            if pname.startswith(("word/charts/", "xl/charts/", "ppt/charts/")) and pname.endswith(".xml"):
                 warnings.append(
                     {
                         "code": "UNTRANSLATED_EMBEDDED_CHART",
                         "part_name": pname,
                         "message": (
                             f"Embedded chart part '{pname}' will be preserved byte-for-byte "
-                            "(chart XML extraction is outside v1.0 scope)."
+                            "(chart XML series extraction is preserved without mutation)."
                         ),
                     }
                 )
-            elif pname.startswith("word/diagrams/") and pname.endswith(".xml"):
+            elif pname.startswith(("word/diagrams/", "xl/diagrams/", "ppt/diagrams/")) and pname.endswith(".xml"):
                 warnings.append(
                     {
                         "code": "UNTRANSLATED_SMARTART_DIAGRAM",
                         "part_name": pname,
                         "message": (
-                            f"SmartArt diagram part '{pname}' will be preserved byte-for-byte "
-                            "(diagram extraction is outside v1.0 scope)."
+                            f"SmartArt diagram part '{pname}' will be preserved byte-for-byte."
                         ),
                     }
                 )
+
+    return part_inventory, warnings
+
+
+def detect_and_validate_docx(archive_path: Path, filename: str, settings: Settings) -> DetectedDocxPackage:
+    """Validate archive safety and OPC structure for a Word .docx package."""
+    entry_names = validate_zip_archive_safety(archive_path, filename, settings)
+    name_set = set(entry_names)
+
+    if "xl/workbook.xml" in name_set or "ppt/presentation.xml" in name_set:
+        kind = "xlsx" if "xl/workbook.xml" in name_set else "pptx"
+        raise CatDomainError(
+            DiagnosticErrorCode.UNSUPPORTED_FORMAT_V1,
+            f"Uploaded OOXML package is a '{kind}' file rather than a Word .docx document.",
+            stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
+            recovery_hint="Upload a Word .docx document or use a matching file extension (.xlsx / .pptx).",
+            diagnostics={"detected_ooxml_package": kind},
+        )
+
+    missing_required = sorted(REQUIRED_DOCX_PARTS - name_set)
+    if missing_required:
+        raise CatDomainError(
+            DiagnosticErrorCode.DOCX_MISSING_REQUIRED_PART,
+            f"Malformed .docx package is missing required OPC part(s): {', '.join(missing_required)}.",
+            stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
+            recovery_hint="Ensure the file is a valid Word .docx archive containing word/document.xml.",
+            diagnostics={"missing_parts": missing_required},
+        )
+
+    part_inventory, warnings = _inspect_opc_content_types_and_inventory(
+        archive_path,
+        expected_main_types=DOCX_MAIN_CONTENT_TYPES,
+        expected_label="WordprocessingML (.docx)",
+        settings=settings,
+    )
 
     return DetectedDocxPackage(
         detected_format="docx",
@@ -138,4 +241,215 @@ def detect_and_validate_docx(archive_path: Path, filename: str, settings: Settin
         entry_names=entry_names,
         part_inventory=part_inventory,
         package_warnings=warnings,
+        media_type=FORMAT_MEDIA_TYPES["docx"],
+        canonical_extension=".docx",
+    )
+
+
+def detect_and_validate_xlsx(archive_path: Path, filename: str, settings: Settings) -> DetectedDocumentPackage:
+    """Validate archive safety and OPC structure for an Excel .xlsx workbook."""
+    entry_names = validate_ooxml_zip_archive_safety(archive_path, filename, settings)
+    name_set = set(entry_names)
+
+    if "word/document.xml" in name_set or "ppt/presentation.xml" in name_set:
+        actual = "docx" if "word/document.xml" in name_set else "pptx"
+        raise CatDomainError(
+            DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,
+            f"Uploaded '{filename}' has a '.xlsx' extension, but its OPC structure is '{actual}'.",
+            stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
+            recovery_hint=f"Rename or re-save the file with the matching '.{actual}' extension.",
+            diagnostics={"detected_ooxml_package": actual},
+        )
+
+    missing_required = sorted(REQUIRED_XLSX_PARTS - name_set)
+    if missing_required:
+        raise CatDomainError(
+            DiagnosticErrorCode.PACKAGE_MISSING_REQUIRED_PART,
+            f"Malformed .xlsx package is missing required OPC part(s): {', '.join(missing_required)}.",
+            stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
+            recovery_hint="Ensure the file is a valid Excel .xlsx workbook containing xl/workbook.xml.",
+            diagnostics={"missing_parts": missing_required},
+        )
+
+    part_inventory, warnings = _inspect_opc_content_types_and_inventory(
+        archive_path,
+        expected_main_types=XLSX_MAIN_CONTENT_TYPES,
+        expected_label="SpreadsheetML (.xlsx)",
+        settings=settings,
+    )
+
+    return DetectedDocumentPackage(
+        detected_format="xlsx",
+        filter_id="xlsx-ooxml-direct",
+        filter_version="1.0.0",
+        entry_names=entry_names,
+        part_inventory=part_inventory,
+        package_warnings=warnings,
+        media_type=FORMAT_MEDIA_TYPES["xlsx"],
+        canonical_extension=".xlsx",
+    )
+
+
+def detect_and_validate_pptx(archive_path: Path, filename: str, settings: Settings) -> DetectedDocumentPackage:
+    """Validate archive safety and OPC structure for a PowerPoint .pptx presentation."""
+    entry_names = validate_ooxml_zip_archive_safety(archive_path, filename, settings)
+    name_set = set(entry_names)
+
+    if "word/document.xml" in name_set or "xl/workbook.xml" in name_set:
+        actual = "docx" if "word/document.xml" in name_set else "xlsx"
+        raise CatDomainError(
+            DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,
+            f"Uploaded '{filename}' has a '.pptx' extension, but its OPC structure is '{actual}'.",
+            stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
+            recovery_hint=f"Rename or re-save the file with the matching '.{actual}' extension.",
+            diagnostics={"detected_ooxml_package": actual},
+        )
+
+    missing_required = sorted(REQUIRED_PPTX_PARTS - name_set)
+    if missing_required:
+        raise CatDomainError(
+            DiagnosticErrorCode.PACKAGE_MISSING_REQUIRED_PART,
+            f"Malformed .pptx package is missing required OPC part(s): {', '.join(missing_required)}.",
+            stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
+            recovery_hint="Ensure the file is a valid PowerPoint .pptx presentation containing ppt/presentation.xml.",
+            diagnostics={"missing_parts": missing_required},
+        )
+
+    part_inventory, warnings = _inspect_opc_content_types_and_inventory(
+        archive_path,
+        expected_main_types=PPTX_MAIN_CONTENT_TYPES,
+        expected_label="PresentationML (.pptx)",
+        settings=settings,
+    )
+
+    return DetectedDocumentPackage(
+        detected_format="pptx",
+        filter_id="pptx-ooxml-direct",
+        filter_version="1.0.0",
+        entry_names=entry_names,
+        part_inventory=part_inventory,
+        package_warnings=warnings,
+        media_type=FORMAT_MEDIA_TYPES["pptx"],
+        canonical_extension=".pptx",
+    )
+
+
+def detect_and_validate_document(
+    file_path: Path,
+    filename: str,
+    settings: Settings,
+) -> DetectedDocumentPackage:
+    """Unified multi-format detector and security gate for all supported CAT source formats."""
+    ext = Path(filename).suffix.lower()
+
+    if ext in MACRO_EXTENSIONS:
+        raise CatDomainError(
+            DiagnosticErrorCode.MACRO_FORMAT_DISALLOWED,
+            f"Macro-enabled Office files ({ext}) are rejected by security policy.",
+            stage=ProcessingStage.FORMAT_DETECT,
+            recovery_hint="Save the file without macros as .docx, .xlsx, or .pptx and upload again.",
+            diagnostics={"filename": filename, "extension": ext},
+        )
+
+    if ext in LEGACY_BINARY_OFFICE_EXTENSIONS:
+        raise CatDomainError(
+            DiagnosticErrorCode.LEGACY_BINARY_DOC_UNSUPPORTED,
+            f"Legacy binary Office format ({ext}) is not supported directly.",
+            stage=ProcessingStage.FORMAT_DETECT,
+            recovery_hint="Open the file in Office/LibreOffice and save as .docx, .xlsx, or .pptx before uploading.",
+            diagnostics={"filename": filename, "extension": ext},
+        )
+
+    with file_path.open("rb") as f:
+        header = f.read(16)
+
+    if header.startswith(OLE2_MAGIC):
+        raise CatDomainError(
+            DiagnosticErrorCode.LEGACY_BINARY_DOC_UNSUPPORTED,
+            "Uploaded file is a legacy OLE2 binary Office document rather than a supported modern format.",
+            stage=ProcessingStage.FORMAT_DETECT,
+            recovery_hint="Save the document as .docx, .xlsx, or .pptx before uploading.",
+            diagnostics={"filename": filename, "extension": ext},
+        )
+
+    if ext not in EXTENSION_TO_FORMAT:
+        if header.startswith(PDF_MAGIC) or ext == ".pdf":
+            raise CatDomainError(
+                DiagnosticErrorCode.UNSUPPORTED_FORMAT_V1,
+                "PDF documents require layout/OCR conversion and are not ingested as direct lossless CAT skeletons.",
+                stage=ProcessingStage.FORMAT_DETECT,
+                recovery_hint=(
+                    "Convert the PDF to an editable .docx source document first, or upload one of the supported "
+                    "native formats (.docx, .xlsx, .pptx, .html, .xml, .md, .json)."
+                ),
+                diagnostics={"filename": filename, "extension": ext or ".pdf"},
+            )
+        raise CatDomainError(
+            DiagnosticErrorCode.UNSUPPORTED_FORMAT_V1,
+            f"File extension '{ext or '(none)'}' is not a supported CAT source document format.",
+            stage=ProcessingStage.FORMAT_DETECT,
+            recovery_hint="Supported native formats: .docx, .xlsx, .pptx, .html, .xml, .md, and .json.",
+            diagnostics={
+                "filename": filename,
+                "extension": ext,
+                "supported_formats": list(SUPPORTED_DOCUMENT_FORMATS),
+            },
+        )
+
+    fmt = EXTENSION_TO_FORMAT[ext]
+    if fmt == "docx":
+        # Check cross-OOXML mismatch clearly for multi-format users
+        entry_names = validate_ooxml_zip_archive_safety(file_path, filename, settings)
+        name_set = set(entry_names)
+        if "xl/workbook.xml" in name_set or "ppt/presentation.xml" in name_set:
+            actual = "xlsx" if "xl/workbook.xml" in name_set else "pptx"
+            raise CatDomainError(
+                DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,
+                f"Uploaded '{filename}' has a '.docx' extension, but its OPC structure is '{actual}'.",
+                stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
+                recovery_hint=f"Rename the file with a '.{actual}' extension before uploading.",
+                diagnostics={"detected_ooxml_package": actual},
+            )
+        return detect_and_validate_docx(file_path, filename, settings)
+    if fmt == "xlsx":
+        return detect_and_validate_xlsx(file_path, filename, settings)
+    if fmt == "pptx":
+        return detect_and_validate_pptx(file_path, filename, settings)
+
+    # Text-based native formats: html, xml, md, json
+    _text, _had_bom, raw = validate_utf8_text_document_safety(
+        file_path,
+        filename,
+        settings,
+        check_html_dtd=(fmt == "html"),
+    )
+    if fmt == "xml":
+        safe_xml_fromstring(
+            raw[3:] if raw.startswith(b"\xef\xbb\xbf") else raw,
+            filename,
+            max_bytes=settings.max_single_xml_bytes,
+            max_depth=settings.max_xml_depth,
+        )
+
+    filter_ids = {
+        "html": "html-dom-v1",
+        "xml": "xml-lxml-v1",
+        "md": "markdown-ast-v1",
+        "json": "json-structured-v1",
+    }
+    return DetectedDocumentPackage(
+        detected_format=fmt,
+        filter_id=filter_ids[fmt],
+        filter_version="1.0.0",
+        entry_names=[filename],
+        part_inventory=[
+            {
+                "part_name": filename,
+                "size_bytes": len(raw),
+                "compress_size": len(raw),
+            }
+        ],
+        package_warnings=[],
+        media_type=FORMAT_MEDIA_TYPES[fmt],
+        canonical_extension=FORMAT_CANONICAL_EXTENSIONS[fmt],
     )
