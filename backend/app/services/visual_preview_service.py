@@ -190,6 +190,25 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, dict[str, Any]] = {
     },
 }
 
+_PDF_DIRECT_SOURCE_CAPABILITY: dict[str, Any] = {
+    "format": "pdf",
+    "support_status": "unsupported",
+    "supported": False,
+    "canonical_extension": ".docx",
+    "pdf_export_filter": None,
+    "adapter_id": None,
+    "fidelity_tier": None,
+    "fidelity_label": "Direct PDF Source Page Context Active (Deliverable: Reflowed Translated-DOCX)",
+    "honest_explanation": (
+        "PDF source pages are rendered directly in the PDF Source Page Context viewer via bounded PDFium "
+        "rasterization with bounding-box overlays — no LibreOffice sidecar is required. Translated output "
+        "is delivered as an editable reflowed Translated-DOCX (.docx), not a pixel-identical PDF replica."
+    ),
+    "security_notes": [
+        "Immutable source PDF is verified via SHA-256 and never overwritten; active scripts/actions are ignored.",
+    ],
+}
+
 
 def get_backend_visual_format_capability(fmt: str) -> dict[str, Any]:
     norm = (fmt or "").strip().lower().lstrip(".")
@@ -197,6 +216,8 @@ def get_backend_visual_format_capability(fmt: str) -> dict[str, Any]:
         norm = "md"
     elif norm == "htm":
         norm = "html"
+    if norm == "pdf":
+        return dict(_PDF_DIRECT_SOURCE_CAPABILITY)
     cap = VISUAL_FORMAT_CAPABILITY_MATRIX.get(norm)
     if cap is not None:
         return dict(cap)

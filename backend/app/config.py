@@ -267,6 +267,27 @@ class Settings(BaseSettings):
     render_worker_poll_seconds: float = 0.75
     render_worker_stale_running_seconds: int = 120
 
+    # Phase 4 Tiered PDF Extraction & Isolated OCR Worker configuration (Report §10.1–10.4)
+    max_pdf_pages: int = 150
+    max_pdf_page_dimension_pt: float = 14400.0  # 200 inches PDF 1.7 ceiling
+    max_pdf_objects: int = 50_000
+    max_pdf_decompressed_bytes: int = 100 * 1024 * 1024  # 100 MiB total PDF stream expansion cap
+    max_pdf_single_stream_bytes: int = 32 * 1024 * 1024  # 32 MiB single PDF stream expansion cap
+    max_pdf_stream_compression_ratio: float = 150.0
+    max_pdf_images_total: int = 1_000
+    max_pdf_image_pixels: int = 36_000_000  # e.g. 6000x6000 px max single embedded image
+    max_pdf_page_preview_dpi: int = 132
+    max_pdf_page_preview_dimension_px: int = 2_200
+    pdf_low_text_char_threshold: int = 32  # Pages below this char count with large image coverage -> OCR candidate
+    pdf_scan_image_coverage_threshold: float = 0.35
+    pdf_ocr_low_confidence_threshold: float = 70.0  # Warn translators below 70% mean OCR confidence
+
+    ocr_worker_url: str = ""
+    ocr_worker_shared_token: str = ""
+    ocr_worker_timeout_seconds: float = 45.0
+    ocr_worker_default_dpi: int = 200
+    ocr_worker_max_pages_per_request: int = 25
+
     # Default standalone tenant/user bootstrap
     default_org_id: str = "00000000-0000-4000-8000-000000000001"
     default_org_slug: str = "tmu-standalone"
@@ -995,6 +1016,13 @@ class Settings(BaseSettings):
                     raise ValueError(
                         f"Refusing to start in '{self.environment}' with configured TMU_CAT_RENDER_SIDECAR_URL "
                         "and missing, placeholder, or short TMU_CAT_RENDER_SIDECAR_SHARED_TOKEN "
+                        "(minimum 32 random characters required)."
+                    )
+            if self.ocr_worker_url.strip():
+                if self._is_placeholder_or_weak_secret(self.ocr_worker_shared_token):
+                    raise ValueError(
+                        f"Refusing to start in '{self.environment}' with configured TMU_CAT_OCR_WORKER_URL "
+                        "and missing, placeholder, or short TMU_CAT_OCR_WORKER_SHARED_TOKEN "
                         "(minimum 32 random characters required)."
                     )
 

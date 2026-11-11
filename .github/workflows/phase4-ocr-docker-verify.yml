@@ -1,0 +1,67 @@
+name: Phase 4 Docker & Isolated Tesseract OCR Verification
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  docker-ocr-runtime-verify:
+    name: Isolated Docker + Tesseract 5 OCR (eng/fas/pus/ara) Runtime Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+
+      - name: Run static OCR Compose & volume safety checks
+        run: ./scripts/verify_ocr_docker.sh --check-static
+
+      - name: Install OpenType shaping tools for synthetic RTL scan fixture generation
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pango1.0-tools \
+            fonts-noto-core \
+            fonts-dejavu-core
+          python3 -m venv /tmp/ocr-verify-venv
+          /tmp/ocr-verify-venv/bin/pip install --quiet "pillow>=10.4.0" "pypdf>=4.3.0"
+
+      - name: Build isolated Docker OCR stack & verify live Tesseract 5 eng/fas/pus/ara recognition
+        run: |
+          set -o pipefail
+          PYTHON_VERIFY_BIN="/tmp/ocr-verify-venv/bin/python" \
+            ./scripts/verify_ocr_docker.sh 2>&1 | tee /tmp/phase4_ocr_docker_verify.log
+
+      - name: Publish live OCR verification evidence summary
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os, pathlib
+          p = pathlib.Path("/tmp/phase4_ocr_docker_verify.log")
+          if p.is_file():
+              raw = p.read_text(encoding="utf-8", errors="replace")
+              kept = [
+                  ln for ln in raw.splitlines()
+                  if not ln.startswith("#") and not ln.strip().startswith("=>")
+              ]
+              tail_txt = "\n".join(kept[-220:])
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as sf:
+                      sf.write("## Phase 4 Isolated Docker + Tesseract 5 OCR Runtime Evidence\n\n```text\n")
+                      sf.write(tail_txt)
+                      sf.write("\n```\n")
+              chunk_size = 3400
+              for idx in range(0, len(tail_txt), chunk_size):
+                  part = tail_txt[idx : idx + chunk_size]
+                  escaped = part.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  part_no = (idx // chunk_size) + 1
+                  print(f"::notice title=Phase4OcrRuntimeVerificationEvidence_Part{part_no}::{escaped}")
+          PY

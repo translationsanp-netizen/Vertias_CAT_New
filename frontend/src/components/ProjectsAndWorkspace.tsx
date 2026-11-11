@@ -46,6 +46,7 @@ import type {
   DeliveryPackageDto,
   DocumentLeverageAnalysis,
   ExportDeliveryItem,
+  PdfExtractionMode,
   ProjectClientAccessResponse,
   ProjectDetail,
   ProjectSummary,
@@ -578,6 +579,8 @@ export const ProjectDetailView: React.FC<{
   const [extractFootnotes, setExtractFootnotes] = useState(true);
   const [extractComments, setExtractComments] = useState(true);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [pdfExtractionMode, setPdfExtractionMode] = useState<PdfExtractionMode>("auto");
+  const [pdfOcrLanguages, setPdfOcrLanguages] = useState<string>("");
 
   // Quick terminology form
   const [srcTerm, setSrcTerm] = useState("");
@@ -709,10 +712,19 @@ export const ProjectDetailView: React.FC<{
     setBusyMessage(`Ingesting & validating '${file.name}'…`);
     setError(null);
     try {
+      const isPdf = file.name.toLowerCase().endsWith(".pdf");
       const doc = await api.uploadDocument(projectId, file, {
         translate_headers_footers: extractHeaders,
         translate_footnotes: extractFootnotes,
         translate_comments: extractComments,
+        pdf_extraction_mode: isPdf ? pdfExtractionMode : undefined,
+        ocr_languages:
+          isPdf && pdfOcrLanguages.trim()
+            ? pdfOcrLanguages
+                .split(",")
+                .map((s) => s.trim().toLowerCase())
+                .filter(Boolean)
+            : undefined,
       });
       await load();
       navigate(`/projects/${projectId}/documents/${doc.id}/editor`);
@@ -920,12 +932,12 @@ export const ProjectDetailView: React.FC<{
               }}
             >
               <div style={{ fontWeight: 600, marginBottom: 4 }}>
-                Drop a source document (<code>.docx</code>, <code>.xlsx</code>, <code>.pptx</code>, <code>.html</code>, <code>.xml</code>, <code>.md</code>, or <code>.json</code>) here to parse &amp; segment, or re-upload an updated version to auto-leverage confirmed segments
+                Drop a source document (<code>.docx</code>, <code>.xlsx</code>, <code>.pptx</code>, <code>.html</code>, <code>.xml</code>, <code>.md</code>, <code>.json</code>, or <code>.pdf</code>) here to parse &amp; segment, or re-upload an updated version to auto-leverage confirmed segments
               </div>
               <div style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 10 }}>
-                Lossless multi-format structural preservation: WordprocessingML, Excel workbooks (protecting formulas &amp; styles), PowerPoint slide decks + speaker notes, HTML5 DOM &amp; attributes, XML, CommonMark/GFM Markdown, and structured localization JSON.
+                Lossless multi-format preservation (OOXML, HTML5, XML, Markdown, JSON) plus Tiered PDF Extraction (Native embedded text, isolated OCR, or per-page Hybrid) delivering an editable Reflowed Translated-DOCX while keeping the source PDF immutable.
               </div>
-              <div style={{ display: "inline-flex", gap: 14, flexWrap: "wrap", fontSize: 12 }}>
+              <div style={{ display: "inline-flex", gap: 14, flexWrap: "wrap", fontSize: 12, alignItems: "center" }}>
                 <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                   <input
                     type="checkbox"
@@ -950,6 +962,34 @@ export const ProjectDetailView: React.FC<{
                   />
                   Extract Document Comments
                 </label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <span>PDF Tier:</span>
+                  <select
+                    aria-label="PDF extraction tier"
+                    data-testid="upload-pdf-extraction-mode"
+                    className="select"
+                    style={{ height: 26, fontSize: 11.5, width: 175 }}
+                    value={pdfExtractionMode}
+                    onChange={(e) => setPdfExtractionMode(e.target.value as PdfExtractionMode)}
+                  >
+                    <option value="auto">Auto (Native → OCR Hybrid)</option>
+                    <option value="native">Tier 1: Native Text Only</option>
+                    <option value="hybrid">Tier 3: Hybrid Per-Page</option>
+                    <option value="ocr">Tier 2: Force Isolated OCR</option>
+                  </select>
+                </label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <span>OCR Langs:</span>
+                  <input
+                    aria-label="OCR language packs"
+                    data-testid="upload-pdf-ocr-languages"
+                    className="input"
+                    style={{ height: 26, fontSize: 11.5, width: 125 }}
+                    placeholder="auto (eng,fas,pus)"
+                    value={pdfOcrLanguages}
+                    onChange={(e) => setPdfOcrLanguages(e.target.value)}
+                  />
+                </label>
               </div>
             </div>
           )}
@@ -963,9 +1003,9 @@ export const ProjectDetailView: React.FC<{
               </span>
             </div>
             <div className="data-table-wrap">
-              {project.documents.length === 0 ? (
+                {project.documents.length === 0 ? (
                 <div className="card-body" style={{ color: "var(--text-secondary)" }}>
-                  No active documents in this project yet. Upload a supported source file (<code>.docx</code>, <code>.xlsx</code>, <code>.pptx</code>, <code>.html</code>, <code>.xml</code>, <code>.md</code>, <code>.json</code>) or click{" "}
+                  No active documents in this project yet. Upload a supported source file (<code>.docx</code>, <code>.xlsx</code>, <code>.pptx</code>, <code>.html</code>, <code>.xml</code>, <code>.md</code>, <code>.json</code>, <code>.pdf</code>) or click{" "}
                   <strong>Generate Rich Sample DOCX</strong> above.
                 </div>
               ) : (
@@ -984,12 +1024,31 @@ export const ProjectDetailView: React.FC<{
                     {project.documents.map((doc) => (
                       <tr key={doc.id}>
                         <td>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, flexWrap: "wrap" }}>
                             <FileText size={14} style={{ color: "var(--blue-600)" }} />
                             <span>{doc.filename}</span>
                             {doc.format && (
                               <span className="badge" style={{ textTransform: "uppercase" }}>
                                 {doc.format}
+                              </span>
+                            )}
+                            {doc.pdf_meta && (
+                              <span
+                                className={
+                                  doc.pdf_meta.overall_provenance === "ocr" ||
+                                  doc.pdf_meta.overall_provenance === "hybrid"
+                                    ? "badge badge-warning"
+                                    : "badge badge-success"
+                                }
+                                data-testid={`doc-pdf-provenance-${doc.id}`}
+                                title="PDF extraction provenance and deliverable tier"
+                              >
+                                {doc.pdf_meta.page_count}p ·{" "}
+                                {String(doc.pdf_meta.overall_provenance).toUpperCase()}
+                                {doc.pdf_meta.ocr_confidence_mean != null
+                                  ? ` (${Math.round(doc.pdf_meta.ocr_confidence_mean)}% OCR)`
+                                  : ""}{" "}
+                                → DOCX
                               </span>
                             )}
                             <span className="badge badge-blue">v{doc.version_number}</span>

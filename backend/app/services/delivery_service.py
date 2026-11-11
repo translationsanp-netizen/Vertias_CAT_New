@@ -35,6 +35,7 @@ from app.db.models import (
     ExportDelivery,
     Notification,
     Organisation,
+    PdfDocumentPage,
     ProcessingJob,
     Project,
     ProjectClientMembership,
@@ -1641,6 +1642,20 @@ def authorize_artifact_download(
             for vp in vp_renders:
                 sfv = session.get(SourceFileVersion, vp.source_file_version_id)
                 proj = session.get(Project, vp.project_id)
+                if sfv is not None and proj is not None and is_sfv_accessible_to_actor(sfv, proj, actor):
+                    return
+
+            pdf_pages = list(
+                session.scalars(
+                    select(PdfDocumentPage).where(
+                        PdfDocumentPage.organisation_id == actor.organisation_id,
+                        PdfDocumentPage.preview_image_artifact_id == artifact.id,
+                    )
+                ).all()
+            )
+            for pp in pdf_pages:
+                sfv = session.get(SourceFileVersion, pp.source_file_version_id)
+                proj = session.get(Project, pp.project_id)
                 if sfv is not None and proj is not None and is_sfv_accessible_to_actor(sfv, proj, actor):
                     return
 

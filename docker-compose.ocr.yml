@@ -1,0 +1,73 @@
+# ==============================================================================
+# Local Multi-Container Stack: TMU CAT Studio API + Isolated Tesseract OCR Worker
+# ==============================================================================
+# Usage:
+#   TMU_OCR_SHARED_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')" \
+#     docker compose -f docker-compose.ocr.yml up --build
+#
+# Security & cost design:
+# - Keeps Tesseract 5 + language traineddata (`eng`, `fas`, `pus`, `ara`) OUT of
+#   the 512 MiB Render API container.
+# - Runs `tmu-ocr-worker` as non-root `10002:10002` with `read_only: true`,
+#   `cap_drop: [ALL]`, `no-new-privileges:true`, and `internal: true` network.
+# ==============================================================================
+
+services:
+  tmu-cat-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${TMU_CAT_API_HOST_PORT:-8000}:8000"
+    environment:
+      TMU_CAT_ENVIRONMENT: development
+      TMU_CAT_DATABASE_URL: sqlite:////var/data/tmu_cat.db
+      TMU_CAT_STORAGE_ROOT: /var/data/artifacts
+      TMU_CAT_OCR_WORKER_URL: "http://tmu-ocr-worker:8095"
+      TMU_CAT_OCR_WORKER_SHARED_TOKEN: "${TMU_OCR_SHARED_SECRET:-dev-local-ocr-worker-secret-change-me-32chars}"
+      TMU_CAT_RENDER_WORKER_ENABLED: "false"
+    volumes:
+      - ${TMU_CAT_DATA_MOUNT:-tmu_cat_ocr_local_data}:/var/data
+    networks:
+      - public_ingress
+      - ocr_internal
+    depends_on:
+      tmu-ocr-worker:
+        condition: service_healthy
+
+  tmu-ocr-worker:
+    build:
+      context: .
+      dockerfile: ocr_worker/Dockerfile
+    read_only: true
+    user: "10002:10002"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 96
+    mem_limit: 1024m
+    memswap_limit: 1024m
+    cpus: 1.5
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=384m,uid=10002,gid=10002,mode=0700
+    environment:
+      TMU_OCR_SHARED_TOKEN: "${TMU_OCR_SHARED_SECRET:-dev-local-ocr-worker-secret-change-me-32chars}"
+      TMU_OCR_REQUIRE_AUTH: "true"
+      TMU_OCR_ALLOWED_LANGS: "eng,fas,pus,ara"
+      TMU_OCR_MAX_INPUT_BYTES: "26214400"
+      TMU_OCR_MAX_PAGES_PER_REQUEST: "25"
+      TMU_OCR_DEFAULT_DPI: "200"
+      TMU_OCR_PER_PAGE_TIMEOUT_SECONDS: "25"
+    networks:
+      - ocr_internal
+
+networks:
+  public_ingress:
+    driver: bridge
+  ocr_internal:
+    driver: bridge
+    internal: true
+
+volumes:
+  tmu_cat_ocr_local_data:

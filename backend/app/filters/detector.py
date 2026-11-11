@@ -71,6 +71,7 @@ SUPPORTED_DOCUMENT_FORMATS: tuple[str, ...] = (
     "xml",
     "md",
     "json",
+    "pdf",
 )
 
 FORMAT_MEDIA_TYPES: dict[str, str] = {
@@ -81,6 +82,7 @@ FORMAT_MEDIA_TYPES: dict[str, str] = {
     "xml": "application/xml; charset=utf-8",
     "md": "text/markdown; charset=utf-8",
     "json": "application/json; charset=utf-8",
+    "pdf": "application/pdf",
 }
 
 FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
@@ -91,6 +93,7 @@ FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
     "xml": ".xml",
     "md": ".md",
     "json": ".json",
+    "pdf": ".docx",  # PDF exports to editable Translated-DOCX (.docx), never overwriting source PDF
 }
 
 EXTENSION_TO_FORMAT: dict[str, str] = {
@@ -103,6 +106,7 @@ EXTENSION_TO_FORMAT: dict[str, str] = {
     ".md": "md",
     ".markdown": "md",
     ".json": "json",
+    ".pdf": "pdf",
 }
 
 
@@ -401,22 +405,19 @@ def detect_and_validate_document(
         )
 
     if ext not in EXTENSION_TO_FORMAT:
-        if header.startswith(PDF_MAGIC) or ext == ".pdf":
+        if header.startswith(PDF_MAGIC):
             raise CatDomainError(
-                DiagnosticErrorCode.UNSUPPORTED_FORMAT_V1,
-                "PDF documents require layout/OCR conversion and are not ingested as direct lossless CAT skeletons.",
+                DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,
+                f"Uploaded '{filename}' has extension '{ext or '(none)'}', but its binary header is '%PDF-'.",
                 stage=ProcessingStage.FORMAT_DETECT,
-                recovery_hint=(
-                    "Convert the PDF to an editable .docx source document first, or upload one of the supported "
-                    "native formats (.docx, .xlsx, .pptx, .html, .xml, .md, .json)."
-                ),
-                diagnostics={"filename": filename, "extension": ext or ".pdf"},
+                recovery_hint="Rename the file with a '.pdf' extension before uploading.",
+                diagnostics={"filename": filename, "extension": ext, "detected_signature": "pdf"},
             )
         raise CatDomainError(
             DiagnosticErrorCode.UNSUPPORTED_FORMAT_V1,
             f"File extension '{ext or '(none)'}' is not a supported CAT source document format.",
             stage=ProcessingStage.FORMAT_DETECT,
-            recovery_hint="Supported native formats: .docx, .xlsx, .pptx, .html, .xml, .md, and .json.",
+            recovery_hint="Supported formats: .docx, .xlsx, .pptx, .html, .xml, .md, .json, and .pdf.",
             diagnostics={
                 "filename": filename,
                 "extension": ext,
@@ -425,6 +426,43 @@ def detect_and_validate_document(
         )
 
     fmt = EXTENSION_TO_FORMAT[ext]
+    if fmt != "pdf" and header.startswith(PDF_MAGIC):
+        raise CatDomainError(
+            DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,
+            f"Uploaded '{filename}' has a '{ext}' extension, but its binary header is '%PDF-'.",
+            stage=ProcessingStage.FORMAT_DETECT,
+            recovery_hint="Rename the file with a '.pdf' extension before uploading.",
+            diagnostics={"filename": filename, "extension": ext, "detected_signature": "pdf"},
+        )
+    if fmt == "pdf":
+        from app.security.pdf_guard import PDF_MEDIA_TYPE, validate_pdf_document_safety
+
+        pdf_summary = validate_pdf_document_safety(file_path, filename, settings)
+        part_inv = [
+            {
+                "part_name": f"pdf/page-{p.page_number:04d}",
+                "page_number": p.page_number,
+                "width_pt": p.width_pt,
+                "height_pt": p.height_pt,
+                "rotation_deg": p.rotation_deg,
+                "image_count": p.image_count,
+                "size_bytes": pdf_summary.file_size_bytes if p.page_number == 1 else 0,
+                "compress_size": pdf_summary.file_size_bytes if p.page_number == 1 else 0,
+                "content_type": PDF_MEDIA_TYPE,
+                "translatable": True,
+            }
+            for p in pdf_summary.pages
+        ]
+        return DetectedDocumentPackage(
+            detected_format="pdf",
+            filter_id="pdf-tiered-v1",
+            filter_version="1.0.0",
+            entry_names=[f"pdf/page-{p.page_number:04d}" for p in pdf_summary.pages],
+            part_inventory=part_inv,
+            package_warnings=pdf_summary.warnings,
+            media_type=PDF_MEDIA_TYPE,
+            canonical_extension=".docx",
+        )
     if fmt == "docx":
         # Check cross-OOXML mismatch clearly for multi-format users
         entry_names = validate_ooxml_zip_archive_safety(file_path, filename, settings)

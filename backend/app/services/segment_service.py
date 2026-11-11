@@ -142,10 +142,21 @@ def serialize_segment_dto(
     open_comments_count: int = 0,
     last_origin: str = "",
     tracked_changes: list[dict[str, Any]] | None = None,
+    locator_json: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     now = utcnow()
     lease_exp = ensure_utc(seg.lease_expires_at)
     lease_active = bool(lease_exp and lease_exp > now)
+    loc = locator_json or {}
+    page_no = int(loc["page_number"]) if loc.get("page_number") is not None else None
+    raw_bbox = loc.get("bbox")
+    pdf_bbox = (
+        [float(x) for x in raw_bbox]
+        if isinstance(raw_bbox, list) and len(raw_bbox) == 4
+        else None
+    )
+    ext_source = str(loc["extraction_source"]) if loc.get("extraction_source") else None
+    ocr_conf = float(loc["ocr_confidence"]) if loc.get("ocr_confidence") is not None else None
     active_findings = [
         {
             "id": f.id,
@@ -172,6 +183,10 @@ def serialize_segment_dto(
         "ordinal_in_node": seg.ordinal_in_node,
         "story_kind": story_kind,
         "breadcrumb": breadcrumb,
+        "page_number": page_no,
+        "pdf_bbox": pdf_bbox,
+        "extraction_source": ext_source,
+        "ocr_confidence": ocr_conf,
         "source_text": seg.source_text,
         "source_plain": seg.source_plain,
         "target_text": seg.current_target_text,
@@ -222,6 +237,7 @@ def query_document_segments(
     search: str | None = None,
     status_filter: str | None = None,
     story_filter: str | None = None,
+    page_filter: int | None = None,
     qa_filter: str | None = None,
     origin_filter: str | None = None,
     repetitions_only: bool = False,
@@ -297,11 +313,14 @@ def query_document_segments(
         )
 
     stmt = (
-        select(Segment, DocumentNode.breadcrumb, DocumentNode.story_kind)
+        select(Segment, DocumentNode.breadcrumb, DocumentNode.story_kind, DocumentNode.locator_json)
         .join(DocumentNode, DocumentNode.id == Segment.node_id)
         .where(Segment.document_id == document_id)
         .options(selectinload(Segment.inline_tags), selectinload(Segment.qa_findings))
     )
+
+    if page_filter is not None and page_filter >= 1:
+        stmt = stmt.where(DocumentNode.part_name == f"pdf/page-{int(page_filter):04d}")
 
     if search and search.strip():
         q = f"%{search.strip()}%"
@@ -371,7 +390,7 @@ def query_document_segments(
         stmt.order_by(Segment.ordinal.asc()).offset(max(0, offset)).limit(min(max(1, limit), 2000))
     ).all()
 
-    seg_ids = [seg.id for seg, _, _ in rows if seg.current_revision_no > 0]
+    seg_ids = [seg.id for seg, _, _, _ in rows if seg.current_revision_no > 0]
     origins_by_seg_id: dict[str, str] = {}
     if seg_ids:
         for sid, orig in session.execute(
@@ -397,8 +416,9 @@ def query_document_segments(
             open_comments_count=comment_counts.get(seg.id, 0),
             last_origin=origins_by_seg_id.get(seg.id, ""),
             tracked_changes=tcs_by_seg_id.get(seg.id, []),
+            locator_json=loc_json,
         )
-        for seg, crumb, skind in rows
+        for seg, crumb, skind, loc_json in rows
     ]
     return {
         "document_id": document_id,
@@ -691,7 +711,12 @@ def save_segment_target(
         return {
             "idempotent_replay": True,
             "tm_updated": False,
-            "segment": serialize_segment_dto(seg, node.breadcrumb, node.story_kind),
+            "segment": serialize_segment_dto(
+                seg,
+                node.breadcrumb,
+                node.story_kind,
+                locator_json=node.locator_json,
+            ),
             "propagated_segment_ids": [],
         }
 
@@ -1106,6 +1131,7 @@ def save_segment_target(
             open_comments_count=open_cmt_cnt,
             last_origin=effective_origin,
             tracked_changes=[serialize_tracked_change_row(tc, tc_users) for tc in refreshed_tcs],
+            locator_json=node.locator_json,
         ),
         "propagated_segment_ids": propagated_ids,
     }

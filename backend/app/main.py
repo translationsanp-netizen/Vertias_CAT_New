@@ -28,6 +28,7 @@ from app.api.schemas import (
     ExportDocxRequest,
     OverrideQaFindingRequest,
     PretranslateDocumentRequest,
+    ReprocessPdfOcrRequest,
     RequestVisualPreviewRequest,
     SaveSegmentTargetRequest,
 )
@@ -123,6 +124,16 @@ from app.services.password_reset_delivery import (
     create_password_reset_delivery_adapter,
 )
 from app.services.password_reset_outbox import PasswordResetOutboxWorker
+from app.services.ocr_worker_client import (
+    DEFAULT_LANGUAGE_METADATA,
+    OcrWorkerClientProtocol,
+    build_ocr_worker_client,
+)
+from app.services.pdf_service import (
+    get_pdf_document_state,
+    reprocess_pdf_document_with_ocr,
+    resolve_or_render_pdf_source_page_png,
+)
 from app.services.visual_preview_service import (
     HttpRenderSidecarClient,
     RenderSidecarClient,
@@ -140,6 +151,7 @@ def create_app(
     *,
     password_reset_delivery_adapter: PasswordResetDeliveryAdapter | None = None,
     render_sidecar_client: RenderSidecarClient | None = None,
+    ocr_worker_client: OcrWorkerClientProtocol | None = None,
 ) -> FastAPI:
     settings = custom_settings or get_settings()
     settings.validate_deployment_security()
@@ -158,6 +170,7 @@ def create_app(
         shared_token=settings.render_sidecar_shared_token,
         timeout_seconds=settings.render_sidecar_timeout_seconds,
     )
+    default_ocr_worker_client = ocr_worker_client or build_ocr_worker_client(settings)
     visual_preview_worker = VisualPreviewRenderWorker(
         session_factory=db_manager.session_factory,
         store=artifact_store,
@@ -199,6 +212,7 @@ def create_app(
     app.state.password_reset_outbox_worker = reset_outbox_worker
     app.state.render_sidecar_client = default_sidecar_client
     app.state.visual_preview_worker = visual_preview_worker
+    app.state.ocr_worker_client = default_ocr_worker_client
 
     app.add_middleware(
         CORSMiddleware,
@@ -326,6 +340,7 @@ def create_app(
             "storage_backend": artifact_store.backend_kind,
             "supported_formats_v1": {
                 "documents": ["docx", "xlsx", "pptx", "html", "xml", "md", "json"],
+                "pdf_extraction": ["pdf (native/ocr/hybrid -> pdf_translated_docx)"],
                 "interchange": ["tmx (1.4b)", "tbx (ISO 30042)", "csv (glossary)", "xliff (1.2 export)"],
             },
             "limits": {
@@ -647,6 +662,33 @@ def create_app(
 
     # ── Document Upload, Sample Generator, Segments, Preview, Export ─────────
 
+    @app.get("/api/v1/ocr/capabilities")
+    def read_ocr_worker_capabilities(
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        enforce_client_portal_boundary(actor, "query OCR worker capabilities")
+        active_ocr_client = getattr(app.state, "ocr_worker_client", None)
+        caps = active_ocr_client.get_capabilities() if active_ocr_client is not None else {}
+        inst_langs = list(caps.get("installed_lang_packs") or [])
+        return {
+            "configured": bool(caps.get("configured", False)),
+            "available": bool(caps.get("available", False)),
+            "engine_name": caps.get("engine_name"),
+            "engine_version": caps.get("engine_version"),
+            "installed_lang_packs": inst_langs,
+            "installed_languages": inst_langs,
+            "language_packs": list(caps.get("language_details") or DEFAULT_LANGUAGE_METADATA),
+            "language_details": list(caps.get("language_details") or DEFAULT_LANGUAGE_METADATA),
+            "reason": caps.get("reason"),
+            "unavailable_reason": caps.get("reason")
+            or ("OCR worker is not configured." if not caps.get("configured") else None),
+            "limits": {
+                "max_pdf_pages": settings.max_pdf_pages,
+                "ocr_worker_default_dpi": settings.ocr_worker_default_dpi,
+                "max_pdf_page_preview_dpi": settings.max_pdf_page_preview_dpi,
+            },
+        }
+
     @app.post("/api/v1/projects/{project_id}/documents", status_code=201)
     def upload_project_document(
         project_id: str,
@@ -654,26 +696,38 @@ def create_app(
         translate_headers_footers: bool = Form(default=True),
         translate_footnotes: bool = Form(default=True),
         translate_comments: bool = Form(default=True),
+        pdf_extraction_mode: str = Form(default="auto"),
+        ocr_languages: str | None = Form(default=None),
+        pdf_ocr_dpi: int | None = Form(default=None),
         idempotency_key: str | None = Form(default=None),
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
         actor = revalidate_live_actor(session, actor, settings)
         require_project_management_permission(actor, "upload project source document")
+        ext_opts: dict[str, Any] = {
+            "translate_headers_footers": translate_headers_footers,
+            "translate_footnotes": translate_footnotes,
+            "translate_comments": translate_comments,
+            "pdf_extraction_mode": pdf_extraction_mode,
+        }
+        if ocr_languages:
+            ext_opts["ocr_languages"] = [
+                tok.strip().lower() for tok in ocr_languages.split(",") if tok.strip()
+            ]
+        if pdf_ocr_dpi is not None:
+            ext_opts["pdf_ocr_dpi"] = pdf_ocr_dpi
         return ingest_docx_into_project(
             session,
             project_id=project_id,
             file_bytes=file.file,
             filename=file.filename or "document.docx",
-            extraction_options={
-                "translate_headers_footers": translate_headers_footers,
-                "translate_footnotes": translate_footnotes,
-                "translate_comments": translate_comments,
-            },
+            extraction_options=ext_opts,
             idempotency_key=idempotency_key,
             actor=actor,
             store=artifact_store,
             settings=settings,
+            ocr_worker_client=app.state.ocr_worker_client,
         )
 
     @app.post("/api/v1/projects/{project_id}/sample-docx", status_code=201)
@@ -714,6 +768,7 @@ def create_app(
         search: str | None = Query(default=None),
         status: str | None = Query(default=None),
         story: str | None = Query(default=None),
+        page: int | None = Query(default=None, ge=1),
         qa: str | None = Query(default=None),
         origin: str | None = Query(default=None),
         repetitions_only: bool = Query(default=False),
@@ -732,6 +787,7 @@ def create_app(
             search=search,
             status_filter=status,
             story_filter=story,
+            page_filter=page,
             qa_filter=qa,
             origin_filter=origin,
             repetitions_only=repetitions_only,
@@ -812,6 +868,77 @@ def create_app(
             document_or_version_id=document_id,
             actor=actor,
             store=artifact_store,
+        )
+
+    @app.get("/api/v1/documents/{document_id}/pdf")
+    def read_pdf_document_extraction_state(
+        document_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        return get_pdf_document_state(
+            session,
+            document_or_version_id=document_id,
+            actor=actor,
+            settings=settings,
+            ocr_worker_client=app.state.ocr_worker_client,
+        )
+
+    @app.get("/api/v1/documents/{document_id}/pdf/pages/{page_number}.png")
+    def read_pdf_source_page_png(
+        document_id: str,
+        page_number: int,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> FileResponse:
+        img_art = resolve_or_render_pdf_source_page_png(
+            session,
+            document_or_version_id=document_id,
+            page_number=page_number,
+            actor=actor,
+            store=artifact_store,
+            settings=settings,
+        )
+        authorize_artifact_download(session, actor=actor, artifact=img_art)
+        verified_path = artifact_store.acquire_verified_path(img_art)
+        try:
+            return FileResponse(
+                path=verified_path,
+                media_type="image/png",
+                filename=img_art.original_filename,
+                headers={
+                    "X-Content-Type-Options": "nosniff",
+                    "Content-Security-Policy": "default-src 'none'; sandbox",
+                    "Cache-Control": "private, no-store",
+                },
+                background=BackgroundTask(artifact_store.release_verified_path, verified_path),
+            )
+        except Exception:
+            artifact_store.release_verified_path(verified_path)
+            raise
+
+    @app.post("/api/v1/documents/{document_id}/pdf/reprocess-ocr")
+    def run_pdf_reprocess_with_ocr(
+        document_id: str,
+        payload: ReprocessPdfOcrRequest,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        ensure_sqlite_immediate_write_tx(session)
+        actor = revalidate_live_actor(session, actor, settings)
+        return reprocess_pdf_document_with_ocr(
+            session,
+            document_or_version_id=document_id,
+            actor=actor,
+            store=artifact_store,
+            settings=settings,
+            ocr_worker_client=app.state.ocr_worker_client,
+            mode=payload.mode,
+            pages=payload.pages,
+            ocr_languages=payload.ocr_languages,
+            dpi=payload.dpi,
+            carry_over_translations=payload.carry_over_translations,
+            idempotency_key=payload.idempotency_key,
         )
 
     @app.get("/api/v1/documents/{document_id}/visual-preview")

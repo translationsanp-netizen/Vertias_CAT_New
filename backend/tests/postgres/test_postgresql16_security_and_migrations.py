@@ -179,10 +179,10 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0014_visual_rendering_sidecar"
+            assert rev == "0015_tiered_pdf_extraction_and_ocr"
 
             tables = set(inspect(conn).get_table_names())
-            assert len(tables - {"alembic_version"}) == 44
+            assert len(tables - {"alembic_version"}) == 45
             assert {
                 "organisations",
                 "users",
@@ -202,6 +202,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
                 "projects",
                 "source_file_versions",
                 "document_models",
+                "pdf_document_pages",
                 "segments",
                 "delivery_packages",
                 "document_review_decisions",
@@ -270,8 +271,8 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0014_visual_rendering_sidecar"
-            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 44
+            assert rev2 == "0015_tiered_pdf_extraction_and_ocr"
+            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 45
     finally:
         engine3.dispose()
 
@@ -3467,8 +3468,106 @@ def test_pg16_migration_0014_visual_rendering_sidecar_constraints_and_downgrade_
             command.downgrade(cfg, "0013_multiformat_document_pipeline")
 
 
+def test_pg16_migration_0015_tiered_pdf_extraction_and_ocr_constraints_and_downgrade_guard(
+    pg16_admin_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify PostgreSQL 16 migration 0015 DDL, CHECK/FK constraints on pdf_document_pages,
+    PDF Translated-DOCX ingestion/export on PG16, and fail-closed downgrade guard.
+    """
+    from app.db.models import ExportDelivery, PdfDocumentPage, ProcessingJob
+    from tests.fixtures.pdf_fixture_factory import build_digital_english_pdf_bytes
 
+    pg_url = _create_isolated_pg_database(pg16_admin_url, "phase4_pdf0015")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
 
+    command.upgrade(cfg, "0014_visual_rendering_sidecar")
+    command.upgrade(cfg, "0015_tiered_pdf_extraction_and_ocr")
+    command.downgrade(cfg, "0014_visual_rendering_sidecar")
+    command.upgrade(cfg, "head")
 
+    pw = "Pg16Phase4Pdf#2026"
+    settings = _make_pg_settings(tmp_path, pg_url, pw)
+    app = create_app(settings)
 
+    with TestClient(app) as client:
+        pm_hdr = _login(client, "pm@tmu.local", pw)
+        pr = client.post(
+            "/api/v1/projects",
+            headers=pm_hdr,
+            json={"name": "PG16 Phase4 PDF Project", "source_locale": "en-US", "target_locale": "fa-AF"},
+        )
+        assert pr.status_code in (200, 201), pr.text
+        proj_id = pr.json()["id"]
+
+        pdf_bytes = build_digital_english_pdf_bytes()
+        up = client.post(
+            f"/api/v1/projects/{proj_id}/documents",
+            headers=pm_hdr,
+            files={"file": ("PG16_Agreement.pdf", pdf_bytes, "application/pdf")},
+            data={"pdf_extraction_mode": "auto"},
+        )
+        assert up.status_code == 201, up.text
+        doc_id = up.json()["id"]
+        sfv_id = up.json()["source_file_version_id"]
+        assert up.json()["pdf_meta"]["output_tier"] == "pdf_translated_docx"
+        assert up.json()["pdf_meta"]["ocr_confidence_mean"] is None
+
+        png_res = client.get(f"/api/v1/documents/{doc_id}/pdf/pages/1.png", headers=pm_hdr)
+        assert png_res.status_code == 200
+        assert png_res.headers["content-type"] == "image/png"
+
+        exp_res = client.post(
+            f"/api/v1/documents/{doc_id}/export",
+            headers=pm_hdr,
+            json={"require_all_confirmed": False, "notes": "PG16 Translated-DOCX"},
+        )
+        assert exp_res.status_code == 200, exp_res.text
+        assert exp_res.json()["export_format"] == "pdf_translated_docx"
+
+        # Verify native PostgreSQL 16 CHECK constraints on pdf_document_pages, jobs, and deliveries
+        with Session(app.state.db_manager.engine) as db:
+            existing_page = db.scalars(
+                select(PdfDocumentPage).where(PdfDocumentPage.document_id == doc_id)
+            ).first()
+            assert existing_page is not None
+            bad_page = PdfDocumentPage(
+                organisation_id=settings.default_org_id,
+                project_id=proj_id,
+                document_id=doc_id,
+                source_file_version_id=sfv_id,
+                source_artifact_id=existing_page.source_artifact_id,
+                page_index=99,
+                page_number=100,
+                width_pt=595.0,
+                height_pt=842.0,
+                rotation_deg=0,
+                extraction_method="magic_ai",  # Violates ck_pdf_pages_method
+            )
+            db.add(bad_page)
+            with pytest.raises(IntegrityError) as exc_method:
+                db.commit()
+            assert "ck_pdf_pages_method" in str(exc_method.value)
+            db.rollback()
+
+            reproc_job = ProcessingJob(
+                organisation_id=settings.default_org_id,
+                project_id=proj_id,
+                source_file_version_id=sfv_id,
+                job_type="pdf_ocr_reprocess",
+                state="failed_final",
+                current_stage="pdf_ocr_extract",
+                idempotency_key="pg16-pdf-reproc-job-1",
+            )
+            db.add(reproc_job)
+            db.commit()
+
+            deliv_formats = set(
+                db.scalars(select(ExportDelivery.export_format).where(ExportDelivery.document_id == doc_id)).all()
+            )
+            assert deliv_formats == {"pdf_translated_docx"}
+
+        with pytest.raises(RuntimeError, match="Refusing to downgrade migration 0015_tiered_pdf_extraction_and_ocr"):
+            command.downgrade(cfg, "0014_visual_rendering_sidecar")
 

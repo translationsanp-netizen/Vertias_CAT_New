@@ -17,6 +17,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -1267,7 +1268,7 @@ class ProcessingJob(Base):
     __tablename__ = "processing_jobs"
     __table_args__ = (
         CheckConstraint(
-            "job_type IN ('ingest','export_docx','export_document','export_xlsx','export_pptx','export_html','export_xml','export_md','export_json','export_xliff','tm_import','term_import','render_preview')",
+            "job_type IN ('ingest','export_docx','export_document','export_xlsx','export_pptx','export_html','export_xml','export_md','export_json','export_pdf_translated_docx','export_xliff','tm_import','term_import','render_preview','pdf_ocr_reprocess')",
             name="ck_jobs_type",
         ),
         CheckConstraint(
@@ -1382,7 +1383,7 @@ class ExportDelivery(Base):
     __tablename__ = "export_deliveries"
     __table_args__ = (
         CheckConstraint(
-            "export_format IN ('docx','xlsx','pptx','html','xml','md','json','xliff12')",
+            "export_format IN ('docx','xlsx','pptx','html','xml','md','json','pdf_translated_docx','xliff12')",
             name="ck_deliveries_format",
         ),
         Index("ix_deliveries_project_created", "project_id", "created_at"),
@@ -1877,5 +1878,97 @@ class VisualPreviewPage(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
     render: Mapped["VisualPreviewRender"] = relationship("VisualPreviewRender", back_populates="pages")
+
+
+class PdfDocumentPage(Base):
+    """Per-page PDF inventory, geometry, provenance, OCR confidence, and source preview metadata (Phase 4).
+
+    Coordinate convention (`coord_origin = 'top_left_pt'`):
+    - `width_pt`, `height_pt` are upright page dimensions in PDF points (`1 pt = 1/72 inch`)
+      after applying `rotation_deg` (`0`, `90`, `180`, `270`).
+    - Every block/line/word `bbox` inside `blocks_json` is `[x0, top, x1, bottom]` in PDF points
+      measured from the top-left corner `(0, 0)` of the upright page (`x0 <= x1`, `top <= bottom`).
+    """
+
+    __tablename__ = "pdf_document_pages"
+    __table_args__ = (
+        CheckConstraint("page_index >= 0", name="ck_pdf_pages_index_nonneg"),
+        CheckConstraint("page_number >= 1", name="ck_pdf_pages_number_pos"),
+        CheckConstraint("width_pt > 0 AND height_pt > 0", name="ck_pdf_pages_dims_pos"),
+        CheckConstraint("rotation_deg IN (0, 90, 180, 270)", name="ck_pdf_pages_rotation"),
+        CheckConstraint(
+            "extraction_method IN ('native','ocr','hybrid','unreadable')",
+            name="ck_pdf_pages_method",
+        ),
+        CheckConstraint(
+            "extraction_status IN ('ready','low_confidence','ocr_required_unavailable','unreadable','failed')",
+            name="ck_pdf_pages_status",
+        ),
+        CheckConstraint(
+            "image_count >= 0 AND native_char_count >= 0 AND ocr_char_count >= 0 "
+            "AND extracted_block_count >= 0 AND extracted_segment_count >= 0",
+            name="ck_pdf_pages_counts_nonneg",
+        ),
+        CheckConstraint(
+            "(ocr_confidence_mean IS NULL OR (ocr_confidence_mean >= 0.0 AND ocr_confidence_mean <= 100.0)) "
+            "AND (ocr_confidence_min IS NULL OR (ocr_confidence_min >= 0.0 AND ocr_confidence_min <= 100.0))",
+            name="ck_pdf_pages_ocr_conf_range",
+        ),
+        UniqueConstraint("document_id", "page_number", name="uq_pdf_pages_doc_number"),
+        UniqueConstraint("document_id", "page_index", name="uq_pdf_pages_doc_index"),
+        Index("ix_pdf_pages_org_doc", "organisation_id", "document_id"),
+        Index("ix_pdf_pages_sfv", "source_file_version_id"),
+        Index("ix_pdf_pages_preview_artifact", "preview_image_artifact_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="RESTRICT"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("document_models.id", ondelete="CASCADE"), nullable=False
+    )
+    source_file_version_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("source_file_versions.id", ondelete="CASCADE"), nullable=False
+    )
+    source_artifact_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("artifacts.id", ondelete="RESTRICT"), nullable=False
+    )
+    page_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    page_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    width_pt: Mapped[float] = mapped_column(Float, nullable=False)
+    height_pt: Mapped[float] = mapped_column(Float, nullable=False)
+    rotation_deg: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    coord_origin: Mapped[str] = mapped_column(String(32), nullable=False, default="top_left_pt")
+    has_embedded_text: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    has_invisible_text_layer: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    has_images: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    image_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    image_coverage_ratio: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    is_ocr_candidate: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    duplicate_layer_suppressed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    extraction_method: Mapped[str] = mapped_column(String(24), nullable=False, default="native")
+    extraction_status: Mapped[str] = mapped_column(String(32), nullable=False, default="ready")
+    native_char_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    ocr_char_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    extracted_block_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    extracted_segment_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    ocr_confidence_mean: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ocr_confidence_min: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ocr_engine: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ocr_engine_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ocr_lang_packs: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    preview_image_artifact_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("artifacts.id", ondelete="SET NULL"), nullable=True
+    )
+    blocks_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    warnings_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    diagnostics_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
 
 

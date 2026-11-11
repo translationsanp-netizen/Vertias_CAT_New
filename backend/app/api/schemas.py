@@ -292,3 +292,13 @@ class RequestVisualPreviewRequest(BaseModel):
     dpi: int | None = Field(default=None, ge=72, le=200)
     force_refresh: bool = False
 
+
+class ReprocessPdfOcrRequest(BaseModel):
+    mode: str = Field(default="ocr", min_length=3, max_length=16)
+    pages: list[int] | None = Field(default=None, max_length=200)
+    ocr_languages: list[str] | None = Field(default=None, max_length=8)
+    dpi: int | None = Field(default=None, ge=72, le=300)
+    carry_over_translations: bool = True
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+

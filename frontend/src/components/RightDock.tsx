@@ -20,7 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { api, downloadAuthenticatedFile } from "../api/client";
-import { resolveFormatExtension } from "../types/cat";
+import { formatDeliverableActionLabel, resolveFormatExtension } from "../types/cat";
 import type {
   ActorSummary,
   DocumentQaSummary,
@@ -57,6 +57,7 @@ interface RightDockProps {
   onApplyTmTranslation: (targetText: string) => void;
   onInsertTermText: (termText: string) => void;
   onJumpToSegmentId: (segmentId: string) => void;
+  onInspectPdfPage?: (pageNumber: number, segmentOrdinal: number) => void;
   onDocumentMutated: () => Promise<void>;
   concordanceInputRef: React.MutableRefObject<HTMLInputElement | null>;
 }
@@ -78,6 +79,7 @@ export const RightDock: React.FC<RightDockProps> = ({
   onApplyTmTranslation,
   onInsertTermText,
   onJumpToSegmentId,
+  onInspectPdfPage,
   onDocumentMutated,
   concordanceInputRef,
 }) => {
@@ -1207,6 +1209,57 @@ export const RightDock: React.FC<RightDockProps> = ({
               </div>
             </div>
 
+            {activeSegment && activeSegment.page_number != null && (
+              <div className="card" data-testid="dock-pdf-provenance-card">
+                <div className="card-header" style={{ padding: "8px 12px" }}>
+                  <strong style={{ fontSize: 12 }}>PDF Segment Provenance</strong>
+                  <span className="badge badge-blue">Page {activeSegment.page_number}</span>
+                </div>
+                <div className="card-body" style={{ padding: 10, fontSize: 11.5 }}>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <div>
+                      <strong>Extraction Source:</strong>{" "}
+                      {activeSegment.extraction_source === "ocr"
+                        ? "Tier 2 Isolated OCR Worker"
+                        : "Tier 1 Native Embedded PDF Text"}
+                    </div>
+                    <div>
+                      <strong>OCR Confidence:</strong>{" "}
+                      {activeSegment.extraction_source === "ocr"
+                        ? activeSegment.ocr_confidence != null
+                          ? `${activeSegment.ocr_confidence.toFixed(1)}%`
+                          : "Reported without numeric score"
+                        : "N/A — Native Embedded Text"}
+                    </div>
+                    {activeSegment.pdf_bbox && (
+                      <div>
+                        <strong>Bounding Box (pt):</strong>{" "}
+                        <code>
+                          [{activeSegment.pdf_bbox.map((v) => v.toFixed(1)).join(", ")}]
+                        </code>
+                      </div>
+                    )}
+                    {onInspectPdfPage && (
+                      <button
+                        type="button"
+                        data-testid="dock-inspect-pdf-page-btn"
+                        className="btn btn-xs"
+                        style={{ marginTop: 4, alignSelf: "flex-start" }}
+                        onClick={() =>
+                          onInspectPdfPage(
+                            activeSegment.page_number!,
+                            activeSegment.ordinal
+                          )
+                        }
+                      >
+                        Inspect Source PDF Page {activeSegment.page_number}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="card">
               <div className="card-header" style={{ padding: "8px 12px" }}>
                 <strong style={{ fontSize: 12 }}>Validated Deliverable Export</strong>
@@ -1214,13 +1267,25 @@ export const RightDock: React.FC<RightDockProps> = ({
               <div className="card-body" style={{ padding: 10 }}>
                 {exportError && <div className="banner banner-error">{exportError}</div>}
 
+                {(documentFormat || "").toLowerCase() === "pdf" && (
+                  <div
+                    className="banner banner-info"
+                    data-testid="dock-pdf-translated-docx-note"
+                    style={{ marginBottom: 10, fontSize: 11.5 }}
+                  >
+                    <div>
+                      <strong>Editable Reflowed Translated-DOCX Tier:</strong> The uploaded source PDF remains SHA-256 immutable. Export builds an editable WordprocessingML (<code>.docx</code>) preserving page breaks, headings, structurally evidenced tables, and RTL directionality — not a pixel-identical PDF layout replica.
+                    </div>
+                  </div>
+                )}
+
                 <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, marginBottom: 10 }}>
                   <input
                     type="checkbox"
                     checked={requireAllConfirmed}
                     onChange={(e) => setRequireAllConfirmed(e.target.checked)}
                   />
-                  Require 100% of segments confirmed before native export
+                  Require 100% of segments confirmed before deliverable export
                 </label>
 
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -1234,10 +1299,7 @@ export const RightDock: React.FC<RightDockProps> = ({
                     <FileCheck2 size={14} />{" "}
                     {exporting
                       ? "Reconstructing…"
-                      : `Export Reconstructed ${resolveFormatExtension(
-                          documentFormat,
-                          documentFilename
-                        )}`}
+                      : formatDeliverableActionLabel(documentFormat, documentFilename)}
                   </button>
                   <button
                     type="button"
