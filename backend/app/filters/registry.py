@@ -23,10 +23,12 @@ from app.filters.docx.parser import ParsedDocxResult, parse_docx_package
 from app.filters.html import parse_html_document, reconstruct_html_document
 from app.filters.json_filter import parse_json_document, reconstruct_json_document
 from app.filters.markdown import parse_markdown_document, reconstruct_markdown_document
+from app.filters.pdf import build_translated_docx_from_pdf, parse_pdf_document
 from app.filters.pptx import parse_pptx_package, reconstruct_pptx_package
 from app.filters.xlsx import parse_xlsx_package, reconstruct_xlsx_package
 from app.filters.xml import parse_xml_document, reconstruct_xml_document
 from app.segmentation.srx_segmenter import PROFILE_VERSION_DEFAULT
+from app.services.ocr_worker_client import OcrWorkerClientProtocol
 
 
 def parse_document_package(
@@ -37,6 +39,7 @@ def parse_document_package(
     segmentation_profile_version: str = PROFILE_VERSION_DEFAULT,
     extraction_options: dict[str, Any] | None = None,
     settings: Settings,
+    ocr_worker_client: OcrWorkerClientProtocol | None = None,
 ) -> ParsedDocxResult:
     """Detect format, enforce security boundaries, and parse into canonical IDR nodes & segments."""
     detected = detect_and_validate_document(file_path, filename, settings)
@@ -104,6 +107,17 @@ def parse_document_package(
             segmentation_profile_version=segmentation_profile_version,
             extraction_options=extraction_options,
             settings=settings,
+        )
+    if fmt == "pdf":
+        return parse_pdf_document(
+            file_path,
+            filename,
+            source_locale=source_locale,
+            segmentation_profile_version=segmentation_profile_version,
+            extraction_options=extraction_options,
+            settings=settings,
+            detected=detected,
+            ocr_worker_client=ocr_worker_client,
         )
 
     raise CatDomainError(
@@ -183,6 +197,14 @@ def reconstruct_document_package(
         )
     if fmt == "json":
         return reconstruct_json_document(
+            source_path,
+            export_nodes,
+            filename=filename,
+            target_locale=target_locale,
+            settings=settings,
+        )
+    if fmt == "pdf":
+        return build_translated_docx_from_pdf(
             source_path,
             export_nodes,
             filename=filename,

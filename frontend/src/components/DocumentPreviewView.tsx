@@ -23,10 +23,14 @@ import {
 } from "lucide-react";
 import { api, downloadAuthenticatedFile, fetchAuthenticatedBlob } from "../api/client";
 import { useRouter } from "../router";
-import { resolveFormatExtension } from "../types/cat";
+import {
+  formatDeliverableActionLabel,
+  resolveFormatExtension,
+} from "../types/cat";
 import type {
   DocumentVisualPreviewState,
   ExportDocxResponse,
+  PdfDocumentStateResponse,
   VerifiedDocumentPreview,
   VisualFormatCapabilityDto,
 } from "../types/cat";
@@ -50,6 +54,18 @@ function resolveInitialCapability(
   if (preview?.visual_preview_capability) return preview.visual_preview_capability;
   if (!preview) return null;
   const fmt = (preview.format || "docx").toLowerCase();
+  if (fmt === "pdf") {
+    return {
+      format: "pdf",
+      support_status: "unsupported",
+      supported: false,
+      adapter_id: null,
+      fidelity_tier: 1,
+      fidelity_label: "Direct PDF Source Page Context Active (Deliverable: Reflowed Translated-DOCX)",
+      honest_explanation:
+        "PDF source pages render directly via bounded PDFium rasterization with bounding-box overlays. Translated deliverable exports as an editable reflowed WordprocessingML (.docx).",
+    };
+  }
   if (FALLBACK_UNSUPPORTED_FORMATS.has(fmt)) {
     return {
       format: fmt,
@@ -100,11 +116,21 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
   const [visualLoading, setVisualLoading] = useState(false);
   const [visualTriggering, setVisualTriggering] = useState(false);
   const [visualError, setVisualError] = useState<string | null>(null);
-  const [activePage, setActivePage] = useState<number>(1);
+  const [activePage, setActivePage] = useState<number>(() => {
+    const p = Number(searchParams.get("page") || "1");
+    return Number.isFinite(p) && p >= 1 ? p : 1;
+  });
+  const highlightedSegOrd = Number(searchParams.get("seg") || "0") || null;
   const [zoomPct, setZoomPct] = useState<number | "fit">("fit");
   const [pageBlobUrls, setPageBlobUrls] = useState<Record<string, string>>({});
   const [pageImageLoading, setPageImageLoading] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [pdfState, setPdfState] = useState<PdfDocumentStateResponse | null>(null);
+  const [pdfStateLoading, setPdfStateLoading] = useState(false);
+  const [showPdfOverlays, setShowPdfOverlays] = useState(true);
+  const [reprocessMode, setReprocessMode] = useState<"ocr" | "hybrid">("ocr");
+  const [reprocessLangs, setReprocessLangs] = useState("");
+  const [reprocessingPdf, setReprocessingPdf] = useState(false);
   const createdObjectUrlsRef = useRef<Record<string, string>>({});
 
   // Revoke any created Blob object URLs on unmount to avoid browser memory leaks
@@ -170,11 +196,76 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
     [documentId]
   );
 
-  useEffect(() => {
-    if (mode === "visual_layout") {
-      void loadVisualState(visualMode);
+  const isPdfDocument = (preview?.format || "").toLowerCase() === "pdf";
+
+  const loadPdfContextState = useCallback(async () => {
+    setPdfStateLoading(true);
+    try {
+      const state = await api.getDocumentPdfState(documentId);
+      setPdfState(state);
+      setVisualError(null);
+      const total = state.pages.length || 1;
+      setActivePage((prev) => (prev >= 1 && prev <= total ? prev : 1));
+    } catch (err) {
+      setVisualError(
+        err instanceof Error ? err.message : "Could not load PDF extraction state."
+      );
+    } finally {
+      setPdfStateLoading(false);
     }
-  }, [mode, visualMode, loadVisualState]);
+  }, [documentId]);
+
+  useEffect(() => {
+    if (mode === "visual_layout" && preview) {
+      if (isPdfDocument) {
+        void loadPdfContextState();
+      } else {
+        void loadVisualState(visualMode);
+      }
+    }
+  }, [mode, preview, isPdfDocument, visualMode, loadVisualState, loadPdfContextState]);
+
+  const activePdfPageMeta =
+    isPdfDocument && pdfState
+      ? pdfState.pages.find((p) => p.page_number === activePage) ?? pdfState.pages[0] ?? null
+      : null;
+
+  useEffect(() => {
+    if (mode !== "visual_layout" || !isPdfDocument || !activePdfPageMeta) return;
+    const cacheKey = `pdfsrc:${documentId}:${activePdfPageMeta.page_number}:${pdfState?.source_sha256 || ""}`;
+    if (createdObjectUrlsRef.current[cacheKey]) {
+      setPageBlobUrls((prev) =>
+        prev[cacheKey] ? prev : { ...prev, [cacheKey]: createdObjectUrlsRef.current[cacheKey] }
+      );
+      return;
+    }
+
+    let cancelled = false;
+    setPageImageLoading(true);
+    void (async () => {
+      try {
+        const blob = await fetchAuthenticatedBlob(activePdfPageMeta.preview_image_url);
+        if (cancelled) return;
+        const objUrl = URL.createObjectURL(blob);
+        createdObjectUrlsRef.current[cacheKey] = objUrl;
+        setPageBlobUrls((prev) => ({ ...prev, [cacheKey]: objUrl }));
+      } catch (err) {
+        if (!cancelled) {
+          setVisualError(
+            err instanceof Error ? err.message : "Failed to load PDF source page image."
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setPageImageLoading(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, isPdfDocument, documentId, activePdfPageMeta, pdfState?.source_sha256]);
 
   // Poll while a visual render job is queued or running
   const renderStatus = visualState?.latest_render?.status;
@@ -378,7 +469,11 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
             onClick={handleExport}
           >
             <FileCheck2 size={14} />{" "}
-            {exporting ? "Reconstructing…" : `Export Validated ${docExt}`}
+            {exporting
+              ? "Reconstructing…"
+              : isPdfDocument
+                ? formatDeliverableActionLabel(preview.format, preview.filename)
+                : `Export Validated ${docExt}`}
           </button>
         </div>
       </div>
@@ -450,24 +545,31 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
           className={`tab-btn ${mode === "visual_layout" ? "active" : ""}`}
           onClick={() => setMode("visual_layout")}
         >
-          <Eye size={14} /> Tier-2 Visual Layout Preview{" "}
-          {resolvedCap && (
-            <span
-              className={
-                resolvedCap.support_status === "supported_native"
-                  ? "badge badge-blue"
-                  : resolvedCap.support_status === "supported_via_adapter"
-                    ? "badge"
-                    : "badge"
-              }
-              style={{ marginLeft: 4, fontSize: 10 }}
-            >
-              {resolvedCap.support_status === "supported_native"
-                ? "Native"
-                : resolvedCap.support_status === "supported_via_adapter"
-                  ? "Adapter"
-                  : "Tier-1 Only"}
+          <Eye size={14} />{" "}
+          {isPdfDocument ? "PDF Source Page Context" : "Tier-2 Visual Layout Preview"}{" "}
+          {isPdfDocument ? (
+            <span className="badge badge-blue" style={{ marginLeft: 4, fontSize: 10 }}>
+              Source PDF
             </span>
+          ) : (
+            resolvedCap && (
+              <span
+                className={
+                  resolvedCap.support_status === "supported_native"
+                    ? "badge badge-blue"
+                    : resolvedCap.support_status === "supported_via_adapter"
+                      ? "badge"
+                      : "badge"
+                }
+                style={{ marginLeft: 4, fontSize: 10 }}
+              >
+                {resolvedCap.support_status === "supported_native"
+                  ? "Native"
+                  : resolvedCap.support_status === "supported_via_adapter"
+                    ? "Adapter"
+                    : "Tier-1 Only"}
+              </span>
+            )
           )}
         </button>
       </div>
@@ -748,8 +850,389 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
             </div>
           )}
 
-          {/* Unsupported Format Card (XML / Markdown / JSON) */}
-          {resolvedCap && !resolvedCap.supported ? (
+          {/* PDF Source Page Context & Bounding-Box Overlay Viewer */}
+          {isPdfDocument ? (
+            <div
+              data-testid="pdf-source-context-viewer"
+              style={{ display: "flex", flexDirection: "column", gap: 12 }}
+            >
+              {pdfStateLoading && !pdfState ? (
+                <div className="card" style={{ padding: 20 }}>
+                  <Loader2 size={16} className="spin" /> Loading PDF page provenance &amp; source coordinates…
+                </div>
+              ) : pdfState ? (
+                <>
+                  <div
+                    className="card"
+                    data-testid="pdf-source-context-banner"
+                    style={{ padding: "12px 16px", background: "var(--bg-subtle)" }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "flex-start",
+                        gap: 12,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ maxWidth: 720 }}>
+                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 4 }}>
+                          <strong>{pdfState.output_tier.label}</strong>
+                          <span className="badge badge-blue">
+                            Provenance: {String(pdfState.extraction_summary.overall_provenance).toUpperCase()}
+                          </span>
+                          <span className="badge">
+                            {pdfState.extraction_summary.native_pages_count} Native /{" "}
+                            {pdfState.extraction_summary.ocr_pages_count} OCR Pages
+                          </span>
+                          {pdfState.extraction_summary.ocr_confidence_mean != null && (
+                            <span className="badge badge-warning">
+                              Mean OCR: {pdfState.extraction_summary.ocr_confidence_mean.toFixed(1)}%
+                            </span>
+                          )}
+                          {pdfState.extraction_summary.duplicate_suppressed_pages_count > 0 && (
+                            <span className="badge badge-success">
+                              Duplicate Text Layer Suppressed (
+                              {pdfState.extraction_summary.duplicate_suppressed_pages_count}p)
+                            </span>
+                          )}
+                        </div>
+                        <p style={{ margin: 0, fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                          {pdfState.output_tier.honest_framing}
+                        </p>
+                      </div>
+
+                      <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                        <select
+                          aria-label="OCR reprocess mode"
+                          data-testid="pdf-reprocess-mode-select"
+                          className="select"
+                          style={{ height: 28, fontSize: 12, width: 135 }}
+                          value={reprocessMode}
+                          onChange={(e) => setReprocessMode(e.target.value as "ocr" | "hybrid")}
+                        >
+                          <option value="ocr">Force Full OCR</option>
+                          <option value="hybrid">Hybrid Per-Page</option>
+                        </select>
+                        <input
+                          aria-label="OCR reprocess languages"
+                          data-testid="pdf-reprocess-langs-input"
+                          className="input"
+                          style={{ height: 28, fontSize: 12, width: 120 }}
+                          placeholder="Langs (eng,fas)"
+                          value={reprocessLangs}
+                          onChange={(e) => setReprocessLangs(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          data-testid="pdf-reprocess-ocr-btn"
+                          className="btn btn-primary btn-xs"
+                          disabled={reprocessingPdf}
+                          onClick={async () => {
+                            setReprocessingPdf(true);
+                            setVisualError(null);
+                            try {
+                              const langs = reprocessLangs
+                                .split(",")
+                                .map((s) => s.trim().toLowerCase())
+                                .filter(Boolean);
+                              const res = await api.reprocessDocumentPdfOcr(documentId, {
+                                mode: reprocessMode,
+                                ocr_languages: langs.length > 0 ? langs : undefined,
+                                carry_over_translations: true,
+                              });
+                              navigate(
+                                `/projects/${projectId}/documents/${res.document.id}/preview?tab=visual`
+                              );
+                            } catch (err) {
+                              setVisualError(
+                                err instanceof Error
+                                  ? err.message
+                                  : "OCR reprocessing failed."
+                              );
+                            } finally {
+                              setReprocessingPdf(false);
+                            }
+                          }}
+                        >
+                          <RefreshCw size={12} />{" "}
+                          {reprocessingPdf ? "Reprocessing…" : "Retry with OCR"}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div style={{ marginTop: 8, fontSize: 11.5, color: "var(--text-secondary)" }}>
+                      <strong>Isolated OCR Worker:</strong>{" "}
+                      {pdfState.ocr_capabilities.available
+                        ? `${pdfState.ocr_capabilities.engine_name || "tesseract"} (${pdfState.ocr_capabilities.engine_version || "ready"}) · Installed traineddata: ${pdfState.ocr_capabilities.installed_languages.join(", ") || "none"}`
+                        : pdfState.ocr_capabilities.unavailable_reason || "Not configured"}
+                    </div>
+                  </div>
+
+                  {/* Page Controls + Overlay Toggle */}
+                  <div
+                    className="card"
+                    style={{
+                      padding: "8px 14px",
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                      <button
+                        type="button"
+                        data-testid="pdf-page-prev-btn"
+                        className="btn btn-xs"
+                        disabled={activePage <= 1}
+                        onClick={() => setActivePage((p) => Math.max(1, p - 1))}
+                      >
+                        <ChevronLeft size={12} /> Prev
+                      </button>
+                      <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        Page {activePage} of {pdfState.pages.length}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="pdf-page-next-btn"
+                        className="btn btn-xs"
+                        disabled={activePage >= pdfState.pages.length}
+                        onClick={() =>
+                          setActivePage((p) => Math.min(pdfState.pages.length, p + 1))
+                        }
+                      >
+                        Next <ChevronRight size={12} />
+                      </button>
+                    </div>
+
+                    <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }}>
+                        <input
+                          type="checkbox"
+                          checked={showPdfOverlays}
+                          onChange={(e) => setShowPdfOverlays(e.target.checked)}
+                        />
+                        Show Segment Bounding Boxes
+                      </label>
+                      <select
+                        aria-label="Zoom PDF page"
+                        className="select"
+                        style={{ height: 27, width: 95, fontSize: 12 }}
+                        value={String(zoomPct)}
+                        onChange={(e) =>
+                          setZoomPct(e.target.value === "fit" ? "fit" : Number(e.target.value))
+                        }
+                      >
+                        <option value="fit">Fit Width</option>
+                        {ZOOM_PRESETS.map((z) => (
+                          <option key={z} value={String(z)}>
+                            {z}%
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Main Split: Source Page Image + SVG Bounding-Box Overlays | Page Provenance Inspector */}
+                  {activePdfPageMeta && (
+                    <div
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "minmax(0, 1fr) 310px",
+                        gap: 14,
+                        alignItems: "start",
+                      }}
+                    >
+                      <div
+                        className="card"
+                        style={{
+                          padding: 16,
+                          overflow: "auto",
+                          background: "#e9edf3",
+                          display: "flex",
+                          justifyContent: "center",
+                        }}
+                      >
+                        {(() => {
+                          const pdfImgKey = `pdfsrc:${documentId}:${activePdfPageMeta.page_number}:${pdfState.source_sha256}`;
+                          const pdfImgSrc = pageBlobUrls[pdfImgKey];
+                          if (pageImageLoading && !pdfImgSrc) {
+                            return (
+                              <div style={{ padding: 40, fontSize: 13 }}>
+                                <Loader2 size={16} className="spin" /> Rendering source PDF page{" "}
+                                {activePdfPageMeta.page_number}…
+                              </div>
+                            );
+                          }
+                          if (!pdfImgSrc) {
+                            return (
+                              <div style={{ padding: 40, fontSize: 13, color: "var(--text-secondary)" }}>
+                                Source PDF page image unavailable.
+                              </div>
+                            );
+                          }
+                          return (
+                            <div
+                              style={{
+                                position: "relative",
+                                width: zoomPct === "fit" ? "100%" : `${zoomPct}%`,
+                                maxWidth: zoomPct === "fit" ? 820 : undefined,
+                                boxShadow: "0 4px 16px rgba(15, 23, 42, 0.16)",
+                                background: "#fff",
+                              }}
+                            >
+                              <img
+                                data-testid={`pdf-source-page-img-${activePdfPageMeta.page_number}`}
+                                src={pdfImgSrc}
+                                alt={`Source PDF page ${activePdfPageMeta.page_number}`}
+                                style={{ display: "block", width: "100%", height: "auto" }}
+                              />
+                              {showPdfOverlays &&
+                                activePdfPageMeta.width_pt > 0 &&
+                                activePdfPageMeta.height_pt > 0 && (
+                                  <svg
+                                    data-testid={`pdf-source-page-overlay-${activePdfPageMeta.page_number}`}
+                                    viewBox={`0 0 ${activePdfPageMeta.width_pt} ${activePdfPageMeta.height_pt}`}
+                                    style={{
+                                      position: "absolute",
+                                      inset: 0,
+                                      width: "100%",
+                                      height: "100%",
+                                    }}
+                                  >
+                                    {activePdfPageMeta.regions.map((reg) => {
+                                      const [x0, y0, x1, y1] = reg.bbox;
+                                      const isHighlighted = Boolean(
+                                        highlightedSegOrd &&
+                                          reg.segment_ordinals.includes(highlightedSegOrd)
+                                      );
+                                      const strokeColor = isHighlighted
+                                        ? "#dc2626"
+                                        : reg.extraction_source === "ocr"
+                                          ? "#d97706"
+                                          : "#2563eb";
+                                      return (
+                                        <rect
+                                          key={reg.node_id}
+                                          data-testid={`pdf-bbox-region-${reg.first_segment_ordinal || reg.node_id}`}
+                                          x={x0}
+                                          y={y0}
+                                          width={Math.max(2, x1 - x0)}
+                                          height={Math.max(2, y1 - y0)}
+                                          fill={
+                                            isHighlighted
+                                              ? "rgba(220, 38, 38, 0.16)"
+                                              : reg.extraction_source === "ocr"
+                                                ? "rgba(217, 119, 6, 0.10)"
+                                                : "rgba(37, 99, 235, 0.08)"
+                                          }
+                                          stroke={strokeColor}
+                                          strokeWidth={isHighlighted ? 2.2 : 1.1}
+                                          style={{ cursor: reg.first_segment_ordinal ? "pointer" : "default" }}
+                                          onClick={() => {
+                                            if (reg.first_segment_ordinal) {
+                                              navigate(
+                                                `/projects/${projectId}/documents/${preview.document_id}/editor?seg=${reg.first_segment_ordinal}`
+                                              );
+                                            }
+                                          }}
+                                        >
+                                          <title>
+                                            {`Segments #${reg.segment_ordinals.join(", #")} (${reg.extraction_source.toUpperCase()}${reg.ocr_confidence != null ? ` ${reg.ocr_confidence.toFixed(1)}%` : ""}) — Click to open in CAT Editor`}
+                                          </title>
+                                        </rect>
+                                      );
+                                    })}
+                                  </svg>
+                                )}
+                            </div>
+                          );
+                        })()}
+                      </div>
+
+                      {/* Right-hand Page Provenance & Diagnostics Card */}
+                      <div className="card" data-testid="pdf-page-inspector-card" style={{ padding: 14 }}>
+                        <h3 style={{ margin: "0 0 8px", fontSize: 13.5 }}>
+                          Page {activePdfPageMeta.page_number} Provenance
+                        </h3>
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12 }}>
+                          <div>
+                            <strong>Extraction Method:</strong>{" "}
+                            <span className="badge badge-blue">
+                              {String(activePdfPageMeta.extraction_method).toUpperCase()}
+                            </span>
+                          </div>
+                          <div>
+                            <strong>Geometry:</strong>{" "}
+                            {activePdfPageMeta.width_pt.toFixed(1)} ×{" "}
+                            {activePdfPageMeta.height_pt.toFixed(1)} pt (rot{" "}
+                            {activePdfPageMeta.rotation_deg}°)
+                          </div>
+                          <div>
+                            <strong>Characters:</strong> {activePdfPageMeta.native_char_count} native ·{" "}
+                            {activePdfPageMeta.ocr_char_count} OCR ({activePdfPageMeta.word_count} words)
+                          </div>
+                          <div>
+                            <strong>OCR Confidence:</strong>{" "}
+                            {activePdfPageMeta.ocr_confidence_mean != null
+                              ? `${activePdfPageMeta.ocr_confidence_mean.toFixed(1)}% mean`
+                              : "N/A — Native Embedded Text"}
+                          </div>
+                          {activePdfPageMeta.ocr_engine && (
+                            <div>
+                              <strong>OCR Engine:</strong> {activePdfPageMeta.ocr_engine} (
+                              {activePdfPageMeta.ocr_languages.join("+") || "default"})
+                            </div>
+                          )}
+                          {activePdfPageMeta.duplicate_layer_suppressed && (
+                            <div style={{ color: "var(--success)" }}>
+                              <strong>Duplicate Layer Suppressed:</strong> Embedded invisible OCR layer was skipped in favor of fresh OCR.
+                            </div>
+                          )}
+                          {activePdfPageMeta.warnings.length > 0 && (
+                            <div style={{ marginTop: 4 }}>
+                              <strong>Page Warnings:</strong>
+                              <ul style={{ margin: "4px 0 0", paddingLeft: 16 }}>
+                                {activePdfPageMeta.warnings.map((w, idx) => (
+                                  <li key={idx} style={{ color: "var(--warning)" }}>
+                                    {w}
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                          <div style={{ marginTop: 6 }}>
+                            <strong>Extracted Blocks ({activePdfPageMeta.regions.length}):</strong>
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 6 }}>
+                              {activePdfPageMeta.regions.map((r) =>
+                                r.first_segment_ordinal ? (
+                                  <button
+                                    key={r.node_id}
+                                    type="button"
+                                    className="btn btn-xs"
+                                    onClick={() =>
+                                      navigate(
+                                        `/projects/${projectId}/documents/${preview.document_id}/editor?seg=${r.first_segment_ordinal}`
+                                      )
+                                    }
+                                  >
+                                    Seg #{r.first_segment_ordinal}
+                                  </button>
+                                ) : null
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : null}
+            </div>
+          ) : resolvedCap && !resolvedCap.supported ? (
             <div className="card" data-testid="visual-preview-unsupported-card" style={{ padding: 20 }}>
               <div style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
                 <Info size={20} style={{ color: "var(--blue-600)", flexShrink: 0, marginTop: 2 }} />

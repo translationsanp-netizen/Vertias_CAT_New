@@ -98,7 +98,13 @@ def test_rejects_cross_ooxml_extension_spoofing_and_pdf(tmp_path: Path) -> None:
     pdf_file.write_bytes(PDF_MAGIC + b"1.7\n%EOF")
     with pytest.raises(CatDomainError) as exc_pdf:
         parse_document_package(pdf_file, "scan.pdf", source_locale="en-US", settings=settings)
-    assert exc_pdf.value.code == DiagnosticErrorCode.UNSUPPORTED_FORMAT_V1
+    assert exc_pdf.value.code == DiagnosticErrorCode.PDF_MALFORMED
+
+    unsupported_file = tmp_path / "legacy.rtf"
+    unsupported_file.write_bytes(b"{\\rtf1\\ansi Hello}")
+    with pytest.raises(CatDomainError) as exc_rtf:
+        parse_document_package(unsupported_file, "legacy.rtf", source_locale="en-US", settings=settings)
+    assert exc_rtf.value.code == DiagnosticErrorCode.UNSUPPORTED_FORMAT_V1
 
 
 def test_rejects_disguised_binaries_invalid_utf8_xxe_depth_and_malformed_json(tmp_path: Path) -> None:

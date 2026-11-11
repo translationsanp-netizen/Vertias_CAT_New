@@ -62,6 +62,10 @@ import {
   UserSessionListResponse,
   VerifiedDocumentPreview,
   DocumentVisualPreviewState,
+  OcrWorkerCapabilitiesDto,
+  PdfDocumentStateResponse,
+  PdfExtractionMode,
+  ReprocessPdfOcrResponse,
 } from "../types/cat";
 
 export function normalizeApiBaseUrl(raw: string | undefined): string {
@@ -539,6 +543,14 @@ function mapSegmentDto(raw: Record<string, unknown>): SegmentDto {
   const rawTags = (raw.inline_tags as Array<Record<string, unknown>>) || [];
   const rawFindings = (raw.qa_findings as Array<Record<string, unknown>>) || [];
   const rawTrackedChanges = (raw.tracked_changes as Array<Record<string, unknown>>) || [];
+  const rawBbox = Array.isArray(raw.pdf_bbox) && raw.pdf_bbox.length === 4
+    ? ([
+        Number(raw.pdf_bbox[0]),
+        Number(raw.pdf_bbox[1]),
+        Number(raw.pdf_bbox[2]),
+        Number(raw.pdf_bbox[3]),
+      ] as [number, number, number, number])
+    : null;
   return {
     id: String(raw.id),
     document_id: String(raw.document_id),
@@ -546,6 +558,19 @@ function mapSegmentDto(raw: Record<string, unknown>): SegmentDto {
     ordinal: Number(raw.ordinal),
     story_type: String(raw.story_kind || raw.story_type || "body"),
     context_path: String(raw.breadcrumb || raw.context_path || ""),
+    page_number:
+      raw.page_number !== undefined && raw.page_number !== null
+        ? Number(raw.page_number)
+        : null,
+    pdf_bbox: rawBbox,
+    extraction_source:
+      raw.extraction_source !== undefined && raw.extraction_source !== null
+        ? String(raw.extraction_source)
+        : null,
+    ocr_confidence:
+      raw.ocr_confidence !== undefined && raw.ocr_confidence !== null
+        ? Number(raw.ocr_confidence)
+        : null,
     source_text: String(raw.source_text || ""),
     source_plain: String(raw.source_plain || ""),
     target_text: String(raw.target_text ?? ""),
@@ -870,6 +895,9 @@ export const api = {
     }),
 
   /* Documents & DEF-001 Single-Request Verified Preview */
+  getOcrCapabilities: () =>
+    requestJson<OcrWorkerCapabilitiesDto>("/api/v1/ocr/capabilities"),
+
   uploadDocument: (
     projectId: string,
     file: File,
@@ -877,6 +905,9 @@ export const api = {
       translate_headers_footers?: boolean;
       translate_footnotes?: boolean;
       translate_comments?: boolean;
+      pdf_extraction_mode?: PdfExtractionMode;
+      ocr_languages?: string[];
+      pdf_ocr_dpi?: number;
     } = {}
   ) => {
     const fd = new FormData();
@@ -884,6 +915,15 @@ export const api = {
     fd.append("translate_headers_footers", String(options.translate_headers_footers ?? true));
     fd.append("translate_footnotes", String(options.translate_footnotes ?? true));
     fd.append("translate_comments", String(options.translate_comments ?? true));
+    if (options.pdf_extraction_mode) {
+      fd.append("pdf_extraction_mode", options.pdf_extraction_mode);
+    }
+    if (options.ocr_languages && options.ocr_languages.length > 0) {
+      fd.append("ocr_languages", options.ocr_languages.join(","));
+    }
+    if (options.pdf_ocr_dpi) {
+      fd.append("pdf_ocr_dpi", String(options.pdf_ocr_dpi));
+    }
     return requestJson<DocumentSummary>(`/api/v1/projects/${projectId}/documents`, {
       method: "POST",
       body: fd,
@@ -924,6 +964,33 @@ export const api = {
 
   getDocumentPreview: (documentId: string) =>
     requestJson<VerifiedDocumentPreview>(`/api/v1/documents/${documentId}/preview`),
+
+  getDocumentPdfState: (documentId: string) =>
+    requestJson<PdfDocumentStateResponse>(`/api/v1/documents/${documentId}/pdf`),
+
+  reprocessDocumentPdfOcr: (
+    documentId: string,
+    payload: {
+      mode?: "ocr" | "hybrid";
+      ocr_languages?: string[];
+      dpi?: number;
+      carry_over_translations?: boolean;
+      idempotency_key?: string;
+    } = {}
+  ) =>
+    requestJson<ReprocessPdfOcrResponse>(
+      `/api/v1/documents/${documentId}/pdf/reprocess-ocr`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          mode: payload.mode ?? "ocr",
+          ocr_languages: payload.ocr_languages,
+          dpi: payload.dpi,
+          carry_over_translations: payload.carry_over_translations ?? true,
+          idempotency_key: payload.idempotency_key,
+        }),
+      }
+    ),
 
   getDocumentVisualPreview: (documentId: string, mode: "target" | "source" = "target") =>
     requestJson<DocumentVisualPreviewState>(
@@ -1026,6 +1093,7 @@ export const api = {
       search?: string;
       status?: string;
       story?: string;
+      page?: number | null;
       qa?: string;
       origin?: string;
       repetitions_only?: boolean;
@@ -1040,6 +1108,7 @@ export const api = {
     if (params.search) qs.set("search", params.search);
     if (params.status && params.status !== "all") qs.set("status", params.status);
     if (params.story && params.story !== "all") qs.set("story", params.story);
+    if (params.page && params.page >= 1) qs.set("page", String(params.page));
     if (params.qa && params.qa !== "all") qs.set("qa", params.qa);
     if (params.origin && params.origin !== "all") qs.set("origin", params.origin);
     if (params.repetitions_only) qs.set("repetitions_only", "true");

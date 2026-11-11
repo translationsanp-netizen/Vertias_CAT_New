@@ -232,10 +232,14 @@ export type NativeDocumentFormat =
   | "html"
   | "xml"
   | "md"
-  | "json";
+  | "json"
+  | "pdf";
+
+export type PdfExtractionMode = "auto" | "native" | "ocr" | "hybrid";
+export type PdfExtractionProvenance = "native" | "ocr" | "hybrid" | "unreadable";
 
 export const SUPPORTED_SOURCE_ACCEPT =
-  ".docx,.xlsx,.pptx,.html,.htm,.xml,.md,.markdown,.json";
+  ".docx,.xlsx,.pptx,.html,.htm,.xml,.md,.markdown,.json,.pdf";
 
 export function resolveFormatExtension(
   format?: string | null,
@@ -245,6 +249,7 @@ export function resolveFormatExtension(
   const lowerName = (filename || "").trim().toLowerCase();
 
   if (cleanFmt === "xliff12" || cleanFmt === "xliff") return ".xlf";
+  if (cleanFmt === "pdf" || cleanFmt === "pdf_translated_docx") return ".docx";
   if (cleanFmt === "xlsx") return ".xlsx";
   if (cleanFmt === "pptx") return ".pptx";
   if (cleanFmt === "html") return lowerName.endsWith(".htm") ? ".htm" : ".html";
@@ -252,6 +257,7 @@ export function resolveFormatExtension(
   if (cleanFmt === "md") return lowerName.endsWith(".markdown") ? ".markdown" : ".md";
   if (cleanFmt === "json") return ".json";
   if (cleanFmt === "docx") return ".docx";
+  if (lowerName.endsWith(".pdf")) return ".docx";
 
   for (const ext of [
     ".xlsx",
@@ -274,6 +280,9 @@ export function formatExportFormatLabel(format: string): string {
   switch ((format || "").trim().toLowerCase()) {
     case "docx":
       return "Native Word (.docx)";
+    case "pdf":
+    case "pdf_translated_docx":
+      return "Reflowed Translated-DOCX (.docx)";
     case "xlsx":
       return "Native Excel (.xlsx)";
     case "pptx":
@@ -291,6 +300,18 @@ export function formatExportFormatLabel(format: string): string {
     default:
       return format.toUpperCase();
   }
+}
+
+export function formatDeliverableActionLabel(
+  format?: string | null,
+  filename?: string | null
+): string {
+  const cleanFmt = (format || "").trim().toLowerCase();
+  const lowerName = (filename || "").trim().toLowerCase();
+  if (cleanFmt === "pdf" || cleanFmt === "pdf_translated_docx" || lowerName.endsWith(".pdf")) {
+    return "Export Reflowed Translated-DOCX (.docx)";
+  }
+  return `Export Reconstructed ${resolveFormatExtension(format, filename)}`;
 }
 
 export function formatUserRoleLabel(role: UserRole | string): string {
@@ -415,6 +436,18 @@ export interface DocumentSummary {
     role?: string;
     translatable?: boolean;
   }>;
+  stats?: Record<string, unknown>;
+  pdf_meta?: {
+    page_count: number;
+    overall_provenance: PdfExtractionProvenance | string;
+    extraction_mode: PdfExtractionMode | string;
+    native_pages_count: number;
+    ocr_pages_count: number;
+    hybrid_pages_count: number;
+    unreadable_pages_count: number;
+    ocr_confidence_mean?: number | null;
+    output_tier: "pdf_translated_docx" | string;
+  } | null;
   warnings: string[];
   created_at: string | null;
   updated_at: string | null;
@@ -636,6 +669,10 @@ export interface SegmentDto {
   ordinal: number;
   story_type: string;
   context_path: string;
+  page_number?: number | null;
+  pdf_bbox?: [number, number, number, number] | null;
+  extraction_source?: "native" | "ocr" | string | null;
+  ocr_confidence?: number | null;
   source_text: string;
   source_plain: string;
   target_text: string;
@@ -986,6 +1023,114 @@ export interface DocumentVisualPreviewState {
   capability: VisualFormatCapabilityDto;
   current_content_watermark_sha256: string;
   latest_render: VisualPreviewRenderDto | null;
+}
+
+export interface OcrLanguagePackDto {
+  code: string;
+  bcp47_examples: string[];
+  label: string;
+  installed: boolean;
+  traineddata_bytes?: number | null;
+}
+
+export interface OcrWorkerCapabilitiesDto {
+  configured: boolean;
+  available: boolean;
+  engine_name: string | null;
+  engine_version: string | null;
+  installed_languages: string[];
+  language_packs?: OcrLanguagePackDto[];
+  unavailable_reason: string | null;
+  limits?: {
+    pdf_max_pages: number;
+    pdf_ocr_default_dpi: number;
+    pdf_ocr_max_dpi: number;
+  };
+}
+
+export interface PdfOverlayRegionDto {
+  node_id: string;
+  block_kind: string;
+  bbox: [number, number, number, number];
+  extraction_source: "native" | "ocr" | string;
+  ocr_confidence: number | null;
+  segment_ordinals: number[];
+  segment_ids: string[];
+  first_segment_ordinal: number | null;
+}
+
+export interface PdfDocumentPageStateDto {
+  page_index: number;
+  page_number: number;
+  width_pt: number;
+  height_pt: number;
+  rotation_deg: number;
+  extraction_method: PdfExtractionProvenance | string;
+  native_char_count: number;
+  ocr_char_count: number;
+  word_count: number;
+  image_count: number;
+  has_invisible_text_layer: boolean;
+  duplicate_layer_suppressed: boolean;
+  ocr_engine: string | null;
+  ocr_engine_version: string | null;
+  ocr_languages: string[];
+  ocr_dpi: number | null;
+  ocr_confidence_mean: number | null;
+  ocr_confidence_min: number | null;
+  preview_image_url: string;
+  preview_cached: boolean;
+  warnings: string[];
+  diagnostics: Record<string, unknown>;
+  regions: PdfOverlayRegionDto[];
+}
+
+export interface PdfDocumentStateResponse {
+  document_id: string;
+  source_file_version_id: string;
+  version_number: number;
+  filename: string;
+  format: "pdf";
+  source_locale: string;
+  target_locale: string;
+  source_rtl: boolean;
+  target_rtl: boolean;
+  workflow_status: DocumentWorkflowStatus;
+  source_artifact_id: string;
+  source_sha256: string;
+  source_verified: boolean;
+  bbox_coordinate_space: string;
+  output_tier: {
+    export_format: "pdf_translated_docx" | string;
+    canonical_extension: ".docx" | string;
+    label: string;
+    honest_framing: string;
+  };
+  extraction_summary: {
+    extraction_mode: PdfExtractionMode | string;
+    overall_provenance: PdfExtractionProvenance | string;
+    page_count: number;
+    native_pages_count: number;
+    ocr_pages_count: number;
+    hybrid_pages_count: number;
+    unreadable_pages_count: number;
+    duplicate_suppressed_pages_count: number;
+    ocr_confidence_mean: number | null;
+    total_segments: number;
+    total_words: number;
+  };
+  ocr_capabilities: OcrWorkerCapabilitiesDto;
+  warnings: string[];
+  pages: PdfDocumentPageStateDto[];
+}
+
+export interface ReprocessPdfOcrResponse {
+  status: "reprocessed" | "idempotent_replay";
+  previous_document_id?: string;
+  previous_version_number?: number;
+  carried_over_segments?: number;
+  carried_over_confirmed?: number;
+  document: DocumentSummary;
 }
 
 export interface VerifiedDocumentPreview {

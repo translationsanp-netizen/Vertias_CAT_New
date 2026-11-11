@@ -56,6 +56,7 @@ interface SegmentGridProps {
   ) => void;
   onDecideTrackedChange?: (changeId: string, decision: "accept" | "reject") => void;
   onDecideAllTrackedChanges?: (segId: string, decision: "accept" | "reject") => void;
+  onInspectPdfPage?: (pageNumber: number, segmentOrdinal: number) => void;
   textareaRef: React.MutableRefObject<HTMLTextAreaElement | null>;
 }
 
@@ -99,6 +100,7 @@ export const SegmentGrid: React.FC<SegmentGridProps> = ({
   onReviewerAction,
   onDecideTrackedChange,
   onDecideAllTrackedChanges,
+  onInspectPdfPage,
   textareaRef,
 }) => {
   const scrollParentRef = useRef<HTMLDivElement | null>(null);
@@ -354,7 +356,7 @@ export const SegmentGrid: React.FC<SegmentGridProps> = ({
               isActive
             )}
           </div>
-          {(isActive || seg.story_type !== "body") && (
+          {(isActive || seg.story_type !== "body" || seg.page_number != null) && (
             <div
               dir="ltr"
               style={{
@@ -362,10 +364,68 @@ export const SegmentGrid: React.FC<SegmentGridProps> = ({
                 display: "flex",
                 gap: 6,
                 alignItems: "center",
+                flexWrap: "wrap",
                 fontSize: 10.5,
                 color: "var(--text-muted)",
               }}
             >
+              {seg.page_number != null &&
+                (onInspectPdfPage ? (
+                  <button
+                    type="button"
+                    data-testid={`seg-pdf-page-btn-${seg.ordinal}`}
+                    className="badge badge-blue"
+                    style={{
+                      fontSize: 10,
+                      padding: "0 5px",
+                      cursor: "pointer",
+                      border: "none",
+                    }}
+                    title={`Inspect PDF Source Page ${seg.page_number} (Segment #${seg.ordinal})`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onInspectPdfPage(seg.page_number!, seg.ordinal);
+                    }}
+                  >
+                    P.{seg.page_number}
+                  </button>
+                ) : (
+                  <span
+                    className="badge badge-blue"
+                    style={{ fontSize: 10, padding: "0 5px" }}
+                    data-testid={`seg-pdf-page-badge-${seg.ordinal}`}
+                  >
+                    P.{seg.page_number}
+                  </span>
+                ))}
+              {seg.extraction_source === "ocr" && (
+                <span
+                  data-testid={`seg-pdf-provenance-${seg.ordinal}`}
+                  className={
+                    seg.ocr_confidence != null && seg.ocr_confidence < 75
+                      ? "badge badge-danger"
+                      : "badge badge-warning"
+                  }
+                  style={{ fontSize: 10, padding: "0 5px" }}
+                  title={
+                    seg.ocr_confidence != null
+                      ? `Extracted via isolated OCR (${seg.ocr_confidence.toFixed(1)}% mean word confidence)`
+                      : "Extracted via isolated OCR"
+                  }
+                >
+                  OCR{seg.ocr_confidence != null ? ` ${Math.round(seg.ocr_confidence)}%` : ""}
+                </span>
+              )}
+              {seg.extraction_source === "native" && (
+                <span
+                  data-testid={`seg-pdf-provenance-${seg.ordinal}`}
+                  className="badge badge-success"
+                  style={{ fontSize: 10, padding: "0 5px" }}
+                  title="Extracted directly from embedded digital PDF text stream (native provenance)"
+                >
+                  NATIVE
+                </span>
+              )}
               <span className="badge" style={{ fontSize: 10, padding: "0 5px" }}>
                 {seg.story_type}
               </span>

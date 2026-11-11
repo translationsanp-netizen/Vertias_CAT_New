@@ -139,10 +139,11 @@ def ingest_document_into_project(
     actor: ActorContext,
     store: ArtifactStore,
     settings: Settings,
+    ocr_worker_client: Any = None,
 ) -> dict[str, Any]:
-    """Validate, parse, segment, and persist a supported native document transactionally.
+    """Validate, parse, segment, and persist a supported CAT document transactionally.
 
-    Supports `.docx`, `.xlsx`, `.pptx`, `.html`/`.htm`, `.xml`, `.md`/`.markdown`, and `.json`.
+    Supports `.docx`, `.xlsx`, `.pptx`, `.html`/`.htm`, `.xml`, `.md`/`.markdown`, `.json`, and `.pdf`.
     If parsing or validation fails at any stage, partial document/segment state is rolled
     back and a structured failed ProcessingJob record is persisted with stage + error_code.
     """
@@ -185,6 +186,7 @@ def ingest_document_into_project(
             segmentation_profile_version=project.segmentation_profile_version,
             extraction_options=extraction_options,
             settings=settings,
+            ocr_worker_client=ocr_worker_client,
         )
 
         source_media_type = FORMAT_MEDIA_TYPES.get(parsed.detected.detected_format, DOCX_MEDIA_TYPE)
@@ -245,6 +247,20 @@ def ingest_document_into_project(
         )
         session.add(doc_model)
         session.flush()
+
+        pdf_pages_meta = getattr(parsed, "pdf_pages", None)
+        if pdf_pages_meta:
+            from app.services.pdf_service import persist_pdf_document_pages
+
+            persist_pdf_document_pages(
+                session,
+                organisation_id=actor.organisation_id,
+                project_id=project.id,
+                document_id=doc_model.id,
+                source_file_version_id=sfv.id,
+                source_artifact_id=source_artifact.id,
+                pdf_pages=pdf_pages_meta,
+            )
 
         # Load prior segments if re-uploading an updated version of the same file
         prior_by_nkey_hash: dict[tuple[str, str], Segment] = {}
@@ -925,6 +941,22 @@ def get_documents_details_batch(
             ),
             "part_inventory": doc.part_inventory_json or [],
             "warnings": doc.warnings_json or [],
+            "stats": doc.stats_json or {},
+            "pdf_meta": (
+                {
+                    "page_count": int((doc.stats_json or {}).get("page_count") or len(doc.part_inventory_json or [])),
+                    "overall_provenance": str((doc.stats_json or {}).get("pdf_provenance") or "native"),
+                    "extraction_mode": str((doc.stats_json or {}).get("pdf_extraction_mode") or "auto"),
+                    "native_pages_count": int((doc.stats_json or {}).get("native_pages_count") or 0),
+                    "ocr_pages_count": int((doc.stats_json or {}).get("ocr_pages_count") or 0),
+                    "hybrid_pages_count": int((doc.stats_json or {}).get("hybrid_pages_count") or 0),
+                    "unreadable_pages_count": int((doc.stats_json or {}).get("unreadable_pages_count") or 0),
+                    "ocr_confidence_mean": (doc.stats_json or {}).get("ocr_confidence_mean"),
+                    "output_tier": "pdf_translated_docx",
+                }
+                if (doc.format or "").lower() == "pdf"
+                else None
+            ),
             "open_comments_count": open_comments,
             "deliveries_count": deliveries_count,
             "progress": {

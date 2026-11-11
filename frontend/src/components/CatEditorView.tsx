@@ -17,7 +17,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { useRouter } from "../router";
-import { ApiClientError } from "../types/cat";
+import { ApiClientError, isOrgManagerRole } from "../types/cat";
 import type {
   ConcurrencyConflictState,
   DocumentFindReplaceResponse,
@@ -95,7 +95,9 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
   const [searchFilter, setSearchFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState(() => searchParams.get("status") || "all");
   const [storyFilter, setStoryFilter] = useState("all");
+  const [pageFilter, setPageFilter] = useState(() => searchParams.get("page") || "all");
   const [qaFilter, setQaFilter] = useState(() => searchParams.get("qa") || "all");
+  const [reprocessingOcr, setReprocessingOcr] = useState(false);
   const [originFilter, setOriginFilter] = useState("all");
   const [trackedChangeFilter, setTrackedChangeFilter] = useState<string>(
     () => searchParams.get("tc") || "all"
@@ -198,6 +200,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
           search: searchFilter,
           status: statusFilter,
           story: storyFilter,
+          page: pageFilter !== "all" ? Number(pageFilter) : undefined,
           qa: qaFilter,
           origin: originFilter,
           repetitions_only: repetitionsOnly,
@@ -251,6 +254,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
       searchFilter,
       statusFilter,
       storyFilter,
+      pageFilter,
       qaFilter,
       originFilter,
       trackedChangeFilter,
@@ -272,6 +276,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
     searchFilter,
     statusFilter,
     storyFilter,
+    pageFilter,
     qaFilter,
     originFilter,
     trackedChangeFilter,
@@ -994,16 +999,66 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
             <Eye size={12} /> Document Preview
           </button>
 
+          {docMeta &&
+            (docMeta.format || "").toLowerCase() === "pdf" &&
+            isOrgManagerRole(currentRole) && (
+              <button
+                type="button"
+                data-testid="editor-pdf-reprocess-ocr-btn"
+                className="btn btn-xs"
+                disabled={reprocessingOcr}
+                title="Re-extract this PDF via the isolated OCR worker as a new document version while preserving existing translations"
+                onClick={async () => {
+                  setReprocessingOcr(true);
+                  setStatusBanner(null);
+                  try {
+                    const res = await api.reprocessDocumentPdfOcr(documentId, {
+                      mode: "ocr",
+                      carry_over_translations: true,
+                    });
+                    setInfoBanner(
+                      `Reprocessed PDF with OCR into v${res.document.version_number} (${res.carried_over_segments ?? 0} translations carried over).`
+                    );
+                    navigate(`/projects/${projectId}/documents/${res.document.id}/editor`);
+                  } catch (err) {
+                    setStatusBanner(
+                      err instanceof Error
+                        ? err.message
+                        : "OCR reprocessing could not be completed."
+                    );
+                  } finally {
+                    setReprocessingOcr(false);
+                  }
+                }}
+              >
+                <RefreshCw size={11} /> {reprocessingOcr ? "Running OCR…" : "Retry with OCR"}
+              </button>
+            )}
+
           <button
             type="button"
             data-testid="editor-open-visual-preview-btn"
             className="btn btn-xs"
-            onClick={() =>
-              navigate(`/projects/${projectId}/documents/${documentId}/preview?tab=visual`)
+            onClick={() => {
+              const isPdfDoc = (docMeta?.format || "").toLowerCase() === "pdf";
+              const pParam =
+                isPdfDoc && activeSegment?.page_number
+                  ? `&page=${activeSegment.page_number}&seg=${activeSegment.ordinal}`
+                  : "";
+              navigate(
+                `/projects/${projectId}/documents/${documentId}/preview?tab=visual${pParam}`
+              );
+            }}
+            title={
+              (docMeta?.format || "").toLowerCase() === "pdf"
+                ? "Open PDF Source Page Context with bounding-box overlays"
+                : "Open Tier-2 Visual Layout Preview (Headless LibreOffice Sidecar)"
             }
-            title="Open Tier-2 Visual Layout Preview (Headless LibreOffice Sidecar)"
           >
-            <Eye size={12} /> Visual Layout
+            <Eye size={12} />{" "}
+            {(docMeta?.format || "").toLowerCase() === "pdf"
+              ? "PDF Source Pages"
+              : "Visual Layout"}
           </button>
 
           <button
@@ -1061,6 +1116,26 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
             <option value="footnotes">Footnotes</option>
             <option value="comments">Comments</option>
           </select>
+
+          {docMeta?.pdf_meta && docMeta.pdf_meta.page_count >= 1 && (
+            <select
+              aria-label="PDF page filter"
+              data-testid="editor-pdf-page-filter"
+              className="select"
+              style={{ height: 27, width: 122, fontSize: 12 }}
+              value={pageFilter}
+              onChange={(e) => setPageFilter(e.target.value)}
+            >
+              <option value="all">All Pages ({docMeta.pdf_meta.page_count})</option>
+              {Array.from({ length: docMeta.pdf_meta.page_count }, (_, idx) => idx + 1).map(
+                (pNo) => (
+                  <option key={pNo} value={String(pNo)}>
+                    Page {pNo}
+                  </option>
+                )
+              )}
+            </select>
+          )}
 
           <select
             aria-label="QA issue filter"
@@ -1347,6 +1422,31 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
         </div>
       )}
 
+      {docMeta && (docMeta.format || "").toLowerCase() === "pdf" && docMeta.pdf_meta && (
+        <div
+          className="banner banner-info"
+          data-testid="editor-pdf-provenance-banner"
+          style={{ margin: "6px 12px 0", padding: "6px 12px", fontSize: 12 }}
+        >
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <strong>PDF Extraction ({String(docMeta.pdf_meta.overall_provenance).toUpperCase()}):</strong>
+            <span>
+              {docMeta.pdf_meta.page_count} page(s) · {docMeta.pdf_meta.native_pages_count} native ·{" "}
+              {docMeta.pdf_meta.ocr_pages_count} OCR
+              {docMeta.pdf_meta.ocr_confidence_mean != null
+                ? ` (${docMeta.pdf_meta.ocr_confidence_mean.toFixed(1)}% mean confidence)`
+                : ""}
+            </span>
+            <span className="badge badge-blue">Deliverable: Reflowed Translated-DOCX (.docx)</span>
+            {docMeta.warnings.length > 0 && (
+              <span style={{ color: "var(--warning)" }}>
+                · {docMeta.warnings[0]}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
       {infoBanner && (
         <div className="banner banner-success" style={{ margin: "6px 12px 0", padding: "6px 12px" }}>
           <span>{infoBanner}</span>
@@ -1401,6 +1501,11 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
           onDecideAllTrackedChanges={(segId, decision) =>
             void handleDecideAllTrackedChanges(segId, decision)
           }
+          onInspectPdfPage={(pageNo, segOrd) =>
+            navigate(
+              `/projects/${projectId}/documents/${documentId}/preview?tab=visual&page=${pageNo}&seg=${segOrd}`
+            )
+          }
           textareaRef={textareaRef}
         />
 
@@ -1417,6 +1522,11 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
           currentRole={currentRole}
           quickTermOpen={quickTermOpen}
           onToggleQuickTerm={setQuickTermOpen}
+          onInspectPdfPage={(pageNo, segOrd) =>
+            navigate(
+              `/projects/${projectId}/documents/${documentId}/preview?tab=visual&page=${pageNo}&seg=${segOrd}`
+            )
+          }
           onRefreshAssistance={refreshActiveAssistance}
           onApplyTmTranslation={updateDraftWithLocalBackup}
           onInsertTermText={insertAtCursor}

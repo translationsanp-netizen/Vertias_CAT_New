@@ -133,6 +133,18 @@ def build_verified_document_preview(
                 "style_name": p_style or None,
                 "block_kind": block_kind,
                 "heading_level": heading_level,
+                "page_number": int(loc["page_number"]) if loc.get("page_number") is not None else None,
+                "pdf_bbox": (
+                    [float(x) for x in loc["bbox"]]
+                    if isinstance(loc.get("bbox"), list) and len(loc["bbox"]) == 4
+                    else None
+                ),
+                "extraction_source": str(loc["extraction_source"]) if loc.get("extraction_source") else None,
+                "ocr_confidence": (
+                    float(loc["ocr_confidence"])
+                    if loc.get("ocr_confidence") is not None
+                    else None
+                ),
                 "table_coords": (
                     {
                         "table_index": int(loc.get("table_index", 0)),
@@ -178,6 +190,12 @@ def build_verified_document_preview(
         "json": (
             "Tier 1 — Verified Structured JSON Key/Pointer Preview: Renders RFC 6901 JSON Pointer paths, "
             "developer descriptions, and protected placeholders backed by SHA-256-verified JSON source."
+        ),
+        "pdf": (
+            "Tier 1 — Verified PDF Extraction & Provenance Preview: Renders extracted page blocks, headings, "
+            "evidenced tables, native/OCR/hybrid provenance, OCR confidence scores, and RTL reading order "
+            "backed by the SHA-256-verified immutable source PDF. Switch to 'PDF Source Page Context' to "
+            "inspect the exact source PDF page image and bounding boxes."
         ),
     }
 
