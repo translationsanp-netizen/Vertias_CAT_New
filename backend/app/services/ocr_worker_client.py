@@ -172,6 +172,8 @@ def map_worker_error_payload_to_domain_error(
         "PDF_MALFORMED": DiagnosticErrorCode.PDF_MALFORMED,
         "PDF_ENCRYPTED_UNSUPPORTED": DiagnosticErrorCode.PDF_ENCRYPTED_UNSUPPORTED,
         "PDF_PAGE_LIMIT_EXCEEDED": DiagnosticErrorCode.PDF_PAGE_LIMIT_EXCEEDED,
+        "PDF_STREAM_EXPANSION_EXCEEDED": DiagnosticErrorCode.PDF_STREAM_EXPANSION_EXCEEDED,
+        "PDF_UNSUPPORTED_STREAM_FILTER": DiagnosticErrorCode.PDF_UNSUPPORTED_STREAM_FILTER,
         "UPLOAD_TOO_LARGE": DiagnosticErrorCode.UPLOAD_TOO_LARGE,
     }
     mapped_code = code_map.get(raw_code, DiagnosticErrorCode.OCR_EXTRACTION_FAILED)

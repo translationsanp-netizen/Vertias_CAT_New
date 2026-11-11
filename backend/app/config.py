@@ -274,6 +274,7 @@ class Settings(BaseSettings):
     max_pdf_decompressed_bytes: int = 100 * 1024 * 1024  # 100 MiB total PDF stream expansion cap
     max_pdf_single_stream_bytes: int = 32 * 1024 * 1024  # 32 MiB single PDF stream expansion cap
     max_pdf_stream_compression_ratio: float = 150.0
+    max_pdf_filter_chain_depth: int = 8  # Maximum chained filters permitted on a single PDF stream
     max_pdf_images_total: int = 1_000
     max_pdf_image_pixels: int = 36_000_000  # e.g. 6000x6000 px max single embedded image
     max_pdf_page_preview_dpi: int = 132

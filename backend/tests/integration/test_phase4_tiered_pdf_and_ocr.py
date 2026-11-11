@@ -54,7 +54,9 @@ from app.db.session import create_db_engine
 from app.main import create_app
 from app.security.auth import hash_password
 from tests.fixtures.pdf_fixture_factory import (
+    build_ascii85_flate_chained_pdf_bytes,
     build_borderless_two_column_pdf_bytes,
+    build_cumulative_streams_pdf_bytes,
     build_digital_english_pdf_bytes,
     build_encrypted_pdf_bytes,
     build_flate_bomb_pdf_bytes,
@@ -62,9 +64,12 @@ from tests.fixtures.pdf_fixture_factory import (
     build_hybrid_pdf_bytes,
     build_invisible_ocr_layer_pdf_bytes,
     build_logical_rtl_dari_pashto_pdf_bytes,
+    build_lzw_bomb_pdf_bytes,
     build_many_pages_pdf_bytes,
+    build_multi_chained_filters_pdf_bytes,
     build_oversized_dimension_pdf_bytes,
     build_scanned_image_only_pdf_bytes,
+    build_unsafe_filter_pdf_bytes,
     build_visual_rtl_dari_pashto_pdf_bytes,
 )
 from tmu_ocr_worker.app import create_ocr_worker_app
@@ -267,6 +272,7 @@ def _make_settings(
     ocr_token: str = "",
     max_pdf_pages: int = 150,
     max_pdf_single_stream_bytes: int = 32 * 1024 * 1024,
+    max_pdf_decompressed_bytes: int = 100 * 1024 * 1024,
 ) -> Settings:
     return Settings(
         database_url=f"sqlite:///{(tmp_path / 'cat_phase4.db').as_posix()}",
@@ -275,6 +281,7 @@ def _make_settings(
         ocr_worker_shared_token=ocr_token,
         max_pdf_pages=max_pdf_pages,
         max_pdf_single_stream_bytes=max_pdf_single_stream_bytes,
+        max_pdf_decompressed_bytes=max_pdf_decompressed_bytes,
     )
 
 
@@ -736,6 +743,7 @@ def test_security_limits_adversarial_pdfs_rbac_tenant_isolation_and_clean_job_ro
         tmp_path,
         max_pdf_pages=4,
         max_pdf_single_stream_bytes=2 * 1024 * 1024,
+        max_pdf_decompressed_bytes=4 * 1024 * 1024,
     )
     app = create_app(settings)
 
@@ -755,6 +763,34 @@ def test_security_limits_adversarial_pdfs_rbac_tenant_isolation_and_clean_job_ro
             ("oversized_dim.pdf", build_oversized_dimension_pdf_bytes(), (400, 422), {"PDF_PAGE_DIMENSION_EXCEEDED"}),
             ("huge_pixels.pdf", build_huge_image_pixel_pdf_bytes(), (400, 422), {"PDF_IMAGE_LIMIT_EXCEEDED"}),
             ("flate_bomb.pdf", build_flate_bomb_pdf_bytes(6 * 1024 * 1024), (400, 422), {"PDF_STREAM_EXPANSION_EXCEEDED"}),
+            ("lzw_bomb.pdf", build_lzw_bomb_pdf_bytes(4 * 1024 * 1024), (400, 422), {"PDF_STREAM_EXPANSION_EXCEEDED"}),
+            (
+                "a85_flate_bomb.pdf",
+                build_ascii85_flate_chained_pdf_bytes(uncompressed_bytes=4 * 1024 * 1024),
+                (400, 422),
+                {"PDF_STREAM_EXPANSION_EXCEEDED"},
+            ),
+            (
+                "multi_chain_bomb.pdf",
+                build_multi_chained_filters_pdf_bytes(
+                    filter_chain=["/ASCIIHexDecode", "/ASCII85Decode", "/LZWDecode"],
+                    uncompressed_bomb_bytes=4 * 1024 * 1024,
+                ),
+                (400, 422),
+                {"PDF_STREAM_EXPANSION_EXCEEDED"},
+            ),
+            (
+                "cumulative_streams_bomb.pdf",
+                build_cumulative_streams_pdf_bytes(stream_count=4, per_stream_decoded_bytes=1_350_000),
+                (400, 422),
+                {"PDF_STREAM_EXPANSION_EXCEEDED"},
+            ),
+            (
+                "unsupported_stream_filter.pdf",
+                build_unsafe_filter_pdf_bytes("unknown_filter"),
+                (400, 422),
+                {"PDF_UNSUPPORTED_STREAM_FILTER"},
+            ),
             ("disguised.docx", build_digital_english_pdf_bytes(), (400, 422), {"EXTENSION_SIGNATURE_MISMATCH"}),
             ("disguised.md", build_digital_english_pdf_bytes(), (400, 422), {"EXTENSION_SIGNATURE_MISMATCH"}),
             (

@@ -84,13 +84,19 @@ Uploaded source PDFs remain **100% SHA-256 immutable** (`source_pdf_immutable_ve
 | Setting (`TMU_CAT_*`) | Default | Diagnostic Error Code | Protection Purpose |
 |---|---|---|---|
 | `max_upload_bytes` | `26,214,400` (25 MiB) | `UPLOAD_TOO_LARGE` (`413`) | Quarantine upload stream cap before parsing. |
-| Signature check (`%PDF-`) | Mandatory | `PDF_MALFORMED` (`400`) / `EXTENSION_SIGNATURE_MISMATCH` (`422`) | Rejects corrupt headers and disguised PDFs uploaded as `.docx`/`.md`/etc. |
+| Signature check (`%PDF-`) | Mandatory | `PDF_MALFORMED` (`400`) / `EXTENSION_SIGNATURE_MISMATCH` (`400`) | Rejects corrupt headers and disguised PDFs uploaded as `.docx`/`.md`/etc. |
 | Encryption check | Rejected | `PDF_ENCRYPTED_UNSUPPORTED` (`422`) | Rejects password-encrypted PDFs cleanly. |
-| `max_pdf_pages` | `200` | `PDF_PAGE_LIMIT_EXCEEDED` (`422`) | Bounds ingestion CPU/DB rows per document. |
-| `max_pdf_page_dimension_pt` | `5,040.0` (70 in) | `PDF_PAGE_DIMENSION_EXCEEDED` (`422`) | Blocks extreme poster/banner coordinate bombs. |
-| `max_pdf_objects` | `100,000` | `PDF_OBJECT_LIMIT_EXCEEDED` (`422`) | Bounds xref/indirect-object graph traversal. |
-| `max_pdf_decompressed_bytes` / `max_pdf_single_stream_bytes` / `max_pdf_stream_compression_ratio` | `128 MiB` / `32 MiB` / `150.0` | `PDF_STREAM_EXPANSION_EXCEEDED` (`422`) | Bounded chunked `FlateDecode` decompression guard against PDF stream bombs; neutralizes `/JS`, `/JavaScript`, `/Launch`, and `/OpenAction` with warning `PDF_ACTIVE_CONTENT_IGNORED`. |
-| `max_pdf_images_total` / `max_pdf_image_pixels` | `500` / `36,000,000` | `PDF_IMAGE_LIMIT_EXCEEDED` (`422`) | Prevents image decompression / pixel exhaustion during preview & OCR rasterization. |
+| `max_pdf_pages` | `150` | `PDF_PAGE_LIMIT_EXCEEDED` (`422`) | Bounds ingestion CPU/DB rows per document. |
+| `max_pdf_page_dimension_pt` | `14,400.0` (200 in) | `PDF_PAGE_DIMENSION_EXCEEDED` (`422`) | Blocks extreme poster/banner coordinate bombs. |
+| `max_pdf_objects` | `50,000` | `PDF_OBJECT_LIMIT_EXCEEDED` (`422`) | Bounds xref/indirect-object graph traversal before page/stream decoding. |
+| `max_pdf_decompressed_bytes` / `max_pdf_single_stream_bytes` / `max_pdf_stream_compression_ratio` | `100 MiB` / `32 MiB` / `150.0` | `PDF_STREAM_EXPANSION_EXCEEDED` (`422`) | Bounded incremental decoded-byte accounting across `/FlateDecode` (`/Fl`), `/LZWDecode` (`/LZW`, `EarlyChange` `0`/`1`), `/ASCII85Decode` (`/A85`), `/ASCIIHexDecode` (`/AHx`), `/RunLengthDecode` (`/RL`), TIFF/PNG predictors (`1`, `2`, `10..15`), and multi-filter chains before `pypdf` content parsing or `pdfplumber`/`pdfminer.six` extraction runs. |
+| `max_pdf_filter_chain_depth` & filter allowlist | `8` stages | `PDF_UNSUPPORTED_STREAM_FILTER` (`422`) | Rejects excessive filter chains, unknown/unsupported codecs (`/Crypt`, `/BrotliDecode`, custom filters), external file streams (`/F`, `/FFilter`, `/FDecodeParms`), mismatched `/DecodeParms` arrays, and non-terminal or non-image uses of `/DCTDecode`, `/JPXDecode`, `/CCITTFaxDecode`, or `/JBIG2Decode`. |
+| `max_pdf_images_total` / `max_pdf_image_pixels` | `1,000` / `36,000,000` | `PDF_IMAGE_LIMIT_EXCEEDED` (`422`) | Prevents image decompression / pixel exhaustion across XObject and inline (`BI ... ID ... EI`) images. |
+
+### 6.1 Stream Filter Handling & Remaining Limitations
+- **Incrementally Decoded Byte-Stream Filters (standalone or chained up to `max_pdf_filter_chain_depth`):** `/FlateDecode` (`/Fl`), `/LZWDecode` (`/LZW`), `/ASCII85Decode` (`/A85`), `/ASCIIHexDecode` (`/AHx`), and `/RunLengthDecode` (`/RL`), including TIFF Predictor `2` and PNG Predictors `10..15`. Corrupt compressed streams fail closed with `PDF_MALFORMED` (`400`) and are never silently counted by compressed byte length.
+- **Terminal Image Filters (`/Subtype /Image` and inline images only, final stage only):** `/DCTDecode` (`/DCT`), `/JPXDecode`, `/CCITTFaxDecode` (`/CCF`), and `/JBIG2Decode`. Pixel dimensions are bounded by `max_pdf_image_pixels`; `/DCTDecode` and `/JPXDecode` bitstreams are signature-checked and rasterized only one page at a time at bounded DPI when preview/OCR is requested, rather than full-bitstream pixel-decoded in Python during pre-flight inspection.
+- **Explicitly Rejected Filters:** `/Crypt` (encrypted streams), `/BrotliDecode` (PDF 2.0 optional extension unsupported by `pdfminer.six`), external file-specification streams (`/F`, `/FFilter`, `/FDecodeParms`), and chains exceeding `max_pdf_filter_chain_depth` (`8`) fail closed with `PDF_UNSUPPORTED_STREAM_FILTER` (`422`).
 
 ---
 
