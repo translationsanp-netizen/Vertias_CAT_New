@@ -4,12 +4,12 @@ This document specifies the architecture, format capability matrix, defense-in-d
 
 ---
 
-## 1. Architectural Separation (`api` vs `sidecar`)
+## 1. Architectural Separation (`tmu-cat-api` vs `tmu-render-sidecar`)
 
 Headless LibreOffice (`soffice.bin`) is a multi-hundred-megabyte C++ native office suite that parses untrusted complex document binaries and consumes 300–900 MiB RSS under pagination/calc/slide layout workloads. In accordance with `Report §5.6` and `§24.1`:
 
 1. **Never inside the CAT API process:** The FastAPI backend (`backend/app/`) never imports or spawns `soffice` and adds **zero** C++ rendering dependencies to `backend/pyproject.toml` `[project.dependencies]` or the root `Dockerfile`.
-2. **Isolated `sidecar/` container (`tmu-render-sidecar`):** Runs in its own hardened Debian Bookworm container (`sidecar/Dockerfile`) on a Docker `internal: true` network (`render_internal`) reachable only by the `api` container via constant-time HMAC/shared-secret header `X-TMU-Render-Token`.
+2. **Isolated `sidecar/` container (`tmu-render-sidecar`):** Runs in its own hardened Debian Bookworm container (`sidecar/Dockerfile`) on a Docker `internal: true` network (`render_internal`) reachable only by the `tmu-cat-api` container via constant-time HMAC/shared-secret header `X-TMU-Render-Token`.
 3. **Asynchronous `ProcessingJob` + `ArtifactStore` pipeline:**
    - Enqueueing a preview creates a `ProcessingJob` (`job_type='render_preview'`) and a `VisualPreviewRender` (`visual_preview_renders`, migration `0014_visual_rendering_sidecar`).
    - `VisualPreviewRenderWorker` reconstructs a transient candidate package in memory (`reconstruct_document_package`) without mutating `SourceFileVersion` or `ExportDelivery`, dispatches over HTTP multipart to `POST /v1/render` on the sidecar, verifies returned PDF & per-page PNG SHA-256 digests, and stores them in `ArtifactStore` (`kind='preview'`).
@@ -82,8 +82,8 @@ LibreOffice `--headless --convert-to pdf` does **not** emit a machine-readable p
 
 ### Adding Controlled Licensed or Custom Fonts to the Sidecar
 1. Place vetted `.ttf` / `.otf` files into a host directory (never untrusted user-uploaded fonts).
-2. Mount the directory read-only at `/opt/tmu-custom-fonts:ro` on the `sidecar` service in `docker-compose.sidecar.yml` (already included in `TMU_RENDER_FONT_DIRS=/usr/share/fonts,/usr/local/share/fonts,/opt/tmu-custom-fonts`), or copy into `/usr/local/share/fonts/tmu-custom/` in `sidecar/Dockerfile` and run `fc-cache -fv`.
-3. Restart `sidecar` so the startup `fontTools` catalog re-indexes the added families.
+2. Mount the directory read-only at `/opt/tmu-custom-fonts:ro` on the `tmu-render-sidecar` service in `docker-compose.sidecar.yml` (already included in `TMU_RENDER_FONT_DIRS=/usr/share/fonts,/usr/local/share/fonts,/opt/tmu-custom-fonts`), or copy into `/usr/local/share/fonts/tmu-custom/` in `sidecar/Dockerfile` and run `fc-cache -fv`.
+3. Restart `tmu-render-sidecar` so the startup `fontTools` catalog re-indexes the added families.
 
 ---
 
@@ -98,27 +98,32 @@ LibreOffice `--headless --convert-to pdf` does **not** emit a machine-readable p
 ### Key Environment Variables
 | Variable | Service | Default | Purpose |
 |---|---|---|---|
-| `TMU_CAT_RENDER_SIDECAR_URL` | `api` | `""` (disabled) | Internal URL of sidecar (e.g., `http://sidecar:8090`). |
-| `TMU_CAT_RENDER_SIDECAR_SHARED_TOKEN` | `api` | `""` | >=32-char secret sent as `X-TMU-Render-Token` (mandatory when URL is set in `staging`/`production`). |
-| `TMU_CAT_RENDER_SIDECAR_TIMEOUT_SECONDS` | `api` | `45.0` | HTTP client timeout waiting for sidecar response. |
-| `TMU_RENDER_SHARED_TOKEN` | `sidecar` | `""` | Matching >=32-char secret validated via `hmac.compare_digest`. |
-| `TMU_RENDER_CONVERSION_TIMEOUT_SECONDS` | `sidecar` | `25.0` | Hard wall-clock timeout before `os.killpg(..., SIGKILL)`. |
-| `TMU_RENDER_MAX_CONCURRENT_RENDERS` | `sidecar` | `2` | Bounded concurrency semaphore preventing LibreOffice RAM spikes. |
+| `TMU_CAT_RENDER_SIDECAR_URL` | `tmu-cat-api` | `""` (disabled) | Internal URL of sidecar (e.g., `http://tmu-render-sidecar:8090`). |
+| `TMU_CAT_RENDER_SIDECAR_SHARED_TOKEN` | `tmu-cat-api` | `""` | >=32-char secret sent as `X-TMU-Render-Token` (mandatory when URL is set in `staging`/`production`). |
+| `TMU_CAT_RENDER_SIDECAR_TIMEOUT_SECONDS` | `tmu-cat-api` | `45.0` | HTTP client timeout waiting for sidecar response. |
+| `TMU_RENDER_SHARED_TOKEN` | `tmu-render-sidecar` | `""` | Matching >=32-char secret validated via `hmac.compare_digest`. |
+| `TMU_RENDER_CONVERSION_TIMEOUT_SECONDS` | `tmu-render-sidecar` | `25.0` | Hard wall-clock timeout before `os.killpg(..., SIGKILL)`. |
+| `TMU_RENDER_MAX_CONCURRENT_RENDERS` | `tmu-render-sidecar` | `2` | Bounded concurrency semaphore preventing LibreOffice RAM spikes. |
 
 ---
 
 ## 6. Zero-Dollar Hosting Constraints & Hardware Sizing
 
 - **Why Render Free Tier (`512 MiB` RAM) cannot host LibreOffice:** Render's free Web Service plan enforces a hard `512 MiB` cgroup memory limit and does not provide free private internal sidecar services. Running `uvicorn` + SQLAlchemy + headless `soffice.bin` + `PDFium` inside `512 MiB` triggers Linux OOM kills (`SIGKILL`) on multi-page `.docx`/`.pptx`/`.xlsx` files.
-- **Graceful Degradation on Zero-Dollar Cloud Staging:** When `TMU_CAT_RENDER_SIDECAR_URL` is unset on the existing free Render staging API, the CAT platform boots with **zero extra memory footprint**, Tier-1 Structural Preview works across all 7 formats without regression, and the Tier-2 tab honestly explains that the isolated LibreOffice sidecar is not configured in that 512 MiB runtime.
+- **Graceful Degradation on Zero-Dollar Cloud Staging:** When `TMU_CAT_RENDER_SIDECAR_URL` is unset on the existing free Render staging API, `VisualPreviewRenderWorker` does not start (`0` extra threads, `0` background DB polling), Tier-1 Structural Preview works across all 7 formats without regression, and the Tier-2 tab honestly explains that the isolated LibreOffice sidecar is not configured in that 512 MiB runtime.
 - **Recommended Hardware for Sidecar Deployment (Local Docker or Self-Hosted VM):**
-  - `sidecar` container: **1.5 GiB – 2.0 GiB RAM**, **1–2 vCPU**, `tmpfs /tmp` (`256 MiB`).
-  - `api` container: **512 MiB – 1.0 GiB RAM**, **1 vCPU**.
+  - `tmu-render-sidecar` container: **1.5 GiB – 2.0 GiB RAM**, **1–2 vCPU**, `tmpfs /tmp` (`512 MiB`).
+  - `tmu-cat-api` container: **512 MiB – 1.0 GiB RAM**, **1 vCPU**.
 
 ### Local Multi-Container Runbook
+`scripts/verify_sidecar_docker.sh` runs under an isolated Compose project (`tmu-sidecar-verify`) with a disposable temporary `/var/data` bind mount and tears down containers without `-v`, preserving any existing `tmu_cat_local_data` named volume:
 ```bash
-export TMU_RENDER_SHARED_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+export TMU_RENDER_SHARED_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 ./scripts/verify_sidecar_docker.sh
+```
+To run static service-name and cleanup safety checks without Docker:
+```bash
+./scripts/verify_sidecar_docker.sh --check-static
 ```
 To keep the stack running interactively at `http://localhost:8000`:
 ```bash

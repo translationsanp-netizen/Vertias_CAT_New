@@ -170,7 +170,12 @@ def create_app(
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         db_manager.initialize_for_runtime(create_tables_if_missing=True)
         reset_outbox_worker.start()
-        if settings.render_worker_enabled and _app.state.render_sidecar_client is not None:
+        active_sidecar_client = getattr(_app.state, "render_sidecar_client", None)
+        if (
+            settings.render_worker_enabled
+            and active_sidecar_client is not None
+            and active_sidecar_client.is_configured()
+        ):
             visual_preview_worker.start()
         try:
             yield

@@ -16,17 +16,17 @@ services:
       context: .
       dockerfile: Dockerfile
     ports:
-      - "8000:8000"
+      - "${TMU_CAT_API_HOST_PORT:-8000}:8000"
     environment:
       TMU_CAT_ENVIRONMENT: development
       TMU_CAT_DATABASE_URL: sqlite:////var/data/tmu_cat.db
       TMU_CAT_STORAGE_ROOT: /var/data/artifacts
       TMU_CAT_RENDER_SIDECAR_ENABLED: "true"
       TMU_CAT_RENDER_SIDECAR_URL: "http://tmu-render-sidecar:8090"
-      TMU_CAT_RENDER_SIDECAR_SHARED_TOKEN: "${TMU_RENDER_SHARED_SECRET:-dev-local-render-sidecar-secret-change-me-32chars}"
+      TMU_CAT_RENDER_SIDECAR_SHARED_TOKEN: "${TMU_RENDER_SHARED_SECRET:-${TMU_RENDER_SHARED_TOKEN:-dev-local-render-sidecar-secret-change-me-32chars}}"
       TMU_CAT_RENDER_WORKER_ENABLED: "true"
     volumes:
-      - tmu_cat_local_data:/var/data
+      - ${TMU_CAT_DATA_MOUNT:-tmu_cat_local_data}:/var/data
     networks:
       - public_ingress
       - render_internal
@@ -51,7 +51,7 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=512m,uid=10001,gid=10001,mode=0700
     environment:
-      TMU_RENDER_SHARED_TOKEN: "${TMU_RENDER_SHARED_SECRET:-dev-local-render-sidecar-secret-change-me-32chars}"
+      TMU_RENDER_SHARED_TOKEN: "${TMU_RENDER_SHARED_SECRET:-${TMU_RENDER_SHARED_TOKEN:-dev-local-render-sidecar-secret-change-me-32chars}}"
       TMU_RENDER_REQUIRE_AUTH: "true"
       TMU_RENDER_CONVERSION_TIMEOUT_SECONDS: "45"
       TMU_RENDER_MAX_INPUT_BYTES: "26214400"

@@ -1387,14 +1387,28 @@ class VisualPreviewRenderWorker:
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._poll_count: int = 0
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def poll_count(self) -> int:
+        return self._poll_count
 
     def notify(self) -> None:
         """Wake the worker immediately after a render job is queued."""
         self._wake_event.set()
 
-    def start(self) -> None:
+    def start(self) -> bool:
+        if not self._settings.render_worker_enabled:
+            return False
+        sidecar_client = self._sidecar_client_getter()
+        if sidecar_client is None or not sidecar_client.is_configured():
+            return False
         if self._thread is not None and self._thread.is_alive():
-            return
+            return True
         self._stop_event.clear()
         self._thread = threading.Thread(
             target=self._run_loop,
@@ -1402,6 +1416,7 @@ class VisualPreviewRenderWorker:
             daemon=True,
         )
         self._thread.start()
+        return True
 
     def stop(self, *, timeout: float = 5.0) -> None:
         self._stop_event.set()
@@ -1434,6 +1449,7 @@ class VisualPreviewRenderWorker:
             )
 
     def run_once(self, *, max_jobs: int = 5) -> int:
+        self._poll_count += 1
         self._recover_stale_running_renders()
         processed = 0
         for _ in range(max_jobs):

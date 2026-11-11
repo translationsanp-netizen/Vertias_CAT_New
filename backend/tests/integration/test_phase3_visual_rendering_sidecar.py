@@ -31,7 +31,7 @@ import threading
 import time
 import zipfile
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 from alembic import command
 from alembic.config import Config as AlembicConfig
@@ -80,6 +80,7 @@ from tmu_render_sidecar.soffice_runner import execute_sandboxed_render_job
 
 HARNESS_SCRIPT = Path(__file__).resolve().parents[1] / "fixtures" / "soffice_test_harness.py"
 BACKEND_DIR = Path(__file__).resolve().parents[2]
+REPO_ROOT = BACKEND_DIR.parent
 
 
 @pytest.fixture()
@@ -872,3 +873,280 @@ def test_migration_0014_fail_closed_downgrade_guard_and_clean_reupgrade(tmp_path
 
     command.downgrade(cfg, "0013_multiformat_document_pipeline")
     command.upgrade(cfg, "head")
+
+
+def test_review_finding1_and_finding2_compose_service_names_and_non_destructive_cleanup(
+    tmp_path: Path,
+) -> None:
+    """PR #32 Review Findings 1 & 2: Static + runtime verification of Compose service names and non-destructive volume cleanup."""
+    import http.server
+    import json
+    import subprocess
+
+    compose_path = REPO_ROOT / "docker-compose.sidecar.yml"
+    script_path = REPO_ROOT / "scripts" / "verify_sidecar_docker.sh"
+    assert compose_path.is_file()
+    assert script_path.is_file()
+
+    # 1. Built-in static check passes on repository files
+    ok_proc = subprocess.run(
+        ["bash", str(script_path), "--check-static"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stderr
+
+    # 2. Negative check: invalid service name (`sidecar`) or destructive `down -v` is caught by static check
+    orig_script = script_path.read_text(encoding="utf-8")
+    bad_svc_script = tmp_path / "bad_service.sh"
+    bad_svc_script.write_text(
+        orig_script.replace('SIDECAR_SERVICE="tmu-render-sidecar"', 'SIDECAR_SERVICE="sidecar"'),
+        encoding="utf-8",
+    )
+    bad_svc_res = subprocess.run(
+        ["bash", str(bad_svc_script), "--check-static"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_svc_res.returncode != 0
+    assert "sidecar" in bad_svc_res.stderr
+
+    bad_vol_script = tmp_path / "bad_vol.sh"
+    bad_vol_script.write_text(
+        orig_script.replace("down --remove-orphans", "down -v --remove-orphans"),
+        encoding="utf-8",
+    )
+    bad_vol_res = subprocess.run(
+        ["bash", str(bad_vol_script), "--check-static"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_vol_res.returncode != 0
+    assert "Destructive" in bad_vol_res.stderr
+
+    # 3. Full end-to-end execution of `verify_sidecar_docker.sh` against an instrumented mock `docker` CLI
+    class _HealthHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = json.dumps(
+                {"status": "healthy", "app_name": "TMU CAT Platform", "version": "1.0.0"}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler)
+    api_port = srv.server_address[1]
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+
+    docker_log = tmp_path / "docker_calls.jsonl"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text(
+        f"""#!{sys.executable}
+import json, os, pathlib, sys
+log_path = pathlib.Path({str(docker_log)!r})
+args = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"args": args, "data_mount": os.environ.get("TMU_CAT_DATA_MOUNT", "")}}) + "\\n")
+
+if "exec" in args:
+    idx = args.index("exec")
+    rest = args[idx + 1:]
+    while rest and rest[0].startswith("-"):
+        rest = rest[1:]
+    service = rest[0] if rest else ""
+    cmd = rest[1:]
+    if service == "tmu-render-sidecar" and cmd == ["id", "-u"]:
+        sys.stdout.write("10001\\n")
+        sys.exit(0)
+    if service == "tmu-render-sidecar" and "example.com" in " ".join(cmd):
+        sys.exit(1)  # Egress blocked as expected
+    if service == "tmu-cat-api" and "tmu-render-sidecar:8090/health" in " ".join(cmd):
+        sys.stdout.write("    Sidecar healthy: LibreOffice 7.4 fonts: ok\\n")
+        sys.exit(0)
+    sys.stderr.write(f"Unexpected docker exec: service={{service}} cmd={{cmd}}\\n")
+    sys.exit(99)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+
+    try:
+        env = dict(os.environ)
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env["TMU_CAT_API_HOST_PORT"] = str(api_port)
+        env["TMPDIR"] = str(tmp_path)
+        run_res = subprocess.run(
+            ["bash", str(script_path)],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert run_res.returncode == 0, f"STDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    calls = [
+        json.loads(line)
+        for line in docker_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(calls) == 5  # up, exec uid, exec egress, exec sidecar health, down
+
+    # Every call used an isolated disposable bind-mount directory (NOT `tmu_cat_local_data`)
+    data_mounts = {c["data_mount"] for c in calls}
+    assert len(data_mounts) == 1
+    isolated_dir = next(iter(data_mounts))
+    assert "tmu-cat-sidecar-verify." in isolated_dir
+    assert "tmu_cat_local_data" not in isolated_dir
+    # Disposable scratch directory was cleaned up after `down`
+    assert not Path(isolated_dir).exists()
+
+    # Cleanup `down` never passed `-v` or `--volumes`
+    down_args = calls[-1]["args"]
+    assert "down" in down_args
+    assert "-v" not in down_args
+    assert "--volumes" not in down_args
+
+
+def test_review_finding3_worker_startup_configured_vs_unconfigured_zero_polling(
+    tmp_path: Path,
+    live_sidecar_server: tuple[str, str],
+) -> None:
+    """PR #32 Review Finding 3: Unconfigured sidecar starts 0 worker threads and performs 0 background DB polls."""
+    from sqlalchemy import event
+
+    # 1. Unconfigured sidecar (`render_sidecar_url=""`, `render_worker_enabled=True`)
+    unconfigured_settings = Settings(
+        database_url=f"sqlite:///{(tmp_path / 'unconfigured_worker.db').as_posix()}",
+        storage_root=tmp_path / "unconfigured_store",
+        render_sidecar_url="",
+        render_worker_enabled=True,
+        render_worker_poll_seconds=0.1,
+    )
+    app_unconfigured = create_app(unconfigured_settings)
+    assert app_unconfigured.state.render_sidecar_client is not None
+    assert app_unconfigured.state.render_sidecar_client.is_configured() is False
+
+    bg_vp_queries: list[str] = []
+
+    def _on_before_cursor_execute(
+        conn: Any,
+        cursor: Any,
+        statement: str,
+        parameters: Any,
+        context: Any,
+        executemany: bool,
+    ) -> None:
+        if "visual_preview_renders" in statement.lower():
+            bg_vp_queries.append(statement)
+
+    event.listen(
+        app_unconfigured.state.db_manager.engine,
+        "before_cursor_execute",
+        _on_before_cursor_execute,
+    )
+    try:
+        with TestClient(app_unconfigured) as client:
+            worker = app_unconfigured.state.visual_preview_worker
+            assert worker.is_running is False
+            assert "tmu-visual-preview-worker" not in [t.name for t in threading.enumerate()]
+            # Direct `.start()` also refuses to start when sidecar client is unconfigured
+            assert worker.start() is False
+            assert worker.is_running is False
+
+            # Observe across >3 poll intervals: zero polls and zero background DB queries
+            bg_vp_queries.clear()
+            time.sleep(0.35)
+            assert worker.poll_count == 0
+            assert bg_vp_queries == []
+
+            # Tier-1 preview remains 100% functional while Tier-2 POST returns honest 503
+            pm_hdr = _login_headers(client, "pm@tmu.local")
+            pr = client.post(
+                "/api/v1/projects",
+                headers=pm_hdr,
+                json={"name": "Unconfigured Sidecar Project", "source_locale": "en-US", "target_locale": "fa-AF"},
+            )
+            assert pr.status_code in (200, 201), pr.text
+            proj_id = pr.json()["id"]
+            up = client.post(f"/api/v1/projects/{proj_id}/sample-docx", headers=pm_hdr)
+            assert up.status_code in (200, 201), up.text
+            doc_id = up.json()["id"]
+
+            t1 = client.get(f"/api/v1/documents/{doc_id}/preview", headers=pm_hdr)
+            assert t1.status_code == 200
+            assert t1.json()["fidelity_tier"] == 1
+
+            t2_state = client.get(f"/api/v1/documents/{doc_id}/visual-preview", headers=pm_hdr)
+            assert t2_state.status_code == 200
+            assert t2_state.json()["sidecar_configured"] is False
+
+            t2_post = client.post(
+                f"/api/v1/documents/{doc_id}/visual-preview",
+                headers=pm_hdr,
+                json={"mode": "target"},
+            )
+            assert t2_post.status_code == 503
+            assert t2_post.json()["error_code"] == "VISUAL_PREVIEW_SIDECAR_UNAVAILABLE"
+            assert worker.is_running is False
+            assert worker.poll_count == 0
+    finally:
+        event.remove(
+            app_unconfigured.state.db_manager.engine,
+            "before_cursor_execute",
+            _on_before_cursor_execute,
+        )
+
+    # 2. Configured sidecar (`render_sidecar_url` set + `render_worker_enabled=True`) -> starts cleanly
+    sidecar_url, sidecar_token = live_sidecar_server
+    configured_settings = Settings(
+        database_url=f"sqlite:///{(tmp_path / 'configured_worker.db').as_posix()}",
+        storage_root=tmp_path / "configured_store",
+        render_sidecar_url=sidecar_url,
+        render_sidecar_shared_token=sidecar_token,
+        render_worker_enabled=True,
+        render_worker_poll_seconds=0.1,
+    )
+    app_configured = create_app(configured_settings)
+    assert app_configured.state.render_sidecar_client.is_configured() is True
+    with TestClient(app_configured):
+        worker_cfg = app_configured.state.visual_preview_worker
+        assert worker_cfg.is_running is True
+        assert "tmu-visual-preview-worker" in [t.name for t in threading.enumerate()]
+        deadline = time.monotonic() + 2.0
+        while worker_cfg.poll_count < 1 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert worker_cfg.poll_count >= 1
+    assert app_configured.state.visual_preview_worker.is_running is False
+
+    # 3. Configured URL with `render_worker_enabled=False` -> does not start worker
+    disabled_settings = Settings(
+        database_url=f"sqlite:///{(tmp_path / 'disabled_worker.db').as_posix()}",
+        storage_root=tmp_path / "disabled_store",
+        render_sidecar_url=sidecar_url,
+        render_sidecar_shared_token=sidecar_token,
+        render_worker_enabled=False,
+    )
+    app_disabled = create_app(disabled_settings)
+    with TestClient(app_disabled):
+        assert app_disabled.state.visual_preview_worker.is_running is False
+        assert app_disabled.state.visual_preview_worker.poll_count == 0
+
