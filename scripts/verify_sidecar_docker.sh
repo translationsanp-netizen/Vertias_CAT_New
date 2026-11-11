@@ -18,6 +18,7 @@
 set -euo pipefail
 
 SCRIPT_PATH="${BASH_SOURCE[0]}"
+SCRIPT_DIR="$(cd "$(dirname "${SCRIPT_PATH}")" && pwd)"
 COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.sidecar.yml}"
 API_SERVICE="tmu-cat-api"
 SIDECAR_SERVICE="tmu-render-sidecar"
@@ -225,17 +226,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> [1/5] Building and starting ${API_SERVICE} + ${SIDECAR_SERVICE} (project: ${VERIFY_PROJECT_NAME})..."
+echo "==> [1/6] Building and starting ${API_SERVICE} + ${SIDECAR_SERVICE} (project: ${VERIFY_PROJECT_NAME})..."
 docker compose -p "${VERIFY_PROJECT_NAME}" -f "${COMPOSE_FILE}" up -d --build
 
-echo "==> [2/5] Verifying non-root UID=10001 inside ${SIDECAR_SERVICE}..."
+echo "==> [2/6] Verifying non-root UID=10001 and read-only /app inside ${SIDECAR_SERVICE}..."
 SIDECAR_UID="$(docker compose -p "${VERIFY_PROJECT_NAME}" -f "${COMPOSE_FILE}" exec -T "${SIDECAR_SERVICE}" id -u | tr -d '\r\n')"
 if [ "${SIDECAR_UID}" != "10001" ]; then
   echo "FAIL: Expected ${SIDECAR_SERVICE} UID 10001, got ${SIDECAR_UID}" >&2
   exit 1
 fi
+if docker compose -p "${VERIFY_PROJECT_NAME}" -f "${COMPOSE_FILE}" exec -T "${SIDECAR_SERVICE}" python3 -c \
+  "open('/app/ro_write_probe', 'w').write('x')" >/dev/null 2>&1; then
+  echo "FAIL: /app inside ${SIDECAR_SERVICE} was unexpectedly writable!" >&2
+  exit 1
+fi
+echo "    OK: UID=10001 and read-only /app verified."
 
-echo "==> [3/5] Verifying zero external network egress from ${SIDECAR_SERVICE} (render_internal)..."
+echo "==> [3/6] Verifying zero external network egress from ${SIDECAR_SERVICE} (render_internal)..."
 if docker compose -p "${VERIFY_PROJECT_NAME}" -f "${COMPOSE_FILE}" exec -T "${SIDECAR_SERVICE}" python3 -c \
   "import urllib.request; urllib.request.urlopen('https://example.com', timeout=3)" >/dev/null 2>&1; then
   echo "FAIL: ${SIDECAR_SERVICE} unexpectedly succeeded in reaching external internet!" >&2
@@ -243,22 +250,50 @@ if docker compose -p "${VERIFY_PROJECT_NAME}" -f "${COMPOSE_FILE}" exec -T "${SI
 fi
 echo "    OK: External network egress blocked."
 
-echo "==> [4/5] Probing ${SIDECAR_SERVICE} /health via internal network from ${API_SERVICE}..."
+echo "==> [4/6] Probing ${SIDECAR_SERVICE} /health via internal network from ${API_SERVICE}..."
 docker compose -p "${VERIFY_PROJECT_NAME}" -f "${COMPOSE_FILE}" exec -T "${API_SERVICE}" python3 -c "
-import json, urllib.request
-with urllib.request.urlopen('http://tmu-render-sidecar:8090/health', timeout=10) as r:
-    data = json.loads(r.read().decode())
-    assert r.status == 200 and data['ready'] is True, data
-    print('    Sidecar healthy:', data['environment']['libreoffice_version'], 'fonts:', data['fonts'])
+import json, time, urllib.request
+last_err = None
+for _ in range(30):
+    try:
+        with urllib.request.urlopen('http://tmu-render-sidecar:8090/health', timeout=5) as r:
+            data = json.loads(r.read().decode())
+            assert r.status == 200 and data['ready'] is True, data
+            print('    Sidecar healthy:', data['environment']['libreoffice_version'], 'fonts:', data['fonts'])
+            last_err = None
+            break
+    except Exception as exc:
+        last_err = exc
+        time.sleep(1)
+if last_err is not None:
+    raise SystemExit(f'Sidecar health check failed: {last_err}')
 "
 
-echo "==> [5/5] Probing ${API_SERVICE} /api/v1/health on localhost:${TMU_CAT_API_HOST_PORT}..."
+echo "==> [5/6] Probing ${API_SERVICE} /api/v1/health on localhost:${TMU_CAT_API_HOST_PORT}..."
 python3 -c "
-import json, urllib.request
-with urllib.request.urlopen('http://127.0.0.1:${TMU_CAT_API_HOST_PORT}/api/v1/health', timeout=10) as r:
-    data = json.loads(r.read().decode())
-    assert r.status == 200 and data['status'] == 'healthy', data
-    print('    CAT API healthy:', data['app_name'], data['version'])
+import json, time, urllib.request
+last_err = None
+for _ in range(45):
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:${TMU_CAT_API_HOST_PORT}/api/v1/health', timeout=5) as r:
+            data = json.loads(r.read().decode())
+            assert r.status == 200 and data['status'] == 'healthy', data
+            print('    CAT API healthy:', data['app_name'], data['version'])
+            last_err = None
+            break
+    except Exception as exc:
+        last_err = exc
+        time.sleep(1)
+if last_err is not None:
+    raise SystemExit(f'CAT API health check failed: {last_err}')
 "
+
+if [ "${SKIP_RENDER_E2E:-0}" != "1" ]; then
+  echo "==> [6/6] Executing synthetic DOCX (Dari/Pashto RTL), XLSX, and PPTX live LibreOffice renders + PDF/PNG/SHA-256/font verification..."
+  TMU_VERIFY_API_ORIGIN="http://127.0.0.1:${TMU_CAT_API_HOST_PORT}" \
+    python3 "${SCRIPT_DIR}/verify_sidecar_live_renders.py" \
+    | docker compose -p "${VERIFY_PROJECT_NAME}" -f "${COMPOSE_FILE}" exec -T "${SIDECAR_SERVICE}" python3 -c \
+      "$(cat "${SCRIPT_DIR}/verify_sidecar_inspect_outputs.py")"
+fi
 
 echo "==> ALL DOCKER SIDECAR VERIFICATION CHECKS PASSED."

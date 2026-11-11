@@ -972,6 +972,8 @@ if "exec" in args:
     if service == "tmu-render-sidecar" and cmd == ["id", "-u"]:
         sys.stdout.write("10001\\n")
         sys.exit(0)
+    if service == "tmu-render-sidecar" and "ro_write_probe" in " ".join(cmd):
+        sys.exit(1)  # /app read-only as expected
     if service == "tmu-render-sidecar" and "example.com" in " ".join(cmd):
         sys.exit(1)  # Egress blocked as expected
     if service == "tmu-cat-api" and "tmu-render-sidecar:8090/health" in " ".join(cmd):
@@ -989,6 +991,7 @@ sys.exit(0)
         env = dict(os.environ)
         env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
         env["TMU_CAT_API_HOST_PORT"] = str(api_port)
+        env["SKIP_RENDER_E2E"] = "1"
         env["TMPDIR"] = str(tmp_path)
         run_res = subprocess.run(
             ["bash", str(script_path)],
@@ -1008,7 +1011,7 @@ sys.exit(0)
         for line in docker_log.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    assert len(calls) == 5  # up, exec uid, exec egress, exec sidecar health, down
+    assert len(calls) == 6  # up, exec uid, exec ro_probe, exec egress, exec sidecar health, down
 
     # Every call used an isolated disposable bind-mount directory (NOT `tmu_cat_local_data`)
     data_mounts = {c["data_mount"] for c in calls}

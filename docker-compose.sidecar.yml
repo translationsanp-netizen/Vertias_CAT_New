@@ -49,7 +49,7 @@ services:
     memswap_limit: 1536m
     cpus: 1.5
     tmpfs:
-      - /tmp:rw,noexec,nosuid,nodev,size=512m,uid=10001,gid=10001,mode=0700
+      - /tmp:rw,nosuid,nodev,size=512m,uid=10001,gid=10001,mode=0700
     environment:
       TMU_RENDER_SHARED_TOKEN: "${TMU_RENDER_SHARED_SECRET:-${TMU_RENDER_SHARED_TOKEN:-dev-local-render-sidecar-secret-change-me-32chars}}"
       TMU_RENDER_REQUIRE_AUTH: "true"

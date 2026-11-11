@@ -1,0 +1,24 @@
+name: Phase 3 Docker & LibreOffice Sidecar Verification
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docker-sidecar-runtime-verify:
+    name: Isolated Docker + Headless LibreOffice Runtime Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+
+      - name: Run static Compose & volume safety checks
+        run: ./scripts/verify_sidecar_docker.sh --check-static
+
+      - name: Build isolated Docker Compose stack & verify live LibreOffice DOCX/XLSX/PPTX/RTL rendering
+        run: ./scripts/verify_sidecar_docker.sh

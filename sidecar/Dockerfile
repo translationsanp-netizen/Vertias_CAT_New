@@ -30,12 +30,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       fonts-dejavu-core \
       fonts-dejavu-extra \
       fonts-liberation2 \
+      fonts-crosextra-carlito \
+      fonts-crosextra-caladea \
       fonts-freefont-ttf \
       fonts-noto-core \
       fonts-noto-ui-core \
-      fonts-vazirmatn \
       fonts-hosny-amiri \
+      fonts-farsiweb \
       procps \
+    && (apt-get install -y --no-install-recommends fonts-vazirmatn || true) \
     && fc-cache -f -v \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
@@ -62,7 +65,7 @@ USER 10001:10001
 
 EXPOSE 8090
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+HEALTHCHECK --interval=5s --timeout=5s --start-period=10s --retries=12 \
   CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=4).read()"
 
 CMD ["uvicorn", "tmu_render_sidecar.app:create_sidecar_app", "--factory", "--host", "0.0.0.0", "--port", "8090", "--workers", "1"]
