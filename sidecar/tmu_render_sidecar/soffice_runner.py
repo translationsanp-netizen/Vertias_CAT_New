@@ -282,6 +282,7 @@ def execute_sandboxed_render_job(
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
             "SAL_USE_VCLPLUGIN": "svp",
+            "MALLOC_ARENA_MAX": "2",
             # Belt-and-suspenders proxy blackhole alongside container `--network internal`
             "http_proxy": "http://127.0.0.1:9",
             "https_proxy": "http://127.0.0.1:9",

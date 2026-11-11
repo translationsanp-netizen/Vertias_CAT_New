@@ -33,7 +33,7 @@ class SidecarSettings(BaseSettings):
     # Strict execution, CPU, memory, process, and byte caps (Mandatory §4)
     conversion_timeout_seconds: float = 45.0
     cpu_time_limit_seconds: int = 40
-    max_virtual_memory_mb: int = 1536  # 0 disables RLIMIT_AS when container cgroups enforce RAM
+    max_virtual_memory_mb: int = 8192  # 64-bit soffice VIRT ceiling; set 0 when container cgroups enforce RSS RAM
     max_fsize_bytes: int = 64 * 1024 * 1024  # 64 MiB single file write cap inside job dir
     max_open_files: int = 512
     max_child_processes: int = 64

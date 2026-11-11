@@ -140,7 +140,7 @@ for line in logical_lines:
                 opt = rest[j]
                 if opt in {"--scale", "--timeout", "-t", "--tail", "--since", "--until"}:
                     j += 2
-                elif opt == "--":
+                elif opt == "--" or opt.startswith(">") or opt.startswith("<") or opt.startswith("2>"):
                     break
                 elif opt.startswith("-"):
                     j += 1
@@ -207,6 +207,11 @@ else
 fi
 
 cleanup() {
+  local exit_rc=$?
+  if [ "${exit_rc}" -ne 0 ] && [ "${SKIP_RENDER_E2E:-0}" != "1" ]; then
+    echo "==> Verification failed (rc=${exit_rc}); dumping recent container logs before cleanup..." >&2
+    docker compose -p "${VERIFY_PROJECT_NAME}" -f "${COMPOSE_FILE}" logs --no-color --tail=80 "${SIDECAR_SERVICE}" "${API_SERVICE}" >&2 || true
+  fi
   if [ "${KEEP_RUNNING:-0}" != "1" ]; then
     echo "==> Stopping isolated verification containers (named volumes preserved)..."
     docker compose -p "${VERIFY_PROJECT_NAME}" -f "${COMPOSE_FILE}" down --remove-orphans
