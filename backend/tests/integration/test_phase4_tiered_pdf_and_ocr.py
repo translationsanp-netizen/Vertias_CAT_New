@@ -795,7 +795,8 @@ def test_security_limits_adversarial_pdfs_rbac_tenant_isolation_and_clean_job_ro
             ("disguised.md", build_digital_english_pdf_bytes(), (400, 422), {"EXTENSION_SIGNATURE_MISMATCH"}),
             (
                 "scanned_no_ocr.pdf",
-                build_scanned_image_only_pdf_bytes(),
+                # Keep the decoded raster below this test's intentionally reduced 2 MiB cap.
+                build_scanned_image_only_pdf_bytes(width_px=600, height_px=800),
                 (400, 422, 503),
                 {"PDF_SCANNED_OCR_UNAVAILABLE", "OCR_WORKER_UNAVAILABLE"},
             ),

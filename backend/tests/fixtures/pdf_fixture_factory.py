@@ -226,14 +226,16 @@ def render_synthetic_scan_png_bytes(lines: list[str], *, width: int = 1200, heig
     return out.getvalue()
 
 
-def build_scanned_image_only_pdf_bytes(lines: list[str] | None = None) -> bytes:
+def build_scanned_image_only_pdf_bytes(
+    lines: list[str] | None = None, *, width_px: int = 900, height_px: int = 1200,
+) -> bytes:
     """1-page scanned PDF containing ONLY a raster image XObject (zero embedded text)."""
     scan_lines = lines or [
         "SCANNED FIELD REPORT 2026",
         "Inspector verified cold-chain storage units in Herat.",
         "All temperature loggers remained within 2C to 8C.",
     ]
-    png_bytes = render_synthetic_scan_png_bytes(scan_lines, width=900, height=1200)
+    png_bytes = render_synthetic_scan_png_bytes(scan_lines, width=width_px, height=height_px)
     img = Image.open(io.BytesIO(png_bytes))
 
     buf = io.BytesIO()
@@ -911,6 +913,67 @@ def build_unsafe_filter_pdf_bytes(kind: str) -> bytes:
     else:
         writer._root_object[NameObject("/AdversarialStream")] = ArrayObject([ref])
 
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+def build_inline_payload_pdf_bytes(
+    payload: bytes, *, declarations: bytes = b"/F /Fl", images: int = 1,
+    pages: int = 1, shared: bool = False, form: bool | str = False,
+    ending: bytes = b"\nEI\nQ\n", delimiter: bytes = b"\n",
+) -> bytes:
+    """Synthetic inline bytes preserved exactly; dimensions deliberately do not prove payload size.
+
+    `delimiter` is the whitespace/EOL immediately after `ID` (`\r`, `\n`, or `\r\n`).
+    """
+    writer = pypdf.PdfWriter()
+    content = DecodedStreamObject()
+    content.set_data((b"q\nBI /W 1 /H 1 /BPC 8 /CS /G " + declarations + b" ID" + delimiter + payload + ending) * images)
+    if form:
+        content.update({NameObject("/Subtype"): NameObject("/Form"),
+                        NameObject("/BBox"): ArrayObject([NumberObject(x) for x in (0, 0, 1, 1)])})
+    if form == "pattern":
+        content.pop("/Subtype")
+        content[NameObject("/PatternType")] = NumberObject(1)
+    if form == "charproc":
+        content.pop("/Subtype")
+    content_ref = writer._add_object(content)
+    if form == "charproc":
+        font = DictionaryObject({NameObject("/Subtype"): NameObject("/Type3"),
+                                 NameObject("/CharProcs"): DictionaryObject({NameObject("/A"): content_ref})})
+        writer._root_object[NameObject("/SyntheticType3Font")] = writer._add_object(font)
+    for _ in range(pages):
+        page = writer.add_blank_page(595, 842)
+        if form:
+            page[NameObject("/Resources")] = DictionaryObject({
+                NameObject("/XObject"): DictionaryObject({NameObject("/Fm"): content_ref})})
+            ops = DecodedStreamObject()
+            ops.set_data(b"/Fm Do\n")
+            page[NameObject("/Contents")] = writer._add_object(ops)
+        elif shared or len(writer.pages) == 1:
+            page[NameObject("/Contents")] = content_ref
+        else:
+            duplicate = DecodedStreamObject()
+            duplicate.set_data(content.get_data())
+            page[NameObject("/Contents")] = writer._add_object(duplicate)
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+def build_encoded_payload_pdf_bytes(payload: bytes, filter_name: str, *, early_change: int = 1) -> bytes:
+    """Keep arbitrary encoded bytes outside page content so guard validation cannot be hidden by extraction."""
+    from pypdf.generic import EncodedStreamObject
+
+    writer = pypdf.PdfWriter()
+    writer.add_blank_page(595, 842)
+    stream = EncodedStreamObject()
+    stream._data = payload
+    stream[NameObject("/Filter")] = NameObject(filter_name)
+    if filter_name in {"/LZW", "/LZWDecode"}:
+        stream[NameObject("/DecodeParms")] = DictionaryObject({NameObject("/EarlyChange"): NumberObject(early_change)})
+    writer._root_object[NameObject("/SyntheticStream")] = writer._add_object(stream)
     out = io.BytesIO()
     writer.write(out)
     return out.getvalue()
