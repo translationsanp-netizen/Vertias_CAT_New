@@ -16,6 +16,7 @@ Verifies `backend/app/security/pdf_guard.py` across:
 
 from __future__ import annotations
 
+import base64
 import io
 import zlib
 from pathlib import Path
@@ -657,3 +658,77 @@ def test_inline_lzw_early_change_zero(tmp_path: Path) -> None:
     declarations = b"/F [/AHx /LZW] /DP [null << /EarlyChange 0 >>]"
     summary = _guard_bytes(tmp_path, build_inline_payload_pdf_bytes(payload.hex().encode() + b">", declarations=declarations))
     assert summary.total_images == 1
+
+
+# PR #34 CRLF `ID`-delimiter compatibility regression cases.
+
+
+@pytest.mark.parametrize("delimiter", [b"\r", b"\n", b"\r\n"])
+@pytest.mark.parametrize("kind", ["flate", "ascii85", "dct"])
+def test_inline_id_delimiter_forms_accepted_with_exact_accounting(
+    tmp_path: Path, delimiter: bytes, kind: str
+) -> None:
+    """CR, LF and CRLF after `ID` delimit the payload exactly once; accounting excludes the delimiter."""
+    if kind == "flate":
+        raw = b"Inline Flate delimiter verification payload " * 30
+        payload = zlib.compress(raw)
+        declarations = b"/F /Fl"
+    elif kind == "ascii85":
+        raw = b"Inline ASCII85 delimiter verification payload " * 30
+        payload = base64.a85encode(raw, adobe=True)
+        declarations = b"/F /A85"
+    else:
+        from PIL import Image
+
+        buffer = io.BytesIO()
+        Image.new("L", (3, 3), color=100).save(buffer, format="JPEG")
+        payload = buffer.getvalue()
+        raw = payload  # Terminal JPEG: encoded bytes are the accounted bytes.
+        declarations = b"/F /DCT"
+
+    pdf_bytes = build_inline_payload_pdf_bytes(
+        payload, declarations=declarations, delimiter=delimiter
+    )
+    path = _write_pdf(tmp_path, f"id_delim_{kind}_{delimiter.hex()}.pdf", pdf_bytes)
+    summary = validate_pdf_document_safety(path, path.name, _settings(tmp_path))
+    assert summary.total_images == 1
+
+    # Exact budget: parent content bytes + max(0, decoded - encoded). A leaked delimiter
+    # byte would shift `len(payload)` (and the pre-fix CRLF case fails decode outright).
+    content_len = len(pypdf.PdfReader(str(path)).pages[0]["/Contents"].get_object().get_data())
+    assert summary.total_decompressed_stream_bytes == content_len + max(0, len(raw) - len(payload))
+
+
+@pytest.mark.parametrize("delimiter", [b"\r", b"\n", b"\r\n"])
+def test_inline_delimiter_forms_preserve_rejections(tmp_path: Path, delimiter: bytes) -> None:
+    """Truncation, ambiguous EI, expansion bombs and unsupported filters stay rejected for every delimiter."""
+    cases = [
+        (
+            build_inline_payload_pdf_bytes(zlib.compress(b"abc")[:-1], delimiter=delimiter),
+            DiagnosticErrorCode.PDF_MALFORMED,
+            400,
+        ),
+        (
+            build_inline_payload_pdf_bytes(
+                b"embedded EI payload", declarations=b"/F /Fl", delimiter=delimiter
+            ),
+            DiagnosticErrorCode.PDF_MALFORMED,
+            400,
+        ),
+        (
+            build_inline_payload_pdf_bytes(zlib.compress(b"A" * 400_000), delimiter=delimiter),
+            DiagnosticErrorCode.PDF_STREAM_EXPANSION_EXCEEDED,
+            422,
+        ),
+        (
+            build_inline_payload_pdf_bytes(b"x", declarations=b"/F /Crypt", delimiter=delimiter),
+            DiagnosticErrorCode.PDF_UNSUPPORTED_STREAM_FILTER,
+            422,
+        ),
+    ]
+    for index, (pdf_bytes, expected_code, expected_status) in enumerate(cases):
+        path = _write_pdf(tmp_path, f"delim_reject_{delimiter.hex()}_{index}.pdf", pdf_bytes)
+        with pytest.raises(CatDomainError) as exc:
+            validate_pdf_document_safety(path, path.name, _settings(tmp_path))
+        assert exc.value.code == expected_code, (delimiter, index, exc.value.code, exc.value.http_status)
+        assert exc.value.http_status == expected_status

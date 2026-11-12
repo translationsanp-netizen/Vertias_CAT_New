@@ -921,12 +921,15 @@ def build_unsafe_filter_pdf_bytes(kind: str) -> bytes:
 def build_inline_payload_pdf_bytes(
     payload: bytes, *, declarations: bytes = b"/F /Fl", images: int = 1,
     pages: int = 1, shared: bool = False, form: bool | str = False,
-    ending: bytes = b"\nEI\nQ\n",
+    ending: bytes = b"\nEI\nQ\n", delimiter: bytes = b"\n",
 ) -> bytes:
-    """Synthetic inline bytes preserved exactly; dimensions deliberately do not prove payload size."""
+    """Synthetic inline bytes preserved exactly; dimensions deliberately do not prove payload size.
+
+    `delimiter` is the whitespace/EOL immediately after `ID` (`\r`, `\n`, or `\r\n`).
+    """
     writer = pypdf.PdfWriter()
     content = DecodedStreamObject()
-    content.set_data((b"q\nBI /W 1 /H 1 /BPC 8 /CS /G " + declarations + b" ID\n" + payload + ending) * images)
+    content.set_data((b"q\nBI /W 1 /H 1 /BPC 8 /CS /G " + declarations + b" ID" + delimiter + payload + ending) * images)
     if form:
         content.update({NameObject("/Subtype"): NameObject("/Form"),
                         NameObject("/BBox"): ArrayObject([NumberObject(x) for x in (0, 0, 1, 1)])})

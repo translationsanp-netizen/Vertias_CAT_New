@@ -1542,8 +1542,18 @@ class _StrictInlineContentStream(ContentStream):
                 raise PdfReadError("Inline dictionary missing ID")
             stream.seek(-1, 1)
             if token == b"I":
-                if stream.read(2) != b"ID" or stream.read(1) not in [bytes([c]) for c in _PDF_WHITESPACE_BYTES]:
+                if stream.read(2) != b"ID":
+                    raise PdfReadError("Invalid inline ID operator")
+                delimiter = stream.read(1)
+                if delimiter not in [bytes([c]) for c in _PDF_WHITESPACE_BYTES]:
                     raise PdfReadError("Invalid inline ID delimiter")
+                if delimiter == b"\r":
+                    nxt = stream.read(1)
+                    if nxt not in (b"\n", b""):
+                        # Standalone CR: this byte belongs to the encoded image payload.
+                        stream.seek(-1, 1)
+                    # CRLF is one EOL delimiter (ISO 32000-1 inline-image syntax); b""
+                    # means the stream ended immediately after CR and stays at EOF.
                 break
             key = read_object(stream, self.pdf, parsing_budget=parsing_budget)
             if not isinstance(key, NameObject) or key in settings:
