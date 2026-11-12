@@ -98,6 +98,65 @@ Uploaded source PDFs remain **100% SHA-256 immutable** (`source_pdf_immutable_ve
 - **Terminal Image Filters (`/Subtype /Image` and inline images only, final stage only):** `/DCTDecode` (`/DCT`), `/JPXDecode`, `/CCITTFaxDecode` (`/CCF`), and `/JBIG2Decode`. Pixel dimensions are bounded by `max_pdf_image_pixels`; `/DCTDecode` and `/JPXDecode` bitstreams are signature-checked and rasterized only one page at a time at bounded DPI when preview/OCR is requested, rather than full-bitstream pixel-decoded in Python during pre-flight inspection.
 - **Explicitly Rejected Filters:** `/Crypt` (encrypted streams), `/BrotliDecode` (PDF 2.0 optional extension unsupported by `pdfminer.six`), external file-specification streams (`/F`, `/FFilter`, `/FDecodeParms`), and chains exceeding `max_pdf_filter_chain_depth` (`8`) fail closed with `PDF_UNSUPPORTED_STREAM_FILTER` (`422`).
 
+
+### 6.2 Post-merge hardening: PDF-GUARD-FU-01 / PDF-GUARD-FU-02
+
+**Inline payloads (FU-01).** `_inspect_page_tr_modes_and_images` now uses a security-only
+`_StrictInlineContentStream` instead of trusting pypdf's recovered inline payload boundaries.
+Its dictionary parser requires a whitespace-delimited `ID`, rejects duplicate/ambiguous aliases,
+external filter keys and indirect settings, validates the filter chain, then takes the **first**
+whitespace-delimited `EI` as the sole candidate. It never searches past a failed decode for a
+more convenient terminator. Byte filters use the same `_inspect_and_measure_pdf_stream` chain
+and bounded decoders as indirect streams; malformed/ambiguous syntax is `400 PDF_MALFORMED`,
+unsupported filters/parameters are `422 PDF_UNSUPPORTED_STREAM_FILTER`, and size/ratio failures
+remain `422 PDF_STREAM_EXPANSION_EXCEEDED` (not HTTP 413). `/Length` is not used to identify an
+inline payload. Dimensions are checked for geometry, never used as proof of decoded byte size.
+
+Page content arrays are mapped back to their source stream references and byte offsets. Form
+XObjects, tiling patterns and Type3 CharProcs are also inspected (including nested/unreferenced
+Forms), once per content stream. All
+indirect streams are measured first. The document budget then adds
+`max(0, inline_peak_decoded_bytes - inline_encoded_payload_bytes)` for each distinct source
+stream/payload offset. This replaces the payload representation already charged through its
+parent rather than counting both encoded and decoded bytes. The peak is the maximum across
+filter stages, **not their sum**, matching indirect-stream accounting. Repeated references to
+shared content do not charge the same payload twice; different streams and different inline
+images do. Per-stage/per-stream byte ceilings and existing image-specific ratio/tiny-stream
+policy apply independently of this document-budget credit. Limits are not increased.
+Guarded non-image decoding is reused in pypdf's in-memory decoded cache, avoiding a second,
+more permissive decoder (and preserving aliases and LZW EarlyChange=0). The source file is
+never rewritten. Partial PNG predictor rows now fail closed instead of padding from declared
+columns, preventing parameter-driven allocation beyond observed payload size.
+
+**Boundary compatibility limitation.** A valid binary byte-filter payload containing an early
+whitespace-delimited `EI` is conservatively rejected if decoding that first candidate cannot
+complete. ASCII85/ASCIIHex wrappers must have their EOD marker. JPEG additionally requires
+agreement with pypdf's structural JPEG segment reader. Unwrapped inline JPX/CCITT/JBIG2 are
+rejected with `PDF_UNSUPPORTED_STREAM_FILTER`: their opaque boundaries cannot safely be
+inferred using the existing heuristic reader. Use ASCII85/ASCIIHex framing (or an indirect
+image XObject); framed terminal codecs remain supported. Payloads crossing content-stream
+array element boundaries are rejected rather than guessed. These are intentional fail-closed
+compatibility restrictions, not claims that every valid PDF encoding is accepted.
+
+Terminal DCT/JPX/CCITT/JBIG2 pixel bitstreams are **not fully decoded in pure Python** during
+preflight. Wrapper stages and encoded bytes are bounded; geometry, signatures where available,
+and existing CCITT/JBIG2 declared-raster estimates apply. The existing isolated rasterization
+and `jbig2dec_binary=None` protections remain unchanged.
+
+**Compressed termination (FU-02).** `_bounded_flate_decode` now requires `decomp.eof`; missing
+checksums/trailers and incomplete deflate blocks fail closed. Both valid zlib-wrapped and raw
+deflate remain intentional supported forms. A recognized zlib header is never retried as raw
+deflate after checksum/termination failure. Only PDF whitespace may follow a completed stream;
+concatenated members or other trailing garbage are rejected. All output comes through
+`decompress(..., max_length)`; `flush(length)` is no longer used, because its length is an
+initial buffer size, not an output cap. `_bounded_lzw_decode` requires code 257 and accepts
+only zero residual padding bits plus optional PDF whitespace; missing EOD/incomplete codes,
+invalid codes, or trailing non-whitespace fail with `PDF_MALFORMED`. Clear codes, dictionary
+resets, widths 9–12 and EarlyChange 0/1 remain supported. `_bounded_run_length_decode` requires
+marker 128 and rejects missing EOD, short literals, missing repeat bytes, and trailing
+non-whitespace. Resource ceilings still take precedence when expansion exceeds a limit before
+malformation can be established; small malformed fixtures consistently return HTTP 400.
+
 ---
 
 ## 7. Running & Verifying the Isolated OCR Stack Locally

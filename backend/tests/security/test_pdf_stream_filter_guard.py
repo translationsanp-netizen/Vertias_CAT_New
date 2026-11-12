@@ -17,26 +17,34 @@ Verifies `backend/app/security/pdf_guard.py` across:
 from __future__ import annotations
 
 import io
+import zlib
 from pathlib import Path
 
-from fastapi.testclient import TestClient
 import pypdf
-from pypdf.generic import ArrayObject, DictionaryObject, EncodedStreamObject, NameObject, NumberObject
 import pytest
-from sqlalchemy.orm import Session
-
 from app.config import Settings
 from app.db.models import DocumentModel, PdfDocumentPage, ProcessingJob
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.filters.pdf.parser import parse_pdf_document
 from app.main import create_app
 from app.security.pdf_guard import validate_pdf_document_safety
+from fastapi.testclient import TestClient
+from pypdf.generic import (
+    ArrayObject,
+    DictionaryObject,
+    EncodedStreamObject,
+    NameObject,
+    NumberObject,
+)
+from sqlalchemy.orm import Session
 from tests.fixtures.pdf_fixture_factory import (
     build_ascii85_flate_chained_pdf_bytes,
     build_cumulative_streams_pdf_bytes,
     build_digital_english_pdf_bytes,
+    build_encoded_payload_pdf_bytes,
     build_flate_bomb_pdf_bytes,
     build_hybrid_pdf_bytes,
+    build_inline_payload_pdf_bytes,
     build_invisible_ocr_layer_pdf_bytes,
     build_legitimate_compressed_variants_pdf_bytes,
     build_lzw_bomb_pdf_bytes,
@@ -44,6 +52,7 @@ from tests.fixtures.pdf_fixture_factory import (
     build_scanned_image_only_pdf_bytes,
     build_unsafe_filter_pdf_bytes,
     encode_pdf_lzw_bytes,
+    encode_pdf_run_length_bytes,
 )
 
 
@@ -414,6 +423,16 @@ def test_legitimate_compressed_pdfs_pass_and_ingest_end_to_end(tmp_path: Path) -
 
         # Adversarial stream-filter uploads are blocked before extraction with zero leaked DocumentModel rows
         blocked_uploads = [
+            ("inline_bomb.pdf", build_inline_payload_pdf_bytes(zlib.compress(b"A" * 3_000_000)),
+             422, "PDF_STREAM_EXPANSION_EXCEEDED"),
+            ("inline_truncated.pdf", build_inline_payload_pdf_bytes(zlib.compress(b"abc")[:-1]),
+             400, "PDF_MALFORMED"),
+            ("truncated_lzw.pdf", build_encoded_payload_pdf_bytes(encode_pdf_lzw_bytes(b"abc")[:-1], "/LZW"),
+             400, "PDF_MALFORMED"),
+            ("truncated_runlength.pdf", build_encoded_payload_pdf_bytes(b"\x03ab", "/RL"),
+             400, "PDF_MALFORMED"),
+            ("inline_unsupported.pdf", build_inline_payload_pdf_bytes(b"abc", declarations=b"/F /Crypt"),
+             422, "PDF_UNSUPPORTED_STREAM_FILTER"),
             ("lzw_bomb.pdf", build_lzw_bomb_pdf_bytes(3 * 1024 * 1024), 422, "PDF_STREAM_EXPANSION_EXCEEDED"),
             (
                 "a85_flate_bomb.pdf",
@@ -449,3 +468,192 @@ def test_legitimate_compressed_pdfs_pass_and_ingest_end_to_end(tmp_path: Path) -
             assert db.query(PdfDocumentPage).count() == 2
             failed_jobs = db.query(ProcessingJob).filter(ProcessingJob.state == "failed_final").all()
             assert len(failed_jobs) == len(blocked_uploads)
+
+
+# Post-merge PDF-GUARD-FU-01 / PDF-GUARD-FU-02 regression cases.
+def _guard_bytes(tmp_path: Path, raw: bytes, **limits: object):
+    path = _write_pdf(tmp_path, "followup.pdf", raw)
+    return validate_pdf_document_safety(path, path.name, _settings(tmp_path, **limits))
+
+
+@pytest.mark.parametrize("chain", [
+    ["/FlateDecode"], ["/Fl"], ["/LZWDecode"], ["/LZW"],
+    ["/ASCII85Decode", "/FlateDecode"], ["/A85", "/Fl"],
+    ["/ASCIIHexDecode", "/LZWDecode"], ["/AHx", "/RL"],
+])
+@pytest.mark.parametrize("bomb", [False, True])
+def test_inline_filter_payload_accounting(tmp_path: Path, chain: list[str], bomb: bool) -> None:
+    from tests.fixtures.pdf_fixture_factory import _encode_payload_for_filter_chain
+
+    raw = b"A" * (1_200_000 if bomb else 128)
+    payload = _encode_payload_for_filter_chain(raw, chain)
+    declarations = ("/F [" + " ".join(chain) + "]").encode()
+    pdf = build_inline_payload_pdf_bytes(payload, declarations=declarations)
+    if bomb:
+        with pytest.raises(CatDomainError) as exc:
+            _guard_bytes(tmp_path, pdf, max_pdf_single_stream_bytes=1_000_000)
+        assert exc.value.code == DiagnosticErrorCode.PDF_STREAM_EXPANSION_EXCEEDED
+        assert exc.value.http_status == 422
+        assert exc.value.diagnostics["object_id"] == -1
+    else:
+        summary = _guard_bytes(tmp_path, pdf)
+        assert summary.total_images == 1
+        assert summary.total_decompressed_stream_bytes >= len(raw)
+
+
+@pytest.mark.parametrize("form", [False, True, "pattern", "charproc"])
+def test_inline_cumulative_budget_across_pages_and_forms(tmp_path: Path, form: bool | str) -> None:
+    payload = zlib.compress(b"A" * 180_000)
+    pdf = build_inline_payload_pdf_bytes(payload, images=3, pages=2, form=form)
+    with pytest.raises(CatDomainError) as exc:
+        _guard_bytes(tmp_path, pdf, max_pdf_decompressed_bytes=400_000)
+    assert exc.value.code == DiagnosticErrorCode.PDF_STREAM_EXPANSION_EXCEEDED
+    assert exc.value.diagnostics["limit_kind"] == "cumulative_streams"
+
+
+def test_inline_budget_credit_and_shared_content_are_not_double_counted(tmp_path: Path) -> None:
+    payload = zlib.compress(b"A" * 100_000)
+    single = _guard_bytes(tmp_path, build_inline_payload_pdf_bytes(payload))
+    shared = _guard_bytes(tmp_path, build_inline_payload_pdf_bytes(payload, pages=2, shared=True))
+    separate = _guard_bytes(tmp_path, build_inline_payload_pdf_bytes(payload, pages=2))
+    assert single.total_decompressed_stream_bytes == shared.total_decompressed_stream_bytes
+    assert separate.total_decompressed_stream_bytes == 2 * single.total_decompressed_stream_bytes
+    # Parent syntax plus decoded payload, not parent syntax + compressed payload + decoded payload.
+    assert 100_000 < single.total_decompressed_stream_bytes < 100_100
+
+
+@pytest.mark.parametrize("declarations,code", [
+    (b"/F [/Fl /Fl /Fl /Fl /Fl /Fl /Fl /Fl /Fl]", "PDF_UNSUPPORTED_STREAM_FILTER"),
+    (b"/F /Crypt", "PDF_UNSUPPORTED_STREAM_FILTER"),
+    (b"/F /CustomDecode", "PDF_UNSUPPORTED_STREAM_FILTER"),
+    (b"/F (external.bin)", "PDF_UNSUPPORTED_STREAM_FILTER"),
+    (b"/FFilter /Fl", "PDF_UNSUPPORTED_STREAM_FILTER"),
+    (b"/F /Fl /DP << /Predictor 12 /Columns -1 >>", "PDF_UNSUPPORTED_STREAM_FILTER"),
+    (b"/F /Fl /DP << /Predictor 12 /Columns 250001 >>", "PDF_UNSUPPORTED_STREAM_FILTER"),
+    (b"/F /Fl /DP << /Predictor 12 /Columns 8 >>", "PDF_MALFORMED"),
+    (b"/F [/DCT /Fl]", "PDF_UNSUPPORTED_STREAM_FILTER"),
+])
+def test_inline_unsafe_filter_and_predictor_parameters(tmp_path: Path, declarations: bytes, code: str) -> None:
+    with pytest.raises(CatDomainError) as exc:
+        _guard_bytes(tmp_path, build_inline_payload_pdf_bytes(zlib.compress(b"abc"), declarations=declarations))
+    assert exc.value.code.value == code
+    assert exc.value.http_status == (400 if code == "PDF_MALFORMED" else 422)
+
+
+@pytest.mark.parametrize("predictor", [2, 10, 11, 12, 13, 14, 15])
+def test_inline_predictor_controls(tmp_path: Path, predictor: int) -> None:
+    raw = b"abcdefgh" if predictor == 2 else b"\x00abcdefgh"
+    declarations = f"/F /Fl /DP << /Predictor {predictor} /Columns 8 >>".encode()
+    summary = _guard_bytes(tmp_path, build_inline_payload_pdf_bytes(zlib.compress(raw), declarations=declarations))
+    assert summary.total_images == 1
+
+
+@pytest.mark.parametrize("ending", [b"\nQ\n", b"\nEIx\n", b"EI Q\n", b"\nE\nI\n"])
+def test_inline_invalid_ei_is_malformed(tmp_path: Path, ending: bytes) -> None:
+    with pytest.raises(CatDomainError) as exc:
+        _guard_bytes(tmp_path, build_inline_payload_pdf_bytes(zlib.compress(b"a"), ending=ending))
+    assert exc.value.code == DiagnosticErrorCode.PDF_MALFORMED
+    assert exc.value.http_status == 400
+
+
+def test_inline_embedded_ei_never_heuristically_skipped(tmp_path: Path) -> None:
+    with pytest.raises(CatDomainError) as exc:
+        _guard_bytes(tmp_path, build_inline_payload_pdf_bytes(b"validlooking EI Q binary payload", declarations=b"/F /Fl"))
+    assert exc.value.code == DiagnosticErrorCode.PDF_MALFORMED
+
+
+@pytest.mark.parametrize("codec,signature", [
+    ("/DCT", b"\xff\xd8\xff\xd9"), ("/JPXDecode", b"\xff\x4f\xff\x51"),
+    ("/CCF", b"opaque"), ("/JBIG2Decode", b"opaque"),
+])
+def test_inline_terminal_codec_policy(tmp_path: Path, codec: str, signature: bytes) -> None:
+    # Framed opaque codecs: byte wrappers inspected, pixels NOT decoded in preflight.
+    declarations = f"/F [/AHx {codec}]".encode()
+    summary = _guard_bytes(tmp_path, build_inline_payload_pdf_bytes(signature.hex().encode() + b">", declarations=declarations))
+    assert summary.total_images == 1
+    if codec != "/DCT":
+        with pytest.raises(CatDomainError) as exc:
+            _guard_bytes(tmp_path, build_inline_payload_pdf_bytes(signature, declarations=f"/F {codec}".encode()))
+        assert exc.value.code == DiagnosticErrorCode.PDF_UNSUPPORTED_STREAM_FILTER
+
+
+@pytest.mark.parametrize("filter_name", ["/FlateDecode", "/Fl"])
+@pytest.mark.parametrize("cut", [0, 1, 2, 5, -1, -2, -4, -5])
+def test_flate_truncation_requires_eof(tmp_path: Path, filter_name: str, cut: int) -> None:
+    comp = zlib.compress(b"Termination verification control" * 12)
+    with pytest.raises(CatDomainError) as exc:
+        _guard_bytes(tmp_path, build_encoded_payload_pdf_bytes(comp[:cut], filter_name))
+    assert exc.value.code == DiagnosticErrorCode.PDF_MALFORMED
+    assert exc.value.http_status == 400
+
+
+@pytest.mark.parametrize("raw_deflate", [False, True])
+def test_flate_valid_controls_and_trailing_policy(tmp_path: Path, raw_deflate: bool) -> None:
+    payload = zlib.compress(b"valid control" * 10)
+    if raw_deflate:
+        payload = payload[2:-4]
+    for suffix in (b"", b"\r\n"):
+        assert _guard_bytes(tmp_path, build_encoded_payload_pdf_bytes(payload + suffix, "/Fl")).page_count == 1
+    for suffix in (b"garbage", payload, b"\x00junk"):
+        with pytest.raises(CatDomainError) as exc:
+            _guard_bytes(tmp_path, build_encoded_payload_pdf_bytes(payload + suffix, "/Fl"))
+        assert exc.value.code == DiagnosticErrorCode.PDF_MALFORMED
+
+
+@pytest.mark.parametrize("early_change", [0, 1])
+def test_lzw_eod_and_width_transition_controls(tmp_path: Path, early_change: int) -> None:
+    # Deterministic data exercises dictionary growth and resets, not only 9-bit literals.
+    import random
+    raw = random.Random(7441).randbytes(20_000)
+    valid = encode_pdf_lzw_bytes(raw, early_change=early_change)
+    summary = _guard_bytes(tmp_path, build_encoded_payload_pdf_bytes(valid, "/LZW", early_change=early_change))
+    assert summary.total_decompressed_stream_bytes == len(raw)
+    for bad in (b"", valid[:-1], valid[:-2], valid + b"junk", b"\x80\x10"):
+        with pytest.raises(CatDomainError) as exc:
+            _guard_bytes(tmp_path, build_encoded_payload_pdf_bytes(bad, "/LZW", early_change=early_change))
+        assert exc.value.code == DiagnosticErrorCode.PDF_MALFORMED
+        assert exc.value.http_status == 400
+
+
+@pytest.mark.parametrize("bad", [b"", b"\x00A", b"\x03AB", b"\xff", b"\x80junk"])
+def test_runlength_termination_and_truncated_runs(tmp_path: Path, bad: bytes) -> None:
+    with pytest.raises(CatDomainError) as exc:
+        _guard_bytes(tmp_path, build_encoded_payload_pdf_bytes(bad, "/RL"))
+    assert exc.value.code == DiagnosticErrorCode.PDF_MALFORMED
+    assert exc.value.http_status == 400
+
+
+def test_runlength_valid_control(tmp_path: Path) -> None:
+    raw = b"ABCDEFG" + b"A" * 200 + b"tail"
+    summary = _guard_bytes(tmp_path, build_encoded_payload_pdf_bytes(encode_pdf_run_length_bytes(raw), "/RL"))
+    assert summary.total_decompressed_stream_bytes == len(raw)
+
+
+def test_inline_ratio_and_tiny_stream_policy(tmp_path: Path) -> None:
+    pdf = build_inline_payload_pdf_bytes(zlib.compress(b"A" * 400_000))
+    with pytest.raises(CatDomainError) as exc:
+        _guard_bytes(tmp_path, pdf)
+    assert exc.value.code == DiagnosticErrorCode.PDF_STREAM_EXPANSION_EXCEEDED
+    assert exc.value.diagnostics["ratio"] > 150
+    assert _guard_bytes(tmp_path, build_inline_payload_pdf_bytes(zlib.compress(b"A" * 1000))).total_images == 1
+
+
+def test_direct_inline_jpeg_and_unfiltered_controls(tmp_path: Path) -> None:
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("L", (1, 1), color=100).save(buffer, format="JPEG")
+    jpeg = build_inline_payload_pdf_bytes(buffer.getvalue(), declarations=b"/F /DCT")
+    assert _guard_bytes(tmp_path, jpeg).total_images == 1
+    assert _guard_bytes(tmp_path, build_inline_payload_pdf_bytes(b"x", declarations=b"")).total_images == 1
+
+
+def test_inline_lzw_early_change_zero(tmp_path: Path) -> None:
+    import random
+
+    raw = random.Random(17).randbytes(4000)
+    payload = encode_pdf_lzw_bytes(raw, early_change=0)
+    # Hex framing avoids accidental EI sequences in binary fixture bytes.
+    declarations = b"/F [/AHx /LZW] /DP [null << /EarlyChange 0 >>]"
+    summary = _guard_bytes(tmp_path, build_inline_payload_pdf_bytes(payload.hex().encode() + b">", declarations=declarations))
+    assert summary.total_images == 1

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import re
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,12 +35,15 @@ from pypdf.errors import LimitReachedError, PdfReadError, PdfStreamError, PyPdfE
 from pypdf.filters import FlateDecode as _PypdfFlateDecode
 from pypdf.generic import (
     ArrayObject,
+    ContentStream,
+    DecodedStreamObject,
     DictionaryObject,
     EncodedStreamObject,
     IndirectObject,
     NameObject,
     NullObject,
     StreamObject,
+    read_object,
 )
 
 from app.config import Settings
@@ -378,6 +382,11 @@ def _bounded_ascii_hex_decode(
 ) -> bytes:
     """Incrementally decode `/ASCIIHexDecode` (`/AHx`) with strict output byte accounting."""
     eod = data.find(b">")
+    if eod >= 0 and data[eod + 1:].strip(_PDF_WHITESPACE_BYTES):
+        raise CatDomainError(
+            DiagnosticErrorCode.PDF_MALFORMED, "Trailing data after ASCIIHex EOD.",
+            stage=ProcessingStage.PDF_SAFETY_CHECK, http_status=400,
+        )
     work_end = eod if eod >= 0 else len(data)
     out = bytearray()
     carry = b""
@@ -484,6 +493,11 @@ def _bounded_ascii85_decode(
                 stage=ProcessingStage.PDF_SAFETY_CHECK,
                 http_status=400,
                 diagnostics={"object_id": obj_id, "filter": filter_name},
+            )
+        if tail_after_tilde[1:].strip(_PDF_WHITESPACE_BYTES):
+            raise CatDomainError(
+                DiagnosticErrorCode.PDF_MALFORMED, "Trailing data after ASCII85 EOD.",
+                stage=ProcessingStage.PDF_SAFETY_CHECK, http_status=400,
             )
         work_end = tilde_pos
     else:
@@ -730,7 +744,13 @@ def _validate_and_apply_predictor(
     # PNG predictors 10..15: validate per-row filter byte (0..4)
     png_row_len = raw_row_bytes + 1
     rem = len(data) % png_row_len
-    padded = data + (b"\x00" * (png_row_len - rem)) if rem else data
+    if rem:
+        raise CatDomainError(
+            DiagnosticErrorCode.PDF_MALFORMED,
+            f"PDF '{filename}' stream #{obj_id} has an incomplete PNG predictor row.",
+            stage=ProcessingStage.PDF_SAFETY_CHECK, http_status=400,
+        )
+    padded = data
     for row_offset in range(0, len(padded), png_row_len):
         fbyte = padded[row_offset]
         if fbyte > 4:
@@ -767,18 +787,17 @@ def _bounded_flate_decode(
     cumulative_limit: int,
 ) -> tuple[bytes, int]:
     """Incrementally decompress `/FlateDecode` (`/Fl`) with strict output byte accounting."""
-    if not data:
-        return b"", 0
-
     last_zlib_err: Exception | None = None
-    for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+    # A recognized zlib header MUST validate its checksum; never retry corrupt zlib as raw.
+    wrapped = len(data) >= 2 and data[0] & 15 == 8 and (data[0] * 256 + data[1]) % 31 == 0
+    for wbits in ((zlib.MAX_WBITS,) if wrapped else (-zlib.MAX_WBITS,)):
         decomp = zlib.decompressobj(wbits)
         out = bytearray()
         offset = 0
         try:
             while offset < len(data):
                 piece = data[offset : offset + _STREAM_SLICE_BYTES]
-                offset += _STREAM_SLICE_BYTES
+                offset += len(piece)
                 budget = stage_ceiling - len(out) + 1
                 chunk_out = decomp.decompress(piece, budget)
                 out.extend(chunk_out)
@@ -795,7 +814,7 @@ def _bounded_flate_decode(
                         prior_cumulative=prior_cumulative,
                         cumulative_limit=cumulative_limit,
                     )
-                while decomp.unconsumed_tail:
+                while decomp.unconsumed_tail and not decomp.eof:
                     budget = stage_ceiling - len(out) + 1
                     more = decomp.decompress(decomp.unconsumed_tail, budget)
                     out.extend(more)
@@ -815,21 +834,13 @@ def _bounded_flate_decode(
                     if not more:
                         break
 
-            tail = decomp.flush(stage_ceiling - len(out) + 1)
-            out.extend(tail)
-            if len(out) > stage_ceiling or decomp.unconsumed_tail:
-                _raise_stream_limit_exceeded(
-                    filename=filename,
-                    obj_id=obj_id,
-                    filter_name=filter_name,
-                    filter_chain=filter_chain,
-                    stage_index=stage_index,
-                    compressed_bytes=raw_compressed_bytes,
-                    decoded_so_far=max(len(out), stage_ceiling + 1),
-                    single_limit=single_limit,
-                    prior_cumulative=prior_cumulative,
-                    cumulative_limit=cumulative_limit,
-                )
+            # flush(length) only sizes its initial allocation: it is NOT an output cap.
+            # All output must come through decompress(..., max_length), including buffered output.
+            if not decomp.eof:
+                raise zlib.error("Incomplete compressed stream (missing EOF/checksum)")
+            trailing = decomp.unused_data + data[offset:]
+            if trailing.strip(_PDF_WHITESPACE_BYTES):
+                raise zlib.error("Non-whitespace trailing data after compressed EOF")
 
             raw_decompressed_len = len(out)
             post_bytes, post_len = _validate_and_apply_predictor(
@@ -878,9 +889,6 @@ def _bounded_lzw_decode(
     cumulative_limit: int,
 ) -> tuple[bytes, int]:
     """Incrementally decompress `/LZWDecode` (`/LZW`) per ISO 32000-1 §7.4.4.2 with strict byte limits."""
-    if not data:
-        return b"", 0
-
     raw_ec = _resolve_pdf_obj(
         params.get("/EarlyChange", 1) if params else 1,
         filename=filename,
@@ -916,14 +924,24 @@ def _bounded_lzw_decode(
             bits_in_buffer += 8
 
         if bits_in_buffer < bits_to_get:
-            break
+            raise CatDomainError(
+                DiagnosticErrorCode.PDF_MALFORMED,
+                f"PDF '{filename}' stream #{obj_id} has incomplete LZW code or missing EOD.",
+                stage=ProcessingStage.PDF_SAFETY_CHECK, http_status=400,
+            )
 
         shift = bits_in_buffer - bits_to_get
         code = (bit_buffer >> shift) & ((1 << bits_to_get) - 1)
         bits_in_buffer = shift
         bit_buffer &= (1 << shift) - 1 if shift > 0 else 0
 
-        if code == 257:  # EOD
+        if code == 257:  # EOD; only zero padding bits and PDF whitespace may follow.
+            if bit_buffer or data[byte_pos:].strip(_PDF_WHITESPACE_BYTES):
+                raise CatDomainError(
+                    DiagnosticErrorCode.PDF_MALFORMED,
+                    f"PDF '{filename}' stream #{obj_id} has trailing data after LZW EOD.",
+                    stage=ProcessingStage.PDF_SAFETY_CHECK, http_status=400,
+                )
             break
         if code == 256:  # CLEAR_TABLE
             table = base_literals + [b"", b""]
@@ -1035,16 +1053,21 @@ def _bounded_run_length_decode(
     cumulative_limit: int,
 ) -> bytes:
     """Incrementally decode `/RunLengthDecode` (`/RL`) PackBits runs with strict byte limits."""
-    if not data:
-        return b""
-
     out = bytearray()
     idx = 0
+    saw_eod = False
     n = len(data)
     while idx < n:
         header_byte = data[idx]
         idx += 1
         if header_byte == 128:  # EOD
+            saw_eod = True
+            if data[idx:].strip(_PDF_WHITESPACE_BYTES):
+                raise CatDomainError(
+                    DiagnosticErrorCode.PDF_MALFORMED,
+                    f"PDF '{filename}' stream #{obj_id} has trailing data after RunLength EOD.",
+                    stage=ProcessingStage.PDF_SAFETY_CHECK, http_status=400,
+                )
             break
         if header_byte < 128:
             run_len = header_byte + 1
@@ -1099,6 +1122,13 @@ def _bounded_run_length_decode(
             out.extend(bytes([data[idx]]) * run_len)
             idx += 1
 
+    if not saw_eod:
+        raise CatDomainError(
+            DiagnosticErrorCode.PDF_MALFORMED,
+            f"PDF '{filename}' stream #{obj_id} is missing RunLength EOD.",
+            stage=ProcessingStage.PDF_SAFETY_CHECK, http_status=400,
+        )
+
     return bytes(out)
 
 
@@ -1112,6 +1142,7 @@ def _inspect_and_measure_pdf_stream(
     image_height_px: int,
     prior_cumulative_bytes: int,
     settings: Settings,
+    decoded_content: list[bytes] | None = None,
 ) -> int:
     """Validate stream filter chain and return bounded accounted decoded byte count."""
     raw_stream: bytes = getattr(stream_obj, "_data", b"") or b""
@@ -1158,6 +1189,8 @@ def _inspect_and_measure_pdf_stream(
                 prior_cumulative=prior_cumulative_bytes,
                 cumulative_limit=cumulative_limit,
             )
+        if decoded_content is not None:
+            decoded_content.append(raw_stream)
         return raw_comp_len
 
     # Pre-validate every filter in the chain before decoding any bytes
@@ -1213,9 +1246,6 @@ def _inspect_and_measure_pdf_stream(
             },
         )
 
-    if raw_comp_len == 0:
-        return 0
-
     current_bytes = raw_stream
     peak_decoded_bytes = 0
     saw_compression_filter = False
@@ -1261,7 +1291,7 @@ def _inspect_and_measure_pdf_stream(
             current_bytes, stage_peak = _bounded_flate_decode(
                 current_bytes,
                 stage_params,
-                reconstruct_bytes=has_next_stage,
+                reconstruct_bytes=has_next_stage or decoded_content is not None,
                 stage_ceiling=stage_ceiling,
                 filename=filename,
                 obj_id=obj_id,
@@ -1280,7 +1310,7 @@ def _inspect_and_measure_pdf_stream(
             current_bytes, stage_peak = _bounded_lzw_decode(
                 current_bytes,
                 stage_params,
-                reconstruct_bytes=has_next_stage,
+                reconstruct_bytes=has_next_stage or decoded_content is not None,
                 stage_ceiling=stage_ceiling,
                 filename=filename,
                 obj_id=obj_id,
@@ -1487,7 +1517,94 @@ def _inspect_and_measure_pdf_stream(
                     },
                 )
 
+    if decoded_content is not None:
+        decoded_content.append(current_bytes)
     return accounted_bytes
+
+
+class _StrictInlineContentStream(ContentStream):
+    """Security-only parser: never use pypdf's heuristic EI recovery.
+
+    The FIRST whitespace-delimited EI is the sole candidate. Byte codecs must validate
+    their complete EOD at that boundary. Ambiguous embedded EI is rejected, not skipped.
+    Raster codecs without a byte wrapper require a codec-specific boundary parser;
+    JPEG has one in pypdf, other opaque codecs must use an ASCII85/Hex wrapper.
+    """
+
+    def _read_inline_image(self, stream: Any, parsing_budget: Any) -> dict[str, Any]:
+        from pypdf._utils import read_non_whitespace
+        from pypdf.generic._data_structures import extract_inline__dct_decode
+
+        settings = DictionaryObject()
+        for _ in range(64):
+            token = read_non_whitespace(stream)
+            if not token:
+                raise PdfReadError("Inline dictionary missing ID")
+            stream.seek(-1, 1)
+            if token == b"I":
+                if stream.read(2) != b"ID" or stream.read(1) not in [bytes([c]) for c in _PDF_WHITESPACE_BYTES]:
+                    raise PdfReadError("Invalid inline ID delimiter")
+                break
+            key = read_object(stream, self.pdf, parsing_budget=parsing_budget)
+            if not isinstance(key, NameObject) or key in settings:
+                raise PdfReadError("Invalid or duplicate inline setting")
+            read_non_whitespace(stream)
+            stream.seek(-1, 1)
+            value = read_object(stream, self.pdf, parsing_budget=parsing_budget)
+            if isinstance(value, IndirectObject):
+                raise PdfReadError("Indirect inline settings are not permitted")
+            settings[key] = value
+        else:
+            raise PdfReadError("Oversized inline dictionary")
+
+        for short, long in (("/F", "/Filter"), ("/DP", "/DecodeParms"),
+                            ("/W", "/Width"), ("/H", "/Height")):
+            if short in settings and long in settings:
+                raise PdfReadError("Ambiguous inline aliases")
+        if any(k in settings for k in ("/FFilter", "/FDecodeParms")):
+            raise CatDomainError(
+                DiagnosticErrorCode.PDF_UNSUPPORTED_STREAM_FILTER,
+                "External inline image filters are not permitted.",
+                stage=ProcessingStage.PDF_SAFETY_CHECK, http_status=422,
+            )
+        filters, _ = _extract_stream_filters_and_parms(
+            settings, filename="inline image", obj_id=-1,
+            max_chain_depth=self.guard_settings.max_pdf_filter_chain_depth,
+            allow_inline_abbreviations=True,
+        )
+        for index, name in enumerate(filters):
+            if name not in ALL_SUPPORTED_FILTERS or (name in TERMINAL_IMAGE_FILTERS and index != len(filters) - 1):
+                raise CatDomainError(
+                    DiagnosticErrorCode.PDF_UNSUPPORTED_STREAM_FILTER,
+                    "Unsupported or non-terminal inline image filter.",
+                    stage=ProcessingStage.PDF_SAFETY_CHECK, http_status=422,
+                )
+        first = filters[0] if filters else None
+        if first in TERMINAL_IMAGE_FILTERS and first not in {"/DCTDecode", "/DCT"}:
+            raise CatDomainError(
+                DiagnosticErrorCode.PDF_UNSUPPORTED_STREAM_FILTER,
+                "Opaque inline raster codecs require ASCII85/ASCIIHex framing for unambiguous boundaries.",
+                stage=ProcessingStage.PDF_SAFETY_CHECK, http_status=422,
+            )
+        start = stream.tell()
+        rest = stream.getbuffer()[start:]
+        # A single candidate, never scan ahead after a decode failure.
+        match = re.search(rb"[\x00\t\n\x0c\r ]EI(?=[\x00\t\n\x0c\r ]|$)", rest)
+        if match is None:
+            raise PdfReadError("Inline image missing delimited EI")
+        payload = bytes(rest[:match.start()])
+        if first in ASCII85_FILTERS and not payload.rstrip(_PDF_WHITESPACE_BYTES).endswith(b"~>"):
+            raise PdfReadError("Inline ASCII85 missing EOD or ambiguous EI")
+        if first in ASCIIHEX_FILTERS and not payload.rstrip(_PDF_WHITESPACE_BYTES).endswith(b">"):
+            raise PdfReadError("Inline ASCIIHex missing EOD or ambiguous EI")
+        if first in {"/DCTDecode", "/DCT"}:
+            # Structural JPEG segment parser, NOT pixel decompression. Require agreement with
+            # the first EI candidate to prevent parser differential / hidden payloads.
+            jpeg_data = extract_inline__dct_decode(stream)
+            if jpeg_data != payload.rstrip(_PDF_WHITESPACE_BYTES):
+                raise PdfReadError("Ambiguous JPEG inline boundary")
+        stream.seek(start + match.end())
+        return {"settings": settings, "data": payload, "payload_offset": start}
 
 
 def _inspect_page_tr_modes_and_images(
@@ -1497,6 +1614,8 @@ def _inspect_page_tr_modes_and_images(
     filename: str,
     page_number: int,
     prior_total_images: int,
+    inline_budget: list[int],
+    inspected_contents: set[tuple[Any, ...]],
     settings: Settings,
 ) -> tuple[int, int, int, int]:
     """Return `(page_image_count, inline_image_count_added, invisible_tr3_chars, visible_text_ops)` safely."""
@@ -1526,7 +1645,22 @@ def _inspect_page_tr_modes_and_images(
     try:
         contents = page.get_contents()
         if contents is not None:
-            cs = pypdf.generic.ContentStream(contents, reader)
+            raw_contents = page.raw_get("/Contents")
+            refs = raw_contents if isinstance(raw_contents, ArrayObject) else [raw_contents]
+            spans = []
+            offset = 0
+            for ref in refs:
+                source = ref.get_object()
+                if not isinstance(source, StreamObject):
+                    raise PdfReadError("Non-stream content entry")
+                source_data = source.get_data()
+                key = (ref.idnum, ref.generation) if isinstance(ref, IndirectObject) else (id(ref),)
+                spans.append((offset, offset + len(source_data), key))
+                offset += len(source_data)
+                if isinstance(raw_contents, ArrayObject) and not source_data.endswith(b"\n"):
+                    offset += 1
+            cs = _StrictInlineContentStream(contents, reader)
+            cs.guard_settings = settings
             current_tr = 0
             for operands, operator in cs.operations:
                 if operator == b"INLINE IMAGE" and isinstance(operands, dict):
@@ -1569,27 +1703,37 @@ def _inspect_page_tr_modes_and_images(
                                     "max_pdf_image_pixels": settings.max_pdf_image_pixels,
                                 },
                             )
-                        inl_filters, _ = _extract_stream_filters_and_parms(
-                            inline_settings,
-                            filename=filename,
-                            obj_id=-page_number,
-                            max_chain_depth=settings.max_pdf_filter_chain_depth,
-                            allow_inline_abbreviations=True,
+                        if iw <= 0 or ih <= 0:
+                            raise PdfReadError("Inline image dimensions must be positive")
+                        normalized = StreamObject()
+                        normalized.update(inline_settings)
+                        for short, long in (("/F", "/Filter"), ("/DP", "/DecodeParms")):
+                            if short in normalized:
+                                normalized[NameObject(long)] = normalized.pop(short)
+                        payload = operands.get("data")
+                        if not isinstance(payload, bytes):
+                            raise PdfReadError("Missing inline payload")
+                        normalized._data = payload
+                        # Parent content bytes have already been charged. Replace this payload's
+                        # encoded contribution with its peak decoded size, never add both.
+                        position = operands["payload_offset"]
+                        for span_start, span_end, source_key in spans:
+                            if span_start <= position and position + len(payload) <= span_end:
+                                payload_key = (*source_key, position - span_start)
+                                break
+                        else:
+                            raise PdfReadError("Inline payload crosses content-stream boundary")
+                        if payload_key in inspected_contents:
+                            continue
+                        inspected_contents.add(payload_key)
+                        credit = len(payload)
+                        measured = _inspect_and_measure_pdf_stream(
+                            normalized, filename=filename, obj_id=-page_number,
+                            is_image_stream=True, image_width_px=iw, image_height_px=ih,
+                            prior_cumulative_bytes=inline_budget[0] - credit,
+                            settings=settings,
                         )
-                        for s_idx, inl_flt in enumerate(inl_filters):
-                            if inl_flt not in ALL_SUPPORTED_FILTERS or (
-                                inl_flt in TERMINAL_IMAGE_FILTERS and s_idx != len(inl_filters) - 1
-                            ):
-                                raise CatDomainError(
-                                    DiagnosticErrorCode.PDF_UNSUPPORTED_STREAM_FILTER,
-                                    (
-                                        f"PDF '{filename}' page {page_number} inline image uses "
-                                        f"unsupported or unsafe filter chain {inl_filters}."
-                                    ),
-                                    stage=ProcessingStage.PDF_SAFETY_CHECK,
-                                    http_status=422,
-                                    diagnostics={"page_number": page_number, "filters": inl_filters},
-                                )
+                        inline_budget[0] += max(0, measured - credit)
                 elif operator == b"Tr" and operands:
                     try:
                         current_tr = int(operands[0])
@@ -1617,8 +1761,18 @@ def _inspect_page_tr_modes_and_images(
                             visible_ops += n
     except CatDomainError:
         raise
-    except Exception:
-        pass
+    except LimitReachedError as exc:
+        raise CatDomainError(
+            DiagnosticErrorCode.PDF_STREAM_EXPANSION_EXCEEDED,
+            "PDF content parsing exceeded safety limits.",
+            stage=ProcessingStage.PDF_SAFETY_CHECK, http_status=422,
+        ) from exc
+    except Exception as exc:
+        raise CatDomainError(
+            DiagnosticErrorCode.PDF_MALFORMED,
+            f"PDF '{filename}' has malformed or ambiguous inline/content syntax.",
+            stage=ProcessingStage.PDF_SAFETY_CHECK, http_status=400,
+        ) from exc
 
     return img_count, inline_imgs_added, invisible_chars, visible_ops
 
@@ -1821,6 +1975,8 @@ def validate_pdf_document_safety(
         inspected_count = 0
         active_content_keys: set[str] = set()
         has_acroform = False
+        form_refs: list[tuple[int, int]] = []
+        type3_fonts: list[DictionaryObject] = []
 
         for obj_num, gen_num in ordered_refs:
             inspected_count += 1
@@ -1862,6 +2018,10 @@ def validate_pdf_document_safety(
                 has_acroform = True
 
             subtype = str(obj.get("/Subtype") or "")
+            if isinstance(obj, StreamObject) and (subtype == "/Form" or obj.get("/PatternType") == 1):
+                form_refs.append((obj_num, gen_num))
+            if subtype == "/Type3":
+                type3_fonts.append(obj)
             is_image_stream = subtype == "/Image"
             img_w = 0
             img_h = 0
@@ -1922,6 +2082,7 @@ def validate_pdf_document_safety(
                     )
 
             if isinstance(obj, (EncodedStreamObject, StreamObject)):
+                decoded_content: list[bytes] = []
                 expanded = _inspect_and_measure_pdf_stream(
                     obj,
                     filename=filename,
@@ -1931,7 +2092,13 @@ def validate_pdf_document_safety(
                     image_height_px=img_h,
                     prior_cumulative_bytes=total_decompressed,
                     settings=settings,
+                    decoded_content=decoded_content if not is_image_stream else None,
                 )
+                if isinstance(obj, EncodedStreamObject) and decoded_content:
+                    # Reuse precisely the guarded decoding for content parsing (including aliases
+                    # and EarlyChange=0), not pypdf's more permissive decoder. Source is immutable.
+                    obj.decoded_self = DecodedStreamObject()
+                    obj.decoded_self.set_data(decoded_content[0])
                 total_decompressed += expanded
                 if total_decompressed > settings.max_pdf_decompressed_bytes:
                     _raise_stream_limit_exceeded(
@@ -2014,6 +2181,30 @@ def validate_pdf_document_safety(
                 }
             )
 
+        inline_budget = [total_decompressed]
+        inspected_contents: set[tuple[Any, ...]] = set()
+        # Forms, tiling patterns and Type3 glyph programs can also carry inline images.
+        # Resolve CharProcs only AFTER indirect stream preflight has completed.
+        for font in type3_fonts:
+            charprocs = _resolve_pdf_obj(font.get("/CharProcs"), filename=filename, context="Type3 CharProcs")
+            if isinstance(charprocs, DictionaryObject):
+                for ref in charprocs.values():
+                    if not isinstance(ref, IndirectObject):
+                        raise CatDomainError(
+                            DiagnosticErrorCode.PDF_MALFORMED, "Type3 CharProcs must reference stream objects.",
+                            stage=ProcessingStage.PDF_SAFETY_CHECK, http_status=400,
+                        )
+                    form_refs.append((ref.idnum, ref.generation))
+        for obj_num, gen_num in dict.fromkeys(form_refs):
+            pseudo_page = pypdf.PageObject(reader)
+            pseudo_page[NameObject("/Contents")] = IndirectObject(obj_num, gen_num, reader)
+            _, added, _, _ = _inspect_page_tr_modes_and_images(
+                pseudo_page, reader, filename=filename, page_number=0,
+                prior_total_images=total_images, inline_budget=inline_budget,
+                inspected_contents=inspected_contents, settings=settings,
+            )
+            total_images += added
+
         for idx in range(page_count):
             page = reader.pages[idx]
             box = page.cropbox if page.cropbox is not None else page.mediabox
@@ -2069,6 +2260,8 @@ def validate_pdf_document_safety(
                 filename=filename,
                 page_number=idx + 1,
                 prior_total_images=total_images,
+                inline_budget=inline_budget,
+                inspected_contents=inspected_contents,
                 settings=settings,
             )
             total_images += inl_added
@@ -2090,7 +2283,7 @@ def validate_pdf_document_safety(
         file_size_bytes=stat_size,
         object_count=object_count or inspected_count,
         total_images=total_images,
-        total_decompressed_stream_bytes=total_decompressed,
+        total_decompressed_stream_bytes=inline_budget[0],
         pages=pages_summary,
         warnings=warnings,
     )
