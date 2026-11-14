@@ -89,7 +89,7 @@ This specification defines the initial standalone release (`v1.0`) of **TMU CAT 
 | **XLIFF Bilingual Audit Package** | `.xliff` / `.xlf` (OASIS XLIFF 1.2) | **Export Supported** | Bilingual segment + inline `<g>`/`<x>`/`<ph>` + state export for all 7 native source formats (including Delivery Package sidecars). |
 | **Macro-Enabled Office Packages** | `.docm`, `.xlsm`, `.pptm`, `.dotm`, `.xltm`, `.potm` / `vbaProject.bin` | **Explicitly Rejected (Safe Diagnostic)** | Rejected by security policy (`MACRO_FORMAT_DISALLOWED`) on both extension and internal ZIP inspection so macros are never ingested or redistributed (`Report §24.1`). |
 | **Legacy Binary Office** | `.doc`, `.xls`, `.ppt` (OLE2 `D0 CF 11 E0`) | **Explicitly Rejected (Safe Diagnostic)** | Rejected with `LEGACY_BINARY_DOC_UNSUPPORTED` advising conversion to `.docx`/`.xlsx`/`.pptx` prior to upload. |
-| **PDF / IDML** | `.pdf`, `.idml` | **Deferred to Post-v1 Phases 3–4** | Rejected cleanly with `UNSUPPORTED_FORMAT_V1`. |
+| **PDF / IDML** | `.pdf`, `.idml` | **Post-v1: PDF in Phase 4, IDML in the specialist format track (IMPLEMENTED)** | IDML ingests/exports via `backend/app/filters/idml/` with structural round-trip validation; legacy binary Office formats remain rejected with `UNSUPPORTED_FORMAT_V1`. |
 
 ### 3.2 DOCX Internal Feature Compatibility Matrix (`Report §9.1–9.4`)
 

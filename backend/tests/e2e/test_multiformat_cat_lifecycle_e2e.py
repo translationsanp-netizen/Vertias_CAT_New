@@ -71,6 +71,7 @@ def test_full_multiformat_cat_review_delivery_and_client_handover_lifecycle(tmp_
             "xml",
             "md",
             "json",
+            "idml",
         }
 
         actors = client.get("/api/v1/actors").json()["items"]

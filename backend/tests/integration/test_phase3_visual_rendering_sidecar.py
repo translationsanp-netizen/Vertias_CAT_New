@@ -170,9 +170,9 @@ def _assert_png_non_blank_and_valid(png_bytes: bytes, *, min_width: int = 400, m
 
 
 def test_capability_matrix_parity_between_backend_and_sidecar() -> None:
-    """Verify 100% parity between sidecar and backend capability matrices across all 7 formats."""
+    """Verify 100% parity between sidecar and backend capability matrices across all 8 formats."""
     sidecar_caps = {item["format"]: item for item in list_visual_format_capabilities()}
-    assert set(sidecar_caps.keys()) == {"docx", "xlsx", "pptx", "html", "xml", "md", "json"}
+    assert set(sidecar_caps.keys()) == {"docx", "xlsx", "pptx", "html", "xml", "md", "json", "idml"}
     assert set(VISUAL_FORMAT_CAPABILITY_MATRIX.keys()) == set(sidecar_caps.keys())
 
     for fmt, sc in sidecar_caps.items():
@@ -187,7 +187,7 @@ def test_capability_matrix_parity_between_backend_and_sidecar() -> None:
     assert get_visual_format_capability("pptx").support_status == "supported_native"
     assert get_visual_format_capability("html").support_status == "supported_via_adapter"
     assert get_visual_format_capability("html").adapter_id == "html-offline-sanitized-v1"
-    for unsup in ("xml", "md", "markdown", "json"):
+    for unsup in ("xml", "md", "markdown", "json", "idml"):
         assert get_visual_format_capability(unsup).support_status == "unsupported"
         assert get_visual_format_capability(unsup).supported is False
 

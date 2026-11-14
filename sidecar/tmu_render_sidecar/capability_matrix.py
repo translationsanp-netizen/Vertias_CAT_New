@@ -4,7 +4,7 @@ Evaluates every format supported by the Phase 2 CAT pipeline against real headle
 LibreOffice capabilities and document-security boundaries:
 - `supported_native`: `.docx`, `.xlsx`, `.pptx`
 - `supported_via_adapter`: `.html` (strictly offline-sanitized HTML print adapter)
-- `unsupported`: `.xml`, `.md`, `.json` (never silently rendered as misleading plain text)
+- `unsupported`: `.xml`, `.md`, `.json`, `.idml` (never silently rendered as misleading plain text)
 """
 
 from __future__ import annotations
@@ -170,6 +170,25 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, VisualFormatCapability] = {
         ),
         limitations=(
             "Tier-1 Verified JSON Key/Pointer Preview remains available with RFC 6901 pointer paths and developer notes.",
+        ),
+    ),
+    "idml": VisualFormatCapability(
+        format="idml",
+        support_status="unsupported",
+        supported=False,
+        fidelity_tier=None,
+        libreoffice_component=None,
+        pdf_export_filter=None,
+        adapter_id=None,
+        canonical_extension=".idml",
+        fidelity_label="Unsupported for Tier-2 Visual Rendering (Use Tier-1 Structural IDML Preview)",
+        honest_explanation=(
+            "InDesign IDML is a desktop-publishing package whose authoritative layout exists only inside "
+            "Adobe InDesign; LibreOffice cannot open IDML, so no page preview is fabricated."
+        ),
+        limitations=(
+            "Tier-1 Verified IDML Story Preview remains available; validate final layout with "
+            "InDesign-side preflight after translation.",
         ),
     ),
 }

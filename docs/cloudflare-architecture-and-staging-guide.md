@@ -151,7 +151,7 @@ Before approving TMU integration, execute and sign off on every item below in th
 
 1. **Supported Native Document Formats (v1):**
    - Native structural round-trip extraction and reconstruction currently supports **`.docx` (ECMA-376 WordprocessingML)** plus **XLIFF 1.2**, **TMX 1.4b**, **TBX (ISO 30042)**, and **CSV** glossary interchange.
-   - **Not yet supported natively:** `.pptx` (PresentationML), `.xlsx` (SpreadsheetML), `.idml` (InDesign Markup), and scanned PDF OCR. Users must convert PDFs/other formats to clean `.docx` prior to upload until dedicated format filters are built.
+   - **Supported natively:** `.docx`, `.xlsx`, `.pptx`, `.html`/`.htm`, `.xml`, `.md`/`.markdown`, `.json`, `.pdf` (native/OCR/hybrid extraction), and `.idml` (InDesign structural round-trip; layout preflight happens in InDesign). **Not yet supported:** legacy binary Office (`.doc`/`.xls`/`.ppt`), FrameMaker/Quark-class sources — convert those to a modern format prior to upload.
 2. **Complex Word Authoring Constructs:**
    - Tracked deletions (`<w:del>`) are intentionally skipped (with `TRACKED_CHANGES_PRESENT` warning) while tracked insertions (`<w:ins>`) are extracted as visible text; translators/PMs should still "Accept All Changes" in Word before uploading legal originals when possible.
    - OMML mathematical formulas (`<m:oMath>`) are protected as atomic `<xN/>` inline tags so equations cannot be corrupted, and embedded Excel chart XML parts (`word/charts/*.xml`) emit `UNTRANSLATED_EMBEDDED_CHART` warnings rather than being silently ignored.

@@ -152,6 +152,26 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, dict[str, Any]] = {
             "Rejected before sidecar invocation to prevent misleading layout representation or XSLT/entity processing.",
         ],
     },
+    "idml": {
+        "format": "idml",
+        "support_status": "unsupported",
+        "supported": False,
+        "canonical_extension": ".idml",
+        "pdf_export_filter": None,
+        "adapter_id": None,
+        "fidelity_tier": None,
+        "fidelity_label": "Unsupported for Tier-2 Visual Rendering (Tier-1 Structural Preview Active)",
+        "honest_explanation": (
+            "InDesign IDML is a desktop-publishing package whose authoritative layout "
+            "exists only inside Adobe InDesign (frame geometry, linked assets, fonts, "
+            "and composer settings). Tier-2 LibreOffice rendering cannot open IDML, so "
+            "no page preview is fabricated; use Tier-1 Structural Preview and validate "
+            "final layout with InDesign-side preflight after translation."
+        ),
+        "security_notes": [
+            "IDML packages are validated as hardened ZIP archives (traversal/symlink/zip-bomb limits) before parsing.",
+        ],
+    },
     "md": {
         "format": "md",
         "support_status": "unsupported",

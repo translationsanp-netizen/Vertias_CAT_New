@@ -8,6 +8,7 @@ Supports lossless native document formats:
 - `xml`  (`.xml` — Hardened Generic / Localization XML)
 - `md`   (`.md`, `.markdown` — CommonMark + GFM + Frontmatter)
 - `json` (`.json` — Structured Localization JSON)
+- `idml` (`.idml` — Adobe InDesign Markup ZIP package)
 
 Preserves `detect_and_validate_docx` intact for direct WordprocessingML callers while
 exposing `detect_and_validate_document` for unified multi-format ingestion.
@@ -62,6 +63,7 @@ PPTX_MAIN_CONTENT_TYPES = {
 REQUIRED_DOCX_PARTS = {"[Content_Types].xml", "_rels/.rels", "word/document.xml"}
 REQUIRED_XLSX_PARTS = {"[Content_Types].xml", "_rels/.rels", "xl/workbook.xml"}
 REQUIRED_PPTX_PARTS = {"[Content_Types].xml", "_rels/.rels", "ppt/presentation.xml"}
+DESIGNMAP_ENTRY = "designmap.xml"
 
 SUPPORTED_DOCUMENT_FORMATS: tuple[str, ...] = (
     "docx",
@@ -72,6 +74,7 @@ SUPPORTED_DOCUMENT_FORMATS: tuple[str, ...] = (
     "md",
     "json",
     "pdf",
+    "idml",
 )
 
 FORMAT_MEDIA_TYPES: dict[str, str] = {
@@ -83,6 +86,7 @@ FORMAT_MEDIA_TYPES: dict[str, str] = {
     "md": "text/markdown; charset=utf-8",
     "json": "application/json; charset=utf-8",
     "pdf": "application/pdf",
+    "idml": "application/vnd.adobe.indesign-idml-package",
 }
 
 FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
@@ -94,6 +98,7 @@ FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
     "md": ".md",
     "json": ".json",
     "pdf": ".docx",  # PDF exports to editable Translated-DOCX (.docx), never overwriting source PDF
+    "idml": ".idml",
 }
 
 EXTENSION_TO_FORMAT: dict[str, str] = {
@@ -107,6 +112,7 @@ EXTENSION_TO_FORMAT: dict[str, str] = {
     ".markdown": "md",
     ".json": "json",
     ".pdf": "pdf",
+    ".idml": "idml",
 }
 
 
@@ -417,7 +423,9 @@ def detect_and_validate_document(
             DiagnosticErrorCode.UNSUPPORTED_FORMAT_V1,
             f"File extension '{ext or '(none)'}' is not a supported CAT source document format.",
             stage=ProcessingStage.FORMAT_DETECT,
-            recovery_hint="Supported formats: .docx, .xlsx, .pptx, .html, .xml, .md, .json, and .pdf.",
+            recovery_hint=(
+                "Supported formats: .docx, .xlsx, .pptx, .html, .xml, .md, .json, .pdf, and .idml."
+            ),
             diagnostics={
                 "filename": filename,
                 "extension": ext,
@@ -481,6 +489,126 @@ def detect_and_validate_document(
         return detect_and_validate_xlsx(file_path, filename, settings)
     if fmt == "pptx":
         return detect_and_validate_pptx(file_path, filename, settings)
+
+    if fmt == "idml":
+        from app.filters.idml.package import IDML_MIMETYPE
+
+        entry_names = validate_zip_archive_safety(file_path, filename, settings)
+        name_set = set(entry_names)
+        # Cross-format disguises: an OOXML/OPC package renamed to .idml.
+        if "[Content_Types].xml" in name_set or "word/document.xml" in name_set:
+            raise CatDomainError(
+                DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,
+                f"Uploaded '{filename}' has a '.idml' extension, but its package structure is OOXML/OPC.",
+                stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
+                recovery_hint="Rename the file to its real extension (.docx/.xlsx/.pptx) before uploading.",
+                diagnostics={"detected_package": "ooxml"},
+            )
+        if "mimetype" not in name_set:
+            raise CatDomainError(
+                DiagnosticErrorCode.PACKAGE_MISSING_REQUIRED_PART,
+                f"IDML package '{filename}' is missing the required 'mimetype' entry.",
+                stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
+                http_status=400,
+                diagnostics={"filename": filename, "missing_entry": "mimetype"},
+            )
+        if DESIGNMAP_ENTRY not in name_set:
+            raise CatDomainError(
+                DiagnosticErrorCode.PACKAGE_MISSING_REQUIRED_PART,
+                f"IDML package '{filename}' is missing the required 'designmap.xml' entry.",
+                stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
+                http_status=400,
+                diagnostics={"filename": filename, "missing_entry": "designmap.xml"},
+            )
+        with zipfile.ZipFile(file_path, "r") as zf:
+            try:
+                mimetype_raw = zf.read("mimetype")
+            except KeyError as exc:  # pragma: no cover — name_set already checked
+                raise CatDomainError(
+                    DiagnosticErrorCode.PACKAGE_MISSING_REQUIRED_PART,
+                    f"IDML package '{filename}' is missing 'mimetype'.",
+                    stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
+                    http_status=400,
+                ) from exc
+            infos = zf.infolist()
+
+        # IDML/UCF packaging rule (Adobe IDML specification; same OCF convention as
+        # EPUB/ODF): `mimetype` MUST be the FIRST archive entry AND stored WITHOUT
+        # compression so readers can sniff the package type from the opening bytes.
+        # InDesign rejects packages that violate this (fail closed).
+        if not infos or infos[0].filename != "mimetype":
+            raise CatDomainError(
+                DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,
+                (
+                    f"IDML package '{filename}' is non-conforming: 'mimetype' must be the "
+                    "FIRST entry in the ZIP archive."
+                ),
+                stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
+                http_status=400,
+                recovery_hint=(
+                    "Repack the IDML with 'mimetype' first and uncompressed "
+                    "(e.g. `zip -X0 out.idml mimetype` then `zip -rX9 out.idml * -x mimetype`)."
+                ),
+                diagnostics={
+                    "filename": filename,
+                    "reason": "mimetype_not_first_entry",
+                    "first_entry": infos[0].filename if infos else None,
+                },
+            )
+        if infos[0].compress_type != zipfile.ZIP_STORED:
+            raise CatDomainError(
+                DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,
+                (
+                    f"IDML package '{filename}' is non-conforming: the 'mimetype' entry "
+                    "must be stored uncompressed (ZIP_STORED)."
+                ),
+                stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
+                http_status=400,
+                recovery_hint=(
+                    "Repack the IDML with an uncompressed 'mimetype' entry "
+                    "(e.g. `zip -X0 out.idml mimetype` then `zip -rX9 out.idml * -x mimetype`)."
+                ),
+                diagnostics={
+                    "filename": filename,
+                    "reason": "mimetype_compressed",
+                    "compress_type": int(infos[0].compress_type),
+                },
+            )
+        if len(mimetype_raw) > 256:
+            raise CatDomainError(
+                DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,
+                f"IDML package '{filename}' has an oversized 'mimetype' entry.",
+                stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
+                diagnostics={"filename": filename, "size_bytes": len(mimetype_raw)},
+            )
+        if mimetype_raw.decode("utf-8", errors="replace").strip() != IDML_MIMETYPE:
+            raise CatDomainError(
+                DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,
+                f"Uploaded '{filename}' has a '.idml' extension, but its mimetype is not an InDesign IDML package.",
+                stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
+                recovery_hint="Export a genuine Adobe InDesign IDML package and upload again.",
+                diagnostics={"filename": filename, "expected_mimetype": IDML_MIMETYPE},
+            )
+        part_inventory = [
+            {
+                "part_name": info.filename,
+                "size_bytes": info.file_size,
+                "compress_size": info.compress_size,
+                "translatable": info.filename.startswith("Stories/")
+                and info.filename.endswith(".xml"),
+            }
+            for info in infos
+        ]
+        return DetectedDocumentPackage(
+            detected_format="idml",
+            filter_id="idml-package-v1",
+            filter_version="1.0.0",
+            entry_names=entry_names,
+            part_inventory=part_inventory,
+            package_warnings=[],
+            media_type=FORMAT_MEDIA_TYPES["idml"],
+            canonical_extension=".idml",
+        )
 
     # Text-based native formats: html, xml, md, json
     _text, _had_bom, raw = validate_utf8_text_document_safety(

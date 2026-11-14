@@ -239,7 +239,7 @@ export type PdfExtractionMode = "auto" | "native" | "ocr" | "hybrid";
 export type PdfExtractionProvenance = "native" | "ocr" | "hybrid" | "unreadable";
 
 export const SUPPORTED_SOURCE_ACCEPT =
-  ".docx,.xlsx,.pptx,.html,.htm,.xml,.md,.markdown,.json,.pdf";
+  ".docx,.xlsx,.pptx,.html,.htm,.xml,.md,.markdown,.json,.pdf,.idml";
 
 export function resolveFormatExtension(
   format?: string | null,
@@ -256,6 +256,7 @@ export function resolveFormatExtension(
   if (cleanFmt === "xml") return ".xml";
   if (cleanFmt === "md") return lowerName.endsWith(".markdown") ? ".markdown" : ".md";
   if (cleanFmt === "json") return ".json";
+  if (cleanFmt === "idml") return ".idml";
   if (cleanFmt === "docx") return ".docx";
   if (lowerName.endsWith(".pdf")) return ".docx";
 
@@ -269,6 +270,7 @@ export function resolveFormatExtension(
     ".md",
     ".json",
     ".xlf",
+    ".idml",
     ".docx",
   ]) {
     if (lowerName.endsWith(ext)) return ext;
@@ -295,6 +297,8 @@ export function formatExportFormatLabel(format: string): string {
       return "Native Markdown (.md)";
     case "json":
       return "Native JSON (.json)";
+    case "idml":
+      return "InDesign IDML (.idml)";
     case "xliff12":
       return "XLIFF 1.2 (.xlf)";
     default:
