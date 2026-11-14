@@ -9,6 +9,7 @@ Supports lossless native document formats:
 - `md`   (`.md`, `.markdown` — CommonMark + GFM + Frontmatter)
 - `json` (`.json` — Structured Localization JSON)
 - `idml` (`.idml` — Adobe InDesign Markup ZIP package)
+- `xliff` (`.xlf`, `.xliff` — OASIS XLIFF 1.2 bilingual interchange)
 
 Preserves `detect_and_validate_docx` intact for direct WordprocessingML callers while
 exposing `detect_and_validate_document` for unified multi-format ingestion.
@@ -75,6 +76,7 @@ SUPPORTED_DOCUMENT_FORMATS: tuple[str, ...] = (
     "json",
     "pdf",
     "idml",
+    "xliff",
 )
 
 FORMAT_MEDIA_TYPES: dict[str, str] = {
@@ -87,6 +89,7 @@ FORMAT_MEDIA_TYPES: dict[str, str] = {
     "json": "application/json; charset=utf-8",
     "pdf": "application/pdf",
     "idml": "application/vnd.adobe.indesign-idml-package",
+    "xliff": "application/xliff+xml",
 }
 
 FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
@@ -99,6 +102,7 @@ FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
     "json": ".json",
     "pdf": ".docx",  # PDF exports to editable Translated-DOCX (.docx), never overwriting source PDF
     "idml": ".idml",
+    "xliff": ".xlf",
 }
 
 EXTENSION_TO_FORMAT: dict[str, str] = {
@@ -113,6 +117,8 @@ EXTENSION_TO_FORMAT: dict[str, str] = {
     ".json": "json",
     ".pdf": "pdf",
     ".idml": "idml",
+    ".xlf": "xliff",
+    ".xliff": "xliff",
 }
 
 
@@ -424,7 +430,8 @@ def detect_and_validate_document(
             f"File extension '{ext or '(none)'}' is not a supported CAT source document format.",
             stage=ProcessingStage.FORMAT_DETECT,
             recovery_hint=(
-                "Supported formats: .docx, .xlsx, .pptx, .html, .xml, .md, .json, .pdf, and .idml."
+                "Supported formats: .docx, .xlsx, .pptx, .html, .xml, .md, .json, .pdf, "
+                ".idml, .xlf, and .xliff."
             ),
             diagnostics={
                 "filename": filename,
@@ -608,6 +615,97 @@ def detect_and_validate_document(
             package_warnings=[],
             media_type=FORMAT_MEDIA_TYPES["idml"],
             canonical_extension=".idml",
+        )
+
+    if fmt == "xliff":
+        _xliff_text, _xliff_bom, xliff_raw = validate_utf8_text_document_safety(
+            file_path, filename, settings, check_html_dtd=False
+        )
+        if xliff_raw.startswith(b"\xef\xbb\xbf"):
+            xliff_raw = xliff_raw[3:]
+        xliff_root = safe_xml_fromstring(
+            xliff_raw,
+            filename,
+            max_bytes=settings.max_single_xml_bytes,
+            max_depth=settings.max_xml_depth,
+        )
+
+        def _local(tag: object) -> str:
+            return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+        if _local(xliff_root.tag) != "xliff":
+            raise CatDomainError(
+                DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,
+                f"Uploaded '{filename}' has an XLIFF extension but its root element is "
+                f"'{_local(xliff_root.tag) or '(none)'}', not 'xliff'.",
+                stage=ProcessingStage.INTERCHANGE_PARSE,
+                recovery_hint="Export a genuine OASIS XLIFF 1.2 document and upload again.",
+                diagnostics={"filename": filename, "root_element": _local(xliff_root.tag)},
+            )
+        # Exact OASIS namespace required (prefix-agnostic: `x:xliff` with the
+        # correct URI is accepted; missing/foreign namespaces fail closed).
+        from app.interchange.xliff import XLIFF_NS as _XLIFF_NS
+
+        root_ns = (
+            xliff_root.tag.split("}", 1)[0][1:]
+            if isinstance(xliff_root.tag, str) and xliff_root.tag.startswith("{")
+            else ""
+        )
+        if root_ns != _XLIFF_NS:
+            raise CatDomainError(
+                DiagnosticErrorCode.XLIFF_NAMESPACE_MISMATCH,
+                (
+                    f"Uploaded '{filename}': the XLIFF root element must use the OASIS "
+                    f"XLIFF 1.2 namespace '{_XLIFF_NS}'; found "
+                    f"'{root_ns or '(none)'}'."
+                ),
+                stage=ProcessingStage.INTERCHANGE_PARSE,
+                http_status=400,
+                recovery_hint=(
+                    'Declare xmlns="urn:oasis:names:tc:xliff:document:1.2" on the root '
+                    "element (any prefix such as `x:` is accepted). A plain "
+                    "<xliff version=\"1.2\"> without the namespace is not valid XLIFF 1.2."
+                ),
+                diagnostics={
+                    "filename": filename,
+                    "element": "xliff",
+                    "expected_namespace": _XLIFF_NS,
+                    "actual_namespace": root_ns or "(none)",
+                    "reason": "root_namespace_missing_or_wrong",
+                },
+            )
+        version = str(xliff_root.get("version") or "").strip()
+        if version != "1.2":
+            raise CatDomainError(
+                DiagnosticErrorCode.UNSUPPORTED_FORMAT_V1,
+                (
+                    f"XLIFF version '{version or 'unknown'}' is not supported; "
+                    "VeritasCAT supports OASIS XLIFF 1.2 only."
+                ),
+                stage=ProcessingStage.INTERCHANGE_PARSE,
+                recovery_hint=(
+                    "Re-export the file as XLIFF 1.2 from your CAT tool "
+                    "(SDLXLIFF/MXLIFF dialects are not accepted in v1)."
+                ),
+                diagnostics={"filename": filename, "xliff_version": version},
+            )
+        return DetectedDocumentPackage(
+            detected_format="xliff",
+            filter_id="xliff-interchange-v1",
+            filter_version="1.0.0",
+            entry_names=[filename],
+            part_inventory=[
+                {
+                    "part_name": filename,
+                    "size_bytes": len(xliff_raw),
+                    "compress_size": len(xliff_raw),
+                    "content_type": FORMAT_MEDIA_TYPES["xliff"],
+                    "translatable": True,
+                }
+            ],
+            package_warnings=[],
+            media_type=FORMAT_MEDIA_TYPES["xliff"],
+            canonical_extension=".xlf",
         )
 
     # Text-based native formats: html, xml, md, json

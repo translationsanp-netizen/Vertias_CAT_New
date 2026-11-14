@@ -341,7 +341,17 @@ def create_app(
             "database_dialect": db_manager.engine.dialect.name,
             "storage_backend": artifact_store.backend_kind,
             "supported_formats_v1": {
-                "documents": ["docx", "xlsx", "pptx", "html", "xml", "md", "json", "idml"],
+                "documents": [
+                    "docx",
+                    "xlsx",
+                    "pptx",
+                    "html",
+                    "xml",
+                    "md",
+                    "json",
+                    "idml",
+                    "xliff",
+                ],
                 "pdf_extraction": ["pdf (native/ocr/hybrid -> pdf_translated_docx)"],
                 "interchange": ["tmx (1.4b)", "tbx (ISO 30042)", "csv (glossary)", "xliff (1.2 export)"],
             },

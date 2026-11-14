@@ -1178,6 +1178,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
             <option value="tm">TM / Pre-trans</option>
             <option value="human">Human</option>
             <option value="leverage">Version Leverage</option>
+            <option value="import">XLIFF Import</option>
             <option value="review_edit">Reviewer Edit</option>
           </select>
 

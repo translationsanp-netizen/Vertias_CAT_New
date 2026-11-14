@@ -84,6 +84,11 @@ describe("Multi-Format Workspace, Preview, and Export UI", () => {
     expect(resolveFormatExtension("idml")).toBe(".idml");
     expect(resolveFormatExtension(null, "dossier.idml")).toBe(".idml");
     expect(formatExportFormatLabel("idml")).toBe("InDesign IDML (.idml)");
+    expect(SUPPORTED_SOURCE_ACCEPT).toContain(".xlf");
+    expect(SUPPORTED_SOURCE_ACCEPT).toContain(".xliff");
+    expect(resolveFormatExtension("xliff")).toBe(".xlf");
+    expect(resolveFormatExtension(null, "bilingual.xlf")).toBe(".xlf");
+    expect(formatExportFormatLabel("xliff")).toBe("XLIFF 1.2 (.xlf)");
 
     expect(resolveFormatExtension("docx")).toBe(".docx");
     expect(resolveFormatExtension("xlsx")).toBe(".xlsx");

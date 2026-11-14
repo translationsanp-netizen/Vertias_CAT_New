@@ -191,6 +191,12 @@ def build_verified_document_preview(
             "Tier 1 — Verified Structured JSON Key/Pointer Preview: Renders RFC 6901 JSON Pointer paths, "
             "developer descriptions, and protected placeholders backed by SHA-256-verified JSON source."
         ),
+        "xliff": (
+            "Tier 1 — Verified XLIFF 1.2 Bilingual Preview: Renders trans-unit sources, "
+            "targets and inline codes from the SHA-256-verified interchange file. This is "
+            "a bilingual working document, not a page-layout document; there is no visual "
+            "page geometry to render."
+        ),
         "idml": (
             "Tier 1 — Verified InDesign IDML Story Preview: Renders story/paragraph/character-style "
             "runs, hyperlink anchors, table cells, and protected fields from the SHA-256-verified "

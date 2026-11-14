@@ -152,6 +152,9 @@ class NodeExportInput:
     structural_path: str
     locator_json: dict[str, Any]
     segments: list[tuple[int, int, str, str]]  # (ordinal_in_node, revision_no, source_text, target_text)
+    # Parallel per-segment status (e.g. XLIFF state mapping); None for exporters
+    # that do not need workflow state.
+    statuses: list[str] | None = None
 
 
 @dataclass(frozen=True)
