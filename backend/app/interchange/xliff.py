@@ -50,13 +50,17 @@ def populate_xliff_inline(
                     last_child.tail = (last_child.tail or "") + node.text
             elif isinstance(node, AstStandaloneNode):
                 if node.kind == "placeholder":
-                    el = etree.SubElement(parent, "ph", id=node.tag_code)
+                    el = etree.SubElement(
+                        parent, f"{{{XLIFF_NS}}}ph", id=node.tag_code
+                    )
                     el.text = protected_lookup.get(node.tag_code, "")
                 else:
-                    el = etree.SubElement(parent, "x", id=node.tag_code)
+                    el = etree.SubElement(
+                        parent, f"{{{XLIFF_NS}}}x", id=node.tag_code
+                    )
                 last_child = el
             elif isinstance(node, AstPairNode):
-                el = etree.SubElement(parent, "g", id=node.tag_code)
+                el = etree.SubElement(parent, f"{{{XLIFF_NS}}}g", id=node.tag_code)
                 _emit_into(el, node.children)
                 last_child = el
 
@@ -71,20 +75,22 @@ def export_document_xliff12(
     segments: list[Segment],
     breadcrumbs_by_node_id: dict[str, str],
 ) -> bytes:
-    xliff = etree.Element("xliff", nsmap={None: XLIFF_NS}, version="1.2")
+    xliff = etree.Element(
+        f"{{{XLIFF_NS}}}xliff", nsmap={None: XLIFF_NS}, version="1.2"
+    )
     file_el = etree.SubElement(
         xliff,
-        "file",
+        f"{{{XLIFF_NS}}}file",
         original=original_filename,
         datatype="x-docx",
         **{"source-language": source_locale, "target-language": target_locale},
     )
-    body = etree.SubElement(file_el, "body")
+    body = etree.SubElement(file_el, f"{{{XLIFF_NS}}}body")
 
     for seg in sorted(segments, key=lambda s: s.ordinal):
         tu = etree.SubElement(
             body,
-            "trans-unit",
+            f"{{{XLIFF_NS}}}trans-unit",
             id=str(seg.ordinal),
             resname=seg.natural_key[:24],
             approved="yes" if seg.status in {"confirmed", "reviewed", "locked"} else "no",
@@ -94,12 +100,12 @@ def export_document_xliff12(
             for t in seg.inline_tags
             if t.protected_text
         }
-        src_el = etree.SubElement(tu, "source")
+        src_el = etree.SubElement(tu, f"{{{XLIFF_NS}}}source")
         populate_xliff_inline(src_el, seg.source_text, protected_lookup)
 
         tgt_el = etree.SubElement(
             tu,
-            "target",
+            f"{{{XLIFF_NS}}}target",
             state=_STATUS_TO_XLIFF_STATE.get(seg.status, "needs-translation"),
         )
         if seg.current_revision_no > 0 and seg.current_target_text:
@@ -107,7 +113,9 @@ def export_document_xliff12(
 
         crumb = breadcrumbs_by_node_id.get(seg.node_id, "")
         if crumb:
-            note = etree.SubElement(tu, "note", **{"from": "structure"})
+            note = etree.SubElement(
+                tu, f"{{{XLIFF_NS}}}note", **{"from": "structure"}
+            )
             note.text = crumb
 
     return etree.tostring(xliff, encoding="UTF-8", xml_declaration=True)

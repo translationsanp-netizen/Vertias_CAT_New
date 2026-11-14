@@ -21,6 +21,8 @@ from app.main import create_app
 from tests.fixtures.xliff_factory import (
     XLIFF_NS,
     basic_xliff,
+    build_xliff,
+    prefixed_xliff,
     deep_nesting_xliff,
     doctype_xliff,
     malformed_xliff,
@@ -186,10 +188,106 @@ def test_xliff_api_upload_control_and_unsupported_extension(tmp_path: Path) -> N
         assert res.json()["error_code"] == "LEGACY_BINARY_DOC_UNSUPPORTED"
 
 
-def test_xliff_detection_uses_namespace_agnostic_root(tmp_path: Path) -> None:
-    """Root matching is local-name based (default-ns or unqualified documents)."""
+def test_xliff_rejects_missing_root_namespace(tmp_path: Path) -> None:
+    """A bare `<xliff version="1.2">` without the OASIS namespace is not XLIFF 1.2."""
     settings = _settings(tmp_path)
-    no_ns = basic_xliff().decode("utf-8").replace(f' xmlns="{XLIFF_NS}"', "")
-    path = _write(tmp_path, "no_ns.xlf", no_ns.encode("utf-8"))
-    detected = detect_and_validate_document(path, "no_ns.xlf", settings)
+    path = _write(
+        tmp_path,
+        "no_ns.xlf",
+        build_xliff(
+            files=[
+                {
+                    "original": "plain.docx",
+                    "source_language": "en-US",
+                    "target_language": "fa-AF",
+                    "units": [{"id": "u1", "source": "Plain text."}],
+                }
+            ],
+            xmlns=None,
+        ),
+    )
+    with pytest.raises(CatDomainError) as exc:
+        detect_and_validate_document(path, "no_ns.xlf", settings)
+    assert exc.value.code == DiagnosticErrorCode.XLIFF_NAMESPACE_MISMATCH
+    assert exc.value.stage == ProcessingStage.INTERCHANGE_PARSE
+    assert exc.value.http_status == 400
+    assert exc.value.diagnostics.get("expected_namespace") == XLIFF_NS
+    assert exc.value.diagnostics.get("actual_namespace") == "(none)"
+    assert exc.value.diagnostics.get("reason") == "root_namespace_missing_or_wrong"
+    assert "urn:oasis:names:tc:xliff:document:1.2" in exc.value.recovery_hint
+
+
+def test_xliff_rejects_wrong_root_namespace(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    path = _write(
+        tmp_path,
+        "wrong_ns.xlf",
+        build_xliff(
+            files=[
+                {
+                    "original": "plain.docx",
+                    "source_language": "en-US",
+                    "target_language": "fa-AF",
+                    "units": [{"id": "u1", "source": "Plain text."}],
+                }
+            ],
+            xmlns="urn:example:not-the-xliff-namespace",
+        ),
+    )
+    with pytest.raises(CatDomainError) as exc:
+        detect_and_validate_document(path, "wrong_ns.xlf", settings)
+    assert exc.value.code == DiagnosticErrorCode.XLIFF_NAMESPACE_MISMATCH
+    assert exc.value.diagnostics.get("expected_namespace") == XLIFF_NS
+    assert exc.value.diagnostics.get("actual_namespace") == "urn:example:not-the-xliff-namespace"
+
+
+def test_xliff_rejects_structural_element_in_foreign_namespace(tmp_path: Path) -> None:
+    """A namespace reset (xmlns="") on a structural element fails closed."""
+    settings = _settings(tmp_path)
+    raw = (
+        f'<xliff xmlns="{XLIFF_NS}" version="1.2">'
+        f'<file original="reset.docx" source-language="en-US" target-language="fa-AF"><body>'
+        f'<trans-unit xmlns="" id="s1"><source>text</source></trans-unit>'
+        f"</body></file></xliff>"
+    ).encode("utf-8")
+    path = _write(tmp_path, "reset_ns.xlf", raw)
+    with pytest.raises(CatDomainError) as exc:
+        parse_document_package(
+            path, "reset_ns.xlf", source_locale="en-US", target_locale="fa-AF", settings=settings
+        )
+    assert exc.value.code == DiagnosticErrorCode.XLIFF_NAMESPACE_MISMATCH
+    assert exc.value.diagnostics.get("element") == "trans-unit"
+    assert exc.value.diagnostics.get("actual_namespace") == "(none)"
+
+
+def test_xliff_rejects_mixed_namespace_inline_markup(tmp_path: Path) -> None:
+    """Inline markup outside the XLIFF namespace is rejected, not silently accepted."""
+    settings = _settings(tmp_path)
+    raw = (
+        f'<xliff xmlns="{XLIFF_NS}" version="1.2">'
+        f'<file original="mixed.docx" source-language="en-US" target-language="fa-AF"><body>'
+        f'<trans-unit id="m1"><source>ok <ph xmlns="">bad</ph></source></trans-unit>'
+        f"</body></file></xliff>"
+    ).encode("utf-8")
+    path = _write(tmp_path, "mixed_ns.xlf", raw)
+    with pytest.raises(CatDomainError) as exc:
+        parse_document_package(
+            path, "mixed_ns.xlf", source_locale="en-US", target_locale="fa-AF", settings=settings
+        )
+    assert exc.value.code == DiagnosticErrorCode.XLIFF_NAMESPACE_MISMATCH
+    assert exc.value.diagnostics.get("element") == "ph"
+    assert "namespace" in exc.value.message.lower()
+
+
+def test_xliff_accepts_namespace_prefix_variant(tmp_path: Path) -> None:
+    """`x:xliff` / `x:file` / `x:trans-unit` with the correct URI is valid XLIFF 1.2."""
+    settings = _settings(tmp_path)
+    path = _write(tmp_path, "prefixed.xlf", prefixed_xliff())
+    detected = detect_and_validate_document(path, "prefixed.xlf", settings)
     assert detected.detected_format == "xliff"
+    parsed = parse_document_package(
+        path, "prefixed.xlf", source_locale="en-US", target_locale="fa-AF", settings=settings
+    )
+    assert parsed.stats["total_segments"] == 2
+    targets = [seg.initial_target for nd in parsed.nodes for seg in nd.segments if seg.initial_target]
+    assert targets and "نوع پیشونددار" in targets[0]

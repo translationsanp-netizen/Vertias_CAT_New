@@ -23,9 +23,7 @@ stable segment identity.
 
 from __future__ import annotations
 
-import io
 from pathlib import Path
-from typing import Any
 
 from lxml import etree
 
@@ -45,12 +43,8 @@ from app.filters.xliff.parser import (
     localname,
     trans_unit_key,
 )
-from app.interchange.xliff import (
-    XLIFF_NS,
-    _STATUS_TO_XLIFF_STATE,
-    populate_xliff_inline,
-)
-from app.security.archive_guard import safe_xml_fromstring, validate_utf8_text_document_safety
+from app.interchange.xliff import XLIFF_NS, populate_xliff_inline
+from app.security.archive_guard import safe_xml_fromstring
 
 _STATUS_TO_STATE = {
     "untranslated": "new",
@@ -66,9 +60,33 @@ _CONFIRMED_STATUSES = {"confirmed", "reviewed", "locked"}
 def _parse_source(raw: bytes, filename: str, settings: Settings) -> etree._Element:
     if raw.startswith(b"\xef\xbb\xbf"):
         raw = raw[3:]
-    return safe_xml_fromstring(
+    root = safe_xml_fromstring(
         raw, filename, max_bytes=settings.max_single_xml_bytes, max_depth=settings.max_xml_depth
     )
+    # Defense in depth: the OASIS XLIFF 1.2 namespace is mandatory on the root
+    # (prefix-agnostic — `x:xliff` with the correct URI is accepted).
+    if root.tag != f"{{{XLIFF_NS}}}xliff":
+        actual_ns = root.tag.split("}", 1)[0][1:] if str(root.tag).startswith("{") else "(none)"
+        raise CatDomainError(
+            DiagnosticErrorCode.XLIFF_NAMESPACE_MISMATCH,
+            (
+                "XLIFF root element must use the OASIS XLIFF 1.2 namespace "
+                f"'{XLIFF_NS}'; found '{actual_ns}'."
+            ),
+            stage=ProcessingStage.INTERCHANGE_PARSE,
+            http_status=400,
+            recovery_hint=(
+                'Declare xmlns="urn:oasis:names:tc:xliff:document:1.2" on the root '
+                "(any prefix such as `x:` is accepted)."
+            ),
+            diagnostics={
+                "filename": filename,
+                "element": "xliff",
+                "expected_namespace": XLIFF_NS,
+                "actual_namespace": actual_ns,
+            },
+        )
+    return root
 
 
 def _target_element(tu: etree._Element) -> etree._Element | None:
@@ -134,7 +152,7 @@ def _write_target(
     status: str | None,
 ) -> None:
     if target_el is None:
-        target_el = etree.Element("target")
+        target_el = etree.Element(f"{{{XLIFF_NS}}}target")
         src_el = _source_element(tu)
         if src_el is not None:
             src_el.addnext(target_el)
@@ -164,7 +182,6 @@ def reconstruct_xliff_document(
     """Rewrite only changed ``<target>`` elements; preserve the rest of the file."""
     _ = target_locale
     raw = source_path.read_bytes()
-    had_bom = raw.startswith(b"\xef\xbb\xbf")
     root = _parse_source(raw, filename, settings)
 
     nodes_by_key: dict[str, NodeExportInput] = {}

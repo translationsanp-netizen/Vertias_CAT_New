@@ -642,6 +642,38 @@ def detect_and_validate_document(
                 recovery_hint="Export a genuine OASIS XLIFF 1.2 document and upload again.",
                 diagnostics={"filename": filename, "root_element": _local(xliff_root.tag)},
             )
+        # Exact OASIS namespace required (prefix-agnostic: `x:xliff` with the
+        # correct URI is accepted; missing/foreign namespaces fail closed).
+        from app.interchange.xliff import XLIFF_NS as _XLIFF_NS
+
+        root_ns = (
+            xliff_root.tag.split("}", 1)[0][1:]
+            if isinstance(xliff_root.tag, str) and xliff_root.tag.startswith("{")
+            else ""
+        )
+        if root_ns != _XLIFF_NS:
+            raise CatDomainError(
+                DiagnosticErrorCode.XLIFF_NAMESPACE_MISMATCH,
+                (
+                    f"Uploaded '{filename}': the XLIFF root element must use the OASIS "
+                    f"XLIFF 1.2 namespace '{_XLIFF_NS}'; found "
+                    f"'{root_ns or '(none)'}'."
+                ),
+                stage=ProcessingStage.INTERCHANGE_PARSE,
+                http_status=400,
+                recovery_hint=(
+                    'Declare xmlns="urn:oasis:names:tc:xliff:document:1.2" on the root '
+                    "element (any prefix such as `x:` is accepted). A plain "
+                    "<xliff version=\"1.2\"> without the namespace is not valid XLIFF 1.2."
+                ),
+                diagnostics={
+                    "filename": filename,
+                    "element": "xliff",
+                    "expected_namespace": _XLIFF_NS,
+                    "actual_namespace": root_ns or "(none)",
+                    "reason": "root_namespace_missing_or_wrong",
+                },
+            )
         version = str(xliff_root.get("version") or "").strip()
         if version != "1.2":
             raise CatDomainError(

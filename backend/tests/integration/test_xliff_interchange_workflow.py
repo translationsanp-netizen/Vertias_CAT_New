@@ -13,6 +13,7 @@ import hashlib
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from lxml import etree
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
@@ -29,7 +30,9 @@ from app.filters.registry import parse_document_package
 from app.main import create_app
 from app.services.visual_preview_service import get_backend_visual_format_capability
 from tests.fixtures.xliff_factory import (
+    XLIFF_NS,
     basic_xliff,
+    prefixed_xliff,
     inline_markup_xliff,
     mismatched_target_lang_xliff,
     multifile_xliff,
@@ -444,3 +447,172 @@ def test_xliff_multifile_and_format_regression(tmp_path: Path) -> None:
     assert EXTENSION_TO_FORMAT[".xliff"] == "xliff"
     for ext in (".docx", ".xlsx", ".pptx", ".html", ".xml", ".md", ".json", ".pdf", ".idml"):
         assert ext in EXTENSION_TO_FORMAT
+
+
+# ── Namespace fidelity (OASIS XLIFF 1.2) ──────────────────────────────────────
+
+_XLIFF_STRUCTURAL_LOCALNAMES = (
+    "xliff",
+    "file",
+    "body",
+    "trans-unit",
+    "source",
+    "target",
+    "note",
+    "g",
+    "ph",
+    "x",
+)
+
+
+def _assert_no_foreign_namespace_elements(root: etree._Element) -> None:
+    """Every XLIFF structural/inline element must be in the exact OASIS namespace.
+
+    Uses expanded-QName equality (namespace + local name) over every element
+    including the root — not localname-only matching — so unqualified or
+    foreign-namespace elements cannot hide behind local-name equality.
+    """
+    cond_set = set(_XLIFF_STRUCTURAL_LOCALNAMES)
+    violations: list[str] = []
+    for el in root.iter():  # iter() includes the root element itself
+        tag = el.tag
+        if not isinstance(tag, str):
+            continue
+        local = tag.rsplit("}", 1)[-1] if tag.startswith("{") else tag
+        if local in cond_set and tag != f"{{{XLIFF_NS}}}{local}":
+            violations.append(tag)
+    assert violations == [], violations
+
+
+def test_populate_xliff_inline_generates_namespaced_elements() -> None:
+    """Shared inline emitter creates {OASIS-NS}g / {OASIS-NS}ph / {OASIS-NS}x in memory."""
+    from app.interchange.xliff import populate_xliff_inline
+
+    container = etree.Element(f"{{{XLIFF_NS}}}target")
+    container.set("state", "translated")
+    populate_xliff_inline(
+        container,
+        "plain <ph1/> mid <g1>bold</g1> end <x1/>.",
+        {"ph1": "{var}"},
+    )
+    tags = [el.tag for el in container.iter()]
+    assert tags[0] == f"{{{XLIFF_NS}}}target"
+    assert f"{{{XLIFF_NS}}}ph" in tags
+    assert f"{{{XLIFF_NS}}}g" in tags
+    assert f"{{{XLIFF_NS}}}x" in tags
+    # No unqualified anywhere in the generated subtree.
+    assert all(t.startswith("{") and t.startswith(f"{{{XLIFF_NS}}}") for t in tags), tags
+    # Serialized form re-parses into the same namespace (QName round-trip).
+    reparsed = etree.fromstring(etree.tostring(container))
+    assert reparsed.tag == f"{{{XLIFF_NS}}}target"
+    assert all(
+        el.tag.startswith(f"{{{XLIFF_NS}}}") for el in reparsed.iter()
+    )
+
+
+def test_xliff_translated_export_namespace_fidelity(tmp_path: Path) -> None:
+    """Rewritten targets + generated inline elements stay in the OASIS namespace.
+
+    Covers both default-namespace and prefix-variant (`x:xliff`) source documents —
+    the prefix variant is the case where unqualified element creation silently
+    produced no-namespace output before this remediation.
+    """
+    settings = _settings(tmp_path, "xliff_ns.db")
+
+    for variant, factory in (("default", inline_markup_xliff), ("prefixed", prefixed_xliff)):
+        payload = factory()
+        doc_name = f"ns_{variant}.xlf"
+        with TestClient(app_for(settings)) as client:
+            project_id = _create_project(client, f"XLIFF NS {variant}")
+            doc = _upload(client, project_id, payload, doc_name)
+            segments = _segments(client, doc["id"])
+            # Default variant edits the inline-markup unit so the rewritten target
+            # must contain namespace-correct generated <g>/<ph>/<x> elements.
+            target_seg = segments[0] if variant == "default" else segments[-1]
+            edited_text = (
+                target_seg["target_text"].replace("bold phrase", "bold rewritten")
+                if variant == "default"
+                else "ترجمه پیشوند برای بررسی فضای نام."
+            )
+            res = client.put(
+                f"/api/v1/segments/{target_seg['id']}/target",
+                json={
+                    "target_text": edited_text,
+                    "status": "translated",
+                    "based_on_revision_no": target_seg["current_revision_no"],
+                    "idempotency_key": f"ns-{variant}-1",
+                    "origin": "human",
+                },
+            )
+            assert res.status_code == 200, res.text
+            ex = client.post(
+                f"/api/v1/documents/{doc['id']}/export",
+                json={"require_all_confirmed": False},
+            )
+            assert ex.status_code == 200, ex.text
+            dl = client.get(f"/api/v1/artifacts/{ex.json()['export_artifact_id']}/download")
+            out_bytes = dl.content
+
+        # Namespace-aware structural assertions on the raw export bytes.
+        root = etree.fromstring(out_bytes)
+        assert root.tag == f"{{{XLIFF_NS}}}xliff"
+        _assert_no_foreign_namespace_elements(root)
+
+        # A namespace-aware XPath resolves the full structural path (external-parser
+        # compatibility: any standards-compliant XLIFF reader finds these nodes).
+        ns = {"xi": XLIFF_NS}
+        assert root.xpath("/xi:xliff/xi:file/xi:body/xi:trans-unit/xi:source", namespaces=ns)
+        assert root.xpath("//xi:target", namespaces=ns)
+        # The rewritten inline-markup target contains namespace-correct generated
+        # <g>/<ph>/<x> elements (default variant edits a unit with inline codes).
+        if variant == "default":
+            inline = root.xpath(
+                "//xi:target//xi:g | //xi:target//xi:ph | //xi:target//xi:x", namespaces=ns
+            )
+            assert inline, "expected namespaced inline elements in the rewritten target"
+            # Byte-level proof the generated elements are NOT in a foreign/no namespace.
+            foreign_inline = root.xpath(
+                f'//*[local-name()="g" or local-name()="ph" or local-name()="x"]'
+                f'[namespace-uri()!="{XLIFF_NS}"]'
+            )
+            assert foreign_inline == []
+
+        # Re-import through the namespace-aware pipeline.
+        reimport_name = f"reimport_{variant}.xlf"
+        out_path = tmp_path / reimport_name
+        out_path.write_bytes(out_bytes)
+        reparsed = parse_document_package(
+            out_path, reimport_name, source_locale="en-US", target_locale="fa-AF", settings=settings
+        )
+        assert reparsed.stats["total_segments"] >= 2
+
+
+def test_xliff_native_export_namespace_fidelity(tmp_path: Path) -> None:
+    """The audit XLIFF export (export-xliff endpoint) emits namespace-correct markup."""
+    settings = _settings(tmp_path, "xliff_native_ns.db")
+    app = create_app(settings)
+    with TestClient(app) as client:
+        project_id = _create_project(client, "XLIFF Native NS")
+        doc = _upload(client, project_id, inline_markup_xliff(), "native_ns.xlf")
+        # Ensure targets carry inline codes so the emitter writes g/ph/x.
+        segments = _segments(client, doc["id"])
+        seg = segments[0]
+        assert "<g1>" in seg["target_text"]
+        res = client.post(f"/api/v1/documents/{doc['id']}/export-xliff")
+        assert res.status_code == 200, res.text
+        dl = client.get(f"/api/v1/artifacts/{res.json()['export_artifact_id']}/download")
+        out_bytes = dl.content
+
+    root = etree.fromstring(out_bytes)
+    assert root.tag == f"{{{XLIFF_NS}}}xliff"
+    _assert_no_foreign_namespace_elements(root)
+    ns = {"xi": XLIFF_NS}
+    assert root.xpath("/xi:xliff/xi:file/xi:body/xi:trans-unit/xi:source", namespaces=ns)
+    assert root.xpath("//xi:target", namespaces=ns)
+    assert root.xpath("//xi:target//xi:g | //xi:target//xi:ph | //xi:target//xi:x", namespaces=ns)
+    assert root.xpath("//xi:note", namespaces=ns)  # structural breadcrumb note
+
+
+def app_for(settings: Settings):
+    """Small helper so the namespace test can open one app per fixture variant."""
+    return create_app(settings)

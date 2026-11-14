@@ -18,30 +18,38 @@ def esc(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _unit_xml(unit: dict) -> str:
-    parts: list[str] = [f'<trans-unit id="{unit["id"]}"' if unit.get("id") else "<trans-unit"]
+def _unit_xml(unit: dict, p: str = "") -> str:
+    open_tag = f"<{p}trans-unit" if p else "<trans-unit"
+    close_tag = f"</{p}trans-unit>" if p else "</trans-unit>"
+    parts: list[str] = [f'{open_tag} id="{unit["id"]}"' if unit.get("id") else open_tag]
     if unit.get("translate"):
         parts[0] += f' translate="{unit["translate"]}"'
     if unit.get("resname"):
         parts[0] += f' resname="{esc(unit["resname"])}"'
     parts[0] += ">"
-    parts.append(f"<source>{unit['source']}</source>")
+    src_t = f"<{p}source>" if p else "<source>"
+    src_c = f"</{p}source>" if p else "</source>"
+    parts.append(f"{src_t}{unit['source']}{src_c}")
     if unit.get("target") is not None:
         attrs = ""
         if unit.get("state"):
             attrs += f' state="{unit["state"]}"'
         if unit.get("approved"):
             attrs += f' approved="{unit["approved"]}"'
-        parts.append(f"<target{attrs}>{unit['target']}</target>")
+        tgt_t = f"<{p}target{attrs}>" if p else f"<target{attrs}>"
+        tgt_c = f"</{p}target>" if p else "</target>"
+        parts.append(f"{tgt_t}{unit['target']}{tgt_c}")
+    note_t = f"<{p}note>" if p else "<note>"
+    note_c = f"</{p}note>" if p else "</note>"
     for note in unit.get("notes", []):
-        parts.append(f"<note>{esc(note)}</note>")
+        parts.append(f"{note_t}{esc(note)}{note_c}")
     for extra in unit.get("extra", []):
         parts.append(extra)
-    parts.append("</trans-unit>")
+    parts.append(close_tag)
     return "".join(parts)
 
 
-def _file_xml(file_spec: dict) -> str:
+def _file_xml(file_spec: dict, p: str = "") -> str:
     attrs = ['datatype="plaintext"']
     if file_spec.get("original"):
         attrs.append(f'original="{esc(file_spec["original"])}"')
@@ -52,15 +60,21 @@ def _file_xml(file_spec: dict) -> str:
     if file_spec.get("translate"):
         attrs.append(f'translate="{file_spec["translate"]}"')
     inner: list[str] = []
+    group_t = f"<{p}group" if p else "<group"
+    group_c = f"</{p}group>" if p else "</group>"
     for group in file_spec.get("groups", []):
         g_attrs = ""
         if group.get("translate"):
             g_attrs = f' translate="{group["translate"]}"'
-        body = "".join(_unit_xml(u) for u in group["units"])
-        inner.append(f"<group{g_attrs}>{body}</group>")
-    inner.extend(_unit_xml(u) for u in file_spec.get("units", []))
+        body = "".join(_unit_xml(u, p) for u in group["units"])
+        inner.append(f"{group_t}{g_attrs}>{body}{group_c}")
+    inner.extend(_unit_xml(u, p) for u in file_spec.get("units", []))
     inner.extend(file_spec.get("extra", []))
-    return f"<file {' '.join(attrs)}><body>{''.join(inner)}</body></file>"
+    body_t = f"<{p}body>" if p else "<body>"
+    body_c = f"</{p}body>" if p else "</body>"
+    file_t = f"<{p}file {' '.join(attrs)}>" if p else f"<file {' '.join(attrs)}>"
+    file_c = f"</{p}file>" if p else "</file>"
+    return f"{file_t}{body_t}{''.join(inner)}{body_c}{file_c}"
 
 
 def build_xliff(
@@ -71,20 +85,50 @@ def build_xliff(
     doctype: bool = False,
     xmlns: str | None = XLIFF_NS,
     encoding: str = "UTF-8",
+    prefix: str = "",
 ) -> bytes:
-    ns_attr = f' xmlns="{xmlns}"' if xmlns else ""
+    """Build an XLIFF document. `prefix="x"` emits an xmlns:x prefix variant."""
+    if prefix:
+        ns_attr = f' xmlns:{prefix}="{xmlns}"' if xmlns else ""
+    else:
+        ns_attr = f' xmlns="{xmlns}"' if xmlns else ""
     decl = _XML_DECL.replace("UTF-8", encoding)
     doctype_decl = (
         '<!DOCTYPE xliff PUBLIC "-//OASIS//DTD XLIFF 1.2//EN" "http://www.oasis-open.org/committees/xliff/documents/xliff-core-1.2.dtd">\n'
         if doctype
         else ""
     )
-    body = "".join(_file_xml(f) for f in files)
-    xml = f"{decl}{doctype_decl}<{root_tag}{ns_attr} version=\"{version}\">{body}</{root_tag}>"
+    pfx = f"{prefix}:" if prefix else ""
+    body = "".join(_file_xml(f, pfx) for f in files)
+    open_tag = f"{pfx}{root_tag}"
+    xml = f"{decl}{doctype_decl}<{open_tag}{ns_attr} version=\"{version}\">{body}</{open_tag}>"
     return xml.encode("utf-8")
 
 
 # ── Representative corpus ─────────────────────────────────────────────────────
+
+
+def prefixed_xliff() -> bytes:
+    """Valid XLIFF using an `x:` namespace prefix (correct URI) — must be accepted."""
+    return build_xliff(
+        files=[
+            {
+                "original": "prefixed.docx",
+                "source_language": "en-US",
+                "target_language": "fa-AF",
+                "units": [
+                    {
+                        "id": "p1",
+                        "source": esc("Prefixed namespace variant parses correctly."),
+                        "target": esc("نوع پیشونددار به‌درستی تجزیه می‌شود."),
+                        "state": "translated",
+                    },
+                    {"id": "p2", "source": esc("Second prefixed unit.")},
+                ],
+            }
+        ],
+        prefix="x",
+    )
 
 
 def basic_xliff(

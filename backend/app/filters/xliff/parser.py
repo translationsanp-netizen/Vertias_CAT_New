@@ -42,10 +42,9 @@ from app.filters.base import (
 )
 from app.filters.detector import detect_and_validate_document
 from app.filters.docx.parser import ExtractedNodeData, ParsedDocxResult
+from app.interchange.xliff import XLIFF_NS
 from app.security.archive_guard import safe_xml_fromstring, validate_utf8_text_document_safety
 from app.segmentation.srx_segmenter import PROFILE_VERSION_DEFAULT
-
-XLIFF_NS = "urn:oasis:names:tc:xliff:document:1.2"
 
 # XLIFF 1.2 child of <trans-unit> we understand without warnings.
 _KNOWN_UNIT_CHILDREN = {"source", "target", "note"}
@@ -68,6 +67,44 @@ def localname(tag: Any) -> str:
     if not isinstance(tag, str):
         return ""
     return tag.rsplit("}", 1)[-1]
+
+
+def _namespace_of(tag: Any) -> str:
+    if isinstance(tag, str) and tag.startswith("{"):
+        return tag.split("}", 1)[0][1:]
+    return ""
+
+
+def require_xliff_ns(el: etree._Element, local: str, context: str) -> None:
+    """Fail closed unless an element is in the exact OASIS XLIFF 1.2 namespace.
+
+    Prefix-agnostic: `x:trans-unit` with the correct URI passes because lxml
+    expands prefixed tags to `{uri}local`; only the URI is compared.
+    """
+    expected = f"{{{XLIFF_NS}}}{local}"
+    if el.tag != expected:
+        actual_ns = _namespace_of(el.tag)
+        raise CatDomainError(
+            DiagnosticErrorCode.XLIFF_NAMESPACE_MISMATCH,
+            (
+                f"XLIFF element '{local}' in {context} must use the OASIS XLIFF 1.2 "
+                f"namespace '{XLIFF_NS}'; found namespace "
+                f"'{actual_ns or '(none)'}'."
+            ),
+            stage=ProcessingStage.INTERCHANGE_PARSE,
+            http_status=400,
+            recovery_hint=(
+                'All structural and inline elements must be in xmlns='
+                '"urn:oasis:names:tc:xliff:document:1.2" (any prefix is accepted; '
+                "resetting it with xmlns=\"\" is not)."
+            ),
+            diagnostics={
+                "context": context,
+                "element": local,
+                "expected_namespace": XLIFF_NS,
+                "actual_namespace": actual_ns or "(none)",
+            },
+        )
 
 
 def file_key(file_el: etree._Element, index: int, seen: set[str]) -> str:
@@ -180,6 +217,7 @@ class _InlineExtraction:
             parts.append(self._protect_chunk(parent.text))
         for child in parent:
             name = localname(child.tag)
+            require_xliff_ns(child, name, f"inline markup of trans-unit '{unit_id}'")
             if name == "g":
                 code = self._next_g(
                     external_id=child.get("id"), label="g", kind_extra={"element": "g"}
@@ -286,6 +324,7 @@ def parse_xliff_document(
     root = safe_xml_fromstring(
         raw, filename, max_bytes=settings.max_single_xml_bytes, max_depth=settings.max_xml_depth
     )
+    require_xliff_ns(root, "xliff", f"'{filename}' root")
 
     warnings: list[dict[str, Any]] = []
     nodes: list[ExtractedNodeData] = []
@@ -307,7 +346,11 @@ def parse_xliff_document(
     project_tgt = canonicalize_bcp47(target_locale) if target_locale else None
 
     seen_file_keys: set[str] = set()
-    file_elements = [el for el in root if localname(el.tag) == "file"]
+    file_elements: list[etree._Element] = []
+    for child in root:
+        if localname(child.tag) == "file":
+            require_xliff_ns(child, "file", f"'{filename}'")
+            file_elements.append(child)
     if not file_elements:
         raise CatDomainError(
             DiagnosticErrorCode.XML_MALFORMED,
@@ -340,14 +383,18 @@ def parse_xliff_document(
         ignored_children: set[str] = set()
         mrk_units = 0
         for t_index, tu in enumerate(iter_trans_units(file_el)):
+            require_xliff_ns(tu, "trans-unit", f"'{part}'")
             stats_extra["trans_units"] += 1
             unit_id = str(tu.get("id") or t_index)
             tu_key = trans_unit_key(part, tu, t_index)
 
-            # Unknown trans-unit children are reported, never silently dropped.
+            # Known structural children must be in the XLIFF namespace; unknown
+            # children are reported as ignored metadata, never silently dropped.
             for child in tu:
                 child_name = localname(child.tag)
-                if child_name not in _KNOWN_UNIT_CHILDREN:
+                if child_name in _KNOWN_UNIT_CHILDREN:
+                    require_xliff_ns(child, child_name, f"trans-unit '{unit_id}' in '{part}'")
+                else:
                     ignored_children.add(child_name)
 
             if not effective_translate(tu):
