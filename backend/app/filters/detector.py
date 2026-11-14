@@ -10,6 +10,7 @@ Supports lossless native document formats:
 - `json` (`.json` — Structured Localization JSON)
 - `idml` (`.idml` — Adobe InDesign Markup ZIP package)
 - `xliff` (`.xlf`, `.xliff` — OASIS XLIFF 1.2 bilingual interchange)
+- `yaml` (`.yml`, `.yaml` — Vue i18n & Ruby on Rails locale dictionaries)
 
 Preserves `detect_and_validate_docx` intact for direct WordprocessingML callers while
 exposing `detect_and_validate_document` for unified multi-format ingestion.
@@ -77,6 +78,7 @@ SUPPORTED_DOCUMENT_FORMATS: tuple[str, ...] = (
     "pdf",
     "idml",
     "xliff",
+    "yaml",
 )
 
 FORMAT_MEDIA_TYPES: dict[str, str] = {
@@ -90,6 +92,7 @@ FORMAT_MEDIA_TYPES: dict[str, str] = {
     "pdf": "application/pdf",
     "idml": "application/vnd.adobe.indesign-idml-package",
     "xliff": "application/xliff+xml",
+    "yaml": "application/yaml",
 }
 
 FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
@@ -103,6 +106,7 @@ FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
     "pdf": ".docx",  # PDF exports to editable Translated-DOCX (.docx), never overwriting source PDF
     "idml": ".idml",
     "xliff": ".xlf",
+    "yaml": ".yaml",
 }
 
 EXTENSION_TO_FORMAT: dict[str, str] = {
@@ -119,6 +123,8 @@ EXTENSION_TO_FORMAT: dict[str, str] = {
     ".idml": "idml",
     ".xlf": "xliff",
     ".xliff": "xliff",
+    ".yml": "yaml",
+    ".yaml": "yaml",
 }
 
 
@@ -431,7 +437,7 @@ def detect_and_validate_document(
             stage=ProcessingStage.FORMAT_DETECT,
             recovery_hint=(
                 "Supported formats: .docx, .xlsx, .pptx, .html, .xml, .md, .json, .pdf, "
-                ".idml, .xlf, and .xliff."
+                ".idml, .xlf, .xliff, .yml, and .yaml."
             ),
             diagnostics={
                 "filename": filename,
@@ -706,6 +712,36 @@ def detect_and_validate_document(
             package_warnings=[],
             media_type=FORMAT_MEDIA_TYPES["xliff"],
             canonical_extension=".xlf",
+        )
+
+    if fmt == "yaml":
+        from app.filters.yaml_filter.loader import load_yaml_document
+
+        yaml_text, _yaml_bom, yaml_raw = validate_utf8_text_document_safety(
+            file_path, filename, settings, check_html_dtd=False
+        )
+        # Full hardened load: syntax, duplicate keys, alias cap, tag whitelist,
+        # depth/node limits and mapping-root check (fail closed with YAML_* codes).
+        # Validate all YAML safety limits here (fail closed before any extraction).
+        load_yaml_document(yaml_text, filename, settings)
+        part_inv = [
+            {
+                "part_name": filename,
+                "size_bytes": len(yaml_raw),
+                "compress_size": len(yaml_raw),
+                "content_type": FORMAT_MEDIA_TYPES["yaml"],
+                "translatable": True,
+            }
+        ]
+        return DetectedDocumentPackage(
+            detected_format="yaml",
+            filter_id="yaml-localization-v1",
+            filter_version="1.0.0",
+            entry_names=[filename],
+            part_inventory=part_inv,
+            package_warnings=[],
+            media_type=FORMAT_MEDIA_TYPES["yaml"],
+            canonical_extension=FORMAT_CANONICAL_EXTENSIONS["yaml"],
         )
 
     # Text-based native formats: html, xml, md, json

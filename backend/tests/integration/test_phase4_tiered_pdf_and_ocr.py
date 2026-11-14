@@ -1022,6 +1022,7 @@ def test_non_regression_coexistence_with_phase2_formats_and_phase3_visual_previe
             "json",
             "idml",
             "xliff",
+            "yaml",
         }
 
         uploaded: dict[str, dict] = {}

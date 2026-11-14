@@ -239,7 +239,7 @@ export type PdfExtractionMode = "auto" | "native" | "ocr" | "hybrid";
 export type PdfExtractionProvenance = "native" | "ocr" | "hybrid" | "unreadable";
 
 export const SUPPORTED_SOURCE_ACCEPT =
-  ".docx,.xlsx,.pptx,.html,.htm,.xml,.md,.markdown,.json,.pdf,.idml,.xlf,.xliff";
+  ".docx,.xlsx,.pptx,.html,.htm,.xml,.md,.markdown,.json,.pdf,.idml,.xlf,.xliff,.yaml,.yml";
 
 export function resolveFormatExtension(
   format?: string | null,
@@ -257,6 +257,7 @@ export function resolveFormatExtension(
   if (cleanFmt === "md") return lowerName.endsWith(".markdown") ? ".markdown" : ".md";
   if (cleanFmt === "json") return ".json";
   if (cleanFmt === "idml") return ".idml";
+  if (cleanFmt === "yaml") return lowerName.endsWith(".yml") ? ".yml" : ".yaml";
   if (cleanFmt === "docx") return ".docx";
   if (lowerName.endsWith(".pdf")) return ".docx";
 
@@ -271,6 +272,8 @@ export function resolveFormatExtension(
     ".json",
     ".xlf",
     ".idml",
+    ".yaml",
+    ".yml",
     ".docx",
   ]) {
     if (lowerName.endsWith(ext)) return ext;
@@ -301,6 +304,8 @@ export function formatExportFormatLabel(format: string): string {
       return "InDesign IDML (.idml)";
     case "xliff":
       return "XLIFF 1.2 (.xlf)";
+    case "yaml":
+      return "YAML Localization (.yaml)";
     case "xliff12":
       return "XLIFF 1.2 (.xlf)";
     default:

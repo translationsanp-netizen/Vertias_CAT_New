@@ -25,7 +25,9 @@ _TAG_RE = re.compile(r"<(/?)(g\d+|x\d+|ph\d+)(\s*/?)>")
 # Literal placeholders — SINGLE source of truth shared by masking and post-provider
 # validation: {var}, {{key}}, %s, %d, and positional/addressed forms %1$s, %2$d, %1d.
 # Bounded, no spaces/braces inside.
-PLACEHOLDER_RE = re.compile(r"\{[^{}\s]{1,64}\}|%[0-9]+\$[sd]|%[0-9]+[sd]|%[sd]")
+PLACEHOLDER_RE = re.compile(
+    r"%\{[^{}\s]{1,64}\}|\{[^{}\s]{1,64}\}|%[0-9]+\$[sd]|%[0-9]+[sd]|%[sd]"
+)
 _PLACEHOLDER_RE = PLACEHOLDER_RE  # internal alias
 
 # Addressed placeholders carry an explicit index/width number (positional %1$s/%2$d

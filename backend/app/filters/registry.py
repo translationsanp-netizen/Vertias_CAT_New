@@ -1,4 +1,4 @@
-"""Unified Multi-Format CAT Filter Registry (`docx`, `xlsx`, `pptx`, `html`, `xml`, `md`, `json`, `idml`, `xliff`).
+"""Unified Multi-Format CAT Filter Registry (`docx`, `xlsx`, `pptx`, `html`, `xml`, `md`, `json`, `idml`, `xliff`, `yaml`).
 
 Dispatches source document parsing and deterministic native reconstruction across all
 supported CAT formats while enforcing archive/UTF-8/XML security invariants.
@@ -23,6 +23,7 @@ from app.filters.docx.parser import ParsedDocxResult, parse_docx_package
 from app.filters.html import parse_html_document, reconstruct_html_document
 from app.filters.idml import parse_idml_package, reconstruct_idml_package
 from app.filters.xliff import parse_xliff_document, reconstruct_xliff_document
+from app.filters.yaml_filter import parse_yaml_document, reconstruct_yaml_document
 from app.filters.json_filter import parse_json_document, reconstruct_json_document
 from app.filters.markdown import parse_markdown_document, reconstruct_markdown_document
 from app.filters.pdf import build_translated_docx_from_pdf, parse_pdf_document
@@ -107,6 +108,16 @@ def parse_document_package(
             file_path,
             filename,
             source_locale=source_locale,
+            segmentation_profile_version=segmentation_profile_version,
+            extraction_options=extraction_options,
+            settings=settings,
+        )
+    if fmt == "yaml":
+        return parse_yaml_document(
+            file_path,
+            filename,
+            source_locale=source_locale,
+            target_locale=target_locale,
             segmentation_profile_version=segmentation_profile_version,
             extraction_options=extraction_options,
             settings=settings,
@@ -219,6 +230,14 @@ def reconstruct_document_package(
         )
     if fmt == "json":
         return reconstruct_json_document(
+            source_path,
+            export_nodes,
+            filename=filename,
+            target_locale=target_locale,
+            settings=settings,
+        )
+    if fmt == "yaml":
+        return reconstruct_yaml_document(
             source_path,
             export_nodes,
             filename=filename,

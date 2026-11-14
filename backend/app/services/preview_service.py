@@ -191,6 +191,12 @@ def build_verified_document_preview(
             "Tier 1 — Verified Structured JSON Key/Pointer Preview: Renders RFC 6901 JSON Pointer paths, "
             "developer descriptions, and protected placeholders backed by SHA-256-verified JSON source."
         ),
+        "yaml": (
+            "Tier 1 — Verified YAML Localization Preview: Renders locale key paths, "
+            "pluralization leaves and protected placeholders from the SHA-256-verified "
+            "YAML source. Localization dictionaries have no page layout; use this "
+            "structural view instead of a fabricated page preview."
+        ),
         "xliff": (
             "Tier 1 — Verified XLIFF 1.2 Bilingual Preview: Renders trans-unit sources, "
             "targets and inline codes from the SHA-256-verified interchange file. This is "
