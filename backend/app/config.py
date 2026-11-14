@@ -289,6 +289,39 @@ class Settings(BaseSettings):
     ocr_worker_default_dpi: int = 200
     ocr_worker_max_pages_per_request: int = 25
 
+    # Phase 5 Enterprise MT/LLM Gateway (Report §23.1–23.2)
+    # The mock provider is always available (offline, credential-free). External
+    # providers are optional and disabled unless their base URL is explicitly set.
+    mt_enabled: bool = True
+    mt_default_provider: str = "mock"
+    # Explicit fallback policy (comma-separated provider ids, tried in order only when
+    # the primary provider fails with a retryable error). Empty = no silent fallback.
+    mt_fallback_provider_ids: str = ""
+    mt_request_timeout_seconds: float = 20.0
+    mt_max_retries: int = 1
+    mt_retry_backoff_seconds: float = 0.05
+    mt_rate_limit_per_minute: int = 120  # provider requests per organisation per minute
+    mt_max_batch_segments: int = 100
+    mt_max_text_chars: int = 10_000  # per-segment source text payload cap
+    mt_cache_max_entries: int = 512
+    mt_cache_ttl_seconds: int = 900
+    mt_breaker_failure_threshold: int = 5
+    mt_breaker_cooldown_seconds: int = 30
+    mt_max_response_bytes: int = 1_048_576  # 1 MiB external provider response cap
+
+    # Optional OpenAI-compatible endpoint (chat-completions). Empty = disabled.
+    mt_openai_base_url: str = ""
+    mt_openai_api_key: str = ""  # secret: environment-only, never persisted or logged
+    mt_openai_model: str = ""
+    mt_openai_pairs: str = ""  # optional "src:tgt,..." allowlist; empty = any pair
+    mt_openai_timeout_seconds: float = 20.0
+
+    # Optional LibreTranslate-compatible endpoint. Empty = disabled.
+    mt_libretranslate_base_url: str = ""
+    mt_libretranslate_api_key: str = ""  # secret: environment-only
+    mt_libretranslate_pairs: str = ""  # optional allowlist; empty = discover via /languages
+    mt_libretranslate_timeout_seconds: float = 20.0
+
     # Default standalone tenant/user bootstrap
     default_org_id: str = "00000000-0000-4000-8000-000000000001"
     default_org_slug: str = "tmu-standalone"

@@ -845,6 +845,9 @@ class Project(Base):
     )
     due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     qa_settings_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    # Phase 5 MT/LLM gateway project configuration (provider_id/model_id/enabled) —
+    # never contains provider secrets (those live in environment configuration only).
+    mt_settings_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_by: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
@@ -1330,6 +1333,59 @@ class AuditEvent(Base):
     entity_id: Mapped[str] = mapped_column(String(64), nullable=False)
     summary: Mapped[str] = mapped_column(Text, nullable=False)
     metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class MtUsageEvent(Base):
+    """Phase 5 MT/LLM gateway usage & attribution record (one row per provider request).
+
+    Privacy invariant: never stores source/target text, prompts, provider payloads,
+    credentials, or authorization headers — only metadata, counts and outcomes.
+    """
+
+    __tablename__ = "mt_usage_events"
+    __table_args__ = (
+        CheckConstraint(
+            "request_kind IN ('single','batch')",
+            name="ck_mt_usage_request_kind",
+        ),
+        CheckConstraint(
+            "status IN ('succeeded','failed')",
+            name="ck_mt_usage_status",
+        ),
+        CheckConstraint("segment_count >= 0 AND char_count >= 0", name="ck_mt_usage_counts_nonneg"),
+        Index("ix_mt_usage_org_created", "organisation_id", "created_at"),
+        Index("ix_mt_usage_project_created", "project_id", "created_at"),
+        Index("ix_mt_usage_correlation", "correlation_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="RESTRICT"), nullable=False
+    )
+    project_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=True
+    )
+    document_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("document_models.id", ondelete="SET NULL"), nullable=True
+    )
+    actor_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    correlation_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    provider_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    model_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    source_locale: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_locale: Mapped[str] = mapped_column(String(32), nullable=False)
+    request_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    segment_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    char_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    latency_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    fallback_from: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import {
   AtSign,
+  Bot,
   Check,
   CheckCircle2,
   CornerDownRight,
@@ -24,6 +25,9 @@ import { formatDeliverableActionLabel, resolveFormatExtension } from "../types/c
 import type {
   ActorSummary,
   DocumentQaSummary,
+  MtProviderDto,
+  MtTranslateResponse,
+  ProjectMtConfigDto,
   DocumentReviewDecisionDto,
   DocumentRevisionCompareDto,
   DocumentRevisionTimelineItem,
@@ -38,7 +42,7 @@ import type {
 } from "../types/cat";
 import { tokenizeTaggedText } from "../utils/tags";
 
-export type DockTab = "matches" | "concordance" | "comments" | "qa_export" | "history";
+export type DockTab = "matches" | "mt" | "concordance" | "comments" | "qa_export" | "history";
 
 interface RightDockProps {
   activeTab: DockTab;
@@ -55,6 +59,7 @@ interface RightDockProps {
   onToggleQuickTerm?: (open: boolean) => void;
   onRefreshAssistance?: () => Promise<void>;
   onApplyTmTranslation: (targetText: string) => void;
+  onApplyMtSuggestion: (targetText: string) => void;
   onInsertTermText: (termText: string) => void;
   onJumpToSegmentId: (segmentId: string) => void;
   onInspectPdfPage?: (pageNumber: number, segmentOrdinal: number) => void;
@@ -77,6 +82,7 @@ export const RightDock: React.FC<RightDockProps> = ({
   onToggleQuickTerm,
   onRefreshAssistance,
   onApplyTmTranslation,
+  onApplyMtSuggestion,
   onInsertTermText,
   onJumpToSegmentId,
   onInspectPdfPage,
@@ -111,6 +117,20 @@ export const RightDock: React.FC<RightDockProps> = ({
     if (onToggleQuickTerm) onToggleQuickTerm(v);
     else setLocalQuickTermOpen(v);
   };
+
+  // Phase 5 — MT/LLM gateway state
+  const [mtProviders, setMtProviders] = useState<MtProviderDto[]>([]);
+  const [mtProviderId, setMtProviderId] = useState<string>("");
+  const [mtSuggestion, setMtSuggestion] = useState<MtTranslateResponse | null>(null);
+  const [mtBusy, setMtBusy] = useState(false);
+  const [mtError, setMtError] = useState<string | null>(null);
+  const [mtBatchBusy, setMtBatchBusy] = useState(false);
+  const [mtBatchFeedback, setMtBatchFeedback] = useState<string | null>(null);
+  const [mtConfig, setMtConfig] = useState<ProjectMtConfigDto | null>(null);
+  const [mtConfigProvider, setMtConfigProvider] = useState<string>("");
+  const [mtConfigEnabled, setMtConfigEnabled] = useState(true);
+  const [mtConfigBusy, setMtConfigBusy] = useState(false);
+  const [mtConfigFeedback, setMtConfigFeedback] = useState<string | null>(null);
 
   // Segment & Document comments + @mentions state
   const [commentScope, setCommentScope] = useState<"segment" | "document">("segment");
@@ -377,6 +397,109 @@ export const RightDock: React.FC<RightDockProps> = ({
     }
   };
 
+  // Phase 5 — MT/LLM gateway effects & handlers
+  useEffect(() => {
+    if (activeTab !== "mt") return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await api.listMtProviders();
+        if (cancelled) return;
+        setMtProviders(res.providers);
+        setMtProviderId((prev) => prev || res.default_provider);
+        setMtError(null);
+      } catch (err) {
+        if (!cancelled) {
+          setMtError(err instanceof Error ? err.message : "Failed to load MT providers.");
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab]);
+
+  const isMtManager = currentRole === "pm" || currentRole === "admin";
+  useEffect(() => {
+    if (activeTab !== "mt" || !projectId || !isMtManager) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await api.getProjectMtConfig(projectId);
+        if (cancelled) return;
+        setMtConfig(res);
+        setMtConfigProvider(res.provider_id || "");
+        setMtConfigEnabled(res.enabled);
+      } catch (err) {
+        if (!cancelled) {
+          setMtConfigFeedback(
+            err instanceof Error ? err.message : "Failed to load project MT config."
+          );
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, projectId, isMtManager]);
+
+  const requestMtSuggestion = async () => {
+    if (!activeSegment) return;
+    setMtBusy(true);
+    setMtError(null);
+    setMtSuggestion(null);
+    try {
+      const res = await api.translateSegmentMt(
+        activeSegment.id,
+        mtProviderId ? { provider_id: mtProviderId } : {}
+      );
+      setMtSuggestion(res);
+    } catch (err) {
+      setMtError(err instanceof Error ? err.message : "MT request failed.");
+    } finally {
+      setMtBusy(false);
+    }
+  };
+
+  const runMtBatchDrafts = async () => {
+    setMtBatchBusy(true);
+    setMtError(null);
+    setMtBatchFeedback(null);
+    try {
+      const res = await api.batchTranslateMt(documentId, { mode: "apply_drafts" });
+      const c = res.counts;
+      setMtBatchFeedback(
+        `Applied ${c.applied} MT draft(s); skipped ${c.skipped} (human/approved); failed ${c.failed}. Correlation ${res.correlation_id.slice(0, 8)}.`
+      );
+      await onDocumentMutated();
+    } catch (err) {
+      setMtError(err instanceof Error ? err.message : "Batch MT failed.");
+    } finally {
+      setMtBatchBusy(false);
+    }
+  };
+
+  const saveMtProjectConfig = async () => {
+    if (!projectId) return;
+    setMtConfigBusy(true);
+    setMtConfigFeedback(null);
+    try {
+      const res = await api.updateProjectMtConfig(projectId, {
+        provider_id: mtConfigProvider || null,
+        model_id: null,
+        enabled: mtConfigEnabled,
+      });
+      setMtConfig(res);
+      setMtConfigFeedback("Project MT configuration saved.");
+    } catch (err) {
+      setMtConfigFeedback(
+        err instanceof Error ? err.message : "Failed to save MT configuration."
+      );
+    } finally {
+      setMtConfigBusy(false);
+    }
+  };
+
   const renderFragmentTokens = (tagged: string) => {
     const tokens = tokenizeTaggedText(tagged, activeSegment?.inline_tags || []);
     return tokens.map((t, idx) =>
@@ -452,6 +575,15 @@ export const RightDock: React.FC<RightDockProps> = ({
           onClick={() => onChangeTab("matches")}
         >
           <Database size={12} /> Matches
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "mt"}
+          className={`cat-dock-tab ${activeTab === "mt" ? "active" : ""}`}
+          onClick={() => onChangeTab("mt")}
+        >
+          <Bot size={12} /> MT
         </button>
         <button
           type="button"
@@ -776,6 +908,238 @@ export const RightDock: React.FC<RightDockProps> = ({
         )}
 
         {/* 2. CONCORDANCE SEARCH */}
+        {/* Phase 5 — Machine Translation / LLM Gateway */}
+        {activeTab === "mt" && (
+          <>
+            <div className="card">
+              <div className="card-header" style={{ padding: "8px 12px" }}>
+                <strong style={{ fontSize: 12 }}>Machine Translation (MT / LLM Gateway)</strong>
+                {mtSuggestion && (
+                  <span className="badge badge-info" data-testid="mt-suggestion-badge">
+                    Suggestion Ready
+                  </span>
+                )}
+              </div>
+              <div style={{ padding: "8px 10px", display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                  <label htmlFor="mt-provider-select" style={{ fontSize: 11.5 }}>
+                    Provider
+                  </label>
+                  <select
+                    id="mt-provider-select"
+                    data-testid="mt-provider-select"
+                    value={mtProviderId}
+                    onChange={(e) => setMtProviderId(e.target.value)}
+                    style={{ fontSize: 11.5, maxWidth: 190 }}
+                  >
+                    {mtProviders.map((p) => (
+                      <option
+                        key={p.provider_id}
+                        value={p.provider_id}
+                        disabled={!p.enabled || !p.configured}
+                      >
+                        {p.display_name}
+                        {p.configured ? "" : " (not configured)"}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-xs"
+                    data-testid="mt-request-btn"
+                    disabled={!activeSegment || mtBusy}
+                    onClick={() => void requestMtSuggestion()}
+                  >
+                    {mtBusy ? "Requesting…" : "Request MT Suggestion"}
+                  </button>
+                </div>
+
+                {!activeSegment && (
+                  <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                    Select a segment to request a machine-translation suggestion.
+                  </div>
+                )}
+
+                {mtError && (
+                  <div
+                    role="alert"
+                    data-testid="mt-error"
+                    className="banner banner-error"
+                    style={{ fontSize: 11.5 }}
+                  >
+                    {mtError}
+                  </div>
+                )}
+
+                {mtSuggestion && (
+                  <div
+                    data-testid="mt-suggestion-card"
+                    style={{
+                      border: "1px solid var(--border)",
+                      borderRadius: 6,
+                      padding: "7px 8px",
+                      background: "var(--bg-subtle)",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        gap: 4,
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        marginBottom: 4,
+                      }}
+                    >
+                      <span className="badge badge-info" data-testid="mt-suggestion-origin">
+                        Machine ({mtSuggestion.suggestion.provider_id} /{" "}
+                        {mtSuggestion.suggestion.model_id})
+                      </span>
+                      {mtSuggestion.cached && (
+                        <span className="badge" style={{ fontSize: 10 }}>
+                          cached
+                        </span>
+                      )}
+                      {mtSuggestion.suggestion.fallback_from && (
+                        <span className="badge badge-warning" style={{ fontSize: 10 }}>
+                          fallback from {mtSuggestion.suggestion.fallback_from}
+                        </span>
+                      )}
+                      <span className="badge" style={{ fontSize: 10 }}>
+                        {mtSuggestion.usage.latency_ms} ms
+                      </span>
+                    </div>
+                    <div
+                      data-testid="mt-suggestion-text"
+                      style={{ fontSize: 12, lineHeight: 1.45, whiteSpace: "pre-wrap" }}
+                    >
+                      {mtSuggestion.suggestion.text}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 10.5,
+                        color: "var(--text-secondary)",
+                        margin: "4px 0",
+                      }}
+                    >
+                      Machine-generated suggestion — never overwrites approved human
+                      translations. Review before accepting.
+                    </div>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-xs"
+                        data-testid="mt-apply-btn"
+                        onClick={() => {
+                          onApplyMtSuggestion(mtSuggestion.suggestion.text);
+                          setMtSuggestion(null);
+                        }}
+                      >
+                        Apply to Target
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        data-testid="mt-reject-btn"
+                        onClick={() => setMtSuggestion(null)}
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="card">
+              <div className="card-header" style={{ padding: "8px 12px" }}>
+                <strong style={{ fontSize: 12 }}>Batch MT (Drafts)</strong>
+              </div>
+              <div style={{ padding: "8px 10px", display: "flex", flexDirection: "column", gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  data-testid="mt-batch-btn"
+                  disabled={mtBatchBusy || !documentId}
+                  onClick={() => void runMtBatchDrafts()}
+                >
+                  {mtBatchBusy
+                    ? "Translating…"
+                    : "Apply MT Drafts to Untranslated Segments"}
+                </button>
+                {mtBatchFeedback && (
+                  <div
+                    data-testid="mt-batch-feedback"
+                    style={{ fontSize: 11, color: "var(--text-secondary)" }}
+                  >
+                    {mtBatchFeedback}
+                  </div>
+                )}
+                <div style={{ fontSize: 10.5, color: "var(--text-secondary)" }}>
+                  Skips translated, confirmed, reviewed and locked segments — human work
+                  is never overwritten. Drafts are recorded with origin <code>mt</code>.
+                </div>
+              </div>
+            </div>
+
+            {isMtManager && projectId && (
+              <div className="card">
+                <div className="card-header" style={{ padding: "8px 12px" }}>
+                  <strong style={{ fontSize: 12 }}>Project MT Configuration</strong>
+                </div>
+                <div
+                  style={{ padding: "8px 10px", display: "flex", flexDirection: "column", gap: 6 }}
+                >
+                  <label htmlFor="mt-config-provider" style={{ fontSize: 11.5 }}>
+                    Pinned provider
+                  </label>
+                  <select
+                    id="mt-config-provider"
+                    data-testid="mt-config-provider-select"
+                    value={mtConfigProvider}
+                    onChange={(e) => setMtConfigProvider(e.target.value)}
+                    style={{ fontSize: 11.5 }}
+                  >
+                    <option value="">
+                      Platform default ({mtConfig?.default_provider || "mock"})
+                    </option>
+                    {(mtConfig?.available_providers || []).map((pid) => (
+                      <option key={pid} value={pid}>
+                        {pid}
+                      </option>
+                    ))}
+                  </select>
+                  <label style={{ fontSize: 11.5, display: "flex", gap: 6, alignItems: "center" }}>
+                    <input
+                      type="checkbox"
+                      data-testid="mt-config-enabled"
+                      checked={mtConfigEnabled}
+                      onChange={(e) => setMtConfigEnabled(e.target.checked)}
+                    />
+                    MT enabled for this project
+                  </label>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    data-testid="mt-config-save-btn"
+                    disabled={mtConfigBusy}
+                    onClick={() => void saveMtProjectConfig()}
+                  >
+                    {mtConfigBusy ? "Saving…" : "Save MT Configuration"}
+                  </button>
+                  {mtConfigFeedback && (
+                    <div
+                      data-testid="mt-config-feedback"
+                      style={{ fontSize: 11, color: "var(--text-secondary)" }}
+                    >
+                      {mtConfigFeedback}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </>
+        )}
+
         {activeTab === "concordance" && (
           <div className="card">
             <div className="card-header" style={{ padding: "8px 12px" }}>

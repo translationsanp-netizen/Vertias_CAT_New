@@ -179,10 +179,10 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0015_tiered_pdf_extraction_and_ocr"
+            assert rev == "0016_mt_llm_gateway"
 
             tables = set(inspect(conn).get_table_names())
-            assert len(tables - {"alembic_version"}) == 45
+            assert len(tables - {"alembic_version"}) == 46
             assert {
                 "organisations",
                 "users",
@@ -271,8 +271,8 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0015_tiered_pdf_extraction_and_ocr"
-            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 45
+            assert rev2 == "0016_mt_llm_gateway"
+            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 46
     finally:
         engine3.dispose()
 

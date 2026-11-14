@@ -191,6 +191,7 @@ describe("Phase 4 — Tiered PDF Extraction, Honest OCR Provenance, Bbox Overlay
           documentFilename="Hybrid_Packet.pdf"
           currentRole="pm"
           onApplyTmTranslation={vi.fn()}
+          onApplyMtSuggestion={vi.fn()}
           onInsertTermText={vi.fn()}
           onJumpToSegmentId={vi.fn()}
           onInspectPdfPage={onInspectPdfPage}

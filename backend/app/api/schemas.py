@@ -302,3 +302,22 @@ class ReprocessPdfOcrRequest(BaseModel):
     idempotency_key: str | None = Field(default=None, max_length=128)
 
 
+class MtTranslateSegmentRequest(BaseModel):
+    provider_id: str | None = Field(default=None, max_length=64)
+    model_id: str | None = Field(default=None, max_length=128)
+
+
+class MtBatchTranslateRequest(BaseModel):
+    segment_ids: list[str] | None = Field(default=None, max_length=5000)
+    provider_id: str | None = Field(default=None, max_length=64)
+    model_id: str | None = Field(default=None, max_length=128)
+    mode: str = Field(default="suggest", max_length=16)  # suggest | apply_drafts
+    overwrite_drafts: bool = False
+    limit: int | None = Field(default=None, ge=1, le=10_000)
+
+
+class ProjectMtConfigRequest(BaseModel):
+    provider_id: str | None = Field(default=None, max_length=64)
+    model_id: str | None = Field(default=None, max_length=128)
+    enabled: bool = True
+
