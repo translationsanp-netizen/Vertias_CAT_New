@@ -19,6 +19,7 @@ from app.api.schemas import (
 )
 from app.config import Settings
 from app.security.auth import ActorContext, ensure_sqlite_immediate_write_tx, revalidate_live_actor
+from app.security.permissions import require_project_management_permission
 from app.services import mt_service
 
 
@@ -46,7 +47,11 @@ def build_mt_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        _ = (session, actor)
+        # Live probes can generate outbound calls to configured endpoints; restrict
+        # them to project-management roles (admin/PM), consistent with other
+        # management actions. Catalog listing stays available to all members.
+        _ = session
+        require_project_management_permission(actor, "probe MT provider health")
         return mt_service.probe_provider_health(gateway, provider_id)
 
     @router.get("/api/v1/mt/usage")
@@ -72,7 +77,9 @@ def build_mt_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        ensure_sqlite_immediate_write_tx(session)
+        # No write lock at request start: the service releases its read transaction
+        # before provider I/O and acquires the write transaction only to persist
+        # the usage row (short persistence transaction).
         actor = revalidate_live_actor(session, actor, settings)
         return mt_service.translate_segment_suggestion(
             session,
@@ -91,7 +98,9 @@ def build_mt_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        ensure_sqlite_immediate_write_tx(session)
+        # No write lock / SFV row lock at request start: the batch runs in three
+        # phases (plan -> provider I/O without a DB transaction -> short persistence
+        # transaction); see mt_service.translate_document_batch.
         actor = revalidate_live_actor(session, actor, settings)
         return mt_service.translate_document_batch(
             session,

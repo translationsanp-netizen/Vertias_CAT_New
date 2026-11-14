@@ -302,6 +302,9 @@ class Settings(BaseSettings):
     mt_retry_backoff_seconds: float = 0.05
     mt_rate_limit_per_minute: int = 120  # provider requests per organisation per minute
     mt_max_batch_segments: int = 100
+    # Synchronous batch wall-clock budget: once exceeded, no further provider calls
+    # are made in the request; completed items are persisted, the rest fail structured.
+    mt_batch_deadline_seconds: float = 60.0
     mt_max_text_chars: int = 10_000  # per-segment source text payload cap
     mt_cache_max_entries: int = 512
     mt_cache_ttl_seconds: int = 900

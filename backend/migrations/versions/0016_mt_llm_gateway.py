@@ -87,6 +87,7 @@ def upgrade() -> None:
         sa.Column("error_code", sa.String(length=64), nullable=True),
         sa.Column("segment_count", sa.Integer(), nullable=False),
         sa.Column("char_count", sa.Integer(), nullable=False),
+        sa.Column("provider_calls", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("input_tokens", sa.Integer(), nullable=True),
         sa.Column("output_tokens", sa.Integer(), nullable=True),
         sa.Column("latency_ms", sa.Integer(), nullable=False),
@@ -101,7 +102,7 @@ def upgrade() -> None:
             name="ck_mt_usage_status",
         ),
         sa.CheckConstraint(
-            "segment_count >= 0 AND char_count >= 0",
+            "segment_count >= 0 AND char_count >= 0 AND provider_calls >= 0",
             name="ck_mt_usage_counts_nonneg",
         ),
         sa.PrimaryKeyConstraint("id"),

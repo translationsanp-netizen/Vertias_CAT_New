@@ -10,7 +10,9 @@ Flow (documented architecture):
 
 Enterprise controls implemented here:
 - per-request correlation ids (safe to log, stored on usage rows);
-- per-organisation request rate limiting counted from `mt_usage_events` (no new infra);
+- per-organisation rate limiting measured in PROVIDER INVOCATION GROUPS (one per
+  uncached translation including its bounded retries) summed from
+  `mt_usage_events.provider_calls`; cache hits are charged 0 (no new infra);
 - bounded retries with backoff for retryable provider errors only;
 - per-process circuit breaker (consecutive retryable failures -> open);
 - optional EXPLICIT fallback policy (`TMU_CAT_MT_FALLBACK_PROVIDER_IDS`, empty = no
@@ -26,18 +28,17 @@ headers are ever written to logs or usage rows.
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 import hashlib
 import json
 import logging
-import re
 import threading
 import time
 from typing import Any
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import Settings
@@ -72,12 +73,17 @@ from app.mt.libretranslate_provider import LibreTranslateProvider
 from app.mt.registry import MtProviderRegistry
 from app.mt.tag_protection import (
     TagMaskingError,
+    find_placeholder_mismatch,
     mask_for_provider,
     protection_summary,
     restore_from_provider,
 )
 from app.qa.engine import evaluate_segment_qa
-from app.security.auth import ActorContext, ensure_sqlite_immediate_write_tx
+from app.security.auth import (
+    ActorContext,
+    ensure_sqlite_immediate_write_tx,
+    revalidate_live_actor,
+)
 from app.security.permissions import (
     assert_segment_access,
     is_org_manager,
@@ -90,9 +96,6 @@ from app.services.project_resources import get_project_termbase_cascade
 from app.services.term_service import build_termbase_matcher
 
 logger = logging.getLogger("mt.gateway")
-
-# Same literal-placeholder grammar as the QA engine (single source: qa/engine.py).
-_BRACE_PLACEHOLDER_RE = re.compile(r"\{\{[A-Za-z0-9_.-]+\}\}|\{[A-Za-z_][A-Za-z0-9_.-]*\}")
 
 _MT_ERROR_CODE_MAP: dict[MtErrorKind, tuple[DiagnosticErrorCode, int]] = {
     MtErrorKind.TIMEOUT: (DiagnosticErrorCode.MT_PROVIDER_TIMEOUT, 504),
@@ -344,6 +347,72 @@ def _actor_can_override_project_provider(actor: ActorContext) -> bool:
     return actor.role in {"admin", "pm"}
 
 
+def _resolve_effective_model(
+    *,
+    adapter: MtProviderAdapter,
+    project: Project,
+    requested_model: str | None,
+    actor: ActorContext,
+    correlation_id: str,
+) -> str | None:
+    """Resolve the model for one request under the project model policy.
+
+    Precedence:
+    1. Explicit ``model_id`` — must equal the project-pinned model for ordinary
+       users; only PM/admin may override a pinned model (provider selection and
+       fallback rules are handled separately and unchanged).
+    2. Otherwise the project-pinned model, but only when the project-pinned
+       *provider* is the selected provider (models never leak across providers).
+    3. Otherwise ``None`` (provider default model).
+
+    Every resolved model is then validated against the provider's allowed model
+    policy — a request-level id can never bypass provider configuration.
+    """
+    project_provider, project_model, _enabled = _resolve_project_provider(project)
+    caps = adapter.capabilities()
+
+    if requested_model:
+        if (
+            project_model
+            and requested_model != project_model
+            and not _actor_can_override_project_provider(actor)
+        ):
+            raise CatDomainError(
+                DiagnosticErrorCode.AUTHORIZATION_DENIED,
+                "This project pins a specific MT model; only a PM/admin may override it.",
+                stage=ProcessingStage.PERSIST_MODEL,
+                http_status=403,
+                diagnostics={
+                    "correlation_id": correlation_id,
+                    "provider_id": adapter.provider_id,
+                    "project_model_id": project_model,
+                    "requested_model_id": requested_model,
+                },
+            )
+        effective = requested_model
+    else:
+        effective = (
+            project_model
+            if (project_provider and adapter.provider_id == project_provider)
+            else None
+        )
+
+    if effective and caps.models and effective not in caps.models:
+        raise CatDomainError(
+            DiagnosticErrorCode.MT_PROVIDER_NOT_CONFIGURED,
+            f"Model '{effective}' is not offered by MT provider '{adapter.provider_id}'.",
+            stage=ProcessingStage.PERSIST_MODEL,
+            http_status=422,
+            diagnostics={
+                "correlation_id": correlation_id,
+                "reason": "model_not_allowed",
+                "provider_id": adapter.provider_id,
+                "model_id": effective,
+            },
+        )
+    return effective
+
+
 def _fallback_chain(gateway: MtGatewayRuntime, primary: MtProviderAdapter) -> list[MtProviderAdapter]:
     """Explicit fallback policy only — empty setting means a single provider."""
     chain = [primary]
@@ -437,26 +506,44 @@ def _cache_key(
 # ---------------------------------------------------------------------------
 
 
-def _enforce_rate_limit(session: Session, actor: ActorContext, settings: Settings) -> None:
+def _enforce_rate_limit(
+    session: Session,
+    actor: ActorContext,
+    settings: Settings,
+    *,
+    pending_calls: int = 0,
+) -> None:
+    """Rolling per-organisation limit measured in provider INVOCATION GROUPS.
+
+    One uncached translation (single request or batch item) that reaches the
+    provider path — including its bounded retries — counts as one group. Cache hits
+    are recorded with ``provider_calls = 0`` and never consume budget. ``pending_calls``
+    covers groups already planned but not yet committed in the current request, so a
+    batch cannot bypass the configured budget by grouping many calls into one request.
+    """
     window_start = utcnow() - timedelta(seconds=60)
-    count = session.scalar(
-        select(func.count())
+    used = session.scalar(
+        select(func.coalesce(func.sum(MtUsageEvent.provider_calls), 0))
         .select_from(MtUsageEvent)
         .where(
             MtUsageEvent.organisation_id == actor.organisation_id,
             MtUsageEvent.created_at >= window_start,
         )
     )
-    if (count or 0) >= settings.mt_rate_limit_per_minute:
+    total = int(used or 0) + max(0, pending_calls)
+    if total >= settings.mt_rate_limit_per_minute:
         raise CatDomainError(
             DiagnosticErrorCode.RATE_LIMIT_EXCEEDED,
-            "MT gateway request rate limit reached for this organisation.",
+            "MT provider invocation budget reached for this organisation.",
             stage=ProcessingStage.PERSIST_MODEL,
             http_status=429,
             recovery_hint="Wait for the rate-limit window to roll over and retry.",
             diagnostics={
                 "limit": settings.mt_rate_limit_per_minute,
                 "window_seconds": 60,
+                "provider_calls_used": int(used or 0),
+                "provider_calls_pending": max(0, pending_calls),
+                "measurement": "provider_invocation_groups",
             },
         )
 
@@ -481,6 +568,7 @@ def _record_usage(
     output_tokens: int | None,
     latency_ms: int,
     fallback_from: str | None,
+    provider_calls: int = 1,
 ) -> MtUsageEvent:
     row = MtUsageEvent(
         organisation_id=actor.organisation_id,
@@ -497,6 +585,7 @@ def _record_usage(
         error_code=error_code,
         segment_count=segment_count,
         char_count=char_count,
+        provider_calls=provider_calls,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         latency_ms=latency_ms,
@@ -526,7 +615,8 @@ def _tag_specs_for_segment(seg: Segment) -> list[TagSpec]:
 
 
 def _validate_suggestion_structure(
-    seg: Segment,
+    tag_specs: list[TagSpec],
+    source_plain: str,
     restored_text: str,
     *,
     correlation_id: str,
@@ -542,7 +632,6 @@ def _validate_suggestion_structure(
             diagnostics={"correlation_id": correlation_id, "provider_id": provider_id},
         )
 
-    tag_specs = _tag_specs_for_segment(seg)
     issues = [i for i in validate_target_tags(tag_specs, restored_text) if i.severity == "error"]
     if issues:
         raise CatDomainError(
@@ -562,11 +651,12 @@ def _validate_suggestion_structure(
         )
 
     tag_lookup = {t.tag_code: t for t in tag_specs if t.kind != "close"}
-    src_plain = seg.source_plain
     tgt_plain = render_plain_text(restored_text, tag_lookup)
-    src_ph = sorted(_BRACE_PLACEHOLDER_RE.findall(src_plain))
-    tgt_ph = sorted(_BRACE_PLACEHOLDER_RE.findall(tgt_plain))
-    if src_ph != tgt_ph:
+    # Shared grammar with tag_protection.mask_for_provider: addressed placeholders
+    # (positional %1$s/%2$d) are index-addressed, implicit %s/%d are ordered, braces
+    # follow the platform's order-insensitive multiset rule.
+    mismatch = find_placeholder_mismatch(source_plain, tgt_plain)
+    if mismatch is not None:
         raise CatDomainError(
             DiagnosticErrorCode.MT_VALIDATION_FAILED,
             "MT provider output altered protected placeholders and was rejected.",
@@ -575,9 +665,7 @@ def _validate_suggestion_structure(
             diagnostics={
                 "correlation_id": correlation_id,
                 "provider_id": provider_id,
-                "reason": "placeholder_mismatch",
-                "source_placeholder_count": len(src_ph),
-                "target_placeholder_count": len(tgt_ph),
+                "reason": mismatch,
             },
         )
 
@@ -694,8 +782,15 @@ def translate_segment_suggestion(
     gateway: MtGatewayRuntime,
     correlation_id: str | None = None,
 ) -> dict[str, Any]:
-    """Return a machine-translation SUGGESTION for one segment (never persists it)."""
+    """Return a machine-translation SUGGESTION for one segment (never persists it).
+
+    Transaction model (short persistence): read-only planning -> release the read
+    transaction -> provider I/O with NO database transaction held -> a short write
+    transaction for the usage/audit row only. Nothing about the segment is written.
+    """
     correlation_id = correlation_id or _new_correlation_id()
+
+    # ── Phase A: read-only planning ───────────────────────────────────────────
     seg = session.scalar(
         select(Segment)
         .where(Segment.id == segment_id, Segment.organisation_id == actor.organisation_id)
@@ -729,11 +824,12 @@ def translate_segment_suggestion(
         target_locale=target_locale,
         correlation_id=correlation_id,
     )
-    project_provider, project_model, _enabled = _resolve_project_provider(project)
-    # The project's model only applies when the project-pinned provider is the one
-    # actually selected — never leak a pinned provider's model to another provider.
-    effective_model = model_id or (
-        project_model if (project_provider and adapter.provider_id == project_provider) else None
+    effective_model = _resolve_effective_model(
+        adapter=adapter,
+        project=project,
+        requested_model=model_id,
+        actor=actor,
+        correlation_id=correlation_id,
     )
 
     try:
@@ -755,8 +851,6 @@ def translate_segment_suggestion(
         target_locale=target_locale,
     )
 
-    _enforce_rate_limit(session, actor, settings)
-
     cache_key = _cache_key(
         adapter=adapter,
         model_id=effective_model,
@@ -766,15 +860,69 @@ def translate_segment_suggestion(
         glossary_terms=glossary,
     )
     cached = gateway.cache.get(cache_key)
+    if cached is None:
+        # Cache hits consume no budget; only real provider calls are rate-limited.
+        _enforce_rate_limit(session, actor, settings)
+
+    # Capture plain state, then RELEASE the read transaction before any provider I/O.
+    src_text = seg.source_text
+    src_plain = seg.source_plain
+    tag_specs = _tag_specs_for_segment(seg)
+    doc_id = doc.id
+    project_id = project.id
+    session.commit()
+
+    # ── Phase B: provider I/O (no database transaction held) ──────────────────
     used_provider = adapter.provider_id
     fallback_from: str | None = None
+    was_cached = cached is not None
 
-    if cached is not None:
+    def _record_single(
+        *,
+        status: str,
+        error_code: str | None,
+        provider_calls: int,
+        latency: int,
+        tokens_in: int | None,
+        tokens_out: int | None,
+        provider_id_value: str,
+        model_id_value: str,
+        fb: str | None,
+    ) -> None:
+        ensure_sqlite_immediate_write_tx(session)
+        _record_usage(
+            session,
+            actor=actor,
+            project_id=project_id,
+            document_id=doc_id,
+            correlation_id=correlation_id,
+            provider_id=provider_id_value,
+            model_id=model_id_value,
+            source_locale=source_locale,
+            target_locale=target_locale,
+            request_kind="single",
+            status=status,
+            error_code=error_code,
+            segment_count=1,
+            char_count=len(src_text),
+            input_tokens=tokens_in,
+            output_tokens=tokens_out,
+            latency_ms=latency,
+            fallback_from=fb,
+            provider_calls=provider_calls,
+        )
+        session.commit()
+
+    if was_cached:
+        assert cached is not None
         result = cached
-        was_cached = True
+        # Preserve the ACTUAL origin: a cached result may have been produced by an
+        # explicitly configured fallback provider, never re-attribute it to the
+        # resolved primary.
+        used_provider = result.provider_id
+        fallback_from = result.fallback_from
         latency_ms = result.latency_ms
     else:
-        was_cached = False
         request = MtTranslateRequest(
             request_id=correlation_id,
             source_text=masked.masked,
@@ -792,132 +940,103 @@ def translate_segment_suggestion(
                 correlation_id=correlation_id,
             )
         except CatDomainError as exc:
-            _record_usage(
-                session,
-                actor=actor,
-                project_id=project.id,
-                document_id=doc.id,
-                correlation_id=correlation_id,
-                provider_id=adapter.provider_id,
-                model_id=effective_model or "",
-                source_locale=source_locale,
-                target_locale=target_locale,
-                request_kind="single",
+            _record_single(
                 status="failed",
                 error_code=str(exc.code.value),
-                segment_count=1,
-                char_count=len(seg.source_text),
-                input_tokens=None,
-                output_tokens=None,
-                latency_ms=0,
-                fallback_from=None,
+                provider_calls=1,
+                latency=0,
+                tokens_in=None,
+                tokens_out=None,
+                provider_id_value=str(exc.diagnostics.get("provider_id") or adapter.provider_id),
+                model_id_value=effective_model or "",
+                fb=None,
             )
-            session.commit()
             raise
-        gateway.cache.set(cache_key, result)
+        # Stamp provenance so later cache hits keep the real provider identity.
+        result = replace(result, fallback_from=fallback_from)
         latency_ms = result.latency_ms
 
-    try:
-        restored = restore_from_provider(result.translated_text, masked)
-    except TagMaskingError:
-        _record_usage(
-            session,
-            actor=actor,
-            project_id=project.id,
-            document_id=doc.id,
-            correlation_id=correlation_id,
-            provider_id=used_provider,
-            model_id=result.model_id,
-            source_locale=source_locale,
-            target_locale=target_locale,
-            request_kind="single",
+    # ── Restore + structural validation BEFORE anything is cached (finding 4) ──
+    def _fail_validation(reason: str) -> CatDomainError:
+        _record_single(
             status="failed",
             error_code=str(DiagnosticErrorCode.MT_VALIDATION_FAILED.value),
-            segment_count=1,
-            char_count=len(seg.source_text),
-            input_tokens=result.usage.input_tokens,
-            output_tokens=result.usage.output_tokens,
-            latency_ms=latency_ms,
-            fallback_from=fallback_from,
+            provider_calls=0 if was_cached else 1,
+            latency=latency_ms,
+            tokens_in=result.usage.input_tokens,
+            tokens_out=result.usage.output_tokens,
+            provider_id_value=used_provider,
+            model_id_value=result.model_id,
+            fb=fallback_from,
         )
-        session.commit()
-        raise CatDomainError(
+        return CatDomainError(
             DiagnosticErrorCode.MT_VALIDATION_FAILED,
-            "MT provider output failed token restoration and was rejected.",
+            reason,
             stage=ProcessingStage.QA_GATE,
             http_status=422,
             diagnostics={
                 "correlation_id": correlation_id,
                 "provider_id": used_provider,
-                "reason": "invented_or_unresolved_tokens",
+                "reason": "invalid_provider_output",
             },
+        )
+
+    try:
+        restored = restore_from_provider(result.translated_text, masked)
+    except TagMaskingError:
+        raise _fail_validation(
+            "MT provider output failed token restoration and was rejected."
         ) from None
 
     try:
         _validate_suggestion_structure(
-            seg, restored, correlation_id=correlation_id, provider_id=used_provider
+            tag_specs, src_plain, restored, correlation_id=correlation_id, provider_id=used_provider
         )
-    except CatDomainError:
-        _record_usage(
-            session,
-            actor=actor,
-            project_id=project.id,
-            document_id=doc.id,
-            correlation_id=correlation_id,
-            provider_id=used_provider,
-            model_id=result.model_id,
-            source_locale=source_locale,
-            target_locale=target_locale,
-            request_kind="single",
+    except CatDomainError as exc:
+        _record_single(
             status="failed",
-            error_code=str(DiagnosticErrorCode.MT_VALIDATION_FAILED.value),
-            segment_count=1,
-            char_count=len(seg.source_text),
-            input_tokens=result.usage.input_tokens,
-            output_tokens=result.usage.output_tokens,
-            latency_ms=latency_ms,
-            fallback_from=fallback_from,
+            error_code=str(exc.code.value),
+            provider_calls=0 if was_cached else 1,
+            latency=latency_ms,
+            tokens_in=result.usage.input_tokens,
+            tokens_out=result.usage.output_tokens,
+            provider_id_value=used_provider,
+            model_id_value=result.model_id,
+            fb=fallback_from,
         )
-        session.commit()
         raise
 
-    # Cache hits bypass the provider and are therefore not charged as usage rows
-    # (the org rate limit counts real provider requests only).
+    # Only validated results ever enter the cache.
     if not was_cached:
-        _record_usage(
-            session,
-            actor=actor,
-            project_id=project.id,
-            document_id=doc.id,
-            correlation_id=correlation_id,
-            provider_id=used_provider,
-            model_id=result.model_id,
-            source_locale=source_locale,
-            target_locale=target_locale,
-            request_kind="single",
-            status="succeeded",
-            error_code=None,
-            segment_count=1,
-            char_count=len(seg.source_text),
-            input_tokens=result.usage.input_tokens,
-            output_tokens=result.usage.output_tokens,
-            latency_ms=latency_ms,
-            fallback_from=fallback_from,
-        )
-        session.commit()
+        gateway.cache.set(cache_key, result)
+
+    # ── Phase C: short write transaction for the usage/audit row ─────────────
+    _record_single(
+        status="succeeded",
+        error_code=None,
+        provider_calls=0 if was_cached else 1,
+        latency=latency_ms,
+        tokens_in=result.usage.input_tokens,
+        tokens_out=result.usage.output_tokens,
+        provider_id_value=used_provider,
+        model_id_value=result.model_id,
+        fb=fallback_from,
+    )
 
     logger.info(
-        "mt.translate segment=%s provider=%s model=%s cached=%s latency_ms=%s correlation_id=%s",
-        seg.id,
+        "mt.translate segment=%s provider=%s model=%s cached=%s fallback_from=%s "
+        "latency_ms=%s correlation_id=%s",
+        segment_id,
         used_provider,
         result.model_id,
         was_cached,
+        fallback_from,
         latency_ms,
         correlation_id,
     )
 
     return {
-        "segment_id": seg.id,
+        "segment_id": segment_id,
         "correlation_id": correlation_id,
         "cached": was_cached,
         "suggestion": {
@@ -933,7 +1052,7 @@ def translate_segment_suggestion(
             "latency_ms": latency_ms,
             "input_tokens": result.usage.input_tokens,
             "output_tokens": result.usage.output_tokens,
-            "char_count": len(seg.source_text),
+            "char_count": len(src_text),
             **protection_summary(masked),
         },
     }
@@ -942,6 +1061,21 @@ def translate_segment_suggestion(
 # ---------------------------------------------------------------------------
 # Public API — batch translation (suggest or apply drafts)
 # ---------------------------------------------------------------------------
+
+
+@dataclass
+class _BatchPlanItem:
+    """Plain-data snapshot of one candidate segment captured during the read phase."""
+
+    segment_id: str
+    ordinal: int
+    planned_revision_no: int
+    planned_status: str
+    source_text: str
+    source_plain: str
+    glossary: tuple[tuple[str, str], ...]
+    term_hits: list[Any]
+    tag_specs: list[TagSpec]
 
 
 def translate_document_batch(
@@ -959,13 +1093,30 @@ def translate_document_batch(
     gateway: MtGatewayRuntime,
     correlation_id: str | None = None,
 ) -> dict[str, Any]:
-    """Batch MT for one document.
+    """Batch MT for one document in three bounded phases:
 
-    mode="suggest"       -> returns suggestions, writes nothing but usage rows.
+    Phase A (read): resolve document/project, select segments, resolve provider and
+    model policy, build the per-item plan (glossary/tags/expected revision), then
+    COMMIT to release all read transactions — no SQLite write lock and no SFV row
+    lock is held while waiting on external providers.
+
+    Phase B (provider I/O, no DB transaction): mask -> cache lookup -> rate-limit
+    charge (provider invocation groups, pending included) -> invoke -> restore ->
+    structural validation -> cache only validated results. Bounded by
+    ``mt_max_batch_segments`` and the ``mt_batch_deadline_seconds`` wall-clock
+    budget. Optimistic concurrency data (planned revision/status) was captured in
+    Phase A.
+
+    Phase C (short write): revalidate the actor, re-resolve the document, re-check
+    mutability, then — per item — reload the segment and skip any segment whose
+    revision/status changed while providers ran (human work is never overwritten).
+    Usage rows, audit event and origin='mt' drafts commit atomically in one short
+    transaction.
+
+    mode="suggest"       -> returns suggestions; persists usage rows only.
     mode="apply_drafts"  -> writes origin='mt' DRAFT revisions for eligible segments
                             (never confirmed; never touches translated/confirmed/
-                            reviewed/locked segments — human work is never silently
-                            overwritten).
+                            reviewed/locked segments).
     """
     if mode not in {"suggest", "apply_drafts"}:
         raise CatDomainError(
@@ -975,15 +1126,15 @@ def translate_document_batch(
             http_status=422,
         )
     correlation_id = correlation_id or _new_correlation_id()
-    ensure_sqlite_immediate_write_tx(session)
-    try:
 
+    # ══ Phase A — read-only planning (locks released before provider I/O) ═════
+    try:
         doc, sfv = resolve_document_and_version(
             session,
             document_id,
             actor,
             refresh_existing=True,
-            lock_sfv_for_update=(mode == "apply_drafts"),
+            lock_sfv_for_update=False,
         )
         if mode == "apply_drafts":
             assert_document_mutable_for_edit(session, sfv, document_id=doc.id, rollback_on_error=True)
@@ -1046,7 +1197,7 @@ def translate_document_batch(
             if len(segments) > effective_limit:
                 segments = segments[:effective_limit]
 
-            # -- provider resolution (once for the whole batch) --------------------
+            # -- provider + model policy resolution --------------------------------
             adapter = _select_adapter(
                 gateway,
                 explicit_provider_id=provider_id,
@@ -1056,11 +1207,12 @@ def translate_document_batch(
                 target_locale=target_locale,
                 correlation_id=correlation_id,
             )
-            project_provider, project_model, _enabled = _resolve_project_provider(project)
-            effective_model = model_id or (
-                project_model
-                if (project_provider and adapter.provider_id == project_provider)
-                else None
+            effective_model = _resolve_effective_model(
+                adapter=adapter,
+                project=project,
+                requested_model=model_id,
+                actor=actor,
+                correlation_id=correlation_id,
             )
 
             # -- eligibility -------------------------------------------------------
@@ -1084,6 +1236,8 @@ def translate_document_batch(
                     "mode": mode,
                     "provider_id": adapter.provider_id,
                     "model_id": effective_model,
+                    "providers_used": [],
+                    "deadline_exceeded": False,
                     "counts": {
                         "selected": len(segments),
                         "examined": 0,
@@ -1096,6 +1250,8 @@ def translate_document_batch(
                     "items": [],
                     "usage": {
                         "segments": 0,
+                        "provider_calls": 0,
+                        "cache_hits": 0,
                         "char_count": 0,
                         "latency_ms_total": 0,
                         "input_tokens": None,
@@ -1118,8 +1274,6 @@ def translate_document_batch(
                     },
                 )
 
-            _enforce_rate_limit(session, actor, settings)
-
             term_matcher = None
             tb_cascade = get_project_termbase_cascade(session, project)
             if tb_cascade:
@@ -1131,49 +1285,15 @@ def translate_document_batch(
                 )
 
             chain = _fallback_chain(gateway, adapter)
-            abort_error: CatDomainError | None = None
-            applied = 0
-            suggested = 0
-            failed = 0
-            total_chars = 0
-            total_latency = 0
-            sum_in_tokens: int | None = None
-            sum_out_tokens: int | None = None
-            now_ts = utcnow()
-            batch_idem = f"mt:{correlation_id}"
 
+            # Plain-data plan snapshot (ORM objects expire at the Phase-A commit).
+            plan: list[_BatchPlanItem] = []
             for seg in candidates:
-                if abort_error is not None:
-                    items.append(
-                        {
-                            "segment_id": seg.id,
-                            "ordinal": seg.ordinal,
-                            "status": "failed",
-                            "error_code": str(abort_error.code.value),
-                            "error_message": abort_error.message,
-                        }
-                    )
-                    failed += 1
-                    continue
-
-                try:
-                    masked = mask_for_provider(seg.source_text)
-                except TagMaskingError as exc:
-                    items.append(
-                        {
-                            "segment_id": seg.id,
-                            "ordinal": seg.ordinal,
-                            "status": "failed",
-                            "error_code": str(DiagnosticErrorCode.MT_VALIDATION_FAILED.value),
-                            "error_message": str(exc),
-                        }
-                    )
-                    failed += 1
-                    continue
-
                 glossary: tuple[tuple[str, str], ...] = ()
+                term_hits: list[Any] = []
                 if term_matcher is not None:
                     hits = term_matcher.recognize(seg.source_plain)
+                    term_hits = list(hits)
                     seen: set[str] = set()
                     collected: list[tuple[str, str]] = []
                     for hit in hits:
@@ -1184,125 +1304,369 @@ def translate_document_batch(
                         if len(collected) >= 50:
                             break
                     glossary = tuple(collected)
-
-                cache_key = _cache_key(
-                    adapter=chain[0],
-                    model_id=effective_model,
-                    source_locale=source_locale,
-                    target_locale=target_locale,
-                    masked_text=masked.masked,
-                    glossary_terms=glossary,
+                plan.append(
+                    _BatchPlanItem(
+                        segment_id=seg.id,
+                        ordinal=seg.ordinal,
+                        planned_revision_no=seg.current_revision_no,
+                        planned_status=seg.status,
+                        source_text=seg.source_text,
+                        source_plain=seg.source_plain,
+                        glossary=glossary,
+                        term_hits=term_hits,
+                        tag_specs=_tag_specs_for_segment(seg),
+                    )
                 )
-                cached = gateway.cache.get(cache_key)
-                used_provider = chain[0].provider_id
-                fallback_from: str | None = None
 
-                try:
-                    if cached is not None:
-                        result = cached
-                    else:
-                        request = MtTranslateRequest(
-                            request_id=correlation_id,
-                            source_text=masked.masked,
-                            source_locale=source_locale,
-                            target_locale=target_locale,
-                            model_id=effective_model,
-                            glossary_terms=glossary,
-                            timeout_seconds=settings.mt_request_timeout_seconds,
-                        )
-                        result, used_provider, fallback_from = _invoke_provider(
-                            gateway, chain, request, correlation_id=correlation_id
-                        )
-                        gateway.cache.set(cache_key, result)
-                    restored = restore_from_provider(result.translated_text, masked)
-                    _validate_suggestion_structure(
-                        seg, restored, correlation_id=correlation_id, provider_id=used_provider
-                    )
-                except CatDomainError as exc:
-                    code_val = str(exc.code.value)
-                    items.append(
-                        {
-                            "segment_id": seg.id,
-                            "ordinal": seg.ordinal,
-                            "status": "failed",
-                            "error_code": code_val,
-                            "error_message": exc.message,
-                        }
-                    )
-                    failed += 1
-                    if code_val in {
-                        str(DiagnosticErrorCode.MT_CIRCUIT_OPEN.value),
-                        str(DiagnosticErrorCode.MT_PROVIDER_AUTH_FAILED.value),
-                        str(DiagnosticErrorCode.MT_PROVIDER_NOT_CONFIGURED.value),
-                        str(DiagnosticErrorCode.RATE_LIMIT_EXCEEDED.value),
-                        str(DiagnosticErrorCode.MT_PROVIDER_UNAVAILABLE.value),
-                    }:
-                        abort_error = exc
-                    continue
+            doc_id = doc.id
+            project_id = project.id
+            qa_settings = dict(project.qa_settings_json or {})
 
-                total_chars += len(seg.source_text)
-                total_latency += result.latency_ms
-                if result.usage.input_tokens is not None:
-                    sum_in_tokens = (sum_in_tokens or 0) + result.usage.input_tokens
-                if result.usage.output_tokens is not None:
-                    sum_out_tokens = (sum_out_tokens or 0) + result.usage.output_tokens
+        # Release ALL read transactions before any external provider call.
+        session.commit()
+    except CatDomainError:
+        session.rollback()
+        raise
+    except Exception:
+        session.rollback()
+        raise
 
-                item: dict[str, Any] = {
-                    "segment_id": seg.id,
-                    "ordinal": seg.ordinal,
-                    "status": "suggested",
+    # ══ Phase B — provider I/O with NO database transaction held ══════════════
+    phase_b_started = time.monotonic()
+    results: list[dict[str, Any] | None] = [None] * len(plan)
+    usage_records: list[dict[str, Any]] = []
+    pending_calls = 0
+    abort: tuple[str, str] | None = None  # (error_code, message): stop provider calls
+    deadline_hit = False
+    applied_queue: list[tuple[int, _BatchPlanItem, str, str, str, str | None]] = []
+    suggested = 0
+    failed = 0
+    total_chars = 0
+    total_latency = 0
+    sum_in_tokens: int | None = None
+    sum_out_tokens: int | None = None
+    provider_calls_planned = 0
+    cache_hits = 0
+    ABORT_CODES = {
+        str(DiagnosticErrorCode.MT_CIRCUIT_OPEN.value),
+        str(DiagnosticErrorCode.MT_PROVIDER_AUTH_FAILED.value),
+        str(DiagnosticErrorCode.MT_PROVIDER_NOT_CONFIGURED.value),
+        str(DiagnosticErrorCode.RATE_LIMIT_EXCEEDED.value),
+        str(DiagnosticErrorCode.MT_PROVIDER_UNAVAILABLE.value),
+    }
+
+    def _failed_slot(idx: int, code: str, message: str) -> None:
+        nonlocal failed
+        results[idx] = {
+            "segment_id": plan[idx].segment_id,
+            "ordinal": plan[idx].ordinal,
+            "status": "failed",
+            "error_code": code,
+            "error_message": message,
+        }
+        failed += 1
+
+    for idx, plan_item in enumerate(plan):
+        if abort is not None:
+            _failed_slot(idx, abort[0], abort[1])
+            continue
+        if (time.monotonic() - phase_b_started) > settings.mt_batch_deadline_seconds:
+            deadline_hit = True
+            abort = (
+                str(DiagnosticErrorCode.MT_BATCH_DEADLINE_EXCEEDED.value),
+                (
+                    f"Synchronous MT batch exceeded mt_batch_deadline_seconds "
+                    f"({settings.mt_batch_deadline_seconds}s); remaining segments were "
+                    "not sent to any provider."
+                ),
+            )
+            _failed_slot(idx, abort[0], abort[1])
+            continue
+
+        try:
+            masked = mask_for_provider(plan_item.source_text)
+        except TagMaskingError as exc:
+            _failed_slot(idx, str(DiagnosticErrorCode.MT_VALIDATION_FAILED.value), str(exc))
+            continue
+
+        cache_key = _cache_key(
+            adapter=chain[0],
+            model_id=effective_model,
+            source_locale=source_locale,
+            target_locale=target_locale,
+            masked_text=masked.masked,
+            glossary_terms=plan_item.glossary,
+        )
+        cached = gateway.cache.get(cache_key)
+
+        if cached is None:
+            try:
+                _enforce_rate_limit(session, actor, settings, pending_calls=pending_calls)
+            except CatDomainError as exc:
+                abort = (str(exc.code.value), exc.message)
+                _failed_slot(idx, abort[0], abort[1])
+                continue
+            pending_calls += 1
+            request = MtTranslateRequest(
+                request_id=correlation_id,
+                source_text=masked.masked,
+                source_locale=source_locale,
+                target_locale=target_locale,
+                model_id=effective_model,
+                glossary_terms=plan_item.glossary,
+                timeout_seconds=settings.mt_request_timeout_seconds,
+            )
+            try:
+                result, used_provider, fallback_from = _invoke_provider(
+                    gateway, chain, request, correlation_id=correlation_id
+                )
+            except CatDomainError as exc:
+                usage_records.append(
+                    {
+                        "provider_id": str(exc.diagnostics.get("provider_id") or chain[0].provider_id),
+                        "model_id": effective_model or "",
+                        "status": "failed",
+                        "error_code": str(exc.code.value),
+                        "segment_count": 1,
+                        "char_count": len(plan_item.source_text),
+                        "input_tokens": None,
+                        "output_tokens": None,
+                        "latency_ms": 0,
+                        "fallback_from": None,
+                        "provider_calls": 1,
+                    }
+                )
+                _failed_slot(idx, str(exc.code.value), exc.message)
+                if str(exc.code.value) in ABORT_CODES:
+                    abort = (str(exc.code.value), exc.message)
+                continue
+            result = replace(result, fallback_from=fallback_from)
+            is_cache_hit = False
+        else:
+            result = cached
+            used_provider = result.provider_id
+            fallback_from = result.fallback_from
+            is_cache_hit = True
+
+        # Restore + validate BEFORE caching (never cache invalid output).
+        try:
+            restored = restore_from_provider(result.translated_text, masked)
+            _validate_suggestion_structure(
+                plan_item.tag_specs,
+                plan_item.source_plain,
+                restored,
+                correlation_id=correlation_id,
+                provider_id=used_provider,
+            )
+        except CatDomainError as exc:
+            usage_records.append(
+                {
                     "provider_id": used_provider,
                     "model_id": result.model_id,
+                    "status": "failed",
+                    "error_code": str(exc.code.value),
+                    "segment_count": 1,
+                    "char_count": len(plan_item.source_text),
+                    "input_tokens": result.usage.input_tokens,
+                    "output_tokens": result.usage.output_tokens,
+                    "latency_ms": result.latency_ms,
                     "fallback_from": fallback_from,
-                    "target_text": restored,
+                    "provider_calls": 0 if is_cache_hit else 1,
                 }
+            )
+            _failed_slot(idx, str(exc.code.value), exc.message)
+            continue
 
-                if mode == "apply_drafts":
-                    # Write an origin='mt' DRAFT revision — never confirmed status.
-                    tag_specs = _tag_specs_for_segment(seg)
+        if is_cache_hit:
+            cache_hits += 1
+        else:
+            provider_calls_planned += 1
+            gateway.cache.set(cache_key, result)
+
+        usage_records.append(
+            {
+                "provider_id": used_provider,
+                "model_id": result.model_id,
+                "status": "succeeded",
+                "error_code": None,
+                "segment_count": 1,
+                "char_count": len(plan_item.source_text),
+                "input_tokens": result.usage.input_tokens,
+                "output_tokens": result.usage.output_tokens,
+                "latency_ms": result.latency_ms,
+                "fallback_from": fallback_from,
+                "provider_calls": 0 if is_cache_hit else 1,
+            }
+        )
+
+        total_chars += len(plan_item.source_text)
+        total_latency += result.latency_ms
+        if result.usage.input_tokens is not None:
+            sum_in_tokens = (sum_in_tokens or 0) + result.usage.input_tokens
+        if result.usage.output_tokens is not None:
+            sum_out_tokens = (sum_out_tokens or 0) + result.usage.output_tokens
+
+        if mode == "suggest":
+            results[idx] = {
+                "segment_id": plan_item.segment_id,
+                "ordinal": plan_item.ordinal,
+                "status": "suggested",
+                "provider_id": used_provider,
+                "model_id": result.model_id,
+                "fallback_from": fallback_from,
+                "target_text": restored,
+            }
+            suggested += 1
+        else:
+            applied_queue.append(
+                (idx, plan_item, restored, used_provider, result.model_id, fallback_from)
+            )
+
+    # ══ Phase C — short persistence transaction ═══════════════════════════════
+    applied = 0
+    conflict_skips = 0
+    if usage_records or applied_queue:
+        ensure_sqlite_immediate_write_tx(session)
+        if applied_queue:
+            # Segment writes: revalidate the live actor inside the write transaction.
+            actor = revalidate_live_actor(session, actor, settings)
+        try:
+            if applied_queue:
+                # Re-resolve the document fresh (objects expired at the Phase-A
+                # commit) and re-check mutability at write time.
+                doc_w, sfv_w = resolve_document_and_version(
+                    session, document_id, actor, refresh_existing=True, lock_sfv_for_update=False
+                )
+                writable = True
+                try:
+                    assert_document_mutable_for_edit(
+                        session, sfv_w, document_id=doc_w.id, rollback_on_error=True
+                    )
+                    if sfv_w.workflow_status == "approved":
+                        writable = False
+                except CatDomainError:
+                    writable = False
+
+                now_ts = utcnow()
+                batch_idem = f"mt:{correlation_id}"
+                for (
+                    idx,
+                    plan_item,
+                    restored,
+                    used_provider,
+                    model_id_value,
+                    fallback_from_value,
+                ) in applied_queue:
+                    if not writable:
+                        results[idx] = {
+                            "segment_id": plan_item.segment_id,
+                            "ordinal": plan_item.ordinal,
+                            "status": "skipped",
+                            "error_code": str(DiagnosticErrorCode.MT_OVERWRITE_PROTECTED.value),
+                            "error_message": (
+                                "Document became non-mutable while providers were running; "
+                                "no MT draft was written."
+                            ),
+                        }
+                        conflict_skips += 1
+                        continue
+
+                    live_seg = session.scalar(
+                        select(Segment)
+                        .where(
+                            Segment.id == plan_item.segment_id,
+                            Segment.organisation_id == actor.organisation_id,
+                        )
+                        .options(
+                            selectinload(Segment.inline_tags), selectinload(Segment.qa_findings)
+                        )
+                        .execution_options(populate_existing=True)
+                    )
+                    if live_seg is None:
+                        results[idx] = {
+                            "segment_id": plan_item.segment_id,
+                            "ordinal": plan_item.ordinal,
+                            "status": "skipped",
+                            "error_code": str(DiagnosticErrorCode.RESOURCE_NOT_FOUND.value),
+                            "error_message": "Segment disappeared before the MT draft was written.",
+                        }
+                        conflict_skips += 1
+                        continue
+                    if live_seg.current_revision_no != plan_item.planned_revision_no:
+                        # Optimistic concurrency: the segment moved on while providers
+                        # ran — never overwrite the newer (possibly human) revision.
+                        results[idx] = {
+                            "segment_id": plan_item.segment_id,
+                            "ordinal": plan_item.ordinal,
+                            "status": "skipped",
+                            "error_code": str(
+                                DiagnosticErrorCode.CONCURRENCY_REVISION_CONFLICT.value
+                            ),
+                            "error_message": (
+                                f"Segment advanced from r{plan_item.planned_revision_no} to "
+                                f"r{live_seg.current_revision_no} during the MT batch; the "
+                                "newer revision was preserved."
+                            ),
+                        }
+                        conflict_skips += 1
+                        continue
+                    if live_seg.status not in eligible_statuses:
+                        # Human work appeared during provider I/O — protect it.
+                        results[idx] = {
+                            "segment_id": plan_item.segment_id,
+                            "ordinal": plan_item.ordinal,
+                            "status": "skipped",
+                            "error_code": str(DiagnosticErrorCode.MT_OVERWRITE_PROTECTED.value),
+                            "error_message": (
+                                f"Segment status became '{live_seg.status}' during the MT "
+                                "batch; approved/human work was preserved."
+                            ),
+                        }
+                        conflict_skips += 1
+                        continue
+
+                    tag_specs = _tag_specs_for_segment(live_seg)
                     tag_lookup = {t.tag_code: t for t in tag_specs if t.kind != "close"}
                     target_plain = render_plain_text(restored, tag_lookup)
                     qa_issues = evaluate_segment_qa(
-                        source_text=seg.source_text,
-                        source_plain=seg.source_plain,
+                        source_text=live_seg.source_text,
+                        source_plain=live_seg.source_plain,
                         target_text=restored,
                         source_tags=tag_specs,
                         source_locale=source_locale,
                         target_locale=target_locale,
-                        recognized_terms=term_matcher.recognize(seg.source_plain)
-                        if term_matcher is not None
-                        else [],
+                        recognized_terms=plan_item.term_hits,
                         require_non_empty=False,
-                        qa_settings=project.qa_settings_json,
+                        qa_settings=qa_settings,
                     )
                     has_blocking = any(i.severity == "error" for i in qa_issues)
                     warn_count = sum(1 for i in qa_issues if i.severity == "warning")
 
-                    new_rev = seg.current_revision_no + 1
+                    new_rev = live_seg.current_revision_no + 1
                     session.add(
                         SegmentRevision(
-                            segment_id=seg.id,
+                            segment_id=live_seg.id,
                             revision_no=new_rev,
-                            based_on_revision_no=seg.current_revision_no,
+                            based_on_revision_no=live_seg.current_revision_no,
                             target_text=restored,
                             target_plain=target_plain,
                             tag_snapshot_json=extract_tag_tokens_snapshot(restored),
                             status="draft",
                             origin="mt",
                             author_id=actor.user_id,
-                            idempotency_key=f"{batch_idem}:{seg.id}",
-                            comment=f"Machine translation ({used_provider}/{result.model_id})",
+                            idempotency_key=f"{batch_idem}:{live_seg.id}",
+                            comment=f"Machine translation ({used_provider}/{model_id_value})",
                             created_at=now_ts,
                         )
                     )
-                    for old_f in list(seg.qa_findings):
+                    for old_f in list(live_seg.qa_findings):
                         session.delete(old_f)
                     session.flush()
                     for iss in qa_issues:
                         session.add(
                             QaFinding(
-                                document_id=doc.id,
-                                segment_id=seg.id,
+                                document_id=doc_w.id,
+                                segment_id=live_seg.id,
                                 revision_no=new_rev,
                                 rule_id=iss.rule_id,
                                 severity=iss.severity,
@@ -1314,124 +1678,158 @@ def translate_document_batch(
                                 created_at=now_ts,
                             )
                         )
-                    seg.current_revision_no = new_rev
-                    seg.current_target_text = restored
-                    seg.current_target_plain = target_plain
-                    seg.status = "draft"
-                    seg.has_blocking_qa = has_blocking
-                    seg.qa_warning_count = warn_count
-                    seg.updated_at = now_ts
-                    item["status"] = "applied"
-                    item["based_on_revision_no"] = new_rev - 1
+                    live_seg.current_revision_no = new_rev
+                    live_seg.current_target_text = restored
+                    live_seg.current_target_plain = target_plain
+                    live_seg.status = "draft"
+                    live_seg.has_blocking_qa = has_blocking
+                    live_seg.qa_warning_count = warn_count
+                    live_seg.updated_at = now_ts
+                    results[idx] = {
+                        "segment_id": plan_item.segment_id,
+                        "ordinal": plan_item.ordinal,
+                        "status": "applied",
+                        "provider_id": used_provider,
+                        "model_id": model_id_value,
+                        "fallback_from": fallback_from_value,
+                        "target_text": restored,
+                        "based_on_revision_no": new_rev - 1,
+                    }
                     applied += 1
-                else:
-                    suggested += 1
 
-                items.append(item)
+                if applied > 0:
+                    sfv_w.updated_at = now_ts
+                    project_w = session.get(Project, project_id)
+                    if project_w is not None:
+                        project_w.updated_at = now_ts
 
-            succeeded = applied + suggested
-
-            # -- usage row (one per batch request) --------------------------------
-            if succeeded or failed:
+            # Usage rows: one per provider/cache interaction (accurate attribution,
+            # cache hits charged 0, fallback providers recorded per item).
+            for rec in usage_records:
                 _record_usage(
                     session,
                     actor=actor,
-                    project_id=project.id,
-                    document_id=doc.id,
+                    project_id=project_id,
+                    document_id=doc_id,
                     correlation_id=correlation_id,
-                    provider_id=chain[0].provider_id,
-                    model_id=effective_model or (chain[0].capabilities().models[0] if chain[0].capabilities().models else ""),
                     source_locale=source_locale,
                     target_locale=target_locale,
                     request_kind="batch",
-                    status="succeeded" if succeeded else "failed",
-                    error_code=(
-                        str(abort_error.code.value)
-                        if abort_error is not None and not succeeded
-                        else None
-                    ),
-                    segment_count=succeeded + failed,
-                    char_count=total_chars,
-                    input_tokens=sum_in_tokens,
-                    output_tokens=sum_out_tokens,
-                    latency_ms=total_latency,
-                    fallback_from=None,
+                    **rec,
                 )
 
             if applied > 0:
-                sfv.updated_at = now_ts
-                project.updated_at = now_ts
+                succeeded_item_providers = [
+                    r.get("provider_id")
+                    for r in results
+                    if r and r.get("status") in {"suggested", "applied"} and r.get("provider_id")
+                ]
+                providers_used = sorted(set(succeeded_item_providers))
+                fallback_items = sum(
+                    1
+                    for r in results
+                    if r and r.get("status") in {"suggested", "applied"} and r.get("fallback_from")
+                )
                 record_audit_event(
                     session,
                     organisation_id=actor.organisation_id,
-                    project_id=project.id,
+                    project_id=project_id,
                     actor_id=actor.user_id,
                     action="mt.batch_applied",
                     entity_type="document",
-                    entity_id=doc.id,
+                    entity_id=doc_id,
                     summary=(
                         f"Applied {applied} machine-translation draft(s) "
-                        f"({skipped} skipped, {failed} failed) via {chain[0].provider_id}."
+                        f"({skipped + conflict_skips} skipped, {failed} failed) via "
+                        f"{', '.join(providers_used) or chain[0].provider_id}."
                     ),
                     metadata={
                         "correlation_id": correlation_id,
                         "provider_id": chain[0].provider_id,
+                        "providers_used": providers_used,
+                        "fallback_items": fallback_items,
+                        "provider_calls": provider_calls_planned,
+                        "cache_hits": cache_hits,
                         "mode": mode,
                         "overwrite_drafts": overwrite_drafts,
                         "segments_applied": applied,
                         "segments_suggested": suggested,
-                        "segments_skipped": skipped,
+                        "segments_skipped": skipped + conflict_skips,
                         "segments_failed": failed,
+                        "deadline_exceeded": deadline_hit,
                         "actor_name": actor.display_name,
                         "actor_role": actor.role,
                     },
                 )
 
             session.commit()
+        except CatDomainError:
+            session.rollback()
+            raise
+        except Exception:
+            session.rollback()
+            raise
 
-            logger.info(
-                "mt.batch document=%s mode=%s provider=%s applied=%s suggested=%s skipped=%s "
-                "failed=%s correlation_id=%s",
-                doc.id,
-                mode,
-                chain[0].provider_id,
-                applied,
-                suggested,
-                skipped,
-                failed,
-                correlation_id,
-            )
+    # Defensive: every planned item must have produced exactly one result slot.
+    for idx, slot in enumerate(results):
+        if slot is None:
+            _failed_slot(idx, "INTERNAL_UNEXPECTED", "MT batch item produced no result.")
 
-            return {
-                "correlation_id": correlation_id,
-                "document_id": doc.id,
-                "mode": mode,
-                "provider_id": chain[0].provider_id,
-                "model_id": effective_model,
-                "counts": {
-                    "selected": len(segments),
-                    "examined": len(candidates),
-                    "succeeded": succeeded,
-                    "applied": applied,
-                    "suggested": suggested,
-                    "skipped": skipped,
-                    "failed": failed,
-                },
-                "items": items,
-                "usage": {
-                    "segments": succeeded + failed,
-                    "char_count": total_chars,
-                    "latency_ms_total": total_latency,
-                    "input_tokens": sum_in_tokens,
-                    "output_tokens": sum_out_tokens,
-                },
-            }
-    except CatDomainError:
-        session.rollback()
-        raise
-    except Exception:
-        session.rollback()
-        raise
+    items = [r for r in results if r is not None]
+    succeeded = applied + suggested
+    succeeded_item_providers = [
+        r.get("provider_id")
+        for r in items
+        if r.get("status") in {"suggested", "applied"} and r.get("provider_id")
+    ]
+    providers_used = list(dict.fromkeys(succeeded_item_providers))
+
+    logger.info(
+        "mt.batch document=%s mode=%s primary_provider=%s providers_used=%s applied=%s "
+        "suggested=%s skipped=%s failed=%s provider_calls=%s cache_hits=%s deadline=%s "
+        "correlation_id=%s",
+        doc_id,
+        mode,
+        chain[0].provider_id,
+        providers_used,
+        applied,
+        suggested,
+        skipped + conflict_skips,
+        failed,
+        provider_calls_planned,
+        cache_hits,
+        deadline_hit,
+        correlation_id,
+    )
+
+    return {
+        "correlation_id": correlation_id,
+        "document_id": doc_id,
+        "mode": mode,
+        "provider_id": chain[0].provider_id,
+        "model_id": effective_model,
+        "providers_used": providers_used,
+        "deadline_exceeded": deadline_hit,
+        "counts": {
+            "selected": len(segments),
+            "examined": len(plan),
+            "succeeded": succeeded,
+            "applied": applied,
+            "suggested": suggested,
+            "skipped": skipped + conflict_skips,
+            "failed": failed,
+        },
+        "items": items,
+        "usage": {
+            "segments": len(usage_records),
+            "provider_calls": provider_calls_planned,
+            "cache_hits": cache_hits,
+            "char_count": total_chars,
+            "latency_ms_total": total_latency,
+            "input_tokens": sum_in_tokens,
+            "output_tokens": sum_out_tokens,
+        },
+    }
 
 
 def _new_correlation_id() -> str:
@@ -1475,6 +1873,20 @@ def get_mt_usage(
         func.coalesce(func.sum(MtUsageEvent.char_count), 0),
         func.coalesce(func.sum(MtUsageEvent.input_tokens), 0),
         func.coalesce(func.sum(MtUsageEvent.output_tokens), 0),
+        func.coalesce(func.sum(MtUsageEvent.provider_calls), 0),
+        func.coalesce(
+            func.sum(
+                case(
+                    (
+                        (MtUsageEvent.provider_calls == 0)
+                        & (MtUsageEvent.status == "succeeded"),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ),
+            0,
+        ),
     ).where(MtUsageEvent.organisation_id == actor.organisation_id)
     if project_id:
         total_stmt = total_stmt.where(MtUsageEvent.project_id == project_id)
@@ -1498,6 +1910,7 @@ def get_mt_usage(
                 "error_code": r.error_code,
                 "segment_count": r.segment_count,
                 "char_count": r.char_count,
+                "provider_calls": r.provider_calls,
                 "input_tokens": r.input_tokens,
                 "output_tokens": r.output_tokens,
                 "latency_ms": r.latency_ms,
@@ -1511,6 +1924,8 @@ def get_mt_usage(
             "char_count": int(totals[1] or 0) if totals else 0,
             "input_tokens": int(totals[2] or 0) if totals else 0,
             "output_tokens": int(totals[3] or 0) if totals else 0,
+            "provider_calls": int(totals[4] or 0) if totals else 0,
+            "cache_hits": int(totals[5] or 0) if totals else 0,
         },
     }
 

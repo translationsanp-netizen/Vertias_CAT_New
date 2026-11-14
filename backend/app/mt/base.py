@@ -123,13 +123,19 @@ class MtTranslateRequest:
 
 @dataclass(frozen=True)
 class MtTranslateResult:
-    """Normalized provider result. ``translated_text`` is still masked (orchestrator restores)."""
+    """Normalized provider result. ``translated_text`` is still masked (orchestrator restores).
+
+    ``fallback_from`` records the primary provider when this result was produced by an
+    explicitly configured fallback provider — preserved through the response cache so
+    cache hits keep correct provider attribution.
+    """
 
     translated_text: str
     provider_id: str
     model_id: str
     usage: MtUsageMetadata = field(default_factory=MtUsageMetadata)
     latency_ms: int = 0
+    fallback_from: str | None = None
 
 
 class MtProviderError(Exception):

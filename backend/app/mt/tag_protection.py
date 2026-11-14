@@ -22,8 +22,16 @@ import re
 # masking cannot silently drift from validation).
 _TAG_RE = re.compile(r"<(/?)(g\d+|x\d+|ph\d+)(\s*/?)>")
 
-# Literal placeholders: {var}, {{key}}, %s, %d, %1$s — bounded, no spaces/braces inside.
-_PLACEHOLDER_RE = re.compile(r"\{[^{}\s]{1,64}\}|%[0-9]+[sd]|%[sd]")
+# Literal placeholders — SINGLE source of truth shared by masking and post-provider
+# validation: {var}, {{key}}, %s, %d, and positional/addressed forms %1$s, %2$d, %1d.
+# Bounded, no spaces/braces inside.
+PLACEHOLDER_RE = re.compile(r"\{[^{}\s]{1,64}\}|%[0-9]+\$[sd]|%[0-9]+[sd]|%[sd]")
+_PLACEHOLDER_RE = PLACEHOLDER_RE  # internal alias
+
+# Addressed placeholders carry an explicit index/width number (positional %1$s/%2$d
+# and legacy %1d); plain %s/%d are implicitly ordered (printf semantics).
+_ADDRESSED_PLACEHOLDER_RE = re.compile(r"%[0-9]+\$?[sd]")
+_IMPLICIT_PLACEHOLDER_RE = re.compile(r"%[sd]")
 
 _TOKEN_RE = re.compile(r"\u27e6[TP]\d+\u27e7")
 
@@ -93,6 +101,45 @@ def restore_from_provider(masked_output: str, original: MaskedText) -> str:
     if _TOKEN_RE.search(out):
         raise TagMaskingError("Provider output contains invented protection tokens.")
     return out
+
+
+def placeholder_tokens(text: str) -> list[str]:
+    """All literal placeholder tokens in ``text`` using the shared grammar."""
+    return PLACEHOLDER_RE.findall(text)
+
+
+def find_placeholder_mismatch(source_plain: str, target_plain: str) -> str | None:
+    """Structural placeholder comparison after provider round-trip.
+
+    Rules (kept consistent with the masking grammar):
+    - Addressed/positional placeholders (``%1$s``, ``%2$d``, ``%1d``): index-addressed,
+      so text ORDER is not significant — compared as a multiset (missing, duplicated,
+      altered or invented indices are rejected).
+    - Implicit ``%s``/``%d``: printf order IS significant — compared as an ordered
+      sequence (missing/reordered/altered rejected).
+    - Brace placeholders (``{var}``, ``{{key}}``): platform semantics are
+      order-insensitive — compared as a sorted multiset (existing CAT behaviour).
+
+    Returns a mismatch-reason string, or ``None`` when the placeholders match.
+    """
+    src = placeholder_tokens(source_plain)
+    tgt = placeholder_tokens(target_plain)
+
+    src_addr = [t for t in src if _ADDRESSED_PLACEHOLDER_RE.fullmatch(t)]
+    tgt_addr = [t for t in tgt if _ADDRESSED_PLACEHOLDER_RE.fullmatch(t)]
+    if sorted(src_addr) != sorted(tgt_addr):
+        return "addressed_placeholder_mismatch"
+
+    src_impl = [t for t in src if _IMPLICIT_PLACEHOLDER_RE.fullmatch(t)]
+    tgt_impl = [t for t in tgt if _IMPLICIT_PLACEHOLDER_RE.fullmatch(t)]
+    if src_impl != tgt_impl:
+        return "implicit_placeholder_order_mismatch"
+
+    src_braces = sorted(t for t in src if t.startswith("{"))
+    tgt_braces = sorted(t for t in tgt if t.startswith("{"))
+    if src_braces != tgt_braces:
+        return "brace_placeholder_mismatch"
+    return None
 
 
 def protection_summary(masked: MaskedText) -> dict[str, int]:

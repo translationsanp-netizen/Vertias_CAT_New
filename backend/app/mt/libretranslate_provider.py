@@ -230,6 +230,14 @@ class LibreTranslateProvider(MtProviderAdapter):
                 provider_id=self.provider_id,
                 diagnostics={"reason": "not_configured"},
             )
+        if request.model_id and request.model_id != "libretranslate-default":
+            raise MtProviderError(
+                MtErrorKind.PROVIDER_ERROR,
+                f"Model '{request.model_id}' is not permitted by the configured provider policy.",
+                retryable=False,
+                provider_id=self.provider_id,
+                diagnostics={"reason": "model_not_allowed", "model_id": request.model_id},
+            )
         src = _primary_subtag(request.source_locale)
         tgt = _primary_subtag(request.target_locale)
         if self._pairs is not None:

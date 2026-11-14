@@ -548,3 +548,144 @@ def test_usage_visibility_requires_project_scope_for_non_managers(tmp_path: Path
         # Admin (default actor) can read org-wide usage.
         res = client.get("/api/v1/mt/usage")
         assert res.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Remediation — provider health-probe authorization (management roles only)
+# ---------------------------------------------------------------------------
+
+
+def test_provider_health_probe_requires_management_role(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path, "mt_health_authz.db")
+    app = create_app(settings)
+    with TestClient(app) as client:
+        translator_hdr = {"X-TMU-Actor-Id": settings.default_translator_id}
+        reviewer_hdr = {"X-TMU-Actor-Id": settings.default_reviewer_id}
+        pm_hdr = {"X-TMU-Actor-Id": settings.default_pm_id}
+
+        # Non-management roles are denied (403) — authenticated but not authorized.
+        for hdr in (translator_hdr, reviewer_hdr):
+            res = client.post("/api/v1/mt/providers/mock/health", headers=hdr)
+            assert res.status_code == 403, (hdr, res.status_code, res.text)
+            assert res.json()["error_code"] == "AUTHORIZATION_DENIED"
+
+        # PM and admin may probe.
+        res = client.post("/api/v1/mt/providers/mock/health", headers=pm_hdr)
+        assert res.status_code == 200, res.text
+        assert res.json()["status"] == "healthy"
+
+        res = client.post("/api/v1/mt/providers/mock/health")  # default admin actor
+        assert res.status_code == 200, res.text
+        assert res.json()["status"] == "healthy"
+
+        # Unauthenticated (hardened settings) is still 401 before any role check.
+        hardened = _make_settings(
+            tmp_path,
+            "mt_health_authz2.db",
+            require_authenticated_session=True,
+            allow_dev_actor_header=False,
+        )
+        hard_app = create_app(hardened)
+        with TestClient(hard_app) as anonymous:
+            res = anonymous.post("/api/v1/mt/providers/mock/health")
+            assert res.status_code == 401
+
+        # The authenticated catalog listing remains available to ordinary members.
+        res = client.get("/api/v1/mt/providers", headers=translator_hdr)
+        assert res.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Remediation — project-pinned model authorization (P1)
+# ---------------------------------------------------------------------------
+
+
+def test_project_pinned_model_authorization_and_policy(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path, "mt_model_authz.db")
+    app = create_app(settings)
+    app.state.mt_gateway.registry.register(
+        _FakeAdapter("multi", models=("m-one", "m-two"))
+    )
+    with TestClient(app) as client:
+        project_id = _create_project(
+            client, "Model Authorization", default_translator_id=settings.default_translator_id
+        )
+        _doc_id, segs = _upload_tagged_doc(client, project_id)
+        sid = segs[0]["id"]
+        pm_hdr = {"X-TMU-Actor-Id": settings.default_pm_id}
+        translator_hdr = {"X-TMU-Actor-Id": settings.default_translator_id}
+
+        # PM pins provider + model.
+        res = client.put(
+            f"/api/v1/projects/{project_id}/mt-config",
+            headers=pm_hdr,
+            json={"provider_id": "multi", "model_id": "m-one", "enabled": True},
+        )
+        assert res.status_code == 200, res.text
+
+        # 1) Deterministic default: no request model -> the pinned model is used.
+        res = client.post(f"/api/v1/segments/{sid}/mt/translate", json={})
+        assert res.status_code == 200, res.text
+        assert res.json()["suggestion"]["model_id"] == "m-one"
+        assert res.json()["suggestion"]["provider_id"] == "multi"
+
+        # 1) Translator cannot override the pinned model.
+        res = client.post(
+            f"/api/v1/segments/{sid}/mt/translate",
+            headers=translator_hdr,
+            json={"model_id": "m-two"},
+        )
+        assert res.status_code == 403, res.text
+        assert res.json()["error_code"] == "AUTHORIZATION_DENIED"
+        assert res.json()["diagnostics"]["project_model_id"] == "m-one"
+
+        # 1) Requesting the pinned model explicitly is allowed for translators.
+        res = client.post(
+            f"/api/v1/segments/{sid}/mt/translate",
+            headers=translator_hdr,
+            json={"model_id": "m-one"},
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["suggestion"]["model_id"] == "m-one"
+
+        # 2) PM/admin may override the pinned model (still provider-validated).
+        res = client.post(
+            f"/api/v1/segments/{sid}/mt/translate",
+            headers=pm_hdr,
+            json={"model_id": "m-two"},
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["suggestion"]["model_id"] == "m-two"
+
+        # 3) Unknown/disallowed model ids fail safely (422), even for admins.
+        res = client.post(
+            f"/api/v1/segments/{sid}/mt/translate",
+            headers=pm_hdr,
+            json={"model_id": "ghost-model"},
+        )
+        assert res.status_code == 422, res.text
+        assert res.json()["error_code"] == "MT_PROVIDER_NOT_CONFIGURED"
+        assert res.json()["diagnostics"]["reason"] == "model_not_allowed"
+
+        # 3) Config-time validation rejects disallowed models too.
+        res = client.put(
+            f"/api/v1/projects/{project_id}/mt-config",
+            headers=pm_hdr,
+            json={"provider_id": "multi", "model_id": "ghost-model", "enabled": True},
+        )
+        assert res.status_code == 422
+
+        # Batch requests follow the same pinned-model policy.
+        res = client.post(
+            f"/api/v1/documents/{_doc_id}/mt/batch",
+            headers=translator_hdr,
+            json={"mode": "suggest", "model_id": "m-two"},
+        )
+        assert res.status_code == 403, res.text
+        res = client.post(
+            f"/api/v1/documents/{_doc_id}/mt/batch",
+            headers=translator_hdr,
+            json={"mode": "suggest"},
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["model_id"] == "m-one"

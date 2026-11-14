@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.db.models import MtUsageEvent, Segment, SegmentRevision
 from app.main import create_app
-from app.mt.base import MtErrorKind, MtLanguagePair, MtProviderError
+from app.mt.base import MtErrorKind, MtLanguagePair, MtProviderError, MtTranslateResult
 from tests.unit.test_mt_provider_registry import ScriptedAdapter
 
 
@@ -168,12 +168,23 @@ def test_cache_hit_miss_and_ttl_expiry(tmp_path: Path) -> None:
         r3 = client.post(f"/api/v1/segments/{second}/mt/translate", json={}).json()
         assert r3["cached"] is False
 
-        # Only non-cached provider calls create usage rows.
-        assert len(_usage_rows(app)) == 2
+        # Cache hits are recorded separately (provider_calls=0) and never charged;
+        # real provider invocations carry provider_calls=1.
+        rows = _usage_rows(app)
+        assert len(rows) == 3  # miss, hit, miss
+        assert sum(r.provider_calls for r in rows) == 2
+        assert sum(1 for r in rows if r.provider_calls == 0) == 1
+        usage = client.get(f"/api/v1/mt/usage?project_id={_pid}").json()
+        assert usage["totals"]["provider_calls"] == 2
+        assert usage["totals"]["cache_hits"] == 1
+        assert usage["totals"]["requests"] == 3
 
         time.sleep(1.1)
         r4 = client.post(f"/api/v1/segments/{first}/mt/translate", json={}).json()
         assert r4["cached"] is False  # TTL expired
+        rows = _usage_rows(app)
+        assert len(rows) == 4
+        assert sum(r.provider_calls for r in rows) == 3
 
 
 # ---------------------------------------------------------------------------
@@ -304,12 +315,18 @@ def test_batch_suggest_and_apply_preserve_human_translations(tmp_path: Path) -> 
         actions = [a["action"] for a in audit["items"]]
         assert "mt.batch_applied" in actions
 
-        # Usage rows: one 'suggest' batch row + one 'apply' batch row so far.
+        # Usage attribution: one row per provider/cache interaction. Suggest mode made
+        # 6 real provider invocations (all segments); apply mode was served entirely
+        # from the validated cache — cache hits carry provider_calls=0 and never inflate
+        # the provider-call budget or misattribute providers.
         batch_rows = [r for r in _usage_rows(app) if r.request_kind == "batch"]
-        assert len(batch_rows) == 2
+        assert len(batch_rows) == 10  # 6 suggest invocations + 4 apply cache hits
+        assert sum(r.provider_calls for r in batch_rows) == 6
+        assert sum(1 for r in batch_rows if r.provider_calls == 0) == 4
         assert all(r.status == "succeeded" for r in batch_rows)
         assert all(r.char_count > 0 for r in batch_rows)
-        assert any(r.segment_count == counts["applied"] for r in batch_rows)
+        assert all(r.segment_count == 1 for r in batch_rows)
+        assert {r.provider_id for r in batch_rows} == {"mock"}
 
         # Idempotent batch re-run: previously applied segments are now 'draft' and
         # therefore skipped unless overwrite_drafts=True.
@@ -608,3 +625,276 @@ def test_concurrent_single_translates_are_consistent(tmp_path: Path) -> None:
         rows = _usage_rows(app)
         assert rows
         assert all(r.status == "succeeded" for r in rows)
+
+
+# ---------------------------------------------------------------------------
+# Remediation regressions — cache validation, rate budget, batch transactions,
+# fallback attribution, deadline
+# ---------------------------------------------------------------------------
+
+
+def test_invalid_provider_output_is_rejected_and_never_cached(tmp_path: Path) -> None:
+    """A structurally invalid response must not poison the cache (finding 4)."""
+    settings = _settings(tmp_path, "wf_cache_poison.db")
+    app = create_app(settings)
+    invalid = MtTranslateResult(
+        translated_text="POISON-OUTPUT-WITHOUT-REQUIRED-TAGS",
+        provider_id="varying",
+        model_id="varying-v1",
+        latency_ms=1,
+    )
+    varying = ScriptedAdapter("varying", models=("varying-v1",), script=[invalid])
+    app.state.mt_gateway.registry.register(varying)
+    with TestClient(app) as client:
+        _pid, _doc, segments = _seed_document(app, client)
+        tagged = next(s for s in segments if "<g1>" in s["source_text"])
+
+        # 1) Invalid output rejected.
+        res = client.post(
+            f"/api/v1/segments/{tagged['id']}/mt/translate",
+            json={"provider_id": "varying"},
+        )
+        assert res.status_code == 422, res.text
+        assert res.json()["error_code"] == "MT_VALIDATION_FAILED"
+
+        # 2) Nothing was cached: the next request calls the provider AGAIN.
+        res = client.post(
+            f"/api/v1/segments/{tagged['id']}/mt/translate",
+            json={"provider_id": "varying"},
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["cached"] is False
+        assert varying.calls == 2
+        valid_text = res.json()["suggestion"]["text"]
+
+        # 3) Only the VALIDATED result is cached now.
+        res = client.post(
+            f"/api/v1/segments/{tagged['id']}/mt/translate",
+            json={"provider_id": "varying"},
+        )
+        assert res.status_code == 200
+        assert res.json()["cached"] is True
+        assert res.json()["suggestion"]["text"] == valid_text
+        assert varying.calls == 2
+
+
+def test_cached_fallback_result_keeps_actual_provider_attribution(tmp_path: Path) -> None:
+    """Cache hits must preserve the fallback provider that produced the result (finding 4)."""
+    settings = _settings(tmp_path, "wf_fb_cache.db", mt_fallback_provider_ids="secondary")
+    app = create_app(settings)
+    down = MtProviderError(
+        MtErrorKind.UNAVAILABLE, "down", retryable=True, provider_id="primary"
+    )
+    primary = ScriptedAdapter("primary", script=[down])
+    secondary = ScriptedAdapter("secondary", models=("sec-v1",))
+    app.state.mt_gateway.registry.register(primary)
+    app.state.mt_gateway.registry.register(secondary)
+    with TestClient(app) as client:
+        _pid, _doc, segments = _seed_document(app, client)
+        sid = segments[0]["id"]
+
+        r1 = client.post(
+            f"/api/v1/segments/{sid}/mt/translate", json={"provider_id": "primary"}
+        ).json()
+        assert r1["suggestion"]["provider_id"] == "secondary"
+        assert r1["suggestion"]["fallback_from"] == "primary"
+        assert r1["cached"] is False
+        assert primary.calls == 1 and secondary.calls == 1
+
+        # Cache hit keeps the ACTUAL origin — never re-attributed to the primary.
+        r2 = client.post(
+            f"/api/v1/segments/{sid}/mt/translate", json={"provider_id": "primary"}
+        ).json()
+        assert r2["cached"] is True
+        assert r2["suggestion"]["provider_id"] == "secondary"
+        assert r2["suggestion"]["fallback_from"] == "primary"
+        # No new provider invocations happened on the cache hit.
+        assert primary.calls == 1 and secondary.calls == 1
+
+        rows = _usage_rows(app)
+        assert len(rows) == 2  # miss (charged) + hit (provider_calls=0)
+        assert rows[0].provider_calls == 1
+        assert rows[0].provider_id == "secondary"
+        assert rows[0].fallback_from == "primary"
+        assert rows[1].provider_calls == 0
+        assert rows[1].provider_id == "secondary"
+
+
+def test_batch_cannot_exceed_provider_call_budget(tmp_path: Path) -> None:
+    """The org limit counts provider invocation groups; batching cannot bypass it (finding 5)."""
+    settings = _settings(tmp_path, "wf_budget.db", mt_rate_limit_per_minute=3)
+    app = create_app(settings)
+    counted = ScriptedAdapter("counted")
+    app.state.mt_gateway.registry.register(counted)
+    with TestClient(app) as client:
+        _pid, _doc, segments = _seed_document(app, client)  # 6 candidates
+
+        res = client.post(
+            f"/api/v1/documents/{_doc}/mt/batch",
+            json={"mode": "suggest", "provider_id": "counted"},
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert counted.calls == 3  # budget = 3 provider calls, regardless of batch size
+        assert body["counts"]["succeeded"] == 3
+        assert body["counts"]["failed"] == 3  # 1 rate-limited + 2 aborted
+        assert body["usage"]["provider_calls"] == 3
+        assert body["items"][3]["error_code"] == "RATE_LIMIT_EXCEEDED"
+
+        rows = _usage_rows(app)
+        assert sum(r.provider_calls for r in rows) == 3  # charged exactly the budget
+
+        # Budget exhausted: a fresh, uncached single request is refused with 429
+        # (segments[0..2] are cached from the batch — cache hits stay free by design).
+        res = client.post(
+            f"/api/v1/segments/{segments[5]['id']}/mt/translate",
+            json={"provider_id": "counted"},
+        )
+        assert res.status_code == 429
+        assert res.json()["error_code"] == "RATE_LIMIT_EXCEEDED"
+        assert counted.calls == 3  # no further provider invocation
+
+
+def test_batch_mixed_provider_and_fallback_attribution(tmp_path: Path) -> None:
+    """Usage rows and providers_used reflect the ACTUAL provider per item (finding 8)."""
+    settings = _settings(tmp_path, "wf_mixed.db", mt_fallback_provider_ids="secondary")
+    app = create_app(settings)
+    ok1 = MtTranslateResult(
+        translated_text="primary-one", provider_id="primary", model_id="fake-v1", latency_ms=1
+    )
+    ok2 = MtTranslateResult(
+        translated_text="primary-two", provider_id="primary", model_id="fake-v1", latency_ms=1
+    )
+    down = MtProviderError(
+        MtErrorKind.UNAVAILABLE, "down", retryable=True, provider_id="primary"
+    )
+    primary = ScriptedAdapter("primary", script=[ok1, ok2, down])
+    secondary = ScriptedAdapter("secondary", models=("sec-v1",))
+    app.state.mt_gateway.registry.register(primary)
+    app.state.mt_gateway.registry.register(secondary)
+    with TestClient(app) as client:
+        _pid, document_id, segments = _seed_document(app, client)
+        plain = [s for s in segments if "<g1>" not in s["source_text"]][:3]
+
+        res = client.post(
+            f"/api/v1/documents/{document_id}/mt/batch",
+            json={
+                "mode": "suggest",
+                "provider_id": "primary",
+                "segment_ids": [s["id"] for s in plain],
+            },
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+
+        # Per-item actual providers: primary, primary, then fallback secondary.
+        assert [i["provider_id"] for i in body["items"]] == [
+            "primary",
+            "primary",
+            "secondary",
+        ]
+        assert body["items"][2]["fallback_from"] == "primary"
+        assert body["items"][0]["fallback_from"] is None
+        # Response distinguishes the primary from the actual provider set.
+        assert body["provider_id"] == "primary"
+        assert body["providers_used"] == ["primary", "secondary"]
+        assert body["usage"]["provider_calls"] == 3
+
+        rows = [r for r in _usage_rows(app) if r.request_kind == "batch"]
+        assert len(rows) == 3
+        assert [r.provider_id for r in rows] == ["primary", "primary", "secondary"]
+        assert rows[2].fallback_from == "primary"
+        assert all(r.provider_calls == 1 for r in rows)
+        assert all(r.model_id for r in rows)
+
+
+def test_batch_deadline_stops_provider_calls(tmp_path: Path) -> None:
+    """Synchronous batch execution is bounded by mt_batch_deadline_seconds (finding 6)."""
+    settings = _settings(tmp_path, "wf_deadline.db", mt_batch_deadline_seconds=0.0)
+    app = create_app(settings)
+    counted = ScriptedAdapter("counted")
+    app.state.mt_gateway.registry.register(counted)
+    with TestClient(app) as client:
+        _pid, document_id, segments = _seed_document(app, client)
+
+        res = client.post(
+            f"/api/v1/documents/{document_id}/mt/batch",
+            json={"mode": "suggest", "provider_id": "counted"},
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["deadline_exceeded"] is True
+        assert body["counts"]["failed"] == len(segments)
+        assert body["counts"]["succeeded"] == 0
+        assert counted.calls == 0  # no provider was ever invoked
+        assert all(
+            i["error_code"] == "MT_BATCH_DEADLINE_EXCEEDED" for i in body["items"]
+        )
+        # Nothing was charged: no usage rows exist for un-invoked work.
+        assert _usage_rows(app) == []
+
+
+def test_batch_preserves_human_work_saved_during_provider_phase(tmp_path: Path) -> None:
+    """Plan -> provider I/O -> short write: concurrent human saves are never overwritten (finding 6)."""
+    settings = _settings(tmp_path, "wf_race.db")
+    app = create_app(settings)
+
+    human_saved = {"done": False}
+
+    def save_human_work(_request) -> None:
+        if human_saved["done"]:
+            return
+        human_saved["done"] = True
+        # Separate TestClient (own portal) to avoid nested-call deadlock.
+        racer = TestClient(app)
+        target = race_target["id"]
+        res = racer.put(
+            f"/api/v1/segments/{target}/target",
+            json={
+                "target_text": "کار انسانی در میان اجرا",
+                "status": "translated",
+                "based_on_revision_no": 0,
+                "idempotency_key": "human-during-batch-1",
+                "origin": "human",
+            },
+        )
+        assert res.status_code == 200, res.text
+
+    class _HookedAdapter(ScriptedAdapter):
+        def translate(self, request):  # type: ignore[override]
+            if self.calls == 0:
+                save_human_work(request)
+            return super().translate(request)
+
+    hooked = _HookedAdapter("hooked")
+    app.state.mt_gateway.registry.register(hooked)
+    with TestClient(app) as client:
+        _pid, document_id, segments = _seed_document(app, client)
+        race_target = segments[2]  # a candidate the batch will try to apply
+
+        res = client.post(
+            f"/api/v1/documents/{document_id}/mt/batch",
+            json={"mode": "apply_drafts", "provider_id": "hooked"},
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+
+        race_item = next(i for i in body["items"] if i["segment_id"] == race_target["id"])
+        assert race_item["status"] == "skipped"
+        assert race_item["error_code"] == "CONCURRENCY_REVISION_CONFLICT"
+        # The human revision written during provider I/O survives untouched.
+        with Session(app.state.db_manager.engine) as db:
+            seg = db.scalar(select(Segment).where(Segment.id == race_target["id"]))
+            assert seg is not None
+            assert seg.current_revision_no == 1
+            assert seg.current_target_text == "کار انسانی در میان اجرا"
+            assert seg.status == "translated"
+            human_rev = db.scalar(
+                select(SegmentRevision).where(SegmentRevision.segment_id == race_target["id"])
+            )
+            assert human_rev is not None
+            assert human_rev.origin == "human"
+
+        # Every other eligible segment still received its MT draft.
+        assert body["counts"]["applied"] == len(segments) - 1
+        assert body["counts"]["skipped"] >= 1  # the conflict skip is visible

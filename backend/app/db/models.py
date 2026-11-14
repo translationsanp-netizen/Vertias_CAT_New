@@ -1353,7 +1353,10 @@ class MtUsageEvent(Base):
             "status IN ('succeeded','failed')",
             name="ck_mt_usage_status",
         ),
-        CheckConstraint("segment_count >= 0 AND char_count >= 0", name="ck_mt_usage_counts_nonneg"),
+        CheckConstraint(
+            "segment_count >= 0 AND char_count >= 0 AND provider_calls >= 0",
+            name="ck_mt_usage_counts_nonneg",
+        ),
         Index("ix_mt_usage_org_created", "organisation_id", "created_at"),
         Index("ix_mt_usage_project_created", "project_id", "created_at"),
         Index("ix_mt_usage_correlation", "correlation_id"),
@@ -1382,6 +1385,8 @@ class MtUsageEvent(Base):
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     segment_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     char_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Provider invocation groups charged to the org rate limit (0 = cache hit / no call).
+    provider_calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     latency_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
