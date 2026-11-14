@@ -531,6 +531,49 @@ def detect_and_validate_document(
                     http_status=400,
                 ) from exc
             infos = zf.infolist()
+
+        # IDML/UCF packaging rule (Adobe IDML specification; same OCF convention as
+        # EPUB/ODF): `mimetype` MUST be the FIRST archive entry AND stored WITHOUT
+        # compression so readers can sniff the package type from the opening bytes.
+        # InDesign rejects packages that violate this (fail closed).
+        if not infos or infos[0].filename != "mimetype":
+            raise CatDomainError(
+                DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,
+                (
+                    f"IDML package '{filename}' is non-conforming: 'mimetype' must be the "
+                    "FIRST entry in the ZIP archive."
+                ),
+                stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
+                http_status=400,
+                recovery_hint=(
+                    "Repack the IDML with 'mimetype' first and uncompressed "
+                    "(e.g. `zip -X0 out.idml mimetype` then `zip -rX9 out.idml * -x mimetype`)."
+                ),
+                diagnostics={
+                    "filename": filename,
+                    "reason": "mimetype_not_first_entry",
+                    "first_entry": infos[0].filename if infos else None,
+                },
+            )
+        if infos[0].compress_type != zipfile.ZIP_STORED:
+            raise CatDomainError(
+                DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,
+                (
+                    f"IDML package '{filename}' is non-conforming: the 'mimetype' entry "
+                    "must be stored uncompressed (ZIP_STORED)."
+                ),
+                stage=ProcessingStage.OPC_PACKAGE_INVENTORY,
+                http_status=400,
+                recovery_hint=(
+                    "Repack the IDML with an uncompressed 'mimetype' entry "
+                    "(e.g. `zip -X0 out.idml mimetype` then `zip -rX9 out.idml * -x mimetype`)."
+                ),
+                diagnostics={
+                    "filename": filename,
+                    "reason": "mimetype_compressed",
+                    "compress_type": int(infos[0].compress_type),
+                },
+            )
         if len(mimetype_raw) > 256:
             raise CatDomainError(
                 DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,

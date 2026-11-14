@@ -193,6 +193,7 @@ def test_idml_no_op_export_is_byte_identical_and_source_immutable(tmp_path: Path
         assert report["export_format"] == "idml"
         assert report["export_filename"].endswith("_fa-AF.idml")
         assert report["validation"]["no_op_byte_identical"] is True
+        assert report["validation"]["raw_compressed_streams_preserved"] is True
         assert report["modified_parts"] == []
         assert report["source_sha256_verified"] == source_sha
 
@@ -256,6 +257,11 @@ def test_idml_translated_roundtrip_restores_placeholders_and_keeps_structure(
         assert report["validation"]["no_op_byte_identical"] is False
         assert report["validation"]["stories_reparse_ok"] is True
         assert report["validation"]["all_designmap_hrefs_resolve"] is True
+        # Finding A/B: export obeys the UCF mimetype rule and reports honest
+        # preservation levels (payloads+metadata yes, raw compressed streams no).
+        assert report["validation"]["mimetype_first_and_stored"] is True
+        assert report["validation"]["unchanged_entry_payloads_and_metadata_match"] is True
+        assert report["validation"]["raw_compressed_streams_preserved"] is False
         assert report["modified_parts"]  # at least the English + RTL stories changed
         assert report["source_sha256_verified"] == source_sha
 
@@ -263,14 +269,29 @@ def test_idml_translated_roundtrip_restores_placeholders_and_keeps_structure(
         assert dl.status_code == 200
         out_bytes = dl.content
         assert hashlib.sha256(out_bytes).hexdigest() != source_sha  # content changed
+        # Exporter output itself obeys the UCF mimetype packaging rule.
+        with zipfile.ZipFile(io.BytesIO(out_bytes)) as out_zf_for_rule:
+            out_first = out_zf_for_rule.infolist()[0]
+            assert out_first.filename == "mimetype"
+            assert out_first.compress_type == zipfile.ZIP_STORED
 
-        # Every NON-story entry is byte-identical to the source package.
+        # Every UNCHANGED entry keeps its uncompressed payload AND ZIP metadata
+        # (order, compression method, timestamp, CRC). Raw compressed streams are
+        # re-deflated by design and are NOT compared (documented, not claimed).
+        modified = set(report["modified_parts"])
         with zipfile.ZipFile(io.BytesIO(payload)) as src, zipfile.ZipFile(io.BytesIO(out_bytes)) as out:
             assert src.namelist() == out.namelist()
+            unchanged_count = 0
             for name in src.namelist():
-                if name.startswith("Stories/"):
+                if name in modified:
                     continue
-                assert src.read(name) == out.read(name), f"untouched part changed: {name}"
+                src_info, out_info = src.getinfo(name), out.getinfo(name)
+                assert src_info.compress_type == out_info.compress_type, f"method changed: {name}"
+                assert src_info.date_time == out_info.date_time, f"timestamp changed: {name}"
+                assert src_info.CRC == out_info.CRC, f"CRC changed: {name}"
+                assert src.read(name) == out.read(name), f"untouched payload changed: {name}"
+                unchanged_count += 1
+            assert unchanged_count == report["validation"]["unchanged_entries_verified"]
 
         # Re-parse the export: translated texts present, placeholders restored,
         # and structural inventory (hyperlink/table/styles) preserved.

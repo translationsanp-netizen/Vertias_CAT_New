@@ -284,7 +284,7 @@ def parse_idml_package(
                 "fields": field_count,
                 "text_frames_inventory": text_frame_count,
                 "filter_id": detected.filter_id,
-                "reconstruction": "content-text-in-place (all other package parts copied verbatim)",
+                "reconstruction": "content-text-in-place (unchanged parts keep byte-identical payloads + ZIP metadata; raw streams may re-deflate)",
             }
         }
 

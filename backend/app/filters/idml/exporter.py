@@ -1,11 +1,13 @@
-"""Deterministic IDML reconstruction — in-place ``Content`` rewriting, verbatim package copy.
+"""Deterministic IDML reconstruction — in-place ``Content`` rewriting, payload-faithful package copy.
 
-Guarantees:
-1. Zero-change export returns the source package **byte-for-byte identical** (every
-   ZIP entry, including ``mimetype`` order/compression, is copied verbatim).
-2. Only stories whose ``Content`` text actually changed are re-serialized; every
-   other package entry (design map, spreads, resources, links, fonts, META-INF)
-   is copied byte-for-byte.
+Guarantees (three distinct levels — see docs/idml-indesign-workflow.md §1.1):
+1. **Zero-change export**: when no target differs from its source, the ORIGINAL
+   source package bytes are returned unchanged (byte-for-byte identity).
+2. **Translated export, unchanged entries**: names, archive order, timestamps,
+   compression method, CRC and *uncompressed payloads* are preserved and verified
+   post-export; the raw compressed byte STREAMS may be re-deflated (readers verify
+   via CRC + inflated content — raw-stream identity is NOT claimed).
+3. Only stories whose ``Content`` text actually changed are re-serialized.
 3. Translated text is written back into the exact ``Content`` element addressed by
    the segment locator (``story`` + ``content_index``); locator drift fails closed
    with ``EXPORT_RECONSTRUCTION_FAILED`` instead of dropping or misplacing text.
@@ -127,6 +129,7 @@ def _content_index_map(root: etree._Element) -> dict[int, etree._Element]:
 def _validate_output_package(
     output_bytes: bytes,
     *,
+    source_path: Path,
     original_entries: list[str],
     rewritten: dict[str, dict[int, str]],
     filename: str,
@@ -150,6 +153,25 @@ def _validate_output_package(
                 diagnostics={
                     "source_entries": len(original_entries),
                     "output_entries": len(out_names),
+                },
+            )
+        # Same IDML/UCF packaging requirements as ingestion (fail closed on export too).
+        out_infos = vf.infolist()
+        if not out_infos or out_infos[0].filename != "mimetype":
+            raise CatDomainError(
+                DiagnosticErrorCode.EXPORT_PACKAGE_VALIDATION_FAILED,
+                "Reconstructed IDML package: 'mimetype' must remain the FIRST archive entry.",
+                stage=ProcessingStage.PACKAGE_VALIDATE,
+                diagnostics={"reason": "mimetype_not_first_entry"},
+            )
+        if out_infos[0].compress_type != zipfile.ZIP_STORED:
+            raise CatDomainError(
+                DiagnosticErrorCode.EXPORT_PACKAGE_VALIDATION_FAILED,
+                "Reconstructed IDML package: the 'mimetype' entry must remain ZIP_STORED.",
+                stage=ProcessingStage.PACKAGE_VALIDATE,
+                diagnostics={
+                    "reason": "mimetype_compressed",
+                    "compress_type": int(out_infos[0].compress_type),
                 },
             )
         mimetype = vf.read("mimetype").decode("utf-8", errors="replace").strip()
@@ -197,12 +219,43 @@ def _validate_output_package(
                         stage=ProcessingStage.PACKAGE_VALIDATE,
                         diagnostics={"part_name": part_name, "content_index": cidx},
                     )
+
+        # Unchanged entries: uncompressed payloads AND ZIP metadata (order, method,
+        # timestamps, CRC) must equal the source. Raw compressed streams may differ
+        # (re-deflation) — that stronger property is explicitly NOT claimed.
+        rewritten_names = set(rewritten.keys())
+        unchanged_verified = 0
+        with zipfile.ZipFile(source_path, "r") as src_zf:
+            for name in out_names:
+                if name in rewritten_names:
+                    continue
+                src_info = src_zf.getinfo(name)
+                out_info = vf.getinfo(name)
+                if (
+                    src_info.CRC != out_info.CRC
+                    or src_info.compress_type != out_info.compress_type
+                    or src_info.date_time != out_info.date_time
+                    or src_info.file_size != out_info.file_size
+                    or src_zf.read(name) != vf.read(name)
+                ):
+                    raise CatDomainError(
+                        DiagnosticErrorCode.EXPORT_PACKAGE_VALIDATION_FAILED,
+                        f"Unchanged IDML entry '{name}' lost payload/metadata fidelity on export.",
+                        stage=ProcessingStage.PACKAGE_VALIDATE,
+                        diagnostics={"part_name": name},
+                    )
+                unchanged_verified += 1
+
         return {
             "entry_count": len(out_names),
             "mimetype": mimetype,
+            "mimetype_first_and_stored": True,
             "designmap_href_count": len(hrefs),
             "rewritten_stories": sorted(rewritten.keys()),
             "rewritten_contents": sum(len(v) for v in rewritten.values()),
+            "unchanged_entries_verified": unchanged_verified,
+            "unchanged_entry_payloads_and_metadata_match": True,
+            "raw_compressed_streams_preserved": False,
             "all_designmap_hrefs_resolve": True,
             "stories_reparse_ok": True,
         }
@@ -216,7 +269,7 @@ def reconstruct_idml_package(
     target_locale: str,
     settings: Settings,
 ) -> DocumentExportSummary:
-    """Rewrite translated ``Content`` elements in place; copy every other entry verbatim."""
+    """Rewrite translated ``Content`` elements in place; preserve every other entry payload and ZIP metadata."""
     _ = target_locale  # IDML keeps locale-neutral package metadata untouched
 
     with zipfile.ZipFile(source_path, "r") as zin:
@@ -266,6 +319,23 @@ def reconstruct_idml_package(
         if not rewritten:
             # Byte-for-byte no-op: no target differs from its source text.
             output_bytes = source_path.read_bytes()
+            # Enforce the same IDML packaging rule as ingestion even for pass-through.
+            with zipfile.ZipFile(io.BytesIO(output_bytes), "r") as noop_zf:
+                noop_infos = noop_zf.infolist()
+                if (
+                    not noop_infos
+                    or noop_infos[0].filename != "mimetype"
+                    or noop_infos[0].compress_type != zipfile.ZIP_STORED
+                ):
+                    raise CatDomainError(
+                        DiagnosticErrorCode.EXPORT_PACKAGE_VALIDATION_FAILED,
+                        (
+                            "Source IDML package violates the UCF packaging rule "
+                            "('mimetype' must be first and uncompressed); refusing export."
+                        ),
+                        stage=ProcessingStage.PACKAGE_VALIDATE,
+                        diagnostics={"reason": "mimetype_not_first_or_compressed"},
+                    )
             return DocumentExportSummary(
                 output_bytes=output_bytes,
                 export_format="idml",
@@ -278,6 +348,7 @@ def reconstruct_idml_package(
                     "no_op_byte_identical": True,
                     "entry_count": len(original_entries),
                     "source_sha256_unchanged": True,
+                    "raw_compressed_streams_preserved": True,
                 },
             )
 
@@ -307,6 +378,7 @@ def reconstruct_idml_package(
 
     validation = _validate_output_package(
         output_bytes,
+        source_path=source_path,
         original_entries=original_entries,
         rewritten=rewritten,
         filename=filename,

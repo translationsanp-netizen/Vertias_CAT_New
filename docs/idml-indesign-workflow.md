@@ -32,13 +32,28 @@ Upload (.idml)
   → existing CAT pipeline (nodes/segments/QA/TM/terminology/MT/translations)
   → exporter (backend/app/filters/idml/exporter.py)
       glue-join segment targets → restore literal placeholders → rewrite ONLY changed
-      `Content` elements → copy every other ZIP entry byte-for-byte → validate
+      `Content` elements → preserve every other ZIP entry payload + metadata → validate
 ```
 
 Key invariants:
 
 - **Source immutability** — the exporter only ever reads the pinned, SHA-256-verified
   source artifact; a zero-change export is **byte-for-byte identical** to the upload.
+
+### 1.1 ZIP preservation guarantees (three distinct levels)
+
+| Level | Guarantee | Proven by |
+| --- | --- | --- |
+| **Zero-change export** (no target differs from source) | The original source package bytes are returned unchanged — full byte-for-byte identity, including raw compressed streams | `test_idml_no_op_export_is_byte_identical_and_source_immutable` (SHA-256 equality) |
+| **Translated export — unchanged entries** | Entry names, archive order, timestamps, compression method, CRC, and **uncompressed payloads** are preserved and verified by the exporter's post-export validation (`unchanged_entry_payloads_and_metadata_match`) | Exporter validation + `test_idml_translated_roundtrip...` (per-entry payload + ZipInfo metadata assertions) |
+| **Translated export — raw compressed streams** | **NOT guaranteed.** Unchanged entries are re-deflated with their original compression method; the raw compressed byte stream may differ from the source (CRC/inflated content are what readers verify — the same behaviour as standard ODF/EPUB repacking tools) | Explicitly reported as `raw_compressed_streams_preserved: false` in the export validation report |
+
+Raw compressed-stream preservation for unchanged entries was evaluated and **rejected as
+unnecessary**: any translated export must rewrite the package regardless, ZIP readers
+(including InDesign) validate via CRC + inflated content, and splicing raw streams would
+require manual local-header/ZIP64/data-descriptor parsing with real corruption risk and
+no consumer benefit. The stronger byte-for-byte property is retained where it matters —
+the zero-change path.
 - **Deterministic identity** — `natural_key = sha256(part | structural_path |
   ordinal_in_node | segmentation_profile)` with `structural_path =
   Stories/<story>.xml#content-<n>`; re-ingesting identical bytes yields identical keys
@@ -72,7 +87,14 @@ Key invariants:
 - Generic ZIP guards (archive_guard): entry count, total/stream size, compression
   ratio, path traversal (`..`/absolute/`\`/`:`/NUL), symlink entries, nested archives,
   VBA macros — all fail closed before parsing.
-- Required-part + mimetype validation; OOXML-renamed-to-`.idml` cross-format rejection.
+- Required-part + mimetype content validation; **UCF packaging rule enforced**: the
+  `mimetype` entry must be the **first ZIP entry and stored uncompressed** (Adobe IDML
+  specification / UCF-OCF convention shared with EPUB and ODF — readers sniff the
+  package type from the opening bytes; InDesign rejects non-conforming packages).
+  Violations fail closed with `EXTENSION_SIGNATURE_MISMATCH`
+  (`reason=mimetype_not_first_entry` / `mimetype_compressed`), and the exporter applies
+  the same checks to its output (`EXPORT_PACKAGE_VALIDATION_FAILED`).
+- OOXML-renamed-to-`.idml` cross-format rejection.
 - All XML parsed through `safe_xml_fromstring` (XXE/DTD/entity/depth/size guards).
 - Export validation: entry inventory/order identical, mimetype intact, design-map
   hrefs resolve, rewritten stories re-parse and match expected target text.

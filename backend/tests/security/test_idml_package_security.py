@@ -56,9 +56,37 @@ def _strip_entries(base: bytes, names_to_drop: set[str]) -> bytes:
     return buf.getvalue()
 
 
+def _rebuild_package(
+    base: bytes, *, mimetype_first: bool, mimetype_stored: bool
+) -> bytes:
+    """Rebuild a valid IDML with a non-conforming mimetype placement/compression."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(base), "r") as src:
+        infos = {i.filename: i for i in src.infolist()}
+        payloads = {name: src.read(name) for name in infos}
+    with zipfile.ZipFile(buf, "w") as out:
+        names = list(infos)
+        names.remove("mimetype")
+        order = (["mimetype"] if mimetype_first else []) + names + ([] if mimetype_first else ["mimetype"])
+        for name in order:
+            compression = (
+                zipfile.ZIP_STORED if (name == "mimetype" and mimetype_stored) else zipfile.ZIP_DEFLATED
+            )
+            if name == "mimetype" and not mimetype_stored:
+                compression = zipfile.ZIP_DEFLATED
+            out.writestr(name, payloads[name], compress_type=compression)
+    return buf.getvalue()
+
+
 def test_idml_valid_package_detection_and_inventory(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     path = _write(tmp_path, "valid.idml", build_idml_package())
+
+    # Fixture itself must satisfy the UCF rule: mimetype first + stored.
+    with zipfile.ZipFile(path) as zf:
+        first = zf.infolist()[0]
+        assert first.filename == "mimetype"
+        assert first.compress_type == zipfile.ZIP_STORED
 
     detected = detect_and_validate_document(path, "valid.idml", settings)
     assert detected.detected_format == "idml"
@@ -124,6 +152,38 @@ def test_idml_requires_mimetype_and_designmap(tmp_path: Path) -> None:
         detect_and_validate_document(no_designmap, "no_designmap.idml", settings)
     assert exc.value.code == DiagnosticErrorCode.PACKAGE_MISSING_REQUIRED_PART
     assert exc.value.diagnostics.get("missing_entry") == "designmap.xml"
+
+
+def test_idml_rejects_mimetype_not_first_entry(tmp_path: Path) -> None:
+    """UCF/IDML rule: mimetype MUST be the first archive entry (Adobe IDML spec)."""
+    settings = _settings(tmp_path)
+    path = _write(
+        tmp_path,
+        "mimetype_not_first.idml",
+        _rebuild_package(build_idml_package(), mimetype_first=False, mimetype_stored=True),
+    )
+    with pytest.raises(CatDomainError) as exc:
+        detect_and_validate_document(path, "mimetype_not_first.idml", settings)
+    assert exc.value.code == DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH
+    assert exc.value.stage == ProcessingStage.OPC_PACKAGE_INVENTORY
+    assert exc.value.diagnostics.get("reason") == "mimetype_not_first_entry"
+    assert exc.value.diagnostics.get("first_entry") != "mimetype"
+
+
+def test_idml_rejects_compressed_mimetype(tmp_path: Path) -> None:
+    """UCF/IDML rule: mimetype MUST be stored uncompressed (ZIP_STORED)."""
+    settings = _settings(tmp_path)
+    path = _write(
+        tmp_path,
+        "mimetype_deflated.idml",
+        _rebuild_package(build_idml_package(), mimetype_first=True, mimetype_stored=False),
+    )
+    with pytest.raises(CatDomainError) as exc:
+        detect_and_validate_document(path, "mimetype_deflated.idml", settings)
+    assert exc.value.code == DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH
+    assert exc.value.stage == ProcessingStage.OPC_PACKAGE_INVENTORY
+    assert exc.value.diagnostics.get("reason") == "mimetype_compressed"
+    assert exc.value.diagnostics.get("compress_type") == zipfile.ZIP_DEFLATED
 
 
 def test_idml_rejects_wrong_mimetype(tmp_path: Path) -> None:
