@@ -1,0 +1,104 @@
+name: Phase 5 MT/LLM Gateway Backend & Frontend CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  backend-mt-gateway:
+    name: Backend MT Gateway Suites & Full Suite (incl. PostgreSQL 16.2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      # scripts/verify_migrations.sh expects the repository-standard backend/.venv.
+      - name: Create backend/.venv and install packages
+        run: |
+          python -m venv backend/.venv
+          backend/.venv/bin/pip install --quiet -e "backend[dev]" -e ocr_worker -e sidecar
+
+      - name: MT gateway suites (provider registry, security, workflow)
+        run: |
+          cd backend && ./.venv/bin/pytest -v \
+            tests/unit/test_mt_provider_registry.py \
+            tests/security/test_mt_gateway_security.py \
+            tests/integration/test_mt_gateway_workflow.py
+
+      - name: Full backend suite (unit, security, integration, e2e, PostgreSQL 16.2)
+        run: |
+          set -o pipefail
+          cd backend && ./.venv/bin/pytest -q 2>&1 | tee /tmp/backend-pytest.log
+
+      # Surface failing test ids as check-run annotations (raw job logs are not
+      # always retrievable through the API from restricted environments).
+      - name: Annotate backend failures
+        if: failure()
+        run: |
+          if [ -f /tmp/backend-pytest.log ]; then
+            fails=$(grep -E '^(FAILED|ERROR) ' /tmp/backend-pytest.log | head -n 40 | paste -sd ';' - || true)
+            if [ -n "$fails" ]; then
+              echo "::error::Backend suite failing tests: $fails"
+            else
+              echo "::error::Backend suite failed without a FAILED summary; inspect the job log."
+            fi
+          fi
+
+      - name: Verify reversible migration chain (0016 head)
+        run: ./scripts/verify_migrations.sh
+
+  frontend-mt-gateway:
+    name: Frontend Typecheck, Tests & Production Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm --prefix frontend ci --no-audit --no-fund
+
+      - name: TypeScript typecheck
+        run: npm --prefix frontend run typecheck
+
+      - name: Frontend test suite
+        run: |
+          set -o pipefail
+          npm --prefix frontend test -- --run 2>&1 | tee /tmp/frontend-test.log
+
+      - name: Annotate frontend failures
+        if: failure()
+        run: |
+          if [ -f /tmp/frontend-test.log ]; then
+            fails=$(grep -E 'FAIL |✗ |Failed Tests' /tmp/frontend-test.log | head -n 40 | paste -sd ';' - || true)
+            if [ -n "$fails" ]; then
+              echo "::error::Frontend suite failing tests: $fails"
+            else
+              echo "::error::Frontend suite failed; inspect the job log."
+            fi
+          fi
+
+      - name: Production build
+        run: npm --prefix frontend run build

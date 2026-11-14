@@ -1768,3 +1768,116 @@ export interface DeliveryOperationsReportResponse {
   }>;
 }
 
+
+// ── Phase 5 — Enterprise MT/LLM Gateway ───────────────────────────────────────
+
+export interface MtProviderHealthDto {
+  provider_id: string;
+  status: string; // healthy | degraded | unavailable | disabled | not_probed
+  detail: string;
+  latency_ms: number;
+  checked_at: string | null;
+}
+
+export interface MtLanguagePairDto {
+  source: string;
+  target: string;
+}
+
+export interface MtProviderDto {
+  provider_id: string;
+  display_name: string;
+  kind: string;
+  models: string[];
+  supported_pairs: "any" | MtLanguagePairDto[];
+  supports_batch: boolean;
+  supports_usage_metadata: boolean;
+  requires_network: boolean;
+  enabled: boolean;
+  configured: boolean;
+  detail: string;
+  health: MtProviderHealthDto;
+}
+
+export interface MtProvidersResponse {
+  default_provider: string;
+  fallback_providers: string[];
+  rate_limit_per_minute: number;
+  max_batch_segments: number;
+  max_text_chars: number;
+  providers: MtProviderDto[];
+}
+
+export interface MtSuggestionDto {
+  text: string;
+  origin: "mt";
+  provider_id: string;
+  model_id: string;
+  fallback_from: string | null;
+  source_locale: string;
+  target_locale: string;
+}
+
+export interface MtUsageSummaryDto {
+  latency_ms: number;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  char_count: number;
+  protected_tags?: number;
+  protected_placeholders?: number;
+}
+
+export interface MtTranslateResponse {
+  segment_id: string;
+  correlation_id: string;
+  cached: boolean;
+  suggestion: MtSuggestionDto;
+  usage: MtUsageSummaryDto;
+}
+
+export interface MtBatchItemDto {
+  segment_id: string;
+  ordinal: number;
+  status: "suggested" | "applied" | "skipped" | "failed";
+  provider_id?: string;
+  model_id?: string;
+  fallback_from?: string | null;
+  target_text?: string;
+  based_on_revision_no?: number;
+  error_code?: string;
+  error_message?: string;
+}
+
+export interface MtBatchResponse {
+  correlation_id: string;
+  document_id: string;
+  mode: "suggest" | "apply_drafts";
+  provider_id: string;
+  model_id: string | null;
+  counts: {
+    selected: number;
+    examined: number;
+    succeeded: number;
+    applied: number;
+    suggested: number;
+    skipped: number;
+    failed: number;
+  };
+  items: MtBatchItemDto[];
+  usage: {
+    segments: number;
+    char_count: number;
+    latency_ms_total: number;
+    input_tokens: number | null;
+    output_tokens: number | null;
+  };
+}
+
+export interface ProjectMtConfigDto {
+  project_id: string;
+  provider_id: string | null;
+  model_id: string | null;
+  enabled: boolean;
+  default_provider: string;
+  available_providers: string[];
+}

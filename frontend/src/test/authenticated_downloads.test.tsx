@@ -342,6 +342,7 @@ describe("DEF-010 Authenticated Browser Downloads & Vercel SPA Config", () => {
         documentId="doc-1"
         currentRole="translator"
         onApplyTmTranslation={vi.fn()}
+        onApplyMtSuggestion={vi.fn()}
         onInsertTermText={vi.fn()}
         onJumpToSegmentId={vi.fn()}
         onDocumentMutated={async () => {}}

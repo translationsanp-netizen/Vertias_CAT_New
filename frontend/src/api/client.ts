@@ -32,6 +32,10 @@ import {
   MfaStepUpResponse,
   NotificationItem,
   OrgMfaPolicyResponse,
+  MtBatchResponse,
+  MtProvidersResponse,
+  MtTranslateResponse,
+  ProjectMtConfigDto,
   PretranslateDocumentResponse,
   ProjectClientAccessResponse,
   ProjectDetail,
@@ -1045,6 +1049,52 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
+
+  // Phase 5 — Enterprise MT/LLM Gateway
+  listMtProviders: () => requestJson<MtProvidersResponse>(`/api/v1/mt/providers`),
+
+  probeMtProviderHealth: (providerId: string) =>
+    requestJson<MtProvidersResponse["providers"][number]["health"]>(
+      `/api/v1/mt/providers/${providerId}/health`,
+      { method: "POST" }
+    ),
+
+  translateSegmentMt: (
+    segmentId: string,
+    payload: { provider_id?: string; model_id?: string } = {}
+  ) =>
+    requestJson<MtTranslateResponse>(`/api/v1/segments/${segmentId}/mt/translate`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  batchTranslateMt: (
+    documentId: string,
+    payload: {
+      segment_ids?: string[];
+      provider_id?: string;
+      model_id?: string;
+      mode?: "suggest" | "apply_drafts";
+      overwrite_drafts?: boolean;
+      limit?: number;
+    } = {}
+  ) =>
+    requestJson<MtBatchResponse>(`/api/v1/documents/${documentId}/mt/batch`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getProjectMtConfig: (projectId: string) =>
+    requestJson<ProjectMtConfigDto>(`/api/v1/projects/${projectId}/mt-config`),
+
+  updateProjectMtConfig: (
+    projectId: string,
+    payload: { provider_id: string | null; model_id?: string | null; enabled: boolean }
+  ) =>
+    requestJson<ProjectMtConfigDto>(`/api/v1/projects/${projectId}/mt-config`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
 
   findAndReplaceDocument: (
     documentId: string,

@@ -115,6 +115,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
   // Active segment & editing state
   const [activeSegmentId, setActiveSegmentId] = useState<string | null>(null);
   const [draftText, setDraftText] = useState("");
+  const [draftOrigin, setDraftOrigin] = useState<"human" | "mt">("human");
   const [saveState, setSaveState] = useState<ActiveSaveState>("saved");
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [infoBanner, setInfoBanner] = useState<string | null>(null);
@@ -175,6 +176,10 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
   const lastAutosavedAttemptRef = useRef<string>("");
 
   const activeSegment = segments.find((s) => s.id === activeSegmentId) || null;
+  // A new active segment always starts with a human-origin draft.
+  useEffect(() => {
+    setDraftOrigin("human");
+  }, [activeSegmentId]);
 
   const inspectRecoverableDraft = useCallback(
     (seg: SegmentDto) => {
@@ -324,6 +329,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
   const updateDraftWithLocalBackup = useCallback(
     (nextText: string) => {
       setDraftText(nextText);
+      setDraftOrigin("human");
       setSaveState("dirty");
       if (activeSegment) {
         if (nextText === activeSegment.target_text) {
@@ -338,6 +344,15 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
       }
     },
     [activeSegment, documentId]
+  );
+
+  const updateDraftFromMt = useCallback(
+    (nextText: string) => {
+      updateDraftWithLocalBackup(nextText);
+      // Overrides the human reset above: the pending draft came from an MT suggestion.
+      setDraftOrigin("mt");
+    },
+    [updateDraftWithLocalBackup]
   );
 
   const persistActiveSegment = useCallback(
@@ -375,7 +390,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
             status: requestedStatus,
             based_on_revision_no: baseRevNo,
             idempotency_key: makeIdempotencyKey(activeSegment.id, baseRevNo),
-            origin: "human",
+            origin: draftOrigin,
             propagate_repetitions: requestedStatus === "confirmed" && propagateReps,
           });
           savedSegment = res.segment;
@@ -406,6 +421,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
         const refreshedDoc = await api.getDocument(documentId);
         setDocMeta(refreshedDoc);
         setSaveState(savedSegment.has_blocking_qa ? "qa_blocked" : "saved");
+        setDraftOrigin("human");
         void refreshActiveAssistance();
 
         if (advanceOnSuccess) {
@@ -476,6 +492,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
     [
       activeSegment,
       draftText,
+      draftOrigin,
       trackChangesMode,
       canReview,
       propagateReps,
@@ -1529,6 +1546,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
           }
           onRefreshAssistance={refreshActiveAssistance}
           onApplyTmTranslation={updateDraftWithLocalBackup}
+          onApplyMtSuggestion={updateDraftFromMt}
           onInsertTermText={insertAtCursor}
           onJumpToSegmentId={(segId) => {
             const found = segments.find((s) => s.id === segId);

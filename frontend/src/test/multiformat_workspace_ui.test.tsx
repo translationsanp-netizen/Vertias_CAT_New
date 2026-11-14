@@ -342,6 +342,7 @@ describe("Multi-Format Workspace, Preview, and Export UI", () => {
         documentFilename="budget.xlsx"
         currentRole="translator"
         onApplyTmTranslation={() => undefined}
+          onApplyMtSuggestion={() => undefined}
         onInsertTermText={() => undefined}
         onJumpToSegmentId={() => undefined}
         onDocumentMutated={async () => undefined}

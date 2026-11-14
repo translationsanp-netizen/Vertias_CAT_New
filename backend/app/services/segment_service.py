@@ -700,6 +700,26 @@ def save_segment_target(
             recovery_hint="Add a segment comment requesting a reviewer or PM to unlock this segment.",
         )
 
+    # Phase 5 guard: machine-translation suggestions may never overwrite approved
+    # human translations (confirmed/reviewed/locked). This applies to any save that
+    # declares origin='mt', including frontend suggestion acceptance.
+    if origin == "mt" and seg.status in {"confirmed", "reviewed", "locked"}:
+        session.rollback()
+        raise CatDomainError(
+            DiagnosticErrorCode.MT_OVERWRITE_PROTECTED,
+            (
+                f"Segment #{seg.ordinal} is '{seg.status}' (approved human translation) "
+                "and cannot be overwritten by a machine-translation suggestion."
+            ),
+            stage=ProcessingStage.PERSIST_MODEL,
+            http_status=409,
+            recovery_hint=(
+                "Edit the segment manually as a human revision, or ask a reviewer to "
+                "reopen it before applying MT."
+            ),
+            diagnostics={"segment_id": seg.id, "status": seg.status, "origin": "mt"},
+        )
+
     # 1. Idempotency check
     existing_idem = next(
         (r for r in seg.revisions if r.idempotency_key == idempotency_key),

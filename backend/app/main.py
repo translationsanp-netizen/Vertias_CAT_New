@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session, selectinload
 from starlette.background import BackgroundTask
 
 from app.api.enterprise_routes import build_enterprise_router, parse_iso_datetime
+from app.api.mt_routes import build_mt_router
 from app.api.schemas import (
     CreateConceptRequest,
     CreateProjectRequest,
@@ -129,6 +130,7 @@ from app.services.ocr_worker_client import (
     OcrWorkerClientProtocol,
     build_ocr_worker_client,
 )
+from app.services.mt_service import MtGatewayRuntime
 from app.services.pdf_service import (
     get_pdf_document_state,
     reprocess_pdf_document_with_ocr,
@@ -1627,6 +1629,18 @@ def create_app(
             artifact_store=artifact_store,
             get_db=get_db,
             get_actor=get_actor,
+        )
+    )
+
+    # Phase 5 — Enterprise MT/LLM gateway (provider registry, cache, breaker)
+    mt_gateway = MtGatewayRuntime.build(settings)
+    app.state.mt_gateway = mt_gateway
+    app.include_router(
+        build_mt_router(
+            settings=settings,
+            get_db=get_db,
+            get_actor=get_actor,
+            gateway=mt_gateway,
         )
     )
 
