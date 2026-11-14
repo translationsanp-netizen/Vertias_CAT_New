@@ -27,18 +27,21 @@ jobs:
           cache: pip
           cache-dependency-path: backend/pyproject.toml
 
-      - name: Install backend, OCR worker and sidecar packages
-        run: python -m pip install --quiet -e "backend[dev]" -e ocr_worker -e sidecar
+      # scripts/verify_migrations.sh expects the repository-standard backend/.venv.
+      - name: Create backend/.venv and install packages
+        run: |
+          python -m venv backend/.venv
+          backend/.venv/bin/pip install --quiet -e "backend[dev]" -e ocr_worker -e sidecar
 
       - name: MT gateway suites (provider registry, security, workflow)
         run: |
-          cd backend && python -m pytest -v \
+          cd backend && ./.venv/bin/pytest -v \
             tests/unit/test_mt_provider_registry.py \
             tests/security/test_mt_gateway_security.py \
             tests/integration/test_mt_gateway_workflow.py
 
       - name: Full backend suite (unit, security, integration, e2e, PostgreSQL 16.2)
-        run: cd backend && python -m pytest -q
+        run: cd backend && ./.venv/bin/pytest -q
 
       - name: Verify reversible migration chain (0016 head)
         run: ./scripts/verify_migrations.sh
