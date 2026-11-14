@@ -41,7 +41,23 @@ jobs:
             tests/integration/test_mt_gateway_workflow.py
 
       - name: Full backend suite (unit, security, integration, e2e, PostgreSQL 16.2)
-        run: cd backend && ./.venv/bin/pytest -q
+        run: |
+          set -o pipefail
+          cd backend && ./.venv/bin/pytest -q 2>&1 | tee /tmp/backend-pytest.log
+
+      # Surface failing test ids as check-run annotations (raw job logs are not
+      # always retrievable through the API from restricted environments).
+      - name: Annotate backend failures
+        if: failure()
+        run: |
+          if [ -f /tmp/backend-pytest.log ]; then
+            fails=$(grep -E '^(FAILED|ERROR) ' /tmp/backend-pytest.log | head -n 40 | paste -sd ';' - || true)
+            if [ -n "$fails" ]; then
+              echo "::error::Backend suite failing tests: $fails"
+            else
+              echo "::error::Backend suite failed without a FAILED summary; inspect the job log."
+            fi
+          fi
 
       - name: Verify reversible migration chain (0016 head)
         run: ./scripts/verify_migrations.sh
@@ -68,7 +84,21 @@ jobs:
         run: npm --prefix frontend run typecheck
 
       - name: Frontend test suite
-        run: npm --prefix frontend test -- --run
+        run: |
+          set -o pipefail
+          npm --prefix frontend test -- --run 2>&1 | tee /tmp/frontend-test.log
+
+      - name: Annotate frontend failures
+        if: failure()
+        run: |
+          if [ -f /tmp/frontend-test.log ]; then
+            fails=$(grep -E 'FAIL |✗ |Failed Tests' /tmp/frontend-test.log | head -n 40 | paste -sd ';' - || true)
+            if [ -n "$fails" ]; then
+              echo "::error::Frontend suite failing tests: $fails"
+            else
+              echo "::error::Frontend suite failed; inspect the job log."
+            fi
+          fi
 
       - name: Production build
         run: npm --prefix frontend run build
