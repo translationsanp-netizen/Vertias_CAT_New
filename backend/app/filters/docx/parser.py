@@ -72,6 +72,12 @@ class ExtractedSegmentData:
     word_count: int
     char_count: int
     tags: list[TagSpec]
+    # Optional target shipped inside the source file itself (e.g. XLIFF <target>).
+    # When set, ingest persists it as revision 1 with `initial_origin` (never used
+    # for version-to-version leverage carry-over, which keeps origin='leverage').
+    initial_target: str = ""
+    initial_origin: str = ""
+    initial_status: str = ""
 
 
 @dataclass

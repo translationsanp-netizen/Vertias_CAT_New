@@ -382,11 +382,11 @@ def test_idml_reupload_carries_segments_by_natural_key(tmp_path: Path) -> None:
 
 
 def test_idml_multiformat_regressions_still_pass(tmp_path: Path) -> None:
-    """Guard: enabling IDML did not change detection of the existing format set."""
+    """Guard: enabling IDML/XLIFF did not change detection of the existing format set."""
     from app.filters.detector import EXTENSION_TO_FORMAT, SUPPORTED_DOCUMENT_FORMATS
 
     assert set(SUPPORTED_DOCUMENT_FORMATS) == {
-        "docx", "xlsx", "pptx", "html", "xml", "md", "json", "pdf", "idml",
+        "docx", "xlsx", "pptx", "html", "xml", "md", "json", "pdf", "idml", "xliff",
     }
     assert EXTENSION_TO_FORMAT[".idml"] == "idml"
     for ext in (".docx", ".xlsx", ".pptx", ".html", ".xml", ".md", ".json", ".pdf"):

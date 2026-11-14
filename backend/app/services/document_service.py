@@ -183,6 +183,7 @@ def ingest_document_into_project(
             staged.temp_path,
             safe_filename,
             source_locale=project.source_locale,
+            target_locale=project.target_locale,
             segmentation_profile_version=project.segmentation_profile_version,
             extraction_options=extraction_options,
             settings=settings,
@@ -292,6 +293,7 @@ def ingest_document_into_project(
         seg_rows: list[Segment] = []
         tag_rows: list[InlineTag] = []
         rev_rows: list[SegmentRevision] = []
+        qa_rows: list[QaFinding] = []
 
         for nd_data in parsed.nodes:
             node_id = str(uuid.uuid4())
@@ -322,12 +324,47 @@ def ingest_document_into_project(
                 init_target = ""
                 init_plain = ""
                 init_status = "untranslated"
+                init_origin = "leverage"
+                init_comment = f"Carried over from v{next_version_no - 1}"
                 if matched_prior is not None and not matched_prior.has_blocking_qa:
                     init_rev = 1
                     init_target = matched_prior.current_target_text
                     init_plain = matched_prior.current_target_plain
                     init_status = matched_prior.status
                     carried_over_count += 1
+                elif getattr(seg_data, "initial_target", ""):
+                    # Target shipped inside the source file (XLIFF <target>): stored as
+                    # revision 1 with the parser-provided origin ('import'), gated by the
+                    # same structural/terminology QA used for human saves.
+                    init_rev = 1
+                    init_target = seg_data.initial_target
+                    init_status = seg_data.initial_status or "translated"
+                    init_origin = seg_data.initial_origin or "import"
+                    init_comment = f"Imported from source file ({sfv.logical_filename})"
+                    init_plain = render_plain_text(
+                        init_target,
+                        {t.tag_code: t for t in seg_data.tags if t.kind != "close"},
+                    )
+                    term_hits_for_qa = _recognize_terms_for_segment_data(
+                        session, project, seg_data, sfv
+                    )
+                    qa_issues_for_import = evaluate_segment_qa(
+                        source_text=seg_data.source_text,
+                        source_plain=seg_data.source_plain,
+                        target_text=init_target,
+                        source_tags=list(seg_data.tags),
+                        source_locale=sfv.source_locale,
+                        target_locale=sfv.target_locale,
+                        recognized_terms=term_hits_for_qa,
+                        require_non_empty=False,
+                        qa_settings=project.qa_settings_json,
+                    )
+                    imported_blocking = any(
+                        i.severity == "error" for i in qa_issues_for_import
+                    )
+                    imported_warn = sum(
+                        1 for i in qa_issues_for_import if i.severity == "warning"
+                    )
 
                 seg_id = str(uuid.uuid4())
                 seg_rows.append(
@@ -352,8 +389,14 @@ def ingest_document_into_project(
                         current_revision_no=init_rev,
                         current_target_text=init_target,
                         current_target_plain=init_plain,
-                        has_blocking_qa=False,
-                        qa_warning_count=0,
+                        has_blocking_qa=(
+                            imported_blocking
+                            if (init_rev == 1 and init_origin == "import")
+                            else False
+                        ),
+                        qa_warning_count=(
+                            imported_warn if (init_rev == 1 and init_origin == "import") else 0
+                        ),
                         updated_at=now_ts,
                     )
                 )
@@ -374,6 +417,7 @@ def ingest_document_into_project(
                     )
 
                 if init_rev == 1:
+                    is_import = init_origin == "import"
                     rev_rows.append(
                         SegmentRevision(
                             id=str(uuid.uuid4()),
@@ -384,13 +428,35 @@ def ingest_document_into_project(
                             target_plain=init_plain,
                             tag_snapshot_json=extract_tag_tokens_snapshot(init_target),
                             status=init_status,
-                            origin="leverage",
+                            origin=init_origin,
                             author_id=actor.user_id,
-                            idempotency_key=f"leverage:{sfv.id}:{seg_id}",
-                            comment=f"Carried over from v{next_version_no - 1}",
+                            idempotency_key=(
+                                f"import:{sfv.id}:{seg_id}"
+                                if is_import
+                                else f"leverage:{sfv.id}:{seg_id}"
+                            ),
+                            comment=init_comment,
                             created_at=now_ts,
                         )
                     )
+                    if is_import:
+                        for iss in qa_issues_for_import:
+                            qa_rows.append(
+                                QaFinding(
+                                    id=str(uuid.uuid4()),
+                                    document_id=doc_model.id,
+                                    segment_id=seg_id,
+                                    revision_no=1,
+                                    rule_id=iss.rule_id,
+                                    severity=iss.severity,
+                                    scope=iss.scope,
+                                    can_override=iss.can_override,
+                                    overridden=False,
+                                    message=iss.message,
+                                    details_json=iss.details,
+                                    created_at=now_ts,
+                                )
+                            )
 
         for start_i in range(0, len(node_rows), 250):
             session.add_all(node_rows[start_i : start_i + 250])
@@ -403,6 +469,10 @@ def ingest_document_into_project(
             session.flush()
         for start_i in range(0, len(rev_rows), 250):
             session.add_all(rev_rows[start_i : start_i + 250])
+            session.flush()
+
+        for start_i in range(0, len(qa_rows), 250):
+            session.add_all(qa_rows[start_i : start_i + 250])
             session.flush()
 
         job = ProcessingJob(
@@ -706,6 +776,24 @@ def serialize_project_summary(
     actor: ActorContext | None = None,
 ) -> dict[str, Any]:
     return serialize_project_summaries_batch(session, [project], actor=actor)[0]
+
+
+def _recognize_terms_for_segment_data(
+    session: Session,
+    project: Project,
+    seg_data: Any,
+    sfv: SourceFileVersion,
+) -> list[Any]:
+    """Terminology recognition for parser-provided initial targets (XLIFF import)."""
+    cascade = get_project_termbase_cascade(session, project)
+    if not cascade:
+        return []
+    return build_termbase_matcher(
+        session,
+        termbase_ids=[b.termbase.id for b in cascade],
+        source_locale=sfv.source_locale,
+        target_locale=sfv.target_locale,
+    ).recognize(seg_data.source_plain)
 
 
 def get_documents_details_batch(
@@ -1194,6 +1282,7 @@ def export_document_native(
                 (s.ordinal_in_node, s.current_revision_no, s.source_text, s.current_target_text)
                 for s in segs_by_node.get(nd.id, [])
             ],
+            statuses=[s.status for s in segs_by_node.get(nd.id, [])],
         )
         for nd in nodes
     ]
@@ -1256,7 +1345,13 @@ def export_document_native(
         "validation": summary.validation_report,
     }
 
-    job_type_name = f"export_{summary.export_format}"
+    # XLIFF deliverables use export_format='xliff12' (delivery constraint) while the
+    # job taxonomy uses the long-standing 'export_xliff' job type.
+    job_type_name = (
+        "export_xliff"
+        if summary.export_format == "xliff12"
+        else f"export_{summary.export_format}"
+    )
     audit_action_name = (
         "document.exported_docx"
         if summary.export_format == "docx"

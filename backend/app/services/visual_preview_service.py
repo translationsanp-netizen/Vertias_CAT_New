@@ -152,6 +152,25 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, dict[str, Any]] = {
             "Rejected before sidecar invocation to prevent misleading layout representation or XSLT/entity processing.",
         ],
     },
+    "xliff": {
+        "format": "xliff",
+        "support_status": "unsupported",
+        "supported": False,
+        "canonical_extension": ".xlf",
+        "pdf_export_filter": None,
+        "adapter_id": None,
+        "fidelity_tier": None,
+        "fidelity_label": "Unsupported for Tier-2 Visual Rendering (Tier-1 Structural Preview Active)",
+        "honest_explanation": (
+            "XLIFF 1.2 is a bilingual interchange container (trans-units with source/"
+            "target text), not a paginated page-layout document. LibreOffice cannot "
+            "render meaningful pages from it, so no page preview is fabricated; use "
+            "Tier-1 Structural Preview to inspect sources, targets, states and inline codes."
+        ),
+        "security_notes": [
+            "XLIFF imports are hardened XML (XXE/DTD/entity/depth/size guards) before parsing.",
+        ],
+    },
     "idml": {
         "format": "idml",
         "support_status": "unsupported",

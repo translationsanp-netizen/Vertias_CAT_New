@@ -30,7 +30,7 @@ _STATUS_TO_XLIFF_STATE = {
 }
 
 
-def _populate_xliff_inline(
+def populate_xliff_inline(
     container: etree._Element,
     tagged_text: str,
     protected_lookup: dict[str, str],
@@ -95,7 +95,7 @@ def export_document_xliff12(
             if t.protected_text
         }
         src_el = etree.SubElement(tu, "source")
-        _populate_xliff_inline(src_el, seg.source_text, protected_lookup)
+        populate_xliff_inline(src_el, seg.source_text, protected_lookup)
 
         tgt_el = etree.SubElement(
             tu,
@@ -103,7 +103,7 @@ def export_document_xliff12(
             state=_STATUS_TO_XLIFF_STATE.get(seg.status, "needs-translation"),
         )
         if seg.current_revision_no > 0 and seg.current_target_text:
-            _populate_xliff_inline(tgt_el, seg.current_target_text, protected_lookup)
+            populate_xliff_inline(tgt_el, seg.current_target_text, protected_lookup)
 
         crumb = breadcrumbs_by_node_id.get(seg.node_id, "")
         if crumb:
