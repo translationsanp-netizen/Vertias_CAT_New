@@ -210,21 +210,23 @@ def validate_zip_archive_safety(archive_path: Path, filename: str, settings: Set
             diagnostics={"filename": filename},
         )
 
-    if header.startswith(PDF_MAGIC) or ext in {".pdf", ".xlsx", ".pptx", ".idml", ".rtf", ".odt"}:
+    # NOTE: `.idml` intentionally NOT rejected here — IDML is a ZIP package validated
+    # by this same generic entry-safety check before format-specific inspection.
+    if header.startswith(PDF_MAGIC) or ext in {".pdf", ".xlsx", ".pptx", ".rtf", ".odt"}:
         raise CatDomainError(
             DiagnosticErrorCode.UNSUPPORTED_FORMAT_V1,
             f"Format '{ext or 'pdf'}' is outside the standalone DOCX validator scope.",
             stage=ProcessingStage.FORMAT_DETECT,
-            recovery_hint="Upload a valid .docx document or use the multi-format ingestion pipeline.",
+            recovery_hint="Upload a valid .docx or .idml document, or use the matching multi-format ingestion path.",
             diagnostics={"filename": filename, "extension": ext},
         )
 
     if not header.startswith(ZIP_MAGICS):
         raise CatDomainError(
             DiagnosticErrorCode.EXTENSION_SIGNATURE_MISMATCH,
-            "Uploaded file does not have a valid OOXML/ZIP binary signature.",
+            "Uploaded file does not have a valid ZIP-based package signature.",
             stage=ProcessingStage.FORMAT_DETECT,
-            recovery_hint="Ensure the file is a genuine .docx document and has not been renamed from another format.",
+            recovery_hint="Ensure the file is a genuine .docx or .idml package and has not been renamed from another format.",
             diagnostics={"filename": filename, "extension": ext},
         )
 

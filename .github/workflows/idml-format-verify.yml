@@ -1,0 +1,48 @@
+name: IDML (InDesign) Format Verification
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  idml-filter-verify:
+    name: IDML Filter Security, Round-Trip & Migration Chain
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      # scripts/verify_migrations.sh expects the repository-standard backend/.venv.
+      - name: Create backend/.venv and install packages
+        run: |
+          python -m venv backend/.venv
+          backend/.venv/bin/pip install --quiet -e "backend[dev]" -e ocr_worker -e sidecar
+
+      - name: IDML security + end-to-end workflow suites
+        run: |
+          cd backend && ./.venv/bin/pytest -v \
+            tests/security/test_idml_package_security.py \
+            tests/integration/test_idml_indesign_workflow.py
+
+      - name: Multi-format regression spot-check (detector + visual capability parity)
+        run: |
+          cd backend && ./.venv/bin/pytest -q \
+            tests/integration/test_phase3_visual_rendering_sidecar.py
+
+      - name: Verify reversible migration chain (0017 head)
+        run: ./scripts/verify_migrations.sh

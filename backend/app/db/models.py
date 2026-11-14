@@ -1271,7 +1271,7 @@ class ProcessingJob(Base):
     __tablename__ = "processing_jobs"
     __table_args__ = (
         CheckConstraint(
-            "job_type IN ('ingest','export_docx','export_document','export_xlsx','export_pptx','export_html','export_xml','export_md','export_json','export_pdf_translated_docx','export_xliff','tm_import','term_import','render_preview','pdf_ocr_reprocess')",
+            "job_type IN ('ingest','export_docx','export_document','export_xlsx','export_pptx','export_html','export_xml','export_md','export_json','export_pdf_translated_docx','export_idml','export_xliff','tm_import','term_import','render_preview','pdf_ocr_reprocess')",
             name="ck_jobs_type",
         ),
         CheckConstraint(
@@ -1444,7 +1444,7 @@ class ExportDelivery(Base):
     __tablename__ = "export_deliveries"
     __table_args__ = (
         CheckConstraint(
-            "export_format IN ('docx','xlsx','pptx','html','xml','md','json','pdf_translated_docx','xliff12')",
+            "export_format IN ('docx','xlsx','pptx','html','xml','md','json','idml','pdf_translated_docx','xliff12')",
             name="ck_deliveries_format",
         ),
         Index("ix_deliveries_project_created", "project_id", "created_at"),

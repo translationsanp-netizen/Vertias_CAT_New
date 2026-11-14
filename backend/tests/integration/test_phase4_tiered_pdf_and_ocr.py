@@ -1009,7 +1009,7 @@ def test_non_regression_coexistence_with_phase2_formats_and_phase3_visual_previe
             json={"name": "Multi-Format Coexistence Project", "source_locale": "en-US", "target_locale": "fa-AF"},
         ).json()["id"]
 
-        # Phase 3 visual rendering capability matrix remains strictly optional & covers all 7 native formats
+        # Phase 3 visual rendering capability matrix remains strictly optional & covers all 8 native formats
         from app.services.visual_preview_service import VISUAL_FORMAT_CAPABILITY_MATRIX
 
         assert set(VISUAL_FORMAT_CAPABILITY_MATRIX.keys()) == {
@@ -1020,6 +1020,7 @@ def test_non_regression_coexistence_with_phase2_formats_and_phase3_visual_previe
             "xml",
             "md",
             "json",
+            "idml",
         }
 
         uploaded: dict[str, dict] = {}

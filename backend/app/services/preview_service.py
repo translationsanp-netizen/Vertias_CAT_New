@@ -191,6 +191,12 @@ def build_verified_document_preview(
             "Tier 1 — Verified Structured JSON Key/Pointer Preview: Renders RFC 6901 JSON Pointer paths, "
             "developer descriptions, and protected placeholders backed by SHA-256-verified JSON source."
         ),
+        "idml": (
+            "Tier 1 — Verified InDesign IDML Story Preview: Renders story/paragraph/character-style "
+            "runs, hyperlink anchors, table cells, and protected fields from the SHA-256-verified "
+            "IDML package. Authoritative page layout exists only inside Adobe InDesign — run "
+            "InDesign-side preflight on exported packages before release."
+        ),
         "pdf": (
             "Tier 1 — Verified PDF Extraction & Provenance Preview: Renders extracted page blocks, headings, "
             "evidenced tables, native/OCR/hybrid provenance, OCR confidence scores, and RTL reading order "
