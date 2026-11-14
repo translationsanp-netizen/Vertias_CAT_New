@@ -54,10 +54,15 @@ export const TmManagementView: React.FC<{ currentRole: UserRole }> = ({
   const canEditEntry = canManageResources;
 
   const loadTms = useCallback(async () => {
-    const res = await api.listTms();
-    setTms(res.items);
-    if (!selectedTmId && res.items.length > 0) {
-      setSelectedTmId(res.items[0].id);
+    try {
+      const res = await api.listTms();
+      setTms(res.items);
+      if (!selectedTmId && res.items.length > 0) {
+        setSelectedTmId(res.items[0].id);
+      }
+    } catch {
+      // Keep the current list on transient load failures (mirrors loadEntries) and
+      // never let a late/stray request surface as an unhandled rejection.
     }
   }, [selectedTmId]);
 
