@@ -15,7 +15,8 @@ ruamel.yaml where comments matter"*), reusing the proven JSON filter architectur
 Upload (.yml/.yaml)
   → detector (backend/app/filters/detector.py)
       UTF-8 validation + hardened load (syntax, duplicate keys, alias cap,
-      tag whitelist, depth/node limits, mapping root) — fail closed with YAML_* codes
+      alias-cycle rejection pre-composition, tag whitelist, depth/node limits,
+      mapping root) — fail closed with YAML_* codes
   → parser (backend/app/filters/yaml_filter/parser.py)
       profile detection (rails | vue) + known non-localization signature rejection
       one CAT node per translatable string leaf; identity = /{locale}/key.path
@@ -23,10 +24,11 @@ Upload (.yml/.yaml)
       JSON-filter inline-tag converter reused for HTML/React-style markup
   → existing CAT pipeline (editor, QA, TM, terminology, MT, revisions)
   → exporter (backend/app/filters/yaml_filter/exporter.py) — round-trip skeleton
-      zero-change export = original bytes (byte-for-byte, comments included)
+      zero-change export = original bytes (byte-for-byte, comments/BOM included)
       translated export mutates ONLY targeted leaf strings in the ruamel
-      round-trip tree; comments, key order, anchors/aliases, arrays, non-string
-      values and locale roots are preserved; post-export skeleton validation
+      round-trip tree; copy-on-write detachment isolates alias paths; comments,
+      key order, arrays, non-string values and locale roots are preserved;
+      post-export skeleton validation + per-translated-path value verification
 ```
 
 Key invariants:
@@ -42,6 +44,11 @@ Key invariants:
 - **No silent loss**: untranslated keys keep their original values; arrays, non-string
   scalars (numbers/bools/null) and empty strings are preserved and counted; unknown
   structures fail closed or are explicitly warned.
+- **Alias isolation**: a translated key path never overwrites a sibling path that
+  shares the same YAML alias/merge node (copy-on-write path detachment, §2.1).
+- **BOM fidelity**: a source UTF-8 BOM is re-emitted as the real `EF BB BF` bytes on
+  translated export, and the original bytes are returned unchanged on zero-change
+  export.
 
 ## 2. Supported profiles & compatibility boundaries
 
@@ -74,6 +81,33 @@ Key invariants:
 - QA integration: missing/altered placeholders surface as blocking
   `placeholder.mismatch` findings and gate export (`EXPORT_BLOCKED_BY_QA`).
 
+### Anchors, aliases & merge keys
+- **Acyclic aliases** (`&anchor` / `*alias`) and **merge keys** (`<<: *anchor`) are
+  supported. Every key path that reaches a shared value is extracted as its own CAT
+  node (`shared_block.greeting` and `aliased_block.greeting` are distinct segments),
+  and merge-key targets are readable leaves.
+- **Export is copy-on-write.** ruamel resolves aliases to *shared* mapping objects, so
+  assigning a translation through one alias path would otherwise rewrite every other
+  path sharing that node. Before a leaf is written, the shallowest shared mapping on
+  that path is replaced with a private copy (path detachment), so sibling alias paths
+  keep their original values. This is verified after export by skeleton identity **and**
+  by reading back every translated key path (`translated_values_verified`).
+- **Detaching materializes the alias.** The output then contains an explicit copy at
+  the translated location instead of `*anchor`; those locations are listed in
+  `validation.materialized_alias_paths`. Alias preservation is never claimed for a
+  materialized path. Alias/anchor pairs that are not on a translated path stay
+  aliased (and zero-change export stays byte-identical).
+- **Cyclic aliases are rejected before composition.** A self-referencing anchor
+  (`en: &messages {greeting: Hello, self: *messages}`) makes the value graph infinite.
+  ruamel's round-trip constructor does not raise on such a graph — it silently
+  substitutes `None` for the recursive node, which would become silent data loss on
+  export. The loader therefore scans the YAML *event stream* before composing and
+  rejects any alias that resolves to an anchor still open on the traversal stack:
+  `YAML_UNSUPPORTED_STRUCTURE`, reason `cyclic_alias_reference`, with `key_path`,
+  `ancestor_key_path`, `anchor`, `line`/`column` and a recovery hint. Detection is
+  iterative (no `RecursionError` reliance, no interpreter recursion limit) and all
+  acyclic aliases keep working.
+
 ### Intentional limitations
 - Bare 3-letter ISO-639-3 locale roots without a region subtag (e.g. `hsb:`) are
   treated as Vue dictionary keys, not Rails roots (use ISO 639-1 / region forms).
@@ -92,7 +126,9 @@ Key invariants:
 | --- | --- |
 | Arbitrary object construction (`!!python/...`) | ruamel round-trip loader never constructs Python objects; tag whitelist rejects explicit custom tags → `YAML_UNSUPPORTED_TAG` with key path |
 | Duplicate keys (silent data loss) | `allow_duplicate_keys=False` → `YAML_DUPLICATE_KEY` with line number |
-| Alias/anchor expansion bombs | Event-level alias-token cap (`max_yaml_aliases`, default 1000) **before** composition + memoized tree walk (shared/cyclic references walked once) + ruamel's shared-reference resolution (verified against a nested-doubling bomb — no exponential materialization) |
+| Alias/anchor expansion bombs | Event-level alias-token cap (`max_yaml_aliases`, default 1000) **before** composition + memoized tree walk + ruamel's shared-reference resolution (verified against a nested-doubling bomb — no exponential materialization) |
+| Cyclic aliases (infinite value graph, silent `null` substitution) | Event-stream pre-composition cycle rejection → `YAML_UNSUPPORTED_STRUCTURE` / `cyclic_alias_reference` with key path, ancestor path, anchor and line/column |
+| Alias/merge path cross-writes on export | Copy-on-write path detachment + skeleton identity + per-path translated-value verification → `EXPORT_PACKAGE_VALIDATION_FAILED` if isolation ever fails |
 | Depth / node bombs | `max_yaml_depth` (64) and `max_yaml_nodes` (100 000) → `YAML_LIMIT_EXCEEDED` with reason + key path |
 | Non-string keys, non-mapping root, empty docs | `YAML_UNSUPPORTED_STRUCTURE` with structured diagnostics |
 | Mis-uploaded config files | Kubernetes / Docker Compose / GitHub Actions signatures → `UNSUPPORTED_FORMAT_V1` with the reason |
@@ -104,7 +140,7 @@ are synthetic (zero customer data).
 ## 4. Testing & evidence
 
 ```bash
-# YAML suites (22 tests: 16 security + 6 workflow)
+# YAML suites (38 tests: 21 security + 17 workflow)
 cd backend && ./.venv/bin/pytest \
   tests/security/test_yaml_import_security.py \
   tests/integration/test_yaml_localization_workflow.py -v
@@ -127,6 +163,13 @@ skeleton verification, determinism and re-import; QA placeholder gate; MT gatewa
 delivery `yaml` + job `export_document` persistence; and the full adversarial matrix
 (malformed, duplicates, custom tags, non-string keys, list root, alias/depth/node bombs,
 k8s/compose/workflow signatures, ambiguous profiles, unbalanced ICU, empty documents).
+Alias/BOM coverage: direct, indirect, sequence and deep (depth-40) cyclic aliases are
+rejected with the expected key/ancestor paths and no `RecursionError`; acyclic aliases,
+multi-root aliased locales and merge keys still load; two alias paths translated with
+different values stay independent (and untouched alias pairs stay aliased); export
+fails closed if detachment is bypassed; and translated exports are asserted on **real
+bytes** — `EF BB BF` present with BOM (plain and CRLF variants), absent without, BOM
+no-change export byte-identical, and every output re-imported.
 
 ## 5. Migration
 

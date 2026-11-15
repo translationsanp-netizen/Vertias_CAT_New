@@ -27,6 +27,10 @@ Translation integrity:
   translated, values are extracted with their full key path as context.
 - Arrays, non-string scalars (numbers/bools/null) and empty strings are preserved
   untouched and explicitly counted (arrays additionally warned once per document).
+- Anchors/aliases: acyclic shared aliases (and merge keys) are extracted once per
+  key path and stay supported. Cyclic alias graphs are rejected by the hardened
+  loader (`YAML_UNSUPPORTED_STRUCTURE`, reason `cyclic_alias_reference`) *before*
+  this extraction walk runs, so `_walk` can never recurse unboundedly.
 - Pashto, Afghan Dari and Arabic leaves flow through the shared Unicode-safe SRX
   segmenter with zero string reversal.
 """

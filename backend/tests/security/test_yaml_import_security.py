@@ -1,10 +1,11 @@
 """YAML localization import security suite — untrusted-input boundaries.
 
 Covers malformed syntax, duplicate keys, custom/unsafe tags, non-string keys,
-root-shape violations, alias/depth/node limits, known non-localization signatures
-(Kubernetes/Compose/GitHub Actions), ambiguous locale profiles, malformed ICU
-messages, empty documents, and an API-level upload control. All fixtures are
-synthetic (zero customer data).
+root-shape violations, alias/depth/node limits, cyclic alias graphs (direct,
+indirect, through sequences, and deep), acyclic shared aliases, known
+non-localization signatures (Kubernetes/Compose/GitHub Actions), ambiguous locale
+profiles, malformed ICU messages, empty documents, and an API-level upload control.
+All fixtures are synthetic (zero customer data).
 """
 
 from __future__ import annotations
@@ -20,18 +21,25 @@ from app.filters.registry import parse_document_package
 from app.main import create_app
 from tests.fixtures.yaml_factory import (
     alias_bomb_yaml,
+    alias_sibling_yaml,
     ambiguous_roots_yaml,
+    deep_cycle_alias_yaml,
     depth_bomb_yaml,
+    direct_self_alias_yaml,
     docker_compose_yaml,
     duplicate_keys_yaml,
     empty_yaml,
     github_workflow_yaml,
+    indirect_cycle_alias_yaml,
     k8s_manifest_yaml,
     malformed_yaml,
     non_string_keys_yaml,
     python_tag_yaml,
     rails_locale_yaml,
+    rails_shared_alias_yaml,
     root_list_yaml,
+    sequence_cycle_alias_yaml,
+    shared_alias_yaml,
     unbalanced_icu_yaml,
     vue_i18n_yaml,
     wide_map_yaml,
@@ -227,3 +235,107 @@ def test_yaml_api_upload_control_and_unsupported_extension(tmp_path: Path) -> No
         )
         assert res.status_code in (400, 422), res.text
         assert res.json()["error_code"] == "UNSUPPORTED_FORMAT_V1"
+
+
+# ── Anchor/alias correctness & cyclic alias protection ────────────────────────
+#
+# ruamel's round-trip constructor does not raise on a self-referencing alias: it
+# silently substitutes `None` for the recursive node (an infinite graph flattened
+# into a null), which would be silent data loss on export. Cycles are therefore
+# rejected from the YAML event stream *before* composition/extraction, with an
+# actionable, path-qualified diagnostic — never via RecursionError.
+
+
+def test_yaml_rejects_direct_self_referential_alias(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    path = _write(tmp_path, "self_cycle.yml", direct_self_alias_yaml())
+
+    with pytest.raises(CatDomainError) as exc:
+        _parse(path, settings)
+
+    err = exc.value
+    assert err.code == DiagnosticErrorCode.YAML_UNSUPPORTED_STRUCTURE
+    assert err.http_status == 400
+    assert err.stage == ProcessingStage.XML_PARSE
+    diag = err.diagnostics
+    assert diag["reason"] == "cyclic_alias_reference"
+    assert diag["key_path"] == "en/self"
+    assert diag["ancestor_key_path"] == "en"
+    assert diag["anchor"] == "messages"
+    assert isinstance(diag["line"], int) and diag["line"] > 0
+    assert "cyclic alias" in err.message.lower()
+    assert err.recovery_hint
+
+
+@pytest.mark.parametrize(
+    "name,payload,key_path,ancestor_path",
+    [
+        ("indirect_cycle.yml", indirect_cycle_alias_yaml(), "a/b/back", "a"),
+        ("sequence_cycle.yml", sequence_cycle_alias_yaml(), "a/items/0", "a"),
+    ],
+)
+def test_yaml_rejects_indirect_alias_cycles(
+    tmp_path: Path, name: str, payload: bytes, key_path: str, ancestor_path: str
+) -> None:
+    settings = _settings(tmp_path)
+    path = _write(tmp_path, name, payload)
+
+    with pytest.raises(CatDomainError) as exc:
+        _parse(path, settings)
+
+    err = exc.value
+    assert err.code == DiagnosticErrorCode.YAML_UNSUPPORTED_STRUCTURE
+    assert err.diagnostics["reason"] == "cyclic_alias_reference"
+    assert err.diagnostics["key_path"] == key_path
+    assert err.diagnostics["ancestor_key_path"] == ancestor_path
+
+
+def test_yaml_rejects_deep_alias_cycle_without_recursion_error(tmp_path: Path) -> None:
+    """A depth-40 cycle (inside the depth limit) is still rejected cleanly."""
+    settings = _settings(tmp_path)  # default max_yaml_depth=64
+    path = _write(tmp_path, "deep_cycle.yml", deep_cycle_alias_yaml(depth=40))
+
+    with pytest.raises(CatDomainError) as exc:
+        _parse(path, settings)
+
+    err = exc.value
+    assert err.code == DiagnosticErrorCode.YAML_UNSUPPORTED_STRUCTURE
+    assert err.diagnostics["reason"] == "cyclic_alias_reference"
+    assert err.diagnostics["key_path"].startswith("a/k0/k1/")
+    assert err.diagnostics["key_path"].endswith("/back")
+    assert err.diagnostics["ancestor_key_path"] == "a"
+
+
+def test_yaml_allows_acyclic_shared_aliases(tmp_path: Path) -> None:
+    """Shared (non-cyclic) aliases and merge keys remain fully supported."""
+    settings = _settings(tmp_path)
+
+    vue = _parse(_write(tmp_path, "shared_alias.yml", shared_alias_yaml()), settings)
+    paths = [nd.structural_path for nd in vue.nodes]
+    assert len(paths) == len(set(paths)) == 6
+    assert "/en-US/shared_block/greeting" in paths
+    assert "/en-US/aliased_block/greeting" in paths
+    assert vue.stats["yaml"]["alias_count"] == 1
+
+    rails = _parse(
+        _write(tmp_path, "rails_alias.yml", rails_shared_alias_yaml()), settings
+    )
+    # Only the source-matching locale root is extracted; the aliased root is kept.
+    assert rails.stats["yaml"]["profile"] == "rails"
+    assert [nd.structural_path for nd in rails.nodes] == [
+        "/en/greeting",
+        "/en/farewell",
+    ]
+
+    sibling = _parse(
+        _write(tmp_path, "alias_sibling.yml", alias_sibling_yaml()), settings
+    )
+    assert sibling.stats["total_segments"] == 4
+    assert {
+        nd.structural_path for nd in sibling.nodes
+    } == {
+        "/en/primary/greeting",
+        "/en/primary/farewell",
+        "/en/secondary/greeting",
+        "/en/secondary/farewell",
+    }

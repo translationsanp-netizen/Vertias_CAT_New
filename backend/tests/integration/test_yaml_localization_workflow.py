@@ -4,7 +4,10 @@ Covers profile detection, deterministic identity, placeholder/ICU protection,
 RTL (Dari/Pashto/Arabic), array/non-string/empty handling, multi-root Rails
 selection, comment-preserving skeleton export with byte-identical no-op,
 translated round-trip + re-import, QA placeholder gating, MT integration,
-delivery/job persistence, and format-registry regression. All fixtures synthetic.
+delivery/job persistence, and format-registry regression. Also covers alias/merge
+safety on export (copy-on-write path detachment so one translation never overwrites
+a sibling alias path; aliases outside translated paths stay aliased) and real
+UTF-8 BOM bytes on translated output. All fixtures synthetic.
 """
 
 from __future__ import annotations
@@ -13,21 +16,34 @@ import hashlib
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+import pytest
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.db.models import DocumentModel, ExportDelivery, ProcessingJob
-from app.filters.registry import parse_document_package
+from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode
+from app.filters.base import NodeExportInput
+from app.filters.registry import parse_document_package, reconstruct_document_package
+from app.filters.yaml_filter.loader import load_yaml_document
 from app.main import create_app
 from app.services.visual_preview_service import get_backend_visual_format_capability
 from tests.fixtures.yaml_factory import (
+    alias_sibling_yaml,
+    bom_yaml,
     crlf_yaml,
+    merge_keys_yaml,
+    mixed_alias_yaml,
+    nested_merge_keys_yaml,
     rails_locale_yaml,
     rails_mismatched_root_yaml,
     rails_multi_root_yaml,
+    rails_shared_alias_yaml,
+    shared_alias_yaml,
     vue_i18n_yaml,
 )
+
+UTF8_BOM_BYTES = b"\xef\xbb\xbf"
 
 
 def _settings(tmp_path: Path, name: str = "yaml_wf.db") -> Settings:
@@ -418,3 +434,369 @@ def test_yaml_crlf_and_format_regression(tmp_path: Path) -> None:
     assert EXTENSION_TO_FORMAT[".yaml"] == "yaml"
     for ext in (".docx", ".xlsx", ".pptx", ".html", ".xml", ".md", ".json", ".pdf", ".idml", ".xlf"):
         assert ext in EXTENSION_TO_FORMAT
+
+
+def _source_file(tmp_path: Path, name: str, payload: bytes) -> Path:
+    path = tmp_path / name
+    path.write_bytes(payload)
+    return path
+
+
+def _export_inputs(parsed, translations: dict[str, str]) -> list[NodeExportInput]:
+    """Build exporter inputs; `translations` maps structural_path -> target text.
+
+    Segment revision numbers > 0 mark a translated target, mirroring how the
+    document service hands approved targets to the exporters.
+    """
+    inputs: list[NodeExportInput] = []
+    for idx, node in enumerate(parsed.nodes):
+        target = translations.get(node.structural_path, "")
+        inputs.append(
+            NodeExportInput(
+                node_id=f"n{idx}",
+                part_name=node.part_name,
+                structural_path=node.structural_path,
+                locator_json=node.locator_json,
+                segments=[
+                    (
+                        seg.ordinal_in_node,
+                        1 if target else 0,
+                        seg.source_text,
+                        target,
+                    )
+                    for seg in node.segments
+                ],
+            )
+        )
+    return inputs
+
+
+def _export(
+    tmp_path: Path,
+    name: str,
+    payload: bytes,
+    translations: dict[str, str],
+    settings: Settings,
+):
+    src = _source_file(tmp_path, name, payload)
+    parsed = parse_document_package(
+        src, name, source_locale="en-US", target_locale="fa-AF", settings=settings
+    )
+    summary = reconstruct_document_package(
+        src,
+        _export_inputs(parsed, translations),
+        detected_format="yaml",
+        filename=name,
+        target_locale="fa-AF",
+        settings=settings,
+    )
+    return parsed, summary
+
+
+def _reload(data_bytes: bytes, name: str, settings: Settings):
+    return load_yaml_document(data_bytes.decode("utf-8"), name, settings).data
+
+
+def test_yaml_shared_alias_paths_translate_independently(tmp_path: Path) -> None:
+    """One translated alias path must never overwrite its sibling alias path."""
+    settings = _settings(tmp_path, "yaml_alias.db")
+    payload = shared_alias_yaml()
+
+    parsed, summary = _export(
+        tmp_path,
+        "shared.yml",
+        payload,
+        {"/en-US/aliased_block/greeting": "سلام"},
+        settings,
+    )
+    values = _reload(summary.output_bytes, "shared.yml", settings)
+    assert values["aliased_block"]["greeting"] == "سلام"
+    assert values["shared_block"]["greeting"] == "Hello"  # sibling alias untouched
+    assert values["shared_block"]["farewell"] == "Goodbye"
+    assert values["aliased_block"]["farewell"] == "Goodbye"
+    assert summary.validation_report["skeleton_verified"] is True
+    assert summary.validation_report["translated_values_verified"] == 1
+    assert summary.validation_report["materialized_alias_paths"] == ["aliased_block"]
+
+    # Both alias paths, two different translations: still independent.
+    translations = {
+        "/en-US/shared_block/greeting": "Hallo",
+        "/en-US/aliased_block/greeting": "Bonjour",
+    }
+    _, summary2 = _export(tmp_path, "shared.yml", payload, translations, settings)
+    values2 = _reload(summary2.output_bytes, "shared.yml", settings)
+    assert values2["shared_block"]["greeting"] == "Hallo"
+    assert values2["aliased_block"]["greeting"] == "Bonjour"
+    assert values2["shared_block"]["farewell"] == "Goodbye"
+    assert values2["aliased_block"]["farewell"] == "Goodbye"
+    assert set(summary2.validation_report["materialized_alias_paths"]) == {
+        "shared_block",
+        "aliased_block",
+    }
+
+    # Determinism: the same document + translations export identical bytes.
+    _, summary3 = _export(tmp_path, "shared.yml", payload, translations, settings)
+    assert summary3.output_bytes == summary2.output_bytes
+
+    # Re-import: identity paths and segment count round-trip.
+    out_path = _source_file(tmp_path, "shared_out.yml", summary2.output_bytes)
+    reparsed = parse_document_package(
+        out_path,
+        "shared_out.yml",
+        source_locale="en-US",
+        target_locale="fa-AF",
+        settings=settings,
+    )
+    assert {nd.structural_path for nd in reparsed.nodes} == {
+        nd.structural_path for nd in parsed.nodes
+    }
+    assert reparsed.stats["total_segments"] == parsed.stats["total_segments"]
+
+
+def test_yaml_alias_shared_across_locale_roots_is_materialized_safely(
+    tmp_path: Path,
+) -> None:
+    """Translating an aliased source root must not alter the other locale root."""
+    settings = _settings(tmp_path, "yaml_alias_roots.db")
+    payload = rails_shared_alias_yaml()
+
+    parsed, summary = _export(
+        tmp_path, "shared_roots.yml", payload, {"/en/greeting": "Hallo"}, settings
+    )
+    assert [nd.structural_path for nd in parsed.nodes] == ["/en/greeting", "/en/farewell"]
+
+    values = _reload(summary.output_bytes, "shared_roots.yml", settings)
+    assert values["en"]["greeting"] == "Hallo"
+    assert values["en"]["farewell"] == "Goodbye"
+    # The aliased locale root keeps the original source values.
+    assert values["fa"]["greeting"] == "Hello"
+    assert values["fa"]["farewell"] == "Goodbye"
+
+    out_text = summary.output_bytes.decode("utf-8")
+    assert "# Rails fixture" in out_text  # comment preserved
+    assert "*en_messages" not in out_text  # detached alias is materialized
+    assert summary.validation_report["materialized_alias_paths"] == ["en"]
+
+    out_path = _source_file(tmp_path, "shared_roots_out.yml", summary.output_bytes)
+    reparsed = parse_document_package(
+        out_path,
+        "shared_roots_out.yml",
+        source_locale="en-US",
+        target_locale="fa-AF",
+        settings=settings,
+    )
+    assert [nd.structural_path for nd in reparsed.nodes] == ["/en/greeting", "/en/farewell"]
+    assert reparsed.stats["yaml"]["profile"] == "rails"
+
+
+def test_yaml_untouched_alias_pair_stays_aliased(tmp_path: Path) -> None:
+    """Aliases on paths that are not translated keep their anchor/alias form."""
+    settings = _settings(tmp_path, "yaml_alias_keep.db")
+    payload = mixed_alias_yaml()
+
+    _, summary = _export(
+        tmp_path, "mixed.yml", payload, {"/en-US/standalone": "مرا ترجمه کن"}, settings
+    )
+    out_text = summary.output_bytes.decode("utf-8")
+    assert "&alias_block" in out_text
+    assert "*alias_block" in out_text
+    assert summary.validation_report["materialized_alias_paths"] == []
+
+    values = _reload(summary.output_bytes, "mixed.yml", settings)
+    assert values["standalone"] == "مرا ترجمه کن"
+    assert values["alias_block"]["greeting"] == "Hello"
+    assert values["alias_copy"]["greeting"] == "Hello"
+
+
+def test_yaml_alias_export_fails_closed_if_detachment_is_skipped(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Without copy-on-write detachment the silent alias overwrite is refused."""
+    from app.filters.yaml_filter import exporter as yaml_exporter
+
+    settings = _settings(tmp_path, "yaml_alias_failclosed.db")
+    monkeypatch.setattr(
+        yaml_exporter,
+        "_detach_shared_prefix",
+        lambda root, key_path, shared_refs, materialized_paths: root,
+    )
+
+    with pytest.raises(CatDomainError) as exc:
+        _export(
+            tmp_path,
+            "shared_failclosed.yml",
+            shared_alias_yaml(),
+            {"/en-US/aliased_block/greeting": "سلام"},
+            settings,
+        )
+    assert exc.value.code == DiagnosticErrorCode.EXPORT_PACKAGE_VALIDATION_FAILED
+    # The sibling (untranslated) alias path changed, so validation refuses the export.
+    assert "shared_block" in exc.value.message and "greeting" in exc.value.message
+
+
+def test_yaml_translated_export_emits_real_utf8_bom_bytes(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, "yaml_bom.db")
+    payload = bom_yaml()
+
+    parsed, summary = _export(
+        tmp_path,
+        "bom.yml",
+        payload,
+        {"/en-US/greeting": "سلام <ph1/>، شما <ph2/> پیام جدید دارید."},
+        settings,
+    )
+    out = summary.output_bytes
+    assert out.startswith(UTF8_BOM_BYTES)
+    assert out[:3] == b"\xef\xbb\xbf"
+    assert out.count(UTF8_BOM_BYTES) == 1
+    # Regression guard: the BOM must never be emitted as the literal text
+    # ``\xef\xbb\xbf`` (12 backslash characters) instead of the three bytes.
+    assert not out.startswith(b"\\xef")
+    assert out[3:].decode("utf-8").startswith("# Vue i18n synthetic fixture")
+    assert "سلام".encode("utf-8") in out
+    assert summary.validation_report["utf8_bom_preserved"] is True
+
+    assert parsed.stats["yaml"]["had_bom"] is True
+    out_path = _source_file(tmp_path, "bom_out.yml", out)
+    reparsed = parse_document_package(
+        out_path, "bom_out.yml", source_locale="en-US", target_locale="fa-AF", settings=settings
+    )
+    assert reparsed.stats["yaml"]["had_bom"] is True
+    assert reparsed.stats["total_segments"] == parsed.stats["total_segments"]
+
+
+def test_yaml_bom_and_crlf_translated_export_preserved(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, "yaml_bom_crlf.db")
+    payload = bom_yaml(crlf_yaml())
+
+    parsed, summary = _export(
+        tmp_path, "bom_crlf.yml", payload, {"/en-US/greeting": "سلام <ph1/> و <ph2/>"}, settings
+    )
+    out = summary.output_bytes
+    assert out.startswith(UTF8_BOM_BYTES)
+    assert out.count(UTF8_BOM_BYTES) == 1
+    body = out[3:]
+    assert b"\r\n" in body
+    assert body.replace(b"\r\n", b"").count(b"\n") == 0  # no bare LF
+    assert "سلام".encode("utf-8") in out
+
+    out_path = _source_file(tmp_path, "bom_crlf_out.yml", out)
+    reparsed = parse_document_package(
+        out_path,
+        "bom_crlf_out.yml",
+        source_locale="en-US",
+        target_locale="fa-AF",
+        settings=settings,
+    )
+    assert reparsed.stats["yaml"]["had_crlf"] is True
+    assert reparsed.stats["total_segments"] == parsed.stats["total_segments"]
+
+
+def test_yaml_translated_export_without_bom_stays_bomless(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, "yaml_no_bom.db")
+    _, summary = _export(
+        tmp_path, "plain.yml", vue_i18n_yaml(), {"/en-US/greeting": "سلام <ph1/> و <ph2/>"}, settings
+    )
+    assert not summary.output_bytes.startswith(UTF8_BOM_BYTES)
+    assert summary.validation_report["utf8_bom_preserved"] is False
+
+
+def test_yaml_bom_noop_export_is_byte_identical(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, "yaml_bom_noop.db")
+    for name, payload in (
+        ("bom_noop.yml", bom_yaml()),
+        ("bom_crlf_noop.yml", bom_yaml(crlf_yaml())),
+    ):
+        src = _source_file(tmp_path, name, payload)
+        parsed = parse_document_package(
+            src, name, source_locale="en-US", target_locale="fa-AF", settings=settings
+        )
+        summary = reconstruct_document_package(
+            src,
+            _export_inputs(parsed, {}),
+            detected_format="yaml",
+            filename=name,
+            target_locale="fa-AF",
+            settings=settings,
+        )
+        assert summary.validation_report["byte_identical_noop"] is True
+        assert summary.output_bytes == payload
+        assert summary.output_bytes.startswith(UTF8_BOM_BYTES)
+
+
+def test_yaml_alias_sibling_export_is_deterministic_and_reimportable(
+    tmp_path: Path,
+) -> None:
+    """Both alias paths under one locale root translate independently (no bleed)."""
+    settings = _settings(tmp_path, "yaml_alias_sibling.db")
+    payload = alias_sibling_yaml()
+    translations = {
+        "/en/primary/greeting": "Hallo",
+        "/en/secondary/greeting": "Bonjour",
+    }
+
+    parsed, summary = _export(tmp_path, "sibling.yml", payload, translations, settings)
+    values = _reload(summary.output_bytes, "sibling.yml", settings)
+    assert values["en"]["primary"]["greeting"] == "Hallo"
+    assert values["en"]["secondary"]["greeting"] == "Bonjour"
+    assert values["en"]["primary"]["farewell"] == "Goodbye"
+    assert values["en"]["secondary"]["farewell"] == "Goodbye"
+
+    _, summary2 = _export(tmp_path, "sibling.yml", payload, translations, settings)
+    assert summary2.output_bytes == summary.output_bytes
+
+    out_path = _source_file(tmp_path, "sibling_out.yml", summary.output_bytes)
+    reparsed = parse_document_package(
+        out_path, "sibling_out.yml", source_locale="en-US", target_locale="fa-AF", settings=settings
+    )
+    assert reparsed.stats["total_segments"] == parsed.stats["total_segments"]
+
+
+def test_yaml_merge_key_export_keeps_shared_source_values(tmp_path: Path) -> None:
+    """Merge keys share mapping objects too: an override must not rewrite the source."""
+    settings = _settings(tmp_path, "yaml_merge.db")
+
+    _, summary = _export(
+        tmp_path,
+        "merge.yml",
+        merge_keys_yaml(),
+        {"/en-US/derived/greeting": "Hallo"},
+        settings,
+    )
+    values = _reload(summary.output_bytes, "merge.yml", settings)
+    assert values["derived"]["greeting"] == "Hallo"
+    assert values["derived"]["farewell"] == "Goodbye"
+    assert values["base"]["greeting"] == "Hello"  # merge source untouched
+    assert summary.validation_report["skeleton_verified"] is True
+
+
+def test_yaml_nested_merge_key_export_detaches_shared_mapping(tmp_path: Path) -> None:
+    """A translated leaf under a merge-shared nested mapping is isolated too."""
+    settings = _settings(tmp_path, "yaml_merge_nested.db")
+
+    _, summary = _export(
+        tmp_path,
+        "merge_nested.yml",
+        nested_merge_keys_yaml(),
+        {"/en-US/derived/nested/x": "Eins"},
+        settings,
+    )
+    values = _reload(summary.output_bytes, "merge_nested.yml", settings)
+    assert values["derived"]["nested"]["x"] == "Eins"
+    assert values["derived"]["y"] == "Two"
+    assert values["base"]["nested"]["x"] == "One"  # merge source untouched
+    assert summary.validation_report["materialized_alias_paths"] == ["derived/nested"]
+
+    out_path = _source_file(tmp_path, "merge_nested_out.yml", summary.output_bytes)
+    reparsed = parse_document_package(
+        out_path,
+        "merge_nested_out.yml",
+        source_locale="en-US",
+        target_locale="fa-AF",
+        settings=settings,
+    )
+    assert {nd.structural_path for nd in reparsed.nodes} == {
+        "/en-US/base/nested/x",
+        "/en-US/derived/y",
+        "/en-US/derived/nested/x",
+    }

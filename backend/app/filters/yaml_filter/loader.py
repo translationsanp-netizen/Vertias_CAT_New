@@ -9,8 +9,15 @@ Safety model (YAML is untrusted input):
 - Alias/anchor expansion: ruamel resolves aliases into shared references (verified
   against a nested-doubling alias bomb — no exponential materialization), and an
   event-level pre-scan additionally caps total alias tokens (`max_yaml_aliases`,
-  `YAML_LIMIT_EXCEEDED`). The consumer walk must memoize visited node ids so shared
-  or cyclic references cannot loop.
+  `YAML_LIMIT_EXCEEDED`).
+- Cyclic anchor/alias graphs (`en: &messages {greeting: Hello, self: *messages}`) are
+  rejected **before** composition (event stream) and therefore before any extraction
+  or export walk, with `YAML_UNSUPPORTED_STRUCTURE` / reason
+  `cyclic_alias_reference`, reporting the offending key path, the ancestor it points
+  back to, the anchor name and the line/column. No reliance on `RecursionError` or the
+  interpreter recursion limit; legitimate shared (acyclic) aliases and merge keys keep
+  working. (Without this guard ruamel would silently substitute `None` for a recursive
+  alias — an infinite graph flattened into null would be silent data loss on export.)
 - Depth, unique-node and non-string-key limits enforced on the composed tree
   (`YAML_LIMIT_EXCEEDED` / `YAML_UNSUPPORTED_STRUCTURE`), each with the offending
   key path for actionable diagnostics.
@@ -26,7 +33,14 @@ from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 from ruamel.yaml.constructor import DuplicateKeyError
 from ruamel.yaml.error import YAMLError
-from ruamel.yaml.events import AliasEvent
+from ruamel.yaml.events import (
+    AliasEvent,
+    MappingEndEvent,
+    MappingStartEvent,
+    ScalarEvent,
+    SequenceEndEvent,
+    SequenceStartEvent,
+)
 from ruamel.yaml.tag import Tag as RuamelTag
 
 from app.config import Settings
@@ -99,41 +113,6 @@ def _raise_malformed(filename: str, exc: Exception) -> None:
             "problem": str(problem)[:200],
         },
     )
-
-
-def _count_aliases_before_compose(text: str, filename: str, settings: Settings) -> int:
-    """Event-level alias token count — bounded BEFORE any node composition."""
-    y = YAML(typ="rt")
-    count = 0
-    try:
-        for event in y.parse(StringIO(text)):
-            if isinstance(event, AliasEvent):
-                count += 1
-                if count > settings.max_yaml_aliases:
-                    raise CatDomainError(
-                        DiagnosticErrorCode.YAML_LIMIT_EXCEEDED,
-                        (
-                            f"YAML document '{filename}' uses more than "
-                            f"{settings.max_yaml_aliases} aliases/anchors; alias-heavy "
-                            "documents are rejected as a decompression-bomb guard."
-                        ),
-                        stage=ProcessingStage.XML_PARSE,
-                        http_status=400,
-                        recovery_hint=(
-                            "Flatten anchored/aliased values into explicit content "
-                            "before uploading."
-                        ),
-                        diagnostics={
-                            "filename": filename,
-                            "reason": "too_many_aliases",
-                            "max_yaml_aliases": settings.max_yaml_aliases,
-                        },
-                    )
-    except CatDomainError:
-        raise
-    except YAMLError as exc:
-        _raise_malformed(filename, exc)
-    return count
 
 
 def _reject_unsupported_tag(node: Any, filename: str, path: tuple[str, ...]) -> None:
@@ -256,6 +235,162 @@ def _walk_validate(
     return node_count
 
 
+def _format_yaml_path(path: tuple[str, ...] | list[str]) -> str:
+    return "/".join(str(p) for p in path) or "/"
+
+
+def _raise_cyclic_alias(
+    filename: str,
+    *,
+    path: tuple[str, ...],
+    ancestor_path: tuple[str, ...],
+    anchor: str,
+    line: int,
+    column: int,
+) -> None:
+    """Raise the canonical fail-closed diagnostic for a cyclic YAML alias."""
+    raise CatDomainError(
+        DiagnosticErrorCode.YAML_UNSUPPORTED_STRUCTURE,
+        (
+            f"YAML document '{filename}' contains a cyclic alias reference: "
+            f"'{_format_yaml_path(path)}' (line {line}) refers back to its own "
+            f"ancestor '{_format_yaml_path(ancestor_path)}' via anchor "
+            f"'&{anchor}'. Self-referencing anchors make the value graph infinite "
+            "and cannot be translated or exported safely."
+        ),
+        stage=ProcessingStage.XML_PARSE,
+        http_status=400,
+        recovery_hint=(
+            "Remove the recursive anchor/alias (replace the alias with an explicit "
+            "copy of the mapping) and re-upload the file."
+        ),
+        diagnostics={
+            "filename": filename,
+            "reason": "cyclic_alias_reference",
+            "key_path": _format_yaml_path(path),
+            "ancestor_key_path": _format_yaml_path(ancestor_path),
+            "anchor": anchor,
+            "line": line,
+            "column": column,
+        },
+    )
+
+
+def _prescan_events(text: str, filename: str, settings: Settings) -> int:
+    """Event-level pre-composition guard: alias budget + cyclic alias rejection.
+
+    Runs on the YAML event stream *before* any node is composed, so no consumer
+    (extraction or export walk) can ever see a self-referential graph. It also
+    counts alias tokens and enforces `max_yaml_aliases` (decompression-bomb guard).
+
+    Cycle test: an alias that resolves to an anchor whose node is still **open**
+    (i.e. an ancestor currently on the traversal stack) is a cycle. Aliases to
+    anchors whose nodes have already closed are ordinary shared references and stay
+    supported. This check matters even though ruamel never composes a cyclic graph:
+    instead it silently substitutes `None` for the recursive node, which would
+    quietly turn a cyclic alias into a null value (data loss) on export.
+
+    Key paths are tracked from the event stream so diagnostics can name the exact
+    location of the offending alias.
+    """
+    y = YAML(typ="rt")
+    count = 0
+    # Traversal stack: [kind, path, pending_key, awaiting_value, seq_index, anchor]
+    stack: list[dict[str, Any]] = []
+    open_anchors: dict[str, tuple[str, ...]] = {}
+
+    def _value_path() -> tuple[str, ...]:
+        """Path for the next VALUE node at the current position, updating counters."""
+        if not stack:
+            return ()
+        frame = stack[-1]
+        if frame["kind"] == "map":
+            key = frame["pending_key"] if frame["awaiting_value"] else "<key>"
+            frame["awaiting_value"] = False
+            return (*frame["path"], str(key))
+        idx = frame["index"]
+        frame["index"] = idx + 1
+        return (*frame["path"], str(idx))
+
+    try:
+        for event in y.parse(StringIO(text)):
+            if isinstance(event, AliasEvent):
+                count += 1
+                if count > settings.max_yaml_aliases:
+                    raise CatDomainError(
+                        DiagnosticErrorCode.YAML_LIMIT_EXCEEDED,
+                        (
+                            f"YAML document '{filename}' uses more than "
+                            f"{settings.max_yaml_aliases} aliases/anchors; alias-heavy "
+                            "documents are rejected as a decompression-bomb guard."
+                        ),
+                        stage=ProcessingStage.XML_PARSE,
+                        http_status=400,
+                        recovery_hint=(
+                            "Flatten anchored/aliased values into explicit content "
+                            "before uploading."
+                        ),
+                        diagnostics={
+                            "filename": filename,
+                            "reason": "too_many_aliases",
+                            "max_yaml_aliases": settings.max_yaml_aliases,
+                        },
+                    )
+                alias_path = _value_path()
+                ancestor_path = open_anchors.get(str(event.anchor)) if event.anchor else None
+                if ancestor_path is not None:
+                    mark = event.start_mark
+                    _raise_cyclic_alias(
+                        filename,
+                        path=alias_path,
+                        ancestor_path=ancestor_path,
+                        anchor=str(event.anchor),
+                        line=int(getattr(mark, "line", 0)) + 1,
+                        column=int(getattr(mark, "column", 0)) + 1,
+                    )
+            elif isinstance(event, ScalarEvent):
+                if stack and stack[-1]["kind"] == "map" and not stack[-1]["awaiting_value"]:
+                    stack[-1]["pending_key"] = str(event.value)
+                    stack[-1]["awaiting_value"] = True
+                elif stack:
+                    _value_path()  # consume a sequence slot / map value slot
+            elif isinstance(event, (MappingStartEvent, SequenceStartEvent)):
+                is_key_position = (
+                    bool(stack)
+                    and stack[-1]["kind"] == "map"
+                    and not stack[-1]["awaiting_value"]
+                )
+                if is_key_position:
+                    node_path = (*stack[-1]["path"], "<complex-key>")
+                    stack[-1]["awaiting_value"] = True
+                else:
+                    node_path = _value_path()
+                kind = "map" if isinstance(event, MappingStartEvent) else "seq"
+                anchor = str(event.anchor) if event.anchor else None
+                stack.append(
+                    {
+                        "kind": kind,
+                        "path": node_path,
+                        "pending_key": None,
+                        "awaiting_value": False,
+                        "index": 0,
+                        "anchor": anchor,
+                    }
+                )
+                if anchor:
+                    open_anchors[anchor] = node_path
+            elif isinstance(event, (MappingEndEvent, SequenceEndEvent)):
+                if stack:
+                    frame = stack.pop()
+                    if frame["anchor"]:
+                        open_anchors.pop(frame["anchor"], None)
+    except CatDomainError:
+        raise
+    except YAMLError as exc:
+        _raise_malformed(filename, exc)
+    return count
+
+
 def load_yaml_document(text: str, filename: str, settings: Settings) -> LoadedYaml:
     """Safely load YAML text with all security limits enforced (fail closed)."""
     had_bom = text.startswith("\ufeff")
@@ -263,7 +398,7 @@ def load_yaml_document(text: str, filename: str, settings: Settings) -> LoadedYa
         text = text[1:]
     had_crlf = "\r\n" in text
 
-    alias_count = _count_aliases_before_compose(text, filename, settings)
+    alias_count = _prescan_events(text, filename, settings)
 
     y = _make_yaml()
     try:
