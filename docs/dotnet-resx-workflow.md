@@ -45,10 +45,12 @@ inline-markup converter — it does not introduce a second XML or placeholder pa
 | `<value>` (plain string) | Translatable segment (empty/whitespace values are skipped and counted). |
 | `<comment>` | Developer/translator note: exposed as **context** on the node, never translated, always preserved. |
 | `xml:space="preserve"` | Honoured; leading/trailing whitespace travels with the value. |
-| `type=` / `mimetype=` attributes | Typed resource ⇒ non-translatable inventory node, preserved byte-for-byte. |
+| `type="System.String"` (bare or assembly-qualified) | Still a **plain text** value: translatable segment, and the declaration is preserved verbatim on export. |
+| Any other `type=` / `mimetype=` (e.g. `System.Int32`, `System.Drawing.Point`, `ResXFileRef`, `System.Byte[]`, `System.String[]`, serialized graphs) | Typed resource ⇒ non-translatable inventory node, preserved byte-for-byte. |
 | `<value>` with child elements (serialized objects) | Same treatment: preserved, never parsed as prose. |
 | File references (`ResXFileRef`), MIME/base64 binary | Preserved verbatim; the payload is never decoded, deserialized or executed. |
 | XML declaration / encoding | UTF-8 (with or without BOM) only; preserved exactly on export. |
+| XML comments before/between/after resources (including comments containing `<data>`/`<value>` text or closing-tag-like text) | Never treated as markup; comment bytes are preserved exactly. |
 | CRLF line endings, indentation, attribute order/quoting | Preserved byte-for-byte (splicing, not re-serialization). |
 
 Satellite naming (`Strings.fa.resx`, `AppStrings.pt-BR.resx`) is detected: the file is
@@ -151,10 +153,28 @@ than guessed at.
 The exporter fails closed (`EXPORT_RECONSTRUCTION_FAILED` /
 `EXPORT_PACKAGE_VALIDATION_FAILED`) if: the located `<data>` count differs from the parsed
 resource count, a key is duplicated in the raw file, a resource being exported is typed, a
-value span is CDATA/child-element based, a span does not match the parsed value, a
-placeholder set differs, a rendered translation is empty, a duplicate export node is
-supplied, the resource count/metadata changed after splicing, an untouched value changed, or
-recomputation is not byte-identical.
+value span is CDATA/child-element based (a comment *inside* `<value>` counts as child
+content), a span does not match the parsed value, safe XML boundaries cannot be established
+(unterminated comment/CDATA/PI/DOCTYPE ⇒ `reason = "unsafe_xml_boundaries"`), a placeholder
+set differs, a rendered translation is empty, a duplicate export node is supplied, the
+resource count/metadata changed after splicing, an untouched value changed, or recomputation
+is not byte-identical.
+
+### How spans are located (comment-safe, byte-surgical)
+
+`app/filters/resx/splice.py` never re-serializes the document through an XML writer. It
+masks non-markup regions of the original text first — XML comments (`<!-- … -->`), CDATA,
+processing instructions and DOCTYPE declarations — preserving string length and every
+offset, then locates `<data>`/`<value>` matches only outside those regions. Quoted attribute
+values are scanned quote-aware, so a `>` inside `name="a > b"` does not terminate a tag.
+Consequences:
+
+- A comment such as `<!-- <data name="Fake"><value>x</value></data> -->` produces **no** span.
+- Closing-tag-like text inside a comment (`</data>`, `</value>`) cannot unbalance the scan.
+- Only real `<value>` text spans are replaced; comments, whitespace, line endings, attribute
+  order and namespaces keep their original bytes.
+- An unterminated construct makes safe boundaries unprovable, so scanning raises and the
+  export fails closed rather than splicing blindly.
 
 Deliverable: `export_format = "resx"`, reusing the existing `export_document` job type
 (migration `0019_gettext_resx` extends only `export_deliveries.ck_deliveries_format`).
@@ -191,8 +211,12 @@ references. XML parsing uses the platform boundary with `resolve_entities=False`
 `resx.satellite_resource_detected`, `resx.culture_name_mismatch`.
 
 `stats.resx` exposes `profile`, `resources`, `translatable_resources`, `typed_resources`,
+`string_typed_resources` (resources carrying an explicit `System.String` declaration),
 `empty_values`, `resources_with_comments`, `resheaders`, `composite_placeholders`,
 `literal_brace_tokens`, `satellite_culture`, `had_bom`, `had_crlf`, `filter_id`.
+
+Resource nodes record `locator_json.declared_type` and `locator_json.typed_as_string` so an
+explicit (but still textual) `System.String` declaration stays auditable.
 
 Preview capability: RESX is **Tier-1 structural only** (`support_status =
 "unsupported"` for Tier-2 rendering in both capability matrices, structural preview
@@ -211,4 +235,10 @@ available) — resource containers have no page geometry, so no page preview is 
   depth ceiling, duplicate/missing keys, malformed composite placeholders, encoding and
   signature rejections, resource limits, typed-resource export refusal, placeholder-dropping
   refusal, unprovable-alignment refusal, and full-file structure preservation.
+- `backend/tests/integration/test_resx_typed_and_comment_safety.py` — untyped vs.
+  `System.String` vs. assembly-qualified `System.String` vs. non-string/serialized/binary/
+  file-ref/array resources; export preserving `type=`/`mimetype=` declarations and every
+  unrelated byte; comment-aware scanning (fake `<data>`/`<value>` in comments,
+  closing-tag-like comment text, comments before/between/after resources, comment inside a
+  value, unterminated comment failing closed) with byte-identical comments in the output.
 - Fixtures: `backend/tests/fixtures/resx_factory.py` (all synthetic).

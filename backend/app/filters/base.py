@@ -408,11 +408,18 @@ def finalize_parsed_document(
     for idx, (parent_node, seg) in enumerate(segment_with_node):
         prev_norm = all_segments[idx - 1].source_norm if idx > 0 else None
         next_norm = all_segments[idx + 1].source_norm if idx + 1 < len(all_segments) else None
+        structural_context = f"{parent_node.part_name}:{parent_node.story_kind}"
+        # Optional node-provided discriminator for 101% context. Used by gettext plural
+        # entries, whose slot segments share the plural source form but must stay distinct
+        # from entries with a different singular form.
+        context_key = (getattr(parent_node, "locator_json", None) or {}).get("context_key")
+        if context_key:
+            structural_context = f"{structural_context}:{context_key}"
         seg.context_hash = compute_context_hash(
             seg.source_norm,
             prev_norm,
             next_norm,
-            structural_context=f"{parent_node.part_name}:{parent_node.story_kind}",
+            structural_context=structural_context,
         )
 
     total_words = sum(s.word_count for s in all_segments)

@@ -134,6 +134,77 @@ def resx_inline_markup() -> bytes:
     )
 
 
+def resx_typed_string() -> bytes:
+    """`type=` declarations that are still plain text vs. genuinely typed resources.
+
+    `System.String` (bare, and assembly-qualified) is a plain translatable string, so it
+    must produce segments. `Int32`, `Point`, `ResXFileRef`, `Byte[]` and serialized
+    `ArrayList` payloads stay preserved, non-translatable resources.
+    """
+    return _wrap(
+        """  <data name="Untyped">
+    <value>Plain untyped string.</value>
+  </data>
+  <data name="TypedString" type="System.String">
+    <value>Declared as System.String.</value>
+  </data>
+  <data name="QualifiedTypedString" type="System.String, mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089">
+    <value>Assembly-qualified System.String.</value>
+  </data>
+  <data name="TypedInt" type="System.Int32, mscorlib">
+    <value>42</value>
+  </data>
+  <data name="TypedPoint" type="System.Drawing.Point, System.Drawing">
+    <value>10, 20</value>
+  </data>
+  <data name="TypedFileRef" type="System.Resources.ResXFileRef, System.Windows.Forms">
+    <value>Resources\\icon.png;System.Drawing.Bitmap, System.Drawing</value>
+  </data>
+  <data name="TypedBinary" type="System.Byte[], mscorlib" mimetype="application/x-microsoft.net.object.bytearray.base64">
+    <value>iVBORw0KGgoAAAANSUhEUg==</value>
+  </data>
+  <data name="SerializedGraph" type="System.Collections.ArrayList, mscorlib" mimetype="application/x-microsoft.net.object.binary.base64">
+    <value>AAEAAAD/////AQAAAAAAAAAEAQAAAA==</value>
+  </data>
+  <data name="StringArray" type="System.String[], mscorlib">
+    <value>
+      <ArrayOfString>
+        <string>alpha</string>
+      </ArrayOfString>
+    </value>
+  </data>
+"""
+    )
+
+
+def resx_comment_decoy() -> bytes:
+    """XML comments that imitate markup must never be treated as real resources.
+
+    Contains fake `<data>`/`<value>` elements inside comments, closing-tag-like text,
+    comments before/between/after real resources, and a `>` inside a quoted attribute.
+    """
+    return _wrap(
+        """  <!-- <data name="First" xml:space="preserve">
+    <value>decoy one</value>
+  </data> -->
+  <!-- closing-tag-like text: </data> and </value> and </root> -->
+  <data name="Greeting" xml:space="preserve">
+    <value>Hello, {0}!</value>
+    <comment>Greeting comment.</comment>
+  </data>
+  <!-- between resources: <data name="Second"><value>decoy two</value></data> -->
+  <data name="Reminder" xml:space="preserve">
+    <value>Reminder for {0:yyyy-MM-dd}</value>
+  </data>
+  <!-- trailing </data> -->
+  <data name="Farewell" xml:space="preserve">
+    <value>Goodbye</value>
+  </data>
+  <!-- <value>decoy three</value> -->
+"""
+    )
+
+
 def resx_satellite_target() -> bytes:
     """`Strings.fa.resx` — already a target-language satellite resource."""
     return _wrap(

@@ -46,6 +46,10 @@ _KEYWORD_RE = re.compile(
 _LITERAL_RE = re.compile(r'^"(?P<body>(?:[^"\\]|\\.)*)"[ \t]*$')
 _HEADER_LINE_RE = re.compile(r"^(?P<key>[A-Za-z][A-Za-z0-9_-]*):[ \t]?(?P<value>.*)$")
 _NPLURALS_RE = re.compile(r"nplurals\s*=\s*(?P<n>\d+)")
+# `msgstr[...]` with whitespace/signs/non-numeric content: valid PO has a bare integer.
+_MALFORMED_PLURAL_INDEX_RE = re.compile(r"^msgstr\s*\[[^\]]*\]")
+# Upper bound on a declared plural-form count (real catalogs use 1..6; Arabic uses 6).
+_MAX_NPLURALS = 32
 
 # Max length of a single physical source line we are willing to process. gettext
 # tooling normally wraps at ~79 columns; a multi-megabyte single line is abusive.
@@ -278,15 +282,15 @@ class GettextCatalog:
         return ""
 
     @property
+    def declared_nplurals(self) -> int | None:
+        """Numeric `nplurals` from the header, or None when the catalog does not declare one."""
+        return _declared_nplurals(self.header)
+
+    @property
     def plural_slots(self) -> int:
-        plural_forms = self.header.get("plural-forms") or ""
-        match = _NPLURALS_RE.search(plural_forms)
-        if match:
-            try:
-                return max(1, int(match.group("n")))
-            except ValueError:  # pragma: no cover — regex guarantees digits
-                return 2
-        return 2
+        """Human-facing plural-form count (declared value, else the gettext default of 2)."""
+        declared = self.declared_nplurals
+        return declared if declared is not None else 2
 
 
 def _parse_header_value(value: str) -> dict[str, str]:
@@ -298,6 +302,26 @@ def _parse_header_value(value: str) -> dict[str, str]:
         if match:
             header[match.group("key").lower()] = match.group("value").strip()
     return header
+
+
+def _declared_nplurals(header: dict[str, str]) -> int | None:
+    """Numeric `nplurals` from the catalog header, or None when undeclared/templated.
+
+    A POT template typically carries `Plural-Forms: nplurals=INTEGER; ...`, which is not a
+    number: the exact slot count is then unknown and entry-local contiguity is enforced
+    instead (never an assumed default).
+    """
+    plural_forms = header.get("plural-forms") or ""
+    match = _NPLURALS_RE.search(plural_forms)
+    if not match:
+        return None
+    try:
+        value = int(match.group("n"))
+    except ValueError:  # pragma: no cover — regex guarantees digits
+        return None
+    # `nplurals=0` is not a usable declaration; an absurdly large one is rejected by the
+    # caller (never silently downgraded to "undeclared").
+    return value if value >= 1 else None
 
 
 def _split_lines(text: str, *, filename: str) -> tuple[list[str], bool, bool]:
@@ -395,6 +419,23 @@ def load_catalog(
             continue
 
         keyword_match = _KEYWORD_RE.match(stripped)
+        if keyword_match is None and _MALFORMED_PLURAL_INDEX_RE.match(stripped):
+            raise _po_error(
+                DiagnosticErrorCode.PO_INVALID_PLURAL,
+                (
+                    f"Malformed plural index on line {idx} of '{filename}': "
+                    f"'{stripped[:60]}'. Plural slots must be written 'msgstr[<non-negative "
+                    "integer>]' with no whitespace or extra characters."
+                ),
+                filename=filename,
+                reason="malformed_plural_index",
+                line=idx,
+                extra={"line_index": idx},
+                recovery_hint=(
+                    "Rewrite the field as msgstr[0], msgstr[1], ... and remove any spaces, "
+                    "signs or non-numeric characters inside the brackets."
+                ),
+            )
         if keyword_match:
             keyword = keyword_match.group("keyword")
             index_raw = keyword_match.group("index")
@@ -514,14 +555,32 @@ def load_catalog(
             extra={"max_gettext_entries": max_entries, "entry_count": len(entries)},
         )
 
-    _validate_entries(entries, filename)
-
     header_entry = next((e for e in entries if not e.obsolete and e.is_header), None)
     header: dict[str, str] = {}
     if header_entry is not None:
         header_field = header_entry.field("msgstr")
         if header_field is not None:
             header = _parse_header_value(header_field.value)
+
+    # Plural-slot validation needs the catalog's own `Plural-Forms` declaration, so the
+    # header is resolved first and the declared slot count is enforced per entry.
+    declared_nplurals = _declared_nplurals(header)
+    if declared_nplurals is not None and declared_nplurals > _MAX_NPLURALS:
+        raise _po_error(
+            DiagnosticErrorCode.PO_INVALID_PLURAL,
+            (
+                f"Catalog '{filename}' declares 'Plural-Forms: nplurals={declared_nplurals}', "
+                f"which exceeds the supported maximum of {_MAX_NPLURALS} plural forms."
+            ),
+            filename=filename,
+            reason="plural_forms_count_exceeded",
+            extra={
+                "declared_nplurals": declared_nplurals,
+                "max_nplurals": _MAX_NPLURALS,
+            },
+            recovery_hint="Fix the Plural-Forms header; real catalogs declare 1-6 forms.",
+        )
+    _validate_entries(entries, filename, declared_nplurals=declared_nplurals)
 
     return GettextCatalog(
         entries=entries,
@@ -532,7 +591,12 @@ def load_catalog(
     )
 
 
-def _validate_entries(entries: list[CatalogEntry], filename: str) -> None:
+def _validate_entries(
+    entries: list[CatalogEntry],
+    filename: str,
+    *,
+    declared_nplurals: int | None = None,
+) -> None:
     seen_identity: dict[tuple[str | None, str], int] = {}
     for entry in entries:
         if entry.obsolete:
@@ -542,6 +606,24 @@ def _validate_entries(entries: list[CatalogEntry], filename: str) -> None:
             key = f.keyword if f.index is None else f"{f.keyword}[{f.index}]"
             keyword_counts[key] = keyword_counts.get(key, 0) + 1
             if keyword_counts[key] > 1:
+                if f.keyword == "msgstr":
+                    raise _po_error(
+                        DiagnosticErrorCode.PO_INVALID_PLURAL,
+                        (
+                            f"Plural entry (msgid '{entry.msgid[:40]}') in '{filename}' "
+                            f"declares 'msgstr[{f.index}]' more than once; each plural index "
+                            "must appear exactly once."
+                        ),
+                        filename=filename,
+                        reason="duplicate_plural_index",
+                        extra={
+                            "msgid": entry.msgid[:200],
+                            "msgctxt": entry.msgctxt,
+                            "entry_number": entry.position + 1,
+                            "duplicate_index": f.index,
+                            "actual_indices": entry_plural_indices(entry),
+                        },
+                    )
                 raise _po_error(
                     DiagnosticErrorCode.PO_MALFORMED,
                     f"Duplicate '{key}' field in an entry of '{filename}'.",
@@ -584,18 +666,12 @@ def _validate_entries(entries: list[CatalogEntry], filename: str) -> None:
                     reason="plural_missing_slots",
                     extra={"msgid": entry.msgid[:120]},
                 )
-            if sorted(indexed) != list(range(len(indexed))):
-                raise _po_error(
-                    DiagnosticErrorCode.PO_INVALID_PLURAL,
-                    (
-                        f"Plural entry (msgid '{entry.msgid[:40]}') in '{filename}' has "
-                        f"non-contiguous msgstr indices {sorted(indexed)}; slots must start "
-                        "at 0 and have no gaps."
-                    ),
-                    filename=filename,
-                    reason="plural_index_gap",
-                    extra={"indices": sorted(indexed), "msgid": entry.msgid[:120]},
-                )
+            _validate_plural_slot_set(
+                entry,
+                filename,
+                declared_nplurals=declared_nplurals,
+                actual=sorted(indexed),
+            )
         else:
             if indexed:
                 raise _po_error(
@@ -645,6 +721,105 @@ def _validate_entries(entries: list[CatalogEntry], filename: str) -> None:
         seen_identity[identity] = entry.position
 
 
+def _validate_plural_slot_set(
+    entry: CatalogEntry,
+    filename: str,
+    *,
+    declared_nplurals: int | None,
+    actual: list[int],
+) -> None:
+    """Require the exact plural slot set the catalog declares for this entry.
+
+    gettext's `Plural-Forms: nplurals=N` is an authoritative catalog-wide contract: every
+    plural entry must declare a translation slot for every category `0..N-1`, each exactly
+    once. A *present but empty* `msgstr[n] ""` is legal (an untranslated slot) and is
+    distinguished from a *missing* slot, which is a structural error: `msgfmt` rejects such
+    catalogs and a silent import would permanently lose the form.
+
+    Without a numeric `Plural-Forms` (typical of POT templates: `nplurals=INTEGER`) the
+    catalog-wide count is unknown, so the entry-local slots must simply be contiguous from
+    0 — an assumed default count is never applied.
+    """
+    where = (
+        f"Plural entry (msgid '{entry.msgid[:40]}'"
+        + (f", msgctxt '{entry.msgctxt}'" if entry.msgctxt is not None else "")
+        + f", catalog entry #{entry.position + 1}) in '{filename}'"
+    )
+    base_extra = {
+        "msgid": entry.msgid[:200],
+        "msgctxt": entry.msgctxt,
+        "msgid_plural": (entry.msgid_plural or "")[:200],
+        "entry_number": entry.position + 1,
+        "actual_indices": actual,
+        "declared_nplurals": declared_nplurals,
+    }
+
+    if declared_nplurals is None:
+        expected = list(range(len(actual)))
+        if actual != expected:
+            missing = sorted(set(expected) - set(actual))
+            raise _po_error(
+                DiagnosticErrorCode.PO_INVALID_PLURAL,
+                (
+                    f"{where} has non-contiguous msgstr indices {actual}; without a numeric "
+                    f"'Plural-Forms: nplurals=…' header the declared slots must be exactly "
+                    f"0..{len(actual) - 1} (missing {missing})."
+                ),
+                filename=filename,
+                reason="plural_index_gap",
+                extra={**base_extra, "expected_indices": expected, "missing_indices": missing},
+            )
+        return
+
+    expected = list(range(declared_nplurals))
+    expected_set = set(expected)
+    actual_set = set(actual)
+
+    out_of_range = sorted(i for i in actual_set if i >= declared_nplurals)
+    if out_of_range:
+        raise _po_error(
+            DiagnosticErrorCode.PO_INVALID_PLURAL,
+            (
+                f"{where} declares msgstr indices {actual} but the catalog's "
+                f"'Plural-Forms: nplurals={declared_nplurals}' allows only "
+                f"0..{declared_nplurals - 1}; out-of-range indices: {out_of_range}."
+            ),
+            filename=filename,
+            reason="plural_index_out_of_range",
+            extra={
+                **base_extra,
+                "expected_indices": expected,
+                "out_of_range_indices": out_of_range,
+            },
+            recovery_hint=(
+                "Fix the 'Plural-Forms' header or re-generate the catalog so every plural "
+                "entry declares exactly msgstr[0]..msgstr[nplurals-1]."
+            ),
+        )
+
+    missing = sorted(expected_set - actual_set)
+    if missing:
+        raise _po_error(
+            DiagnosticErrorCode.PO_INVALID_PLURAL,
+            (
+                f"{where} is missing plural slot(s) {missing}: expected indices {expected} "
+                f"from 'Plural-Forms: nplurals={declared_nplurals}', found {actual}. "
+                "Add the missing msgstr[n] fields (they may be empty, e.g. msgstr[1] \"\")."
+            ),
+            filename=filename,
+            reason="plural_missing_slots",
+            extra={
+                **base_extra,
+                "expected_indices": expected,
+                "missing_indices": missing,
+            },
+            recovery_hint=(
+                "Declare every plural category the catalog's Plural-Forms requires; an "
+                "explicitly empty slot (msgstr[n] \"\") is valid, a missing one is not."
+            ),
+        )
+
+
 def is_plural_entry(entry: CatalogEntry) -> bool:
     return entry.field("msgid_plural") is not None
 
@@ -654,6 +829,42 @@ def entry_slot_count(entry: CatalogEntry) -> int:
     if is_plural_entry(entry):
         return len([f for f in entry.fields if f.keyword == "msgstr"])
     return 1 if entry.field("msgstr") is not None else 0
+
+
+def entry_plural_indices(entry: CatalogEntry) -> list[int]:
+    """Sorted physical `msgstr[n]` indices declared by one entry (plural entries only).
+
+    The index is the catalog's own plural-form selector: it is an opaque, independently
+    addressable translation slot and carries no implied grammatical meaning.
+    """
+    return sorted(
+        f.index for f in entry.fields if f.keyword == "msgstr" and f.index is not None
+    )
+
+
+def plural_slot_field_map(entry: CatalogEntry) -> dict[int, PoField]:
+    """Map each declared `msgstr[n]` index to its field (fails closed on duplicates)."""
+    mapping: dict[int, PoField] = {}
+    for f in entry.fields:
+        if f.keyword != "msgstr" or f.index is None:
+            continue
+        if f.index in mapping:
+            raise ValueError(f"duplicate msgstr index {f.index}")
+        mapping[f.index] = f
+    return mapping
+
+
+def entry_source_forms(entry: CatalogEntry) -> dict[str, str | None]:
+    """Both gettext source forms of an entry, preserved verbatim and never merged.
+
+    A plural entry has a singular source form (`msgid`) *and* a plural source form
+    (`msgid_plural`). Both are part of the translation unit's source; neither is a
+    translation slot and neither implies the meaning of any `msgstr[n]`.
+    """
+    return {
+        "singular": entry.msgid,
+        "plural": entry.msgid_plural if is_plural_entry(entry) else None,
+    }
 
 
 def render_field(field: PoField) -> list[str]:

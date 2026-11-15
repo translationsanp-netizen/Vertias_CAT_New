@@ -103,19 +103,49 @@ fabricated. RESX (monolingual) never imports targets at all; see that workflow d
 
 ## 5. Plural semantics
 
-- The number of segments equals the number of `msgstr[n]` fields **physically declared by
-  the file**, which follows the catalog's own `Plural-Forms: nplurals=…`. Slot counts are
-  never assumed from the target language and never padded (`nplurals=3` catalogs get three
-  segments; `nplurals=2` catalogs get two).
-- Slot `0` source text is `msgid`; slots `≥ 1` use `msgid_plural` (gettext's convention).
-- Slot structure is validated at import: index gaps, duplicate indices, indexed `msgstr[n]`
-  without `msgid_plural`, and `msgid_plural` without any `msgstr[n]` fail closed with
-  `PO_INVALID_PLURAL`.
+**Both source forms are preserved; every index is an independent translation slot.**
+
+- A plural entry has two source forms: `msgid` (the singular form) and `msgid_plural` (the
+  plural form). Neither is merged into the other and neither is inferred from a numeric
+  index. Both survive parse → model → export: `locator_json.source_forms` carries
+  `{"singular": …, "plural": …}`, the breadcrumb shows both
+  (`cart: item ⇄ items (plural, 6 forms)`), and plural entries mix a `context_key` into the
+  structural context hash so a singular and a plural entry with the same `msgid` can never
+  collide.
+- `msgstr[n]` indices are the **target language's** plural categories, selected by that
+  language's own `Plural-Forms` expression. Index `n` therefore carries *no* universal
+  grammatical meaning: it is not "singular" or "plural", and it does not map 1:1 onto a
+  source form. Consequently **every** indexed slot is sourced from the plural form
+  (`msgid_plural`); slot `0` is not special-cased and is never sourced from `msgid`.
+  Singular (non-plural) entries still use `msgid`.
+- The segment count equals the number of `msgstr[n]` fields the file physically declares,
+  which follows the catalog's own `Plural-Forms: nplurals=…`. Slot counts are never assumed
+  from the target language and never padded (`nplurals=3` catalogs get three segments;
+  `nplurals=2` catalogs get two; `nplurals=6` catalogs get six).
+- **Slot-set validation (fail closed, `PO_INVALID_PLURAL`).** The header is parsed before
+  the entries are validated, and each plural entry must declare exactly the index set
+  `0 … nplurals-1`:
+
+  | Condition | `diagnostics.reason` | Extra diagnostics |
+  |---|---|---|
+  | Missing index (`nplurals=3`, only `[0]`, `[2]`) | `plural_missing_slots` | `missing_indices`, `expected_indices`, `actual_indices`, `declared_nplurals` |
+  | Index outside the declared range (`nplurals=2`, `msgstr[3]`) | `plural_index_out_of_range` | `out_of_range_indices`, `expected_indices`, `actual_indices` |
+  | Two `msgstr[1]` fields | `duplicate_plural_index` | `duplicate_index`, `actual_indices` |
+  | Malformed index (`msgstr[ 1 ]`) | `malformed_plural_index` | `line` |
+
+  Every diagnostic names the entry (`msgid`, `msgctxt`, `msgid_plural`, `entry_number`) so
+  the offending unit can be found without re-reading the catalog.
+- A slot that is **present but empty** (`msgstr[0] ""`) is legal and is never confused with
+  a missing slot: three empty fields still yield three segments.
+- A catalog that declares no usable count (`.pot` templates say `nplurals=INTEGER`) does not
+  get an invented one: `declared_nplurals` stays `None`, entry-local indices only need to be
+  contiguous, and `gettext.plural_forms_undeclared` is emitted.
 - Export refuses to write a translation into an undeclared slot
   (`EXPORT_RECONSTRUCTION_FAILED`) and never fabricates a form for an untranslated slot:
   slots without a translation keep their original (usually empty) value.
-- Post-export verification re-reads the output and compares the slot count of every entry
-  (`validation.plural_structure_verified`).
+- Post-export verification re-reads the output and compares the **exact index set** of every
+  entry (`plural_index_set_changed`, `msgstr_field_set_changed`,
+  `validation.plural_structure_verified`).
 
 ---
 
@@ -217,10 +247,11 @@ legacy Office templates.
 `gettext.catalog_language_mismatch`, `gettext.catalog_matches_source_locale`,
 `gettext.obsolete_entries_preserved`, `gettext.fuzzy_targets_skipped`,
 `gettext.untranslated_entries`, `gettext.template_source`, `gettext.accelerator_markers`,
-`gettext.target_rejected`.
+`gettext.target_rejected`, `gettext.plural_forms_undeclared`.
 
 `stats.gettext` exposes `profile`, `template`, `catalog_language`, `charset`,
-`plural_slots`, `entries`, `translatable_entries`, `plural_entries`, `obsolete_entries`,
+`plural_slots`, `nplurals`, `plural_forms_declared`, `entries`, `translatable_entries`,
+`plural_entries`, `obsolete_entries`,
 `fuzzy_entries`, `untranslated_entries`, `targets_imported`, `targets_rejected`,
 `placeholder_tokens`, `accelerator_markers`, `had_bom`, `had_crlf`, `filter_id`.
 
@@ -241,4 +272,8 @@ structural preview available).
   identities, plural structure errors, entry limits, signature/encoding/empty-input
   rejections, `.pot` vs legacy PowerPoint disambiguation, placeholder-corruption refusal,
   stale-model refusal, truncated-skeleton refusal.
+- `backend/tests/integration/test_gettext_plural_source_mapping.py` — slot-set validation
+  (valid 2/3/6-form catalogs, missing middle/final index, out-of-range, duplicate, malformed,
+  explicitly-empty slots) and parse → model → export fidelity of both source forms and every
+  indexed translation for 2/3/6 forms (including a full API round trip).
 - Fixtures: `backend/tests/fixtures/gettext_factory.py` (all synthetic).

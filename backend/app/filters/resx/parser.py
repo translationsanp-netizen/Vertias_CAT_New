@@ -117,6 +117,7 @@ def parse_resx_document(
         "resources": len(doc.resources),
         "translatable_resources": 0,
         "typed_resources": doc.counts.get("typed_resources", 0),
+        "string_typed_resources": doc.counts.get("explicit_string_typed_resources", 0),
         "empty_values": 0,
         "resources_with_comments": doc.counts.get("resources_with_comments", 0),
         "resheaders": doc.counts.get("resheaders", 0),
@@ -255,6 +256,10 @@ def parse_resx_document(
                     "comment": resource.comment_text,
                     "has_comment": resource.comment_element is not None,
                     "xml_space": resource.xml_space,
+                    # Explicit `type="System.String"` declarations are preserved verbatim on
+                    # export; recording them keeps the declaration auditable in the model.
+                    "declared_type": resource.element.get("type"),
+                    "typed_as_string": resource.typed_reason == "String",
                     "value_length": len(raw_value),
                     "composite_placeholders": composite_tokens,
                     "leading_ws": leading_ws,

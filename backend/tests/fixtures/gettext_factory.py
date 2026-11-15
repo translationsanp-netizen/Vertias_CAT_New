@@ -123,7 +123,7 @@ def po_without_header() -> bytes:
 def po_multiline_and_unicode() -> bytes:
     return (
         _PO_HEADER
-        + '''#: src/long.c:7
+        + """#: src/long.c:7
 msgid ""
 "This is a long multiline "
 "source string with\\ttab and\\nnewline escapes."
@@ -136,14 +136,13 @@ msgstr ""
 #: src/pashto.c:1
 msgid "Save changes"
 msgstr "بدلونونه خوندي کړئ"
-'''
+"""
     ).encode("utf-8")
 
 
 def pot_template() -> bytes:
     """`.pot` source template: no `Language:` header and empty msgstr slots."""
-    return (
-        b"""# SOME DESCRIPTIVE TITLE.
+    return b"""# SOME DESCRIPTIVE TITLE.
 # Copyright (C) YEAR THE PACKAGE'S COPYRIGHT HOLDER
 #
 msgid ""
@@ -169,7 +168,6 @@ msgid_plural "%d document processed"
 msgstr[0] ""
 msgstr[1] ""
 """
-    )
 
 
 def pot_template_with_language() -> bytes:
@@ -238,16 +236,11 @@ def po_orphan_string() -> bytes:
 
 def po_oversized_placeholder_translation() -> bytes:
     """Target drops the `%s` printf token (must never be imported or exported)."""
-    return (
-        _PO_HEADER
-        + 'msgid "Hello, %s!"\nmsgstr "سلام!"\n'
-    ).encode("utf-8")
+    return (_PO_HEADER + 'msgid "Hello, %s!"\nmsgstr "سلام!"\n').encode("utf-8")
 
 
 def po_many_entries(count: int) -> bytes:
-    body = "".join(
-        f'msgid "Entry {i}"\nmsgstr "ورودی {i}"\n\n' for i in range(count)
-    )
+    body = "".join(f'msgid "Entry {i}"\nmsgstr "ورودی {i}"\n\n' for i in range(count))
     return (_PO_HEADER + body).encode("utf-8")
 
 
@@ -259,3 +252,141 @@ def po_icu_and_inline_html() -> bytes:
         + 'msgid "You have {count, plural, one {# message} other {# messages}}"\n'
         + 'msgstr ""\n'
     ).encode("utf-8")
+
+
+def _plural_catalog(
+    nplurals: int, slots: int, *, values: list[str] | None = None
+) -> bytes:
+    """Catalog declaring `nplurals=N` with one plural entry carrying `slots` msgstr[n]."""
+    values = values or [f"form-{i}" for i in range(slots)]
+    header = (
+        'msgid ""\n'
+        'msgstr ""\n'
+        '"Language: fa\\n"\n'
+        '"MIME-Version: 1.0\\n"\n'
+        '"Content-Type: text/plain; charset=UTF-8\\n"\n'
+        '"Content-Transfer-Encoding: 8bit\\n"\n'
+        f'"Plural-Forms: nplurals={nplurals}; plural=(n != 1);\\n"\n'
+        "\n"
+    )
+    slots_text = "".join(
+        f'msgstr[{i}] "{_escape(values[i])}"\n' for i in range(len(values))
+    )
+    return (
+        header + 'msgctxt "cart"\nmsgid "item"\nmsgid_plural "items"\n' + slots_text
+    ).encode("utf-8")
+
+
+def _escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def po_plural_two_forms() -> bytes:
+    """`nplurals=2` catalog with both declared slots filled."""
+    return _plural_catalog(2, 2, values=["یک کالا", "چند کالا"])
+
+
+def po_plural_three_forms() -> bytes:
+    """`nplurals=3` catalog with all three declared slots filled."""
+    return _plural_catalog(3, 3, values=["صفر کالا", "یک کالا", "چند کالا"])
+
+
+def po_plural_six_forms() -> bytes:
+    """`nplurals=6` catalog (Arabic-style plural rule) with six declared slots."""
+    return _plural_catalog(
+        6,
+        6,
+        values=["صفر", "واحد", "اثنان", "قلیل", "کثیر", "جمع"],
+    )
+
+
+def po_plural_explicitly_empty_slots() -> bytes:
+    """All three declared slots present but explicitly empty (legal, not missing)."""
+    return _plural_catalog(3, 3, values=["", "", ""])
+
+
+def po_plural_missing_middle_slot() -> bytes:
+    """Declares `nplurals=3` but omits `msgstr[1]` (must be rejected)."""
+    header = (
+        'msgid ""\nmsgstr ""\n"Language: fa\\n"\n'
+        '"Plural-Forms: nplurals=3; plural=(n != 1);\\n"\n\n'
+    )
+    return (
+        header
+        + 'msgid "item"\nmsgid_plural "items"\n'
+        + 'msgstr[0] "یک"\nmsgstr[2] "چند"\n'
+    ).encode("utf-8")
+
+
+def po_plural_missing_final_slot() -> bytes:
+    """Declares `nplurals=3` but stops at `msgstr[1]` (must be rejected)."""
+    header = (
+        'msgid ""\nmsgstr ""\n"Language: fa\\n"\n'
+        '"Plural-Forms: nplurals=3; plural=(n != 1);\\n"\n\n'
+    )
+    return (
+        header
+        + 'msgid "item"\nmsgid_plural "items"\n'
+        + 'msgstr[0] "یک"\nmsgstr[1] "دو"\n'
+    ).encode("utf-8")
+
+
+def po_plural_out_of_range_slot() -> bytes:
+    """Declares `nplurals=2` but indexes `msgstr[3]` (must be rejected)."""
+    header = (
+        'msgid ""\nmsgstr ""\n"Language: fa\\n"\n'
+        '"Plural-Forms: nplurals=2; plural=(n != 1);\\n"\n\n'
+    )
+    return (
+        header
+        + 'msgid "item"\nmsgid_plural "items"\n'
+        + 'msgstr[0] "یک"\nmsgstr[1] "دو"\nmsgstr[2] "سه"\nmsgstr[3] "چهار"\n'
+    ).encode("utf-8")
+
+
+def po_plural_duplicate_index() -> bytes:
+    """Two `msgstr[1]` fields in one entry (must be rejected, never merged)."""
+    header = (
+        'msgid ""\nmsgstr ""\n"Language: fa\\n"\n'
+        '"Plural-Forms: nplurals=2; plural=(n != 1);\\n"\n\n'
+    )
+    return (
+        header
+        + 'msgid "item"\nmsgid_plural "items"\n'
+        + 'msgstr[0] "یک"\nmsgstr[1] "دو"\nmsgstr[1] "دوباره"\n'
+    ).encode("utf-8")
+
+
+def po_plural_malformed_index() -> bytes:
+    """`msgstr[ 1 ]` — whitespace inside the index is not valid gettext and must fail."""
+    header = (
+        'msgid ""\nmsgstr ""\n"Language: fa\\n"\n'
+        '"Plural-Forms: nplurals=2; plural=(n != 1);\\n"\n\n'
+    )
+    return (
+        header
+        + 'msgid "item"\nmsgid_plural "items"\n'
+        + 'msgstr[0] "یک"\nmsgstr[ 1 ] "دو"\n'
+    ).encode("utf-8")
+
+
+def po_plural_forms_count_exceeded() -> bytes:
+    """A header claiming an absurd number of plural forms (64) must be rejected."""
+    header = (
+        'msgid ""\nmsgstr ""\n"Language: fa\\n"\n'
+        '"Plural-Forms: nplurals=64; plural=(n != 1);\\n"\n\n'
+    )
+    return (header + 'msgid "item"\nmsgid_plural "items"\nmsgstr[0] "یک"\n').encode()
+
+
+def po_plural_undeclared_count() -> bytes:
+    """A plural entry in a catalog whose header carries no numeric `nplurals`."""
+    header = (
+        'msgid ""\nmsgstr ""\n"Language: fa\\n"\n'
+        '"Plural-Forms: nplurals=INTEGER; plural=EXPRESSION;\\n"\n\n'
+    )
+    return (
+        header
+        + 'msgid "item"\nmsgid_plural "items"\n'
+        + 'msgstr[0] "یک"\nmsgstr[1] "چند"\n'
+    ).encode()

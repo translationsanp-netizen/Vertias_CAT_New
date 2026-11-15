@@ -38,14 +38,43 @@ XML_DECLARATION_RE = re.compile(rb"^\s*<\?xml[^>]*\?>[ \t]*\r?\n?")
 _DECLARED_ENCODING_RE = re.compile(rb"""encoding\s*=\s*["']([A-Za-z0-9._\-]+)["']""")
 _ACCEPTED_ENCODINGS = {"utf-8", "utf8", "us-ascii", "ascii"}
 
-# `<data>` attributes that mark a *typed* resource (never translatable prose).
-_TYPED_DATA_ATTRS = ("type", "mimetype")
+# .NET type names that are still plain text and therefore translatable. `System.String` is
+# frequently written explicitly by resource generators; an assembly-qualified form
+# (`System.String, mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=…`) is equally
+# a plain string. Arrays/generics (`System.String[]`, `List<System.String>`) are deliberately
+# NOT accepted: their serialized payload is not a single translatable string.
+_TEXTUAL_STRING_TYPE_NAMES = {"system.string", "string"}
 
-_STRING_TYPE_NAMES = {
-    "system.string",
-    "system.string, mscorlib",
-    "system.string, mscorlib, version=4.0.0.0, culture=neutral, publickeytoken=b77a5c561934e089",
-}
+
+def _normalize_type_name(raw_type: str) -> str:
+    """Reduce a .NET type declaration to its assembly-qualified *type* part.
+
+    Splits off the assembly name/Version/Culture/PublicKeyToken qualifiers, which are
+    comma-separated. Assembly names never contain brackets, so the split honors nested
+    generic/array brackets (e.g. ``List`1[[System.String, mscorlib]], mscorlib``).
+    """
+    out: list[str] = []
+    depth = 0
+    for ch in raw_type:
+        if ch in "[(":
+            depth += 1
+        elif ch in "])":
+            depth = max(0, depth - 1)
+        if ch == "," and depth == 0:
+            break
+        out.append(ch)
+    return "".join(out).strip()
+
+
+def _is_textual_string_type(raw_type: str) -> bool:
+    """True when a `type=` declaration denotes a plain (text) .NET string resource."""
+    stripped = raw_type.strip()
+    if not stripped:
+        return False
+    # Serialized arrays / generic collections of strings are not single translatable values.
+    if "[" in stripped or "<" in stripped or stripped.endswith("&") or "*" in stripped:
+        return False
+    return _normalize_type_name(stripped).lower() in _TEXTUAL_STRING_TYPE_NAMES
 
 
 def localname(tag: Any) -> str:
@@ -122,14 +151,31 @@ def split_declaration(raw: bytes) -> tuple[bytes, bool, bool]:
     return (match.group(0) if match else b""), had_crlf, trailing_newline
 
 
-def _resource_is_typed(data_el: etree._Element, value_el: etree._Element | None) -> tuple[bool, str]:
-    for attr in _TYPED_DATA_ATTRS:
-        if data_el.get(attr) is not None:
-            return True, f"data_{attr}_attribute"
+def _resource_is_typed(
+    data_el: etree._Element, value_el: etree._Element | None
+) -> tuple[bool, str]:
+    """Classify a `<data>` element as a translatable string vs. an opaque typed resource.
+
+    A `type=` attribute alone does not make a resource non-textual: `type="System.String"`
+    (including assembly-qualified declarations) is still a plain string value and must be
+    translatable. Everything else with an explicit type/mimetype (numbers, dates, `Point`,
+    `ResXFileRef`, `byte[]`, serialized objects, …) stays a preserved, non-translatable
+    resource.
+    """
     if value_el is None:
         return True, "no_value_element"
     if len(value_el):
         return True, "serialized_child_elements"
+
+    mimetype = data_el.get("mimetype")
+    if mimetype is not None and str(mimetype).strip():
+        return True, "data_mimetype_attribute"
+
+    raw_type = data_el.get("type")
+    if raw_type is not None and str(raw_type).strip():
+        if _is_textual_string_type(str(raw_type)):
+            return False, "String"
+        return True, "data_type_attribute"
     return False, ""
 
 
@@ -228,6 +274,7 @@ def load_resx_document(
         "data_elements": 0,
         "string_resources": 0,
         "typed_resources": 0,
+        "explicit_string_typed_resources": 0,
         "resources_with_comments": 0,
         "resheaders": 0,
         "other_elements": 0,
@@ -299,6 +346,10 @@ def load_resx_document(
             counts["typed_resources"] += 1
         else:
             counts["string_resources"] += 1
+            if typed_reason == "String":
+                # Explicitly typed plain-text resource (`type="System.String"`, possibly
+                # assembly-qualified): translatable, and the declaration is preserved.
+                counts["explicit_string_typed_resources"] += 1
         if comment_el is not None:
             counts["resources_with_comments"] += 1
 

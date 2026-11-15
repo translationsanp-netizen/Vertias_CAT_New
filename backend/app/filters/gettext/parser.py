@@ -59,9 +59,12 @@ from app.filters.docx.parser import ExtractedNodeData, ParsedDocxResult
 from app.filters.gettext.catalog import (
     CatalogEntry,
     GettextCatalog,
+    entry_plural_indices,
     entry_slot_count,
+    entry_source_forms,
     is_plural_entry,
     load_catalog,
+    plural_slot_field_map,
 )
 from app.filters.gettext.placeholders import remap_slot_target
 from app.security.archive_guard import validate_utf8_text_document_safety
@@ -83,12 +86,22 @@ def catalog_entry_key(msgctxt: str | None, msgid: str) -> str:
     return "msg#" + hashlib.sha256(material).hexdigest()[:20]
 
 
-def _layout(entry: CatalogEntry) -> dict[str, Any]:
+def _layout(entry: CatalogEntry, *, declared_nplurals: int | None = None) -> dict[str, Any]:
     return {
         "msgctxt": entry.msgctxt,
         "msgid": entry.msgid,
         "msgid_plural": entry.msgid_plural,
+        # Both gettext source forms, preserved as distinct values (never merged, and never
+        # inferred from a translation slot index).
+        "source_forms": entry_source_forms(entry),
         "slot_count": entry_slot_count(entry),
+        # Physical translation-slot indices: `[0]` for a singular entry (bare `msgstr`), the
+        # declared `msgstr[n]` set for a plural entry.
+        "slot_indices": _declared_slot_indices(entry),
+        # Plural slots only. A singular entry has no plural slots at all, so this stays
+        # empty rather than pretending its lone `msgstr` is "plural form 0".
+        "plural_indices": entry_plural_indices(entry) if is_plural_entry(entry) else [],
+        "nplurals": declared_nplurals,
         "plural": is_plural_entry(entry),
         "flags": sorted(entry.flags()),
         "references": [
@@ -107,9 +120,42 @@ def _layout(entry: CatalogEntry) -> dict[str, Any]:
 
 
 def _slot_source_text(entry: CatalogEntry, slot: int) -> str:
-    if slot == 0 or not is_plural_entry(entry):
+    """Source text of ONE indexed translation slot.
+
+    gettext plural semantics: a plural entry is a single translation unit whose source
+    consists of two forms (`msgid` singular form and `msgid_plural` plural form), and whose
+    `msgstr[n]` fields are the target-language plural **categories** selected by that
+    language's own `Plural-Forms` expression. Category index `n` therefore carries *no*
+    universal grammatical meaning — it is not "singular" or "plural" and it does not map
+    1:1 onto a source form.
+
+    Consequently every indexed slot is sourced from the plural form (`msgid_plural`) — the
+    form being pluralized — and the singular form stays available as its own preserved
+    source form on the node (`locator_json.source_forms`, breadcrumb, context identity).
+    Slot 0 is not special-cased. Singular (non-plural) entries keep `msgid` unchanged.
+    """
+    if not is_plural_entry(entry):
         return entry.msgid
-    return entry.msgid_plural or entry.msgid
+    return entry.msgid_plural if entry.msgid_plural is not None else entry.msgid
+
+
+def _declared_slot_indices(entry: CatalogEntry) -> list[int]:
+    """Physical translation-slot indices of an entry, in catalog order.
+
+    Singular entries declare exactly one bare `msgstr` slot (index 0); plural entries declare
+    the exact `msgstr[n]` index set validated by the catalog reader.
+    """
+    if is_plural_entry(entry):
+        return entry_plural_indices(entry)
+    return [0] if entry.field("msgstr") is not None else []
+
+
+def _slot_field_map(entry: CatalogEntry) -> dict[int, Any]:
+    """Map each declared slot index to its physical `msgstr` field."""
+    if is_plural_entry(entry):
+        return plural_slot_field_map(entry)
+    bare = entry.field("msgstr")
+    return {0: bare} if bare is not None else {}
 
 
 def _validate_imported_target(
@@ -158,6 +204,7 @@ def parse_gettext_document(
 
     project_tgt = canonicalize_bcp47(target_locale) if target_locale else None
     catalog_lang = canonicalize_bcp47(catalog.language) if catalog.language else None
+    declared_nplurals = catalog.declared_nplurals
 
     stats_extra: dict[str, Any] = {
         "profile": detected.detected_format,
@@ -165,6 +212,8 @@ def parse_gettext_document(
         "catalog_language": catalog.language or None,
         "charset": catalog.charset or None,
         "plural_slots": catalog.plural_slots,
+        "nplurals": declared_nplurals,
+        "plural_forms_declared": declared_nplurals is not None,
         "entries": 0,
         "translatable_entries": 0,
         "plural_entries": 0,
@@ -298,13 +347,14 @@ def parse_gettext_document(
 
         structural_path = catalog_entry_key(entry.msgctxt, entry.msgid)
         slot_count = entry_slot_count(entry)
-        msgstr_fields = entry.msgstr_slots()
+        slot_indices = _declared_slot_indices(entry)
+        slot_fields = _slot_field_map(entry)
         registry: dict[str, Any] = {}
         counters = [0, 0, 0]
         segments: list[Any] = []
         glue_plan: list[dict[str, Any]] = []
 
-        for slot in range(slot_count):
+        for slot in slot_indices:
             raw_source = _slot_source_text(entry, slot)
             if _ACCELERATOR_RE.search(raw_source):
                 stats_extra["accelerator_markers"] += 1
@@ -331,9 +381,10 @@ def parse_gettext_document(
             segments.append(segment)
             glue_plan.extend(slot_glue)
 
-            # Optional carry-over of an existing msgstr for this slot.
-            if slot < len(msgstr_fields):
-                existing = msgstr_fields[slot].value
+            # Optional carry-over of the msgstr declared for THIS index.
+            slot_field = slot_fields.get(slot)
+            if slot_field is not None:
+                existing = slot_field.value
                 if existing.strip():
                     if is_fuzzy:
                         pass  # reported below; fuzzy targets are never imported
@@ -379,7 +430,9 @@ def parse_gettext_document(
         if entry.msgctxt:
             crumb = f"{filename} / {entry.msgctxt}: {entry.msgid[:60]}"
         if is_plural_entry(entry):
-            crumb += " (plural)"
+            # Both preserved source forms are shown: the plural slot segments are sourced
+            # from `msgid_plural`, so the singular form must stay visible as context.
+            crumb += f" ⇄ {(entry.msgid_plural or '')[:60]} (plural, {slot_count} forms)"
 
         node_order += 1
         nodes.append(
@@ -398,7 +451,10 @@ def parse_gettext_document(
                     "slot_count": slot_count,
                     "glue_plan": glue_plan,
                     "tag_registry": serialize_tag_registry(registry),
-                    **_layout(entry),
+                    # Distinct 101% context for entries that share a plural source form but
+                    # differ in their singular form (the plural form is the segment source).
+                    **({"context_key": entry.msgid} if is_plural_entry(entry) else {}),
+                    **_layout(entry, declared_nplurals=declared_nplurals),
                 },
                 translatable=True,
                 segments=segments,
@@ -439,6 +495,19 @@ def parse_gettext_document(
                 "message": (
                     f"{stats_extra['untranslated_entries']} translation slot(s) are empty "
                     "in the catalog (untranslated)."
+                ),
+            }
+        )
+    if stats_extra["plural_entries"] and declared_nplurals is None:
+        warnings.append(
+            {
+                "code": "gettext.plural_forms_undeclared",
+                "part_name": filename,
+                "message": (
+                    f"{stats_extra['plural_entries']} plural entry(ies) are present but the "
+                    "header declares no numeric 'Plural-Forms: nplurals=…'. Each entry's own "
+                    "msgstr[n] index set is preserved verbatim (contiguous indices required); "
+                    "no plural-form count is assumed or added."
                 ),
             }
         )

@@ -46,6 +46,7 @@ from app.filters.resx.document import (
     load_resx_document,
 )
 from app.filters.resx.splice import (
+    SpliceScanError,
     ValueSpan,
     scan_value_spans,
     xml_escape_text,
@@ -109,6 +110,24 @@ def _resource_signature(resource: ResxResource) -> tuple[Any, ...]:
     )
 
 
+def locate_resource_spans(raw_text: str, *, filename: str) -> list[ValueSpan]:
+    """Locate `<data>`/`<value>` spans, failing closed on unsafe XML boundaries.
+
+    ``scan_value_spans`` is comment-aware (fake `<data>`/`<value>` text inside comments is
+    never located). When the raw text contains an unterminated comment/CDATA/PI/DOCTYPE the
+    scanner cannot prove safe boundaries; that is surfaced as a domain export error instead
+    of a crash, so no bytes are ever spliced into an ambiguous document.
+    """
+    try:
+        return scan_value_spans(raw_text)
+    except SpliceScanError as exc:
+        raise _reconstruction_error(
+            f"RESX export cannot establish safe XML boundaries in '{filename}': {exc}",
+            filename=filename,
+            reason="unsafe_xml_boundaries",
+        ) from exc
+
+
 def _splice_value(raw: str, span: ValueSpan, new_value: str, *, resource_name: str) -> str:
     if not span.has_value:
         raise _reconstruction_error(
@@ -164,7 +183,7 @@ def reconstruct_resx_document(
         max_resources=settings.max_resx_resources,
     )
     resources_by_name = {r.name: r for r in original.resources}
-    spans = scan_value_spans(raw_text)
+    spans = locate_resource_spans(raw_text, filename=filename)
     if len(spans) != len(original.resources):
         raise _reconstruction_error(
             "RESX export located a different number of <data> elements in the raw file "

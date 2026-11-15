@@ -162,11 +162,12 @@ def test_gettext_po_ingest_identity_plurals_and_metadata(tmp_path: Path) -> None
         ]
         assert len(set(open_paths)) == 3, open_paths
 
-        # Plural entry: two slots, plural source text on slot 1.
+        # Plural entry: one independently indexed segment per declared msgstr[n]. Every
+        # indexed slot translates the *plural* source form; neither index is assigned an
+        # inferred grammatical meaning (see test_gettext_plural_source_mapping.py).
         plural_segments = [s for s in segments if "item" in (s["source_plain"] or "")]
         assert len(plural_segments) == 2
-        assert plural_segments[0]["source_plain"] == "%d item in cart"
-        assert plural_segments[1]["source_plain"] == "%d items in cart"
+        assert {s["source_plain"] for s in plural_segments} == {"%d items in cart"}
         assert [s["ordinal_in_node"] for s in plural_segments] == [0, 1]
         # Both slots share one node (same structural path).
         assert len({p for p, s in zip(paths, segments) if "item" in (s["source_plain"] or "")}) == 1

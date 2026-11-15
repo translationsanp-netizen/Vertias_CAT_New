@@ -38,8 +38,10 @@ from app.filters.base import (
 from app.filters.detector import FORMAT_MEDIA_TYPES
 from app.filters.gettext.catalog import (
     GettextCatalog,
+    entry_plural_indices,
     entry_slot_count,
     load_catalog,
+    plural_slot_field_map,
     serialize_catalog,
 )
 from app.filters.gettext.parser import catalog_entry_key
@@ -91,6 +93,14 @@ def _protected_tokens(tagged: str, tag_registry: dict[str, Any]) -> list[str]:
 
     _walk(ast)
     return sorted(tokens)
+
+
+def _slot_field_map(entry: Any) -> dict[int, Any]:
+    """Physical `msgstr` index -> field for an entry (bare msgstr is index 0)."""
+    if entry.field("msgid_plural") is not None:
+        return plural_slot_field_map(entry)
+    bare = entry.field("msgstr")
+    return {0: bare} if bare is not None else {}
 
 
 def _render_slot(node: NodeExportInput, slot: int, rev_no: int, src: str, tgt: str) -> str:
@@ -189,15 +199,35 @@ def _verify_catalog_roundtrip(
                 reason="plural_slot_count_changed",
                 entry=index + 1,
             )
+        before_indices = entry_plural_indices(before)
+        after_indices = entry_plural_indices(after)
+        if before_indices != after_indices:
+            raise _verification_error(
+                "PO export validation failed: the plural index set of entry "
+                f"#{index + 1} changed ({before_indices} -> {after_indices}).",
+                reason="plural_index_set_changed",
+                entry=index + 1,
+            )
 
         key = None
         if not before.is_header:
             key = catalog_entry_key(before.msgctxt, before.msgid)
         expected = expected_slots.get(key or ("header" if before.is_header else ""), {})
 
-        before_slots = before.msgstr_slots()
-        after_slots = after.msgstr_slots()
-        for slot_index, (bf, af) in enumerate(zip(before_slots, after_slots)):
+        before_slots = {f.index: f for f in before.msgstr_slots()}
+        after_slots = {f.index: f for f in after.msgstr_slots()}
+        if set(before_slots) != set(after_slots):
+            raise _verification_error(
+                "PO export validation failed: the msgstr field set of entry "
+                f"#{index + 1} changed ({sorted(before_slots, key=str)} -> "
+                f"{sorted(after_slots, key=str)}).",
+                reason="msgstr_field_set_changed",
+                entry=index + 1,
+            )
+        for slot_key, bf in before_slots.items():
+            af = after_slots[slot_key]
+            # A bare `msgstr` is slot index 0 (matching the segment's ordinal_in_node).
+            slot_index = 0 if slot_key is None else slot_key
             if slot_index in expected:
                 if af.value != expected[slot_index]:
                     raise _verification_error(
@@ -274,8 +304,10 @@ def reconstruct_gettext_document(
                 structural_path=key,
                 msgid=str(loc.get("msgid") or "")[:120],
             )
-        slot_fields = entry.msgstr_slots()
-        slot_count = entry_slot_count(entry)
+        # Slot addressing is by the entry's own physical `msgstr` index: a segment's
+        # ordinal_in_node IS the catalog's plural-form index (or 0 for a bare msgstr), so a
+        # translation can never drift onto a different plural category.
+        slot_fields = _slot_field_map(entry)
 
         for ordinal_in_node, rev_no, src_tagged, tgt_tagged in sorted(
             nd.segments, key=lambda item: item[0]
@@ -283,13 +315,13 @@ def reconstruct_gettext_document(
             if rev_no <= 0 or not str(tgt_tagged).strip():
                 continue
             slot = int(ordinal_in_node)
-            if slot < 0 or slot >= slot_count or slot >= len(slot_fields):
+            if slot not in slot_fields:
                 raise _reconstruction_error(
                     "PO export cannot write a translation into a plural slot the catalog "
                     "does not declare (plural forms are never fabricated).",
                     structural_path=key,
                     slot=slot,
-                    declared_slots=slot_count,
+                    declared_indices=sorted(slot_fields),
                 )
             tag_registry = loc.get("tag_registry") or {}
             if _protected_tokens(tgt_tagged, tag_registry) != _protected_tokens(
