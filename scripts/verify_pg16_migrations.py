@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Fail the CI step unless the live PostgreSQL 16 migration suite really ran.
+
+`pytest` exits 0 when a test is *skipped*, and the PostgreSQL 16 suite skips itself when
+neither `TMU_CAT_TEST_POSTGRES_URL` nor `pgserver` is available. A green step that only
+skipped its tests would be a false claim of migration evidence, so this checker reads the
+JUnit XML produced by the run and fails on any skip, failure, empty run, or a missing
+migration-0020 test case.
+
+Usage: verify_pg16_migrations.py <junit.xml> [required-test-substring ...]
+"""
+
+from __future__ import annotations
+
+import sys
+import xml.etree.ElementTree as ET
+
+DEFAULT_REQUIRED = "test_pg16_migration_0020_sdlxliff_constraint_and_downgrade_guard"
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        print("usage: verify_pg16_migrations.py <junit.xml> [required-substring ...]")
+        return 2
+    report_path = argv[1]
+    required = argv[2:] or [DEFAULT_REQUIRED]
+
+    try:
+        root = ET.parse(report_path).getroot()
+    except (OSError, ET.ParseError) as exc:
+        print(f"::error::Cannot read JUnit report {report_path}: {exc}")
+        return 1
+
+    suites = root if root.tag == "testsuites" else [root]
+    tests = sum(int(suite.get("tests", 0)) for suite in suites)
+    skipped = sum(int(suite.get("skipped", 0)) for suite in suites)
+    failed = sum(int(suite.get("failures", 0)) for suite in suites) + sum(
+        int(suite.get("errors", 0)) for suite in suites
+    )
+    print(f"PostgreSQL 16 suite: tests={tests} failed={failed} skipped={skipped}")
+
+    if failed or skipped or tests == 0:
+        print("::error::PostgreSQL 16 suite must not fail, skip or run empty.")
+        return 1
+
+    names = [case.get("name") or "" for case in root.iter("testcase")]
+    missing = [name for name in required if not any(name in case for case in names)]
+    if missing:
+        print(f"::error::Required PostgreSQL 16 test(s) did not run: {', '.join(missing)}")
+        return 1
+
+    print("0020_sdlxliff_format migration evidence: present, executed and passing.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

@@ -64,11 +64,14 @@ jobs:
       # result instead of being buried in the aggregate run. It covers the 0019 -> 0020
       # upgrade, the `sdlxliff` delivery constraint, and the 0020 downgrade guard.
       - name: PostgreSQL 16 migration chain (0001 -> 0020_sdlxliff_format)
-        run: |
-          cd backend
-          ./.venv/bin/pytest -v tests/postgres/test_postgresql16_security_and_migrations.py
         env:
           EXPECTED_HEAD: "0020_sdlxliff_format"
+        run: |
+          cd backend
+          ./.venv/bin/pytest -v tests/postgres/test_postgresql16_security_and_migrations.py \
+            --junitxml=/tmp/pg16-migrations.xml
+          cd ..
+          python3 scripts/verify_pg16_migrations.py /tmp/pg16-migrations.xml
 
       - name: Verify reversible migration chain (0020_sdlxliff_format head)
         run: ./scripts/verify_migrations.sh
