@@ -17,6 +17,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 import pytest
+from ruamel.yaml.comments import CommentedMap
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
@@ -29,11 +30,17 @@ from app.filters.yaml_filter.loader import load_yaml_document
 from app.main import create_app
 from app.services.visual_preview_service import get_backend_visual_format_capability
 from tests.fixtures.yaml_factory import (
+    alias_fanout_yaml,
     alias_sibling_yaml,
     bom_yaml,
     crlf_yaml,
+    merge_inside_alias_yaml,
     merge_keys_yaml,
     mixed_alias_yaml,
+    mixed_nested_alias_yaml,
+    nested_alias_fanout_yaml,
+    nested_alias_yaml,
+    nested_merge_derived_yaml,
     nested_merge_keys_yaml,
     rails_locale_yaml,
     rails_mismatched_root_yaml,
@@ -529,10 +536,11 @@ def test_yaml_shared_alias_paths_translate_independently(tmp_path: Path) -> None
     assert values2["aliased_block"]["greeting"] == "Bonjour"
     assert values2["shared_block"]["farewell"] == "Goodbye"
     assert values2["aliased_block"]["farewell"] == "Goodbye"
-    assert set(summary2.validation_report["materialized_alias_paths"]) == {
-        "shared_block",
-        "aliased_block",
-    }
+    # Only the first translated path needs a private copy: afterwards it is the sole
+    # receiver of the original node, so the second path writes through the original
+    # (fewer materializations than detaching both). Either way the values stay apart.
+    assert summary2.validation_report["materialized_alias_paths"] == ["shared_block"]
+    assert summary2.validation_report["severed_alias_paths"] == ["aliased_block"]
 
     # Determinism: the same document + translations export identical bytes.
     _, summary3 = _export(tmp_path, "shared.yml", payload, translations, settings)
@@ -617,8 +625,8 @@ def test_yaml_alias_export_fails_closed_if_detachment_is_skipped(
     settings = _settings(tmp_path, "yaml_alias_failclosed.db")
     monkeypatch.setattr(
         yaml_exporter,
-        "_detach_shared_prefix",
-        lambda root, key_path, shared_refs, materialized_paths: root,
+        "_detach_shared_ancestors",
+        lambda root, key_path, shared_refs, materialized_paths, detached_originals=None: root,
     )
 
     with pytest.raises(CatDomainError) as exc:
@@ -630,8 +638,9 @@ def test_yaml_alias_export_fails_closed_if_detachment_is_skipped(
             settings,
         )
     assert exc.value.code == DiagnosticErrorCode.EXPORT_PACKAGE_VALIDATION_FAILED
-    # The sibling (untranslated) alias path changed, so validation refuses the export.
-    assert "shared_block" in exc.value.message and "greeting" in exc.value.message
+    # Pre-serialization isolation guard names the aliased mapping on the path.
+    assert exc.value.diagnostics.get("reason") == "translated_path_not_isolated"
+    assert exc.value.diagnostics.get("shared_key_path") == "aliased_block"
 
 
 def test_yaml_translated_export_emits_real_utf8_bom_bytes(tmp_path: Path) -> None:
@@ -800,3 +809,314 @@ def test_yaml_nested_merge_key_export_detaches_shared_mapping(tmp_path: Path) ->
         "/en-US/derived/y",
         "/en-US/derived/nested/x",
     }
+
+
+# ── Nested alias copy-on-write (path-level detachment) ────────────────────────
+#
+# `copy.deepcopy` preserves the *internal* alias relations of the subtree it copies,
+# so detaching an outer shared mapping does not isolate a nested shared mapping on the
+# same translated path. Every shared mapping along the path must be detached, with
+# reference counts recalculated as the tree changes.
+
+
+def test_yaml_nested_shared_alias_single_translation_isolated(tmp_path: Path) -> None:
+    """Translating one nested alias path leaves its sibling and the outer branch intact."""
+    settings = _settings(tmp_path, "yaml_nested_single.db")
+    payload = nested_alias_yaml()
+
+    parsed, summary = _export(
+        tmp_path, "nested.yml", payload, {"/en/section/first/title": "Hallo"}, settings
+    )
+    assert [nd.structural_path for nd in parsed.nodes] == [
+        "/en/section/first/title",
+        "/en/section/second/title",
+        "/en/other/first/title",
+        "/en/other/second/title",
+    ]
+
+    values = _reload(summary.output_bytes, "nested.yml", settings)
+    assert values["en"]["section"]["first"]["title"] == "Hallo"
+    # Sibling alias path under the same (detached) outer mapping: unchanged.
+    assert values["en"]["section"]["second"]["title"] == "Original"
+    # Outer alias branch: unchanged.
+    assert values["en"]["other"]["first"]["title"] == "Original"
+    assert values["en"]["other"]["second"]["title"] == "Original"
+
+    report = summary.validation_report
+    assert report["skeleton_verified"] is True
+    assert report["translated_values_verified"] == 1
+    assert report["translated_paths_isolated"] is True
+    # Both the outer and the inner shared mapping had to be detached.
+    assert report["materialized_alias_paths"] == ["en/section", "en/section/first"]
+    assert report["severed_alias_paths"] == ["en/other", "en/section/second"]
+
+    out_text = summary.output_bytes.decode("utf-8")
+    assert "# Nested alias fixture" in out_text  # comments preserved
+    # The untouched outer branch keeps its anchor/alias syntax.
+    assert "&shared" in out_text and "*shared" in out_text
+    assert "*section" not in out_text  # the translated branch is materialized
+
+
+def test_yaml_nested_shared_alias_paths_translate_independently(tmp_path: Path) -> None:
+    """Two nested alias paths keep both requested translations, sibling branch intact."""
+    settings = _settings(tmp_path, "yaml_nested_both.db")
+    payload = nested_alias_yaml()
+    translations = {
+        "/en/section/first/title": "Hallo",
+        "/en/section/second/title": "Bonjour",
+    }
+
+    _, summary = _export(tmp_path, "nested.yml", payload, translations, settings)
+    values = _reload(summary.output_bytes, "nested.yml", settings)
+    assert values["en"]["section"]["first"]["title"] == "Hallo"
+    assert values["en"]["section"]["second"]["title"] == "Bonjour"
+    assert values["en"]["other"]["first"]["title"] == "Original"
+    assert values["en"]["other"]["second"]["title"] == "Original"
+    assert summary.validation_report["translated_values_verified"] == 2
+    assert summary.validation_report["translated_paths_isolated"] is True
+
+    # Determinism + re-import of the nested output.
+    _, summary2 = _export(tmp_path, "nested.yml", payload, translations, settings)
+    assert summary2.output_bytes == summary.output_bytes
+
+    out_path = _source_file(tmp_path, "nested_out.yml", summary.output_bytes)
+    reparsed = parse_document_package(
+        out_path, "nested_out.yml", source_locale="en-US", target_locale="fa-AF", settings=settings
+    )
+    assert [nd.structural_path for nd in reparsed.nodes] == [
+        "/en/section/first/title",
+        "/en/section/second/title",
+        "/en/other/first/title",
+        "/en/other/second/title",
+    ]
+    texts = [seg.source_text for nd in reparsed.nodes for seg in nd.segments]
+    assert texts == ["Hallo", "Bonjour", "Original", "Original"]
+
+
+def test_yaml_three_or_more_alias_paths_sharing_mappings(tmp_path: Path) -> None:
+    """Fan-out of four alias paths: translated ones are independent, others untouched."""
+    settings = _settings(tmp_path, "yaml_fanout.db")
+    payload = alias_fanout_yaml()
+    translations = {"/en/a/title": "A-one", "/en/c/title": "C-one"}
+
+    parsed, summary = _export(tmp_path, "fanout.yml", payload, translations, settings)
+    assert parsed.stats["yaml"]["alias_count"] == 3
+
+    values = _reload(summary.output_bytes, "fanout.yml", settings)
+    assert values["en"]["a"]["title"] == "A-one"
+    assert values["en"]["c"]["title"] == "C-one"
+    assert values["en"]["b"]["title"] == "Original"
+    assert values["en"]["d"]["title"] == "Original"
+    for path in ("a", "b", "c", "d"):
+        assert values["en"][path]["note"] == "Keep me"
+
+    report = summary.validation_report
+    assert report["translated_paths_isolated"] is True
+    assert report["materialized_alias_paths"] == ["en/a", "en/c"]
+    assert report["severed_alias_paths"] == ["en/b", "en/d"]
+
+    # Determinism + re-import.
+    _, summary2 = _export(tmp_path, "fanout.yml", payload, translations, settings)
+    assert summary2.output_bytes == summary.output_bytes
+    out_path = _source_file(tmp_path, "fanout_out.yml", summary.output_bytes)
+    reparsed = parse_document_package(
+        out_path, "fanout_out.yml", source_locale="en-US", target_locale="fa-AF", settings=settings
+    )
+    assert reparsed.stats["total_segments"] == parsed.stats["total_segments"]
+
+
+def test_yaml_nested_alias_fanout_inside_outer_alias(tmp_path: Path) -> None:
+    """Three inner alias paths share a nested mapping inside an aliased outer mapping."""
+    settings = _settings(tmp_path, "yaml_nested_fanout.db")
+    payload = nested_alias_fanout_yaml()
+    translations = {
+        "/en/sec/two/title": "Two-one",
+        "/en/sec/three/title": "Three-one",
+    }
+
+    parsed, summary = _export(tmp_path, "nested_fanout.yml", payload, translations, settings)
+    values = _reload(summary.output_bytes, "nested_fanout.yml", settings)
+    assert values["en"]["sec"]["two"]["title"] == "Two-one"
+    assert values["en"]["sec"]["three"]["title"] == "Three-one"
+    assert values["en"]["sec"]["one"]["title"] == "Original"
+    assert values["en"]["sec"]["label"] == "Section"
+    # The aliased copy branch is fully untouched (nested alias intact).
+    assert values["en"]["copy"]["one"]["title"] == "Original"
+    assert values["en"]["copy"]["two"]["title"] == "Original"
+    assert values["en"]["copy"]["label"] == "Section"
+
+    report = summary.validation_report
+    assert report["translated_paths_isolated"] is True
+    assert report["materialized_alias_paths"] == [
+        "en/sec",
+        "en/sec/two",
+        "en/sec/three",
+    ]
+    out_text = summary.output_bytes.decode("utf-8")
+    assert "*inner" in out_text  # untouched nested alias pair still aliased
+
+    out_path = _source_file(tmp_path, "nested_fanout_out.yml", summary.output_bytes)
+    reparsed = parse_document_package(
+        out_path,
+        "nested_fanout_out.yml",
+        source_locale="en-US",
+        target_locale="fa-AF",
+        settings=settings,
+    )
+    assert reparsed.stats["total_segments"] == parsed.stats["total_segments"]
+
+
+def test_yaml_nested_merge_key_translations_are_independent(tmp_path: Path) -> None:
+    """Two merge-key children translate their shared nested mapping independently."""
+    settings = _settings(tmp_path, "yaml_nested_merge.db")
+    payload = nested_merge_derived_yaml()
+    translations = {
+        "/en/derived/nested/x": "D1",
+        "/en/derived2/nested/x": "D2",
+    }
+
+    parsed, summary = _export(tmp_path, "nested_merge.yml", payload, translations, settings)
+    assert [nd.structural_path for nd in parsed.nodes] == [
+        "/en/base/nested/x",
+        "/en/derived/y",
+        "/en/derived/nested/x",
+        "/en/derived2/z",
+        "/en/derived2/nested/x",
+    ]
+
+    values = _reload(summary.output_bytes, "nested_merge.yml", settings)
+    assert values["en"]["derived"]["nested"]["x"] == "D1"
+    assert values["en"]["derived2"]["nested"]["x"] == "D2"
+    assert values["en"]["derived"]["y"] == "Two"
+    assert values["en"]["derived2"]["z"] == "Three"
+    # Merge source untouched.
+    assert values["en"]["base"]["nested"]["x"] == "One"
+    assert summary.validation_report["translated_paths_isolated"] is True
+
+    out_path = _source_file(tmp_path, "nested_merge_out.yml", summary.output_bytes)
+    reparsed = parse_document_package(
+        out_path,
+        "nested_merge_out.yml",
+        source_locale="en-US",
+        target_locale="fa-AF",
+        settings=settings,
+    )
+    assert reparsed.stats["total_segments"] == parsed.stats["total_segments"]
+
+
+def test_yaml_merge_key_inside_alias_translates_safely(tmp_path: Path) -> None:
+    """A merge-key mapping that is itself aliased detaches without touching the alias."""
+    settings = _settings(tmp_path, "yaml_merge_alias.db")
+    payload = merge_inside_alias_yaml()
+
+    _, summary = _export(
+        tmp_path, "merge_alias.yml", payload, {"/en/merged/nested/x": "Hallo"}, settings
+    )
+    values = _reload(summary.output_bytes, "merge_alias.yml", settings)
+    assert values["en"]["merged"]["nested"]["x"] == "Hallo"
+    assert values["en"]["merged"]["y"] == "Two"
+    # Sibling alias of the materialized merge mapping keeps its original values.
+    assert values["en"]["merged_alias"]["nested"]["x"] == "One"
+    assert values["en"]["merged_alias"]["y"] == "Two"
+    # Merge source untouched.
+    assert values["en"]["src"]["nested"]["x"] == "One"
+
+    report = summary.validation_report
+    assert report["translated_paths_isolated"] is True
+    assert report["materialized_alias_paths"] == ["en/merged"]
+    assert report["severed_alias_paths"] == ["en/merged_alias"]
+
+
+def test_yaml_mixed_outer_and_inner_aliases(tmp_path: Path) -> None:
+    """Outer and inner aliases mixed on the same document stay independent."""
+    settings = _settings(tmp_path, "yaml_mixed_alias.db")
+    payload = mixed_nested_alias_yaml()
+    translations = {
+        "/en/outer/inner/title": "Inner one",
+        "/en/outer/alias_inner/title": "Inner two",
+    }
+
+    parsed, summary = _export(tmp_path, "mixed_nested.yml", payload, translations, settings)
+    values = _reload(summary.output_bytes, "mixed_nested.yml", settings)
+    assert values["en"]["outer"]["inner"]["title"] == "Inner one"
+    assert values["en"]["outer"]["alias_inner"]["title"] == "Inner two"
+    assert values["en"]["outer"]["label"] == "Outer label"
+    # The outer alias branch keeps the original values (and its anchor/alias pair).
+    assert values["en"]["outer_alias"]["inner"]["title"] == "Original"
+    assert values["en"]["outer_alias"]["alias_inner"]["title"] == "Original"
+    assert values["en"]["plain"] == "Plain value"
+
+    report = summary.validation_report
+    assert report["translated_paths_isolated"] is True
+    # One copy is enough for the inner mapping: after detaching `inner`, the sibling
+    # `alias_inner` becomes its sole receiver, so it is written through directly.
+    assert report["materialized_alias_paths"] == ["en/outer", "en/outer/inner"]
+    assert report["severed_alias_paths"] == ["en/outer/alias_inner", "en/outer_alias"]
+    out_text = summary.output_bytes.decode("utf-8")
+    assert "# Mixed outer + inner aliases" in out_text
+    # The untouched branch keeps its anchor/alias pair (anchor names are re-decided by
+    # the emitter, so only the alias relationship itself is asserted).
+    assert "&inner" in out_text and "*inner" in out_text
+    assert "*outer" not in out_text  # the translated outer mapping is materialized
+
+    # Determinism + re-import.
+    _, summary2 = _export(tmp_path, "mixed_nested.yml", payload, translations, settings)
+    assert summary2.output_bytes == summary.output_bytes
+    out_path = _source_file(tmp_path, "mixed_nested_out.yml", summary.output_bytes)
+    reparsed = parse_document_package(
+        out_path,
+        "mixed_nested_out.yml",
+        source_locale="en-US",
+        target_locale="fa-AF",
+        settings=settings,
+    )
+    assert reparsed.stats["total_segments"] == parsed.stats["total_segments"]
+
+
+def test_yaml_nested_alias_isolation_guard_rejects_surviving_shared_mapping(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The pre-serialization guard fails closed if a shared mapping survives on a path.
+
+    Reproduces the reported defect: detaching only the first shared ancestor leaves the
+    nested shared mapping on the path, so the guard must refuse the export instead of
+    silently overwriting `section.second.title`.
+    """
+    import copy as _copy
+
+    from app.filters.yaml_filter import exporter as yaml_exporter
+
+    settings = _settings(tmp_path, "yaml_nested_guard.db")
+
+    def _legacy_detach_first_only(
+        root, key_path, shared_refs, materialized_paths, detached_originals=None
+    ):
+        cur = root
+        for depth, step in enumerate(key_path[:-1]):
+            if not isinstance(cur, CommentedMap) or step not in cur:
+                return root
+            child = cur[step]
+            if not isinstance(child, CommentedMap):
+                return root
+            if shared_refs.get(id(child), 0) > 1:
+                cur[step] = _copy.deepcopy(child)
+                materialized_paths.append("/".join(key_path[: depth + 1]))
+                return root  # BUG under test: nested shared mappings are not checked
+            cur = child
+        return root
+
+    monkeypatch.setattr(
+        yaml_exporter, "_detach_shared_ancestors", _legacy_detach_first_only
+    )
+
+    with pytest.raises(CatDomainError) as exc:
+        _export(
+            tmp_path,
+            "nested_guard.yml",
+            nested_alias_yaml(),
+            {"/en/section/first/title": "Hallo"},
+            settings,
+        )
+    assert exc.value.code == DiagnosticErrorCode.EXPORT_PACKAGE_VALIDATION_FAILED
+    assert exc.value.diagnostics.get("reason") == "translated_path_not_isolated"
+    assert exc.value.diagnostics.get("shared_key_path") == "en/section/first"

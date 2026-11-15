@@ -4,7 +4,8 @@ Generates strictly synthetic locale dictionaries in memory (zero customer data)
 covering nested structures, pluralization, interpolation (`{name}` / `%{name}`),
 ICU messages, inline HTML tags, arrays, non-string values, empty strings, comments,
 BOM/CRLF variants, RTL Dari/Pashto/Arabic content, multi-root Rails files, shared
-(acyclic) alias graphs, cyclic alias graphs, and adversarial/malformed documents for
+(acyclic) alias graphs — including nested aliases, alias fan-out, merge keys and
+merge-inside-alias — cyclic alias graphs, and adversarial/malformed documents for
 security tests.
 """
 
@@ -111,6 +112,77 @@ en:
 """
 
 
+NESTED_ALIAS_FIXTURE = """\
+# Nested alias fixture: an OUTER alias (&section) containing an INNER alias (&shared)
+en:
+  section: &section
+    first: &shared
+      title: "Original"
+    second: *shared
+  other: *section
+"""
+
+ALIAS_FANOUT_FIXTURE = """\
+# Four key paths sharing one anchored mapping (nested-mapping fan-out)
+en:
+  a: &sh
+    title: "Original"
+    note: "Keep me"
+  b: *sh
+  c: *sh
+  d: *sh
+"""
+
+NESTED_ALIAS_FANOUT_FIXTURE = """\
+# Outer alias whose three inner keys share one nested mapping
+en:
+  sec: &sec
+    one: &inner
+      title: "Original"
+    two: *inner
+    three: *inner
+    label: "Section"
+  copy: *sec
+"""
+
+NESTED_MERGE_DERIVED_FIXTURE = """\
+# Merge-key mappings whose merged value is itself a shared nested mapping
+en:
+  base: &base
+    nested: &nested
+      x: "One"
+  derived:
+    <<: *base
+    y: "Two"
+  derived2:
+    <<: *base
+    z: "Three"
+"""
+
+MERGE_INSIDE_ALIAS_FIXTURE = """\
+# A merge-key mapping that is itself aliased from a sibling key
+en:
+  src: &src
+    nested:
+      x: "One"
+  merged: &merged
+    <<: *src
+    y: "Two"
+  merged_alias: *merged
+"""
+
+MIXED_NESTED_ALIAS_FIXTURE = """\
+# Mixed outer + inner aliases plus an independent key (comments must survive)
+en:
+  outer: &outer
+    inner: &inner
+      title: "Original"
+    alias_inner: *inner
+    label: "Outer label"
+  outer_alias: *outer
+  plain: "Plain value"
+"""
+
 MIXED_ALIAS_FIXTURE = """\
 # Untouched alias pair must stay aliased when an unrelated key is translated
 alias_block: &alias_block
@@ -119,6 +191,36 @@ alias_block: &alias_block
 alias_copy: *alias_block
 standalone: "Translate me"
 """
+
+
+def nested_alias_yaml() -> bytes:
+    """Outer shared mapping that contains a nested shared mapping."""
+    return NESTED_ALIAS_FIXTURE.encode("utf-8")
+
+
+def alias_fanout_yaml() -> bytes:
+    """Four key paths sharing a single anchored mapping."""
+    return ALIAS_FANOUT_FIXTURE.encode("utf-8")
+
+
+def nested_alias_fanout_yaml() -> bytes:
+    """Outer alias whose three inner keys share one nested mapping."""
+    return NESTED_ALIAS_FANOUT_FIXTURE.encode("utf-8")
+
+
+def nested_merge_derived_yaml() -> bytes:
+    """Two merge-key children sharing a nested merged mapping."""
+    return NESTED_MERGE_DERIVED_FIXTURE.encode("utf-8")
+
+
+def merge_inside_alias_yaml() -> bytes:
+    """Merge-key mapping that is itself aliased from a sibling key."""
+    return MERGE_INSIDE_ALIAS_FIXTURE.encode("utf-8")
+
+
+def mixed_nested_alias_yaml() -> bytes:
+    """Outer + inner aliases alongside an independent key."""
+    return MIXED_NESTED_ALIAS_FIXTURE.encode("utf-8")
 
 
 def mixed_alias_yaml() -> bytes:
