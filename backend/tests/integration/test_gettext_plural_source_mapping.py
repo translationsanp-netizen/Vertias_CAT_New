@@ -41,11 +41,13 @@ from tests.fixtures.gettext_factory import (
     po_plural_malformed_index,
     po_plural_missing_final_slot,
     po_plural_missing_middle_slot,
+    po_plural_negative_forms,
     po_plural_out_of_range_slot,
     po_plural_six_forms,
     po_plural_three_forms,
     po_plural_two_forms,
     po_plural_undeclared_count,
+    po_plural_zero_forms,
     pot_template,
 )
 
@@ -188,6 +190,37 @@ def test_plural_slot_malformed_index_is_rejected() -> None:
     diag = err.diagnostics or {}
     assert diag["reason"] == "malformed_plural_index"
     assert isinstance(diag["line"], int)
+
+
+@pytest.mark.parametrize(
+    ("fixture", "declared"),
+    [(po_plural_zero_forms, 0), (po_plural_negative_forms, -1)],
+)
+def test_invalid_declared_nplurals_is_rejected_not_treated_as_undeclared(
+    fixture: Any, declared: int
+) -> None:
+    """`nplurals=0` (or negative) is an invalid declaration, never a missing one."""
+    with pytest.raises(CatDomainError) as excinfo:
+        load_catalog(fixture().decode(), "invalid.po")
+
+    err = excinfo.value
+    assert err.code == DiagnosticErrorCode.PO_INVALID_PLURAL
+    diag = err.diagnostics or {}
+    # Rejected as invalid — not silently reported as "no numeric declaration".
+    assert diag["reason"] == "plural_forms_count_invalid"
+    assert diag["declared_nplurals"] == declared
+    assert diag["min_nplurals"] == 1
+    assert diag["max_nplurals"] == 32
+
+
+def test_declared_nplurals_helper_reports_zero_verbatim() -> None:
+    """The header helper reports 0 as a declaration; rejection happens at load time."""
+    from app.filters.gettext.catalog import _declared_nplurals
+
+    assert _declared_nplurals({"plural-forms": "nplurals=0; plural=(n != 1);"}) == 0
+    # A templated count is still genuinely undeclared.
+    assert _declared_nplurals({"plural-forms": "nplurals=INTEGER; plural=x"}) is None
+    assert _declared_nplurals({}) is None
 
 
 def test_plural_forms_count_exceeded_is_rejected() -> None:

@@ -132,9 +132,15 @@ fabricated. RESX (monolingual) never imports targets at all; see that workflow d
   | Index outside the declared range (`nplurals=2`, `msgstr[3]`) | `plural_index_out_of_range` | `out_of_range_indices`, `expected_indices`, `actual_indices` |
   | Two `msgstr[1]` fields | `duplicate_plural_index` | `duplicate_index`, `actual_indices` |
   | Malformed index (`msgstr[ 1 ]`) | `malformed_plural_index` | `line` |
+  | Invalid declared count (`nplurals=0`, `nplurals=-1`) | `plural_forms_count_invalid` | `declared_nplurals`, `min_nplurals`, `max_nplurals` |
+  | Implausible declared count (`nplurals=64`) | `plural_forms_count_exceeded` | `declared_nplurals`, `max_nplurals` |
 
-  Every diagnostic names the entry (`msgid`, `msgctxt`, `msgid_plural`, `entry_number`) so
-  the offending unit can be found without re-reading the catalog.
+  Every entry-level diagnostic names the entry (`msgid`, `msgctxt`, `msgid_plural`,
+  `entry_number`) so the offending unit can be found without re-reading the catalog.
+- A numeric-but-invalid header count is **rejected, not reinterpreted**: `nplurals=0`
+  (or a negative value) fails with `plural_forms_count_invalid` instead of being treated
+  as "no numeric declaration". Only a genuinely non-numeric placeholder
+  (`nplurals=INTEGER`) counts as undeclared.
 - A slot that is **present but empty** (`msgstr[0] ""`) is legal and is never confused with
   a missing slot: three empty fields still yield three segments.
 - A catalog that declares no usable count (`.pot` templates say `nplurals=INTEGER`) does not

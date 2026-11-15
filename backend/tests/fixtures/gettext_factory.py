@@ -390,3 +390,21 @@ def po_plural_undeclared_count() -> bytes:
         + 'msgid "item"\nmsgid_plural "items"\n'
         + 'msgstr[0] "یک"\nmsgstr[1] "چند"\n'
     ).encode()
+
+
+def po_plural_zero_forms() -> bytes:
+    """Header declaring `nplurals=0` — an invalid declaration, not an absent one."""
+    header = (
+        'msgid ""\nmsgstr ""\n"Language: fa\\n"\n'
+        '"Plural-Forms: nplurals=0; plural=(n != 1);\\n"\n\n'
+    )
+    return (header + 'msgid "item"\nmsgid_plural "items"\nmsgstr[0] "یک"\n').encode()
+
+
+def po_plural_negative_forms() -> bytes:
+    """Header declaring a negative plural count — same invalid-declaration class."""
+    header = (
+        'msgid ""\nmsgstr ""\n"Language: fa\\n"\n'
+        '"Plural-Forms: nplurals=-1; plural=(n != 1);\\n"\n\n'
+    )
+    return (header + 'msgid "item"\nmsgid_plural "items"\nmsgstr[0] "یک"\n').encode()

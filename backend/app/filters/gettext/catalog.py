@@ -21,8 +21,11 @@ Supported structure:
 Fail-closed rules (all raise structured `CatDomainError`):
 - Unparsable line, invalid string escape, unterminated literal → ``PO_MALFORMED``.
 - Unknown/duplicate keyword, missing ``msgid`` → ``PO_MALFORMED``.
-- Plural inconsistency (bare ``msgstr`` with ``msgid_plural``, duplicated or
-  non-contiguous ``msgstr[n]`` indices) → ``PO_INVALID_PLURAL``.
+- Plural inconsistency (bare ``msgstr`` with ``msgid_plural``, duplicated, malformed or
+  out-of-range ``msgstr[n]`` indices, an index set that is not exactly
+  ``0..nplurals-1``, or a declared ``nplurals`` that is invalid/implausible — including
+  ``nplurals=0``, which is rejected rather than read as "undeclared")
+  → ``PO_INVALID_PLURAL``.
 - Duplicate catalog identity (same ``msgctxt`` + ``msgid``) → ``PO_DUPLICATE_MESSAGE``.
 - Entry-count / line-length limits → ``PO_LIMIT_EXCEEDED``.
 """
@@ -45,10 +48,12 @@ _KEYWORD_RE = re.compile(
 )
 _LITERAL_RE = re.compile(r'^"(?P<body>(?:[^"\\]|\\.)*)"[ \t]*$')
 _HEADER_LINE_RE = re.compile(r"^(?P<key>[A-Za-z][A-Za-z0-9_-]*):[ \t]?(?P<value>.*)$")
-_NPLURALS_RE = re.compile(r"nplurals\s*=\s*(?P<n>\d+)")
+_NPLURALS_RE = re.compile(r"nplurals\s*=\s*(?P<n>[+-]?\d+)")
 # `msgstr[...]` with whitespace/signs/non-numeric content: valid PO has a bare integer.
 _MALFORMED_PLURAL_INDEX_RE = re.compile(r"^msgstr\s*\[[^\]]*\]")
-# Upper bound on a declared plural-form count (real catalogs use 1..6; Arabic uses 6).
+# Bounds on a declared plural-form count (real catalogs use 1..6; Arabic uses 6). A count
+# outside them is an invalid declaration, which is rejected rather than treated as absent.
+_MIN_NPLURALS = 1
 _MAX_NPLURALS = 32
 
 # Max length of a single physical source line we are willing to process. gettext
@@ -283,14 +288,19 @@ class GettextCatalog:
 
     @property
     def declared_nplurals(self) -> int | None:
-        """Numeric `nplurals` from the header, or None when the catalog does not declare one."""
+        """Numeric `nplurals` from the header, or None when the catalog declares none.
+
+        The value is returned verbatim: a syntactically numeric but invalid declaration
+        (``nplurals=0``) is never reported as "undeclared". Such catalogs are rejected by
+        :func:`load_catalog` before a catalog object can exist.
+        """
         return _declared_nplurals(self.header)
 
     @property
     def plural_slots(self) -> int:
         """Human-facing plural-form count (declared value, else the gettext default of 2)."""
         declared = self.declared_nplurals
-        return declared if declared is not None else 2
+        return declared if declared is not None and declared >= 1 else 2
 
 
 def _parse_header_value(value: str) -> dict[str, str]:
@@ -310,18 +320,20 @@ def _declared_nplurals(header: dict[str, str]) -> int | None:
     A POT template typically carries `Plural-Forms: nplurals=INTEGER; ...`, which is not a
     number: the exact slot count is then unknown and entry-local contiguity is enforced
     instead (never an assumed default).
+
+    A header value that *is* numeric is returned verbatim, including an out-of-range one.
+    ``nplurals=0`` therefore reports "declared zero" instead of masquerading as
+    "undeclared": :func:`load_catalog` rejects it as an invalid declaration rather than
+    silently falling back to the templated/undeclared behaviour.
     """
     plural_forms = header.get("plural-forms") or ""
     match = _NPLURALS_RE.search(plural_forms)
     if not match:
         return None
     try:
-        value = int(match.group("n"))
+        return int(match.group("n"))
     except ValueError:  # pragma: no cover — regex guarantees digits
         return None
-    # `nplurals=0` is not a usable declaration; an absurdly large one is rejected by the
-    # caller (never silently downgraded to "undeclared").
-    return value if value >= 1 else None
 
 
 def _split_lines(text: str, *, filename: str) -> tuple[list[str], bool, bool]:
@@ -565,6 +577,26 @@ def load_catalog(
     # Plural-slot validation needs the catalog's own `Plural-Forms` declaration, so the
     # header is resolved first and the declared slot count is enforced per entry.
     declared_nplurals = _declared_nplurals(header)
+    if declared_nplurals is not None and declared_nplurals < _MIN_NPLURALS:
+        raise _po_error(
+            DiagnosticErrorCode.PO_INVALID_PLURAL,
+            (
+                f"Catalog '{filename}' declares 'Plural-Forms: nplurals={declared_nplurals}', "
+                "which is not a valid plural-form count. A catalog must declare at least "
+                f"{_MIN_NPLURALS} plural form; the declaration is invalid, not absent."
+            ),
+            filename=filename,
+            reason="plural_forms_count_invalid",
+            extra={
+                "declared_nplurals": declared_nplurals,
+                "min_nplurals": _MIN_NPLURALS,
+                "max_nplurals": _MAX_NPLURALS,
+            },
+            recovery_hint=(
+                "Use a real count (e.g. 'Plural-Forms: nplurals=2; plural=(n != 1);') or, for "
+                "a template, the gettext placeholder 'nplurals=INTEGER'."
+            ),
+        )
     if declared_nplurals is not None and declared_nplurals > _MAX_NPLURALS:
         raise _po_error(
             DiagnosticErrorCode.PO_INVALID_PLURAL,

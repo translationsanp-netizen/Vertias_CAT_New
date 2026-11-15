@@ -14,9 +14,15 @@ Model (shared with the rest of the platform — no parallel pipeline):
 - **One segment per translation slot.** A singular entry has one slot (``msgstr``); a
   plural entry has one segment per ``msgstr[n]`` the file physically declares, with the
   slot index as ``ordinal_in_node``. Plural slot counts therefore always follow the
-  *catalog's own* structure (``Plural-Forms: nplurals=…``) — forms are never invented
-  and never dropped. Each segment's source text is the singular ``msgid`` for slot 0
-  and ``msgid_plural`` for the remaining slots.
+  *catalog's own* structure (``Plural-Forms: nplurals=…``) — forms are never invented and
+  never dropped, and the declared index set must be exactly ``0..nplurals-1``.
+- **Both source forms are preserved, and no index is interpreted.** A plural entry's
+  source is ``msgid`` (singular form) *plus* ``msgid_plural`` (plural form). Both are kept
+  on the node (``locator_json.source_forms``, the breadcrumb, and the 101% context
+  identity) and restored verbatim on export. ``msgstr[n]`` indices select the *target*
+  language's plural categories, so an index implies no grammatical meaning: **every**
+  indexed slot — slot 0 included — is sourced from the plural form, and no slot is mapped
+  back onto the singular form. Singular (non-plural) entries keep ``msgid``.
 - Units arrive pre-segmented (one catalog string per slot), so SRX re-splitting is
   disabled — catalog strings are discrete UI messages, and re-splitting would break
   positional ``printf`` slot semantics.
