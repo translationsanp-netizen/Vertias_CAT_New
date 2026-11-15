@@ -121,6 +121,8 @@ attribute). The `.sdlxliff` extension alone is never treated as proof (`SDLXLIFF
 | Missing `mid`, duplicate `mid` within a file, duplicate `trans-unit id` | `SDLXLIFF_MISSING_SEGMENT_ID`, `SDLXLIFF_DUPLICATE_SEGMENT_ID`, `SDLXLIFF_DUPLICATE_UNIT_ID` |
 | Inline elements outside `g/bpt/ept/bx/ex/it/et/ph/x/mrk` (e.g. `sub`, `sdl:ph`) | `SDLXLIFF_UNSUPPORTED_INLINE` / `XLIFF_NAMESPACE_MISMATCH` |
 | Delimiter pair closed by the wrong element (`bpt`…`et`, `bx`…`ept`), missing/partial `id`, close without opener, unclosed opener | `SDLXLIFF_MALFORMED` (`delimiter_pair_mismatch`, `delimiter_code_id_mismatch`, `delimiter_code_id_missing`, `delimiter_close_without_opener`, `unbalanced_inline_codes`) |
+| A closing delimiter inside a `g`/`mrk` container whose opener is missing (`<g><ept/></g>`, `<mrk><ex/></mrk>`) | `SDLXLIFF_MALFORMED` (`delimiter_close_without_opener`, naming the delimiter contract). The closer can only consume a *delimiter* opener, never the container entry — before the stack separation this produced a nonsensical `<g>`/`<ept>` diagnostic followed by an unhandled `IndexError` (HTTP 500) |
+| A delimiter pair that crosses a container boundary (`<bpt/> … <g> … <ept/> </g>`) | `SDLXLIFF_MALFORMED` (`delimiter_pair_crosses_container`) — re-emitting it would corrupt the nesting |
 | **Isolated codes** — a lone `<it/>` or `<et/>` (OASIS XLIFF 1.2 allows standalone isolated codes) | `SDLXLIFF_MALFORMED` (`isolated_code_without_pair`). The platform models inline codes as paired-or-void; re-emitting an isolated code as `<g>`/`<x>` would rewrite the vendor markup, so this valid form is **documented as unsupported and rejected explicitly** rather than approximated. A matched `<it>`/`<et>` pair is supported |
 | DTD/ENTITY (XXE), depth/size violations | `XML_ENTITY_OR_DTD_DISALLOWED`, `XML_DEPTH_EXCEEDED`/`XML_MALFORMED`, `XML_PART_TOO_LARGE` |
 | Segment / unit ceilings (`max_sdlxliff_segments`, `max_sdlxliff_trans_units`) | `SDLXLIFF_LIMIT_EXCEEDED` |
@@ -149,6 +151,25 @@ A unit-wide lookup would bind every reused id to whichever code was seen first �
 cross-segment formatting swap that also makes a perfectly valid target look un-pairable
 (the pre-fix behaviour reproduced in the PR review). The scope is therefore the segment, and
 ambiguity is a rejection, never a guess.
+
+### 2.5 Containers vs. delimiters (two independent stacks)
+
+`g` and non-segmentation `mrk` are **containers**: the element encloses the content, so the
+walker opens and closes them itself. `bpt/ept`, `bx/ex`, `it/et` are **delimiters**: opener and
+closer are siblings around the text. They are tracked in two separate stacks
+(`_containers`, `_delimiters`), which gives three guarantees:
+
+1. A closing delimiter only ever inspects and consumes a *delimiter* opener. A lone `<ept/>`
+   or `<ex/>` inside a `g`/`mrk` can no longer consume the container entry (which previously
+   caused an `IndexError`/HTTP 500 on the container's own pop) — it is a typed
+   `SDLXLIFF_MALFORMED` (`delimiter_close_without_opener`).
+2. A delimiter pair may not cross a container boundary (`delimiter_pair_crosses_container`).
+3. A delimiter opener is popped **only after** every pairing/id check passes, so a malformed
+   closer leaves the stack consistent for the diagnostic itself.
+
+Positive controls are tested too: a valid `g` containing a matched `bpt`/`ept` pair and a valid
+nested `mrk` containing a matched `it`/`et` pair both import *and* re-export with the container
+and the delimiter pair preserved verbatim (no normalization to `<g>`).
 
 ## 3. Target carry-over policy (`origin='import'`)
 
@@ -238,7 +259,7 @@ and their `<sdl:seg>` state records are rewritten.
 | Diagnostics (`app/domain/diagnostics.py`) | `SDLXLIFF_*` codes (10) next to `XLIFF_*` |
 | Limits (`app/config.py`) | `max_sdlxliff_segments=200_000`, `max_sdlxliff_trans_units=100_000` |
 | Delivery (`app/services/document_service.py`) | `sdlxliff → export_document` job type; delivery `export_format="sdlxliff"`, extension `.sdlxliff` |
-| Migration | `0020_sdlxliff_format` extends `ck_deliveries_format` with `'sdlxliff'` (mirrors `0019`; downgrade fails closed if SDLXLIFF deliveries exist). `ck_jobs_type` unchanged |
+| Migration | `0020_sdlxliff_format` extends `ck_deliveries_format` with `'sdlxliff'` (mirrors `0019`; downgrade fails closed if SDLXLIFF deliveries exist). `ck_jobs_type` unchanged. Verified on live PostgreSQL 16 by `tests/postgres/test_postgresql16_security_and_migrations.py::test_pg16_migration_0020_sdlxliff_constraint_and_downgrade_guard`: `0019` → `0020` step-wise, the constraint rejects `sdlxliff` at `0019` and accepts it at `0020` (while still rejecting an unknown format), the downgrade guard raises and mutates nothing while an SDLXLIFF delivery exists, and the clean downgrade re-narrows the constraint. Both CI jobs assert the head revision (`scripts/verify_migrations.sh` fails unless `alembic current` is exactly `0020_sdlxliff_format`) |
 | Capability matrices | `sdlxliff` added to `app/services/visual_preview_service.py` and `sidecar/tmu_render_sidecar/capability_matrix.py` as `unsupported` (Tier-1 only), parity test updated to 14 formats |
 | Preview | Tier-1 label explaining Studio segments, `mid` identity, state and preserved structure |
 | Health | `/api/v1/health` advertises `sdlxliff` in `supported_formats_v1.documents` + interchange list |
@@ -248,11 +269,15 @@ and their `<sdl:seg>` state records are rewritten.
 
 ```bash
 cd backend
-.venv/bin/python -m pytest tests/integration/test_sdlxliff_workflow.py -q         # 37 tests
-.venv/bin/python -m pytest tests/security/test_sdlxliff_import_security.py -q     # 35 tests
+.venv/bin/python -m pytest tests/integration/test_sdlxliff_workflow.py -q         # 39 tests
+.venv/bin/python -m pytest tests/security/test_sdlxliff_import_security.py -q     # 40 tests
 # Non-regression of the generic filter:
 .venv/bin/python -m pytest tests/integration/test_xliff_interchange_workflow.py \
     tests/security/test_xliff_import_security.py -q
+# Live PostgreSQL 16 migration chain (0001 -> 0020_sdlxliff_format) and downgrade guard:
+.venv/bin/python -m pytest -v tests/postgres/test_postgresql16_security_and_migrations.py
+# SQLite forward/rollback/re-upgrade, asserted against the expected head revision:
+cd .. && ./scripts/verify_migrations.sh
 ```
 
 Fixtures: `backend/tests/fixtures/sdlxliff_factory.py` (synthetic only) — basic bilingual,
@@ -278,6 +303,9 @@ Review-hardening fixtures added for the three fail-closed rules:
 | `paired_it_et_sdlxliff` | Matched isolated pair (supported control) |
 | `reused_inline_id_sdlxliff` / `reused_inline_id_same_shape_sdlxliff` | Two segments reuse Studio id `1` (different / identical markup) |
 | `duplicated_inline_id_in_one_segment_sdlxliff` | Same identity twice inside one segment (ambiguous) |
+| `ept_inside_g_without_bpt_sdlxliff` / `ex_inside_mrk_without_bx_sdlxliff` | Lone closer inside a `g` / non-seg `mrk` container (stack-consumption regression) |
+| `g_with_valid_bpt_ept_sdlxliff` / `nested_mrk_with_valid_it_et_sdlxliff` | Valid delimiter pair inside a `g` / nested `mrk` (positive controls) |
+| `delimiter_crossing_container_sdlxliff` | Delimiter pair crossing a `g` boundary |
 
 ## 8. Deferred
 

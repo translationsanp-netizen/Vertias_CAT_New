@@ -27,12 +27,15 @@ from tests.fixtures.sdlxliff_factory import (
     bpt_closed_by_et_sdlxliff,
     bx_closed_by_ept_sdlxliff,
     deep_nesting_sdlxliff,
+    delimiter_crossing_container_sdlxliff,
     delimiter_id_mismatch_sdlxliff,
     delimiter_partial_id_sdlxliff,
     duplicate_mid_sdlxliff,
     duplicate_target_mid_sdlxliff,
     duplicate_unit_id_sdlxliff,
     empty_sdlxliff,
+    ept_inside_g_without_bpt_sdlxliff,
+    ex_inside_mrk_without_bx_sdlxliff,
     lone_isolated_et_sdlxliff,
     lone_isolated_it_sdlxliff,
     missing_closer_sdlxliff,
@@ -446,3 +449,106 @@ def test_sdlxliff_export_never_normalizes_a_malformed_delimiter_pair() -> None:
     assert exc.value.diagnostics["expected_close_element"] == "ept"
     # Nothing was written before the refusal: no half-normalized '<ept>' pair in the document.
     assert len(container) == 0
+
+
+# ── Container/delimiter stack separation (review hardening, round 2) ───────
+#
+# `g` / nested non-seg `mrk` are *container* pairs: their content is enclosed by the element.
+# `bpt/ept`, `bx/ex`, `it/et` are *delimiter* pairs: open and close are siblings. The walker
+# keeps the two in separate stacks, so a closing delimiter can only ever consume a delimiter
+# opener. Before that separation a malformed closer inside a container consumed the container
+# entry, produced a nonsensical '<g>'/'<ept>' diagnostic and then blew up with an unhandled
+# `IndexError` (HTTP 500) when the container tried to pop itself.
+
+_CONTAINER_CLOSER_CASES: list[tuple[str, object, str, str]] = [
+    # (case, fixture, offending element, expected opener named in the diagnostic)
+    ("ept_in_g", ept_inside_g_without_bpt_sdlxliff, "ept", "bpt"),
+    ("ex_in_mrk", ex_inside_mrk_without_bx_sdlxliff, "ex", "bx"),
+]
+
+
+@pytest.mark.parametrize(
+    ("case_name", "payload_fn", "element", "expected_opener"),
+    _CONTAINER_CLOSER_CASES,
+    ids=[case[0] for case in _CONTAINER_CLOSER_CASES],
+)
+def test_sdlxliff_closing_delimiter_inside_container_never_consumes_the_container(
+    tmp_path: Path, case_name: str, payload_fn, element: str, expected_opener: str
+) -> None:
+    """A lone closer inside `g`/`mrk` is a typed malformed diagnostic, not an IndexError."""
+    settings = _settings(tmp_path, f"container_{case_name}.db")
+    path = _write(tmp_path, f"{case_name}.sdlxliff", payload_fn())
+    with pytest.raises(CatDomainError) as exc:
+        parse_document_package(
+            path,
+            path.name,
+            source_locale="en-US",
+            target_locale="fa-AF",
+            settings=settings,
+        )
+    assert exc.value.code == DiagnosticErrorCode.SDLXLIFF_MALFORMED
+    diagnostics = exc.value.diagnostics
+    assert diagnostics["reason"] == "delimiter_close_without_opener"
+    assert diagnostics["element"] == element
+    assert diagnostics["expected_opener"] == expected_opener
+    # Crucially, the diagnostic names the *delimiter* contract, never the surrounding
+    # container: the container entry was not consumed by the closer.
+    assert "opened_element" not in diagnostics
+    assert diagnostics["mid"] == "1"
+    assert exc.value.recovery_hint is not None
+
+
+@pytest.mark.parametrize(
+    ("case_name", "payload_fn", "element", "expected_opener"),
+    _CONTAINER_CLOSER_CASES,
+    ids=[case[0] for case in _CONTAINER_CLOSER_CASES],
+)
+def test_sdlxliff_container_closer_rejection_is_a_client_error_not_a_crash(
+    tmp_path: Path, case_name: str, payload_fn, element: str, expected_opener: str
+) -> None:
+    """Through the API the same shape must be a 400, never a 500."""
+    settings = _settings(tmp_path, f"container_api_{case_name}.db")
+    app = create_app(settings)
+    with TestClient(app) as client:
+        project = client.post(
+            "/api/v1/projects",
+            json={
+                "name": "SDLXLIFF Container",
+                "source_locale": "en-US",
+                "target_locale": "fa-AF",
+            },
+        ).json()
+        res = client.post(
+            f"/api/v1/projects/{project['id']}/documents",
+            files={
+                "file": (
+                    f"{case_name}.sdlxliff",
+                    payload_fn(),
+                    "application/x-sdlxliff+xml",
+                )
+            },
+        )
+        assert res.status_code == 400, res.text
+        assert "SDLXLIFF_MALFORMED" in res.text
+        assert '"delimiter_close_without_opener"' in res.text
+        assert element in res.text
+
+
+def test_sdlxliff_crossed_delimiter_pair_is_rejected(tmp_path: Path) -> None:
+    """`<bpt/> … <g> … <ept/> </g>` cannot be re-emitted without corrupting nesting."""
+    settings = _settings(tmp_path, "crossed_pair.db")
+    path = _write(tmp_path, "crossed.sdlxliff", delimiter_crossing_container_sdlxliff())
+    with pytest.raises(CatDomainError) as exc:
+        parse_document_package(
+            path,
+            path.name,
+            source_locale="en-US",
+            target_locale="fa-AF",
+            settings=settings,
+        )
+    assert exc.value.code == DiagnosticErrorCode.SDLXLIFF_MALFORMED
+    diagnostics = exc.value.diagnostics
+    assert diagnostics["reason"] == "delimiter_pair_crosses_container"
+    assert diagnostics["opened_element"] == "bpt"
+    assert diagnostics["closed_element"] == "ept"
+    assert diagnostics["open_container"] == "g"

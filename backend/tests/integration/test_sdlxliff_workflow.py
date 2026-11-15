@@ -36,9 +36,11 @@ from tests.fixtures.sdlxliff_factory import (
     duplicate_target_mid_sdlxliff,
     duplicate_unit_id_sdlxliff,
     duplicated_inline_id_in_one_segment_sdlxliff,
+    g_with_valid_bpt_ept_sdlxliff,
     inline_codes_sdlxliff,
     missing_mid_sdlxliff,
     multifile_sdlxliff,
+    nested_mrk_with_valid_it_et_sdlxliff,
     nested_seg_mark_sdlxliff,
     no_seg_defs_sdlxliff,
     partial_comment_anchor_sdlxliff,
@@ -1131,6 +1133,88 @@ def test_sdlxliff_ambiguous_inline_identity_within_one_segment_fails_closed(
             "<g1>" in segments[0]["source_text"]
             and "<g2>" in segments[0]["source_text"]
         )
+
+
+# ── Container pairs vs delimiter pairs ────────────────────────────────────
+
+
+def test_sdlxliff_g_container_accepts_a_matched_bpt_ept_pair(tmp_path: Path) -> None:
+    """Positive control: a properly paired delimiter inside a `g` container still imports."""
+    settings = _settings(tmp_path, "sdl_g_bpt.db")
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        project_id = _create_project(client, "SDLXLIFF G+Bpt")
+        doc = _upload(
+            client, project_id, g_with_valid_bpt_ept_sdlxliff(), "g-bpt.sdlxliff"
+        )
+        segments = _segments(client, doc["id"])
+        assert len(segments) == 1
+        # Two independent paired codes: the outer `g`, then the inner `bpt`/`ept`.
+        assert segments[0]["source_text"].count("<g") == 2
+        assert _stats(app, doc["id"])["sdlxliff"]["segments"] == 1
+
+        _save(client, segments[0], "<g1>see <g2>پررنگ</g2> اینجا</g1>", "sdl-g-bpt")
+        report = _export(client, doc["id"])
+        assert report["validation"]["valid"] is True
+        out = client.get(
+            f"/api/v1/artifacts/{report['export_artifact_id']}/download"
+        ).content
+        mark = next(
+            m
+            for m in etree.fromstring(out.lstrip(b"\xef\xbb\xbf")).iter(
+                f"{{{SDLXL_NS}}}mrk"
+            )
+            if m.get("mid") == "1" and m.getparent().tag.endswith("target")
+        )
+        # The g container is preserved and the delimiter pair is re-emitted as bpt/ept
+        # *inside* it (never normalized to another <g>).
+        assert [etree.QName(child).localname for child in mark] == ["g"]
+        container = mark[0]
+        assert container.get("ctype") == "link"
+        assert [etree.QName(child).localname for child in container] == ["bpt", "ept"]
+        assert container[0].get("id") == container[1].get("id") == "1"
+        assert container[0].text == "<b>"
+        assert container[1].text == "</b>"
+
+
+def test_sdlxliff_nested_mrk_accepts_a_matched_it_et_pair(tmp_path: Path) -> None:
+    """Positive control: a properly paired isolated-delimiter inside a `mrk` container."""
+    settings = _settings(tmp_path, "sdl_mrk_it.db")
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        project_id = _create_project(client, "SDLXLIFF Mrk+It")
+        doc = _upload(
+            client,
+            project_id,
+            nested_mrk_with_valid_it_et_sdlxliff(),
+            "mrk-it.sdlxliff",
+        )
+        segments = _segments(client, doc["id"])
+        assert len(segments) == 1
+        assert segments[0]["source_text"].count("<g") == 2
+        assert _stats(app, doc["id"])["sdlxliff"]["segments"] == 1
+
+        _save(client, segments[0], "<g1>the <g2>اصطلاح</g2> here</g1>", "sdl-mrk-it")
+        report = _export(client, doc["id"])
+        assert report["validation"]["valid"] is True
+        out = client.get(
+            f"/api/v1/artifacts/{report['export_artifact_id']}/download"
+        ).content
+        mark = next(
+            m
+            for m in etree.fromstring(out.lstrip(b"\xef\xbb\xbf")).iter(
+                f"{{{SDLXL_NS}}}mrk"
+            )
+            if m.get("mid") == "1" and m.getparent().tag.endswith("target")
+        )
+        # The non-seg mrk container is preserved and its it/et pair is re-emitted inside it.
+        assert [etree.QName(child).localname for child in mark] == ["mrk"]
+        container = mark[0]
+        assert container.get("mtype") == "x-term"
+        assert [etree.QName(child).localname for child in container] == ["it", "et"]
+        assert container[0].get("id") == container[1].get("id") == "3"
 
 
 # ── Rejection of unsupported / unsafe structures ──────────────────────────

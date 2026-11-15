@@ -898,6 +898,78 @@ def reused_inline_id_same_shape_sdlxliff() -> bytes:
     return build_sdlxliff(body)
 
 
+def _container_unit(unit_id: str, source_inner: str, target_inner: str) -> bytes:
+    """Build a unit with a mirrored source/target segment (conf=Draft, no carry-over).
+
+    Used for the container/delimiter interaction fixtures: what matters is the *structure*
+    the inline walker sees, so the segment is left as a draft with an empty target.
+    """
+    return build_sdlxliff(
+        _file(
+            body_inner=(
+                f'<trans-unit id="{unit_id}"><source>container text</source>'
+                f'<seg-source><mrk mtype="seg" mid="1">{source_inner}</mrk></seg-source>'
+                f'<target><mrk mtype="seg" mid="1">{target_inner}</mrk></target>'
+                + _seg_defs([{"mid": "1", "conf": "Draft"}])
+                + "</trans-unit>"
+            )
+        )
+    )
+
+
+def ept_inside_g_without_bpt_sdlxliff() -> bytes:
+    """A ``g`` container holding an ``ept`` with no preceding ``bpt``.
+
+    Regression shape: the closer used to pop the ``g`` container entry off the shared stack,
+    mis-attribute the pair to ``<g>``/``<ept>`` and then raise an unhandled ``IndexError``
+    when the ``g`` itself tried to pop.
+    """
+    return _container_unit(
+        "ept-in-g",
+        '<g id="9" ctype="bold">before<ept id="1">&lt;/b&gt;</ept>after</g>',
+        "",
+    )
+
+
+def ex_inside_mrk_without_bx_sdlxliff() -> bytes:
+    """A non-segmentation ``mrk`` container holding an ``ex`` with no preceding ``bx``."""
+    return _container_unit(
+        "ex-in-mrk",
+        '<mrk mtype="x-term" id="5">term<ex id="2" ctype="link"/></mrk>',
+        "",
+    )
+
+
+def g_with_valid_bpt_ept_sdlxliff() -> bytes:
+    """Positive control: a ``g`` container with a correctly matched ``bpt``/``ept`` inside."""
+    return _container_unit(
+        "g-with-bpt-ept",
+        '<g id="9" ctype="link">see <bpt id="1" ctype="bold">&lt;b&gt;</bpt>bold'
+        '<ept id="1">&lt;/b&gt;</ept> here</g>',
+        "",
+    )
+
+
+def nested_mrk_with_valid_it_et_sdlxliff() -> bytes:
+    """Positive control: a nested non-seg ``mrk`` with a matched ``it``/``et`` pair inside."""
+    return _container_unit(
+        "mrk-with-it-et",
+        '<mrk mtype="x-term" id="5">the <it id="3" ctype="italic">&lt;i&gt;</it>term'
+        '<et id="3">&lt;/i&gt;</et> here</mrk>',
+        "",
+    )
+
+
+def delimiter_crossing_container_sdlxliff() -> bytes:
+    """A ``bpt`` opened outside a ``g`` and closed inside it (crossed pair)."""
+    return _container_unit(
+        "crossed-pair",
+        '<bpt id="1" ctype="bold">&lt;b&gt;</bpt><g id="2">inner'
+        '<ept id="1">&lt;/b&gt;</ept></g>',
+        "",
+    )
+
+
 def duplicated_inline_id_in_one_segment_sdlxliff() -> bytes:
     """One segment repeats the same code identity (``<g id="1">`` twice, different types)."""
     body = _file(

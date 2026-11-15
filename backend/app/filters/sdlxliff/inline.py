@@ -82,9 +82,18 @@ class SdlInlineExtractor:
         self._g = 0
         self._x = 0
         self._ph = 0
-        self._open: list[
+        # Two *independent* stacks. Container pairs (`g`, nested non-seg `mrk`) are opened
+        # and closed by the recursive walk itself; delimiter pairs (`bpt/ept`, `bx/ex`,
+        # `it/et`) are siblings of the surrounding text and are matched by their closing
+        # element. Keeping them apart means a malformed closer can only ever consume a
+        # *delimiter* opener — never a `g`/`mrk` container entry (which used to pop the
+        # container and then raise an unhandled IndexError on the container's own pop).
+        self._containers: list[
             tuple[str, str | None, str]
         ] = []  # (tag_code, xliff id, element)
+        self._delimiters: list[
+            tuple[str, str | None, str, int]
+        ] = []  # (tag_code, xliff id, element, container depth at open)
         self.comment_marks = 0
         self.nested_marks = 0
         self.inline_code_ids: list[str] = []
@@ -205,8 +214,12 @@ class SdlInlineExtractor:
     def extract(self, container: etree._Element) -> str:
         parts: list[str] = []
         self._walk(container, parts)
-        if self._open:
-            unclosed = [element for _code, _id, element in self._open]
+        unclosed_all = list(self._containers) + [
+            (code, xliff_id, element)
+            for code, xliff_id, element, _depth in self._delimiters
+        ]
+        if unclosed_all:
+            unclosed = [element for _code, _id, element in unclosed_all]
             isolated = [name for name in unclosed if name in _ISOLATED_CODES]
             if isolated:
                 raise CatDomainError(
@@ -269,22 +282,24 @@ class SdlInlineExtractor:
                 code = self._pair(
                     child, element_name="g", label=str(child.get("ctype") or "g")
                 )
-                self._open.append((code, child.get("id"), name))
+                self._containers.append((code, child.get("id"), name))
                 parts.append(f"<{code}>")
                 self._walk(child, parts)
                 parts.append(f"</{code}>")
-                self._open.pop()
+                self._containers.pop()
             elif name in _OPEN_DELIMITER_CODES:
                 code = self._pair(child, element_name=name, label=name)
                 # The element's own text is the code representation (metadata), not prose; it
                 # is kept so the exported code is byte-faithful when the segment is rewritten.
                 self.registry[code].native_ref["code_text"] = child.text or ""
-                self._open.append((code, child.get("id"), name))
+                self._delimiters.append(
+                    (code, child.get("id"), name, len(self._containers))
+                )
                 parts.append(f"<{code}>")
             elif name in _CLOSE_DELIMITER_CODES:
                 # `ept`/`ex`/`et` intentionally reuse their opener's id, so no id recording.
                 expected_open = DELIMITER_PAIR_CLOSE_TO_OPEN[name]
-                if not self._open:
+                if not self._delimiters:
                     isolated_hint = (
                         " A standalone isolated code is not supported; isolated codes are "
                         "only accepted as a matched it/et pair."
@@ -316,7 +331,36 @@ class SdlInlineExtractor:
                             "expected_opener": expected_open,
                         },
                     )
-                code, opened_id, opened_name = self._open.pop()
+                code, opened_id, opened_name, opened_depth = self._delimiters[-1]
+
+                # A delimiter code may not span across a container: `<bpt/><g>…<ept/></g>`
+                # would re-emit as a crossed pair and corrupt the markup.
+                if opened_depth != len(self._containers):
+                    raise CatDomainError(
+                        DiagnosticErrorCode.SDLXLIFF_MALFORMED,
+                        (
+                            f"SDLXLIFF segment {self.mid} of trans-unit '{self.unit_id}' has "
+                            f"a crossed inline code pair: '<{opened_name}>' (id "
+                            f"{opened_id!r}) is closed by '<{name}>' from inside a "
+                            f"'{self._containers[-1][2]}' container that it does not enclose."
+                        ),
+                        stage=ProcessingStage.INTERCHANGE_PARSE,
+                        http_status=400,
+                        recovery_hint=(
+                            "Re-save the file in SDL Trados Studio so paired inline codes do "
+                            "not cross a g/mrk container boundary."
+                        ),
+                        diagnostics={
+                            "unit": self.unit_id,
+                            "mid": self.mid,
+                            "reason": "delimiter_pair_crosses_container",
+                            "opened_element": opened_name,
+                            "closed_element": name,
+                            "opened_id": opened_id,
+                            "closed_id": child.get("id"),
+                            "open_container": self._containers[-1][2],
+                        },
+                    )
 
                 # Exact pair compatibility: <bpt> may only be closed by <ept>, <bx> by <ex>,
                 # <it> by <et>. Anything else would have to be rewritten as a different
@@ -401,6 +445,9 @@ class SdlInlineExtractor:
                         },
                     )
 
+                # Every check passed: only now may the opener leave the stack.
+                self._delimiters.pop()
+
                 # Record the exact closing element so export re-emits the same pair and can
                 # never substitute a different delimiter element.
                 self.registry[code].native_ref["close_element"] = name
@@ -441,11 +488,11 @@ class SdlInlineExtractor:
                 code = self._pair(
                     child, element_name="mrk", label=str(child.get("mtype") or "mrk")
                 )
-                self._open.append((code, child.get("id"), name))
+                self._containers.append((code, child.get("id"), name))
                 parts.append(f"<{code}>")
                 self._walk(child, parts)
                 parts.append(f"</{code}>")
-                self._open.pop()
+                self._containers.pop()
             else:
                 raise CatDomainError(
                     DiagnosticErrorCode.SDLXLIFF_UNSUPPORTED_INLINE,
