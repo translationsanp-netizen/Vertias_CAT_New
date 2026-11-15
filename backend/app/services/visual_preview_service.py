@@ -191,6 +191,63 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, dict[str, Any]] = {
             "XLIFF imports are hardened XML (XXE/DTD/entity/depth/size guards) before parsing.",
         ],
     },
+    "po": {
+        "format": "po",
+        "support_status": "unsupported",
+        "supported": False,
+        "canonical_extension": ".po",
+        "pdf_export_filter": None,
+        "adapter_id": None,
+        "fidelity_tier": None,
+        "fidelity_label": "Unsupported for Tier-2 Visual Rendering (Tier-1 Structural Preview Active)",
+        "honest_explanation": (
+            "Gettext PO catalogs are keyed message resources (msgid/msgstr pairs with "
+            "comments and plural slots), not paginated documents; LibreOffice cannot "
+            "render meaningful pages from them, so no page preview is fabricated. "
+            "Tier-1 Structural Preview shows catalog entries, contexts, plural slots and "
+            "protected placeholders."
+        ),
+        "security_notes": [
+            "PO imports use a hardened catalog reader (escape validation, duplicate-identity rejection, entry limits).",
+        ],
+    },
+    "pot": {
+        "format": "pot",
+        "support_status": "unsupported",
+        "supported": False,
+        "canonical_extension": ".pot",
+        "pdf_export_filter": None,
+        "adapter_id": None,
+        "fidelity_tier": None,
+        "fidelity_label": "Unsupported for Tier-2 Visual Rendering (Tier-1 Structural Preview Active)",
+        "honest_explanation": (
+            "Gettext POT templates are untranslated source catalogs (empty msgstr slots) "
+            "without page layout; no page preview is fabricated. Tier-1 Structural "
+            "Preview shows template entries and their extracted metadata."
+        ),
+        "security_notes": [
+            "POT templates are validated exactly like PO catalogs; template semantics are enforced at export.",
+        ],
+    },
+    "resx": {
+        "format": "resx",
+        "support_status": "unsupported",
+        "supported": False,
+        "canonical_extension": ".resx",
+        "pdf_export_filter": None,
+        "adapter_id": None,
+        "fidelity_tier": None,
+        "fidelity_label": "Unsupported for Tier-2 Visual Rendering (Tier-1 Structural Preview Active)",
+        "honest_explanation": (
+            ".NET RESX files are XML resource key/value containers (plus typed and binary "
+            "payloads) with no page geometry; LibreOffice cannot render them. Tier-1 "
+            "Structural Preview shows resource keys, values, comments and protected "
+            "composite-format placeholders."
+        ),
+        "security_notes": [
+            "RESX is parsed with the hardened XML boundary (DTD/XXE/entity/depth/size guards); typed payloads are never deserialized.",
+        ],
+    },
     "idml": {
         "format": "idml",
         "support_status": "unsupported",

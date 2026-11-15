@@ -42,6 +42,14 @@ UNIVERSAL_PLACEHOLDER_RE = re.compile(
 )
 
 _CANONICAL_TAG_TOKEN_RE = re.compile(r"<(/?)(g\d+|x\d+|ph\d+)(\s*/?)>")
+
+# ICU / MessageFormat compound messages: `{count, plural, one {…} other {…}}`.
+# Detected by the leading `{name, keyword` shape; the whole balanced-brace span is
+# protected as ONE unit so nested arms can never be partially translated.
+ICU_MESSAGE_OPEN_RE = re.compile(
+    r"\{([A-Za-z_][A-Za-z0-9_.$]*),\s*"
+    r"(?:plural|select|selectordinal|number|date|time|spellout|ordinal|duration)\b"
+)
 _LITERAL_CAT_TAG_COLLISION_RE = re.compile(
     r"</?(?:g|x|ph)\d*[^>]*>|<(?:/?(?:g|x|ph)\b)[^>]*",
     re.IGNORECASE,
@@ -141,6 +149,90 @@ def protect_placeholders_in_text(
     return "".join(parts), cur_idx
 
 
+def tag_text_with_icu_protection(
+    raw_text: str,
+    tag_registry: dict[str, TagSpec],
+    counters: list[int],  # [g_seq, x_seq, ph_seq] — mutated in place
+    *,
+    error_code: DiagnosticErrorCode = DiagnosticErrorCode.YAML_UNSUPPORTED_STRUCTURE,
+) -> str:
+    """Protect ICU messages as whole units, then inline markup + placeholders.
+
+    ICU (`{count, plural, one {...} other {...}}`) contains nested braces and spaces,
+    so a single regex cannot capture it safely: a balanced-brace scanner protects the
+    entire construct as one `<phN/>` placeholder (never partially translated), while
+    non-ICU regions go through the JSON filter's proven inline-tag + placeholder
+    converter. ICU spans are processed in document order so placeholder numbering is
+    deterministic. Malformed (unbalanced) ICU openers fail closed.
+
+    Shared by the YAML localization filter (Vue i18n / Rails) and the gettext PO
+    filter, both of which carry ICU/MessageFormat strings inside plain values.
+    """
+    if not raw_text:
+        return raw_text
+
+    out: list[str] = []
+    pos = 0
+    for match in ICU_MESSAGE_OPEN_RE.finditer(raw_text):
+        start = match.start()
+        if start < pos:
+            continue
+        depth = 0
+        end = None
+        for i in range(start, len(raw_text)):
+            ch = raw_text[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        if end is None:
+            raise CatDomainError(
+                error_code,
+                f"Malformed ICU message: unbalanced braces in '{raw_text[start : start + 60]}'.",
+                stage=ProcessingStage.SEGMENT_EXTRACT,
+                http_status=400,
+                recovery_hint="Fix the ICU message syntax before uploading.",
+                diagnostics={"reason": "invalid_icu_message"},
+            )
+        if start > pos:
+            out.append(
+                _tag_chunk_with_inline_markup(raw_text[pos:start], tag_registry, counters)
+            )
+        raw_icu = raw_text[start:end]
+        code = f"ph{counters[2]}"
+        counters[2] += 1
+        tag_registry[code] = TagSpec(
+            tag_code=code,
+            kind="placeholder",
+            pair_code=None,
+            display_label=raw_icu[:32],
+            native_ref={"kind": "icu_message", "raw": raw_icu},
+            protected_text=raw_icu,
+        )
+        out.append(f"<{code}/>")
+        pos = end
+
+    if pos < len(raw_text):
+        out.append(_tag_chunk_with_inline_markup(raw_text[pos:], tag_registry, counters))
+    return "".join(out)
+
+
+def _tag_chunk_with_inline_markup(
+    chunk: str,
+    tag_registry: dict[str, TagSpec],
+    counters: list[int],
+) -> str:
+    """Inline HTML/React-style markup protection; falls back to plain placeholders."""
+    if not chunk:
+        return ""
+    from app.filters.json_filter.parser import convert_json_string_to_tagged
+
+    return convert_json_string_to_tagged(chunk, tag_registry, counters)
+
+
 def build_segment_tag_specs(seg_tagged: str, node_registry: dict[str, TagSpec]) -> list[TagSpec]:
     """Extract ordered `TagSpec` items present in a single segment from a node's tag registry."""
     specs: list[TagSpec] = []
@@ -189,6 +281,7 @@ def build_segments_for_tagged_block(
     segmentation_profile_version: str,
     starting_global_ordinal: int,
     segment_sentences: bool = True,
+    ordinal_in_node_override: int | None = None,
 ) -> tuple[list[Any], list[dict[str, Any]], int]:
     """Segment a canonical tagged block string via SRX (or single-unit mode) into `ExtractedSegmentData`."""
     from app.filters.docx.parser import ExtractedSegmentData
@@ -223,7 +316,13 @@ def build_segments_for_tagged_block(
         s_plain = render_plain_text(piece.tagged_text, tag_registry)
         if not s_plain.strip():
             return
-        ord_in_node = len(segments_out)
+        # Plural slots (gettext `msgstr[n]`) are independent values of the same node,
+        # so the caller can pin their position explicitly instead of 0..n.
+        ord_in_node = (
+            ordinal_in_node_override
+            if ordinal_in_node_override is not None
+            else len(segments_out)
+        )
         s_norm = normalize_for_matching(s_plain, source_locale)
         t_sig = compute_tag_signature(piece.tagged_text)
         s_hash = compute_source_hash(s_norm)
@@ -349,4 +448,5 @@ __all__ = [
     "has_any_translated_segment",
     "protect_placeholders_in_text",
     "serialize_tag_registry",
+    "tag_text_with_icu_protection",
 ]

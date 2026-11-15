@@ -203,6 +203,23 @@ def build_verified_document_preview(
             "a bilingual working document, not a page-layout document; there is no visual "
             "page geometry to render."
         ),
+        "po": (
+            "Tier 1 — Verified Gettext Catalog Preview: Renders msgctxt/msgid identity, "
+            "translator and extracted comments, source references, fuzzy/obsolete flags, "
+            "plural slots and protected placeholders from the SHA-256-verified PO catalog. "
+            "Catalogs have no page layout; use this structural view."
+        ),
+        "pot": (
+            "Tier 1 — Verified Gettext Template Preview: Renders template entries "
+            "(empty msgstr slots), extracted comments, references and flags from the "
+            "SHA-256-verified POT template. Templates carry no translations."
+        ),
+        "resx": (
+            "Tier 1 — Verified .NET RESX Preview: Renders resource keys, values, developer "
+            "comments and protected composite-format placeholders ({0}, {1,-10:N2}, {{, }}) "
+            "from the SHA-256-verified RESX file. Typed/serialized resources are listed as "
+            "preserved but are never treated as prose."
+        ),
         "idml": (
             "Tier 1 — Verified InDesign IDML Story Preview: Renders story/paragraph/character-style "
             "runs, hyperlink anchors, table cells, and protected fields from the SHA-256-verified "

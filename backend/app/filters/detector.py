@@ -79,6 +79,9 @@ SUPPORTED_DOCUMENT_FORMATS: tuple[str, ...] = (
     "idml",
     "xliff",
     "yaml",
+    "po",
+    "pot",
+    "resx",
 )
 
 FORMAT_MEDIA_TYPES: dict[str, str] = {
@@ -93,6 +96,9 @@ FORMAT_MEDIA_TYPES: dict[str, str] = {
     "idml": "application/vnd.adobe.indesign-idml-package",
     "xliff": "application/xliff+xml",
     "yaml": "application/yaml",
+    "po": "text/x-gettext-translation; charset=utf-8",
+    "pot": "text/x-gettext-translation-template; charset=utf-8",
+    "resx": "application/x-dotnet-resx+xml; charset=utf-8",
 }
 
 FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
@@ -107,6 +113,9 @@ FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
     "idml": ".idml",
     "xliff": ".xlf",
     "yaml": ".yaml",
+    "po": ".po",
+    "pot": ".pot",
+    "resx": ".resx",
 }
 
 EXTENSION_TO_FORMAT: dict[str, str] = {
@@ -125,6 +134,9 @@ EXTENSION_TO_FORMAT: dict[str, str] = {
     ".xliff": "xliff",
     ".yml": "yaml",
     ".yaml": "yaml",
+    ".po": "po",
+    ".pot": "pot",
+    ".resx": "resx",
 }
 
 
@@ -401,7 +413,15 @@ def detect_and_validate_document(
             diagnostics={"filename": filename, "extension": ext},
         )
 
-    if ext in LEGACY_BINARY_OFFICE_EXTENSIONS:
+    with file_path.open("rb") as f:
+        header = f.read(16)
+
+    # NOTE: `.pot` is ambiguous — GNU gettext *template* catalogs and legacy PowerPoint
+    # templates share the extension. The binary signature decides: OLE2 payloads are
+    # rejected below as legacy Office, real gettext templates are UTF-8 text catalogs.
+    pot_is_gettext_template = ext == ".pot" and not header.startswith(OLE2_MAGIC)
+
+    if ext in LEGACY_BINARY_OFFICE_EXTENSIONS and not pot_is_gettext_template:
         raise CatDomainError(
             DiagnosticErrorCode.LEGACY_BINARY_DOC_UNSUPPORTED,
             f"Legacy binary Office format ({ext}) is not supported directly.",
@@ -409,9 +429,6 @@ def detect_and_validate_document(
             recovery_hint="Open the file in Office/LibreOffice and save as .docx, .xlsx, or .pptx before uploading.",
             diagnostics={"filename": filename, "extension": ext},
         )
-
-    with file_path.open("rb") as f:
-        header = f.read(16)
 
     if header.startswith(OLE2_MAGIC):
         raise CatDomainError(
@@ -437,7 +454,7 @@ def detect_and_validate_document(
             stage=ProcessingStage.FORMAT_DETECT,
             recovery_hint=(
                 "Supported formats: .docx, .xlsx, .pptx, .html, .xml, .md, .json, .pdf, "
-                ".idml, .xlf, .xliff, .yml, and .yaml."
+                ".idml, .xlf, .xliff, .yml, .yaml, .po, .pot, and .resx."
             ),
             diagnostics={
                 "filename": filename,
@@ -742,6 +759,70 @@ def detect_and_validate_document(
             package_warnings=[],
             media_type=FORMAT_MEDIA_TYPES["yaml"],
             canonical_extension=FORMAT_CANONICAL_EXTENSIONS["yaml"],
+        )
+
+    if fmt in {"po", "pot"}:
+        from app.filters.gettext.catalog import load_catalog
+
+        _po_text, _po_bom, po_raw = validate_utf8_text_document_safety(
+            file_path, filename, settings, check_html_dtd=False
+        )
+        # Full hardened catalog read: syntax, escapes, duplicate identities, plural
+        # structure and entry limits (fail closed with PO_* codes before extraction).
+        load_catalog(_po_text, filename, max_entries=settings.max_gettext_entries)
+        return DetectedDocumentPackage(
+            detected_format=fmt,
+            filter_id="gettext-pot-v1" if fmt == "pot" else "gettext-po-v1",
+            filter_version="1.0.0",
+            entry_names=[filename],
+            part_inventory=[
+                {
+                    "part_name": filename,
+                    "size_bytes": len(po_raw),
+                    "compress_size": len(po_raw),
+                    "content_type": FORMAT_MEDIA_TYPES[fmt],
+                    "translatable": True,
+                }
+            ],
+            package_warnings=[],
+            media_type=FORMAT_MEDIA_TYPES[fmt],
+            canonical_extension=FORMAT_CANONICAL_EXTENSIONS[fmt],
+        )
+
+    if fmt == "resx":
+        from app.filters.resx.document import check_resx_encoding, load_resx_document
+
+        # Encoding gate first: a UTF-16/code-page `.resx` gets the RESX-specific diagnostic
+        # rather than the generic text-encoding one.
+        check_resx_encoding(file_path.read_bytes(), filename)
+        _resx_text, _resx_bom, resx_raw = validate_utf8_text_document_safety(
+            file_path, filename, settings, check_html_dtd=False
+        )
+        # Hardened XML parse (DTD/XXE/depth/size) + RESX root/resource-key inventory.
+        load_resx_document(
+            resx_raw,
+            filename,
+            max_bytes=settings.max_single_xml_bytes,
+            max_depth=settings.max_xml_depth,
+            max_resources=settings.max_resx_resources,
+        )
+        return DetectedDocumentPackage(
+            detected_format="resx",
+            filter_id="dotnet-resx-v1",
+            filter_version="1.0.0",
+            entry_names=[filename],
+            part_inventory=[
+                {
+                    "part_name": filename,
+                    "size_bytes": len(resx_raw),
+                    "compress_size": len(resx_raw),
+                    "content_type": FORMAT_MEDIA_TYPES["resx"],
+                    "translatable": True,
+                }
+            ],
+            package_warnings=[],
+            media_type=FORMAT_MEDIA_TYPES["resx"],
+            canonical_extension=FORMAT_CANONICAL_EXTENSIONS["resx"],
         )
 
     # Text-based native formats: html, xml, md, json
