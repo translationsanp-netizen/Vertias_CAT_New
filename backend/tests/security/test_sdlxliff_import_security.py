@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from lxml import etree
 
 from app.config import Settings
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
@@ -23,14 +24,25 @@ from app.filters.registry import parse_document_package
 from app.main import create_app
 from tests.fixtures.sdlxliff_factory import (
     basic_sdlxliff,
+    bpt_closed_by_et_sdlxliff,
+    bx_closed_by_ept_sdlxliff,
     deep_nesting_sdlxliff,
+    delimiter_id_mismatch_sdlxliff,
+    delimiter_partial_id_sdlxliff,
     duplicate_mid_sdlxliff,
+    duplicate_target_mid_sdlxliff,
     duplicate_unit_id_sdlxliff,
     empty_sdlxliff,
+    lone_isolated_et_sdlxliff,
+    lone_isolated_it_sdlxliff,
+    missing_closer_sdlxliff,
     missing_mid_sdlxliff,
+    missing_opener_sdlxliff,
     nested_seg_mark_sdlxliff,
+    paired_it_et_sdlxliff,
     plain_xliff_renamed_sdlxliff,
     sdl_inline_namespaced_sdlxliff,
+    target_mark_without_mid_sdlxliff,
     unsegmented_sdlxliff,
     unsupported_inline_sdlxliff,
     wrong_namespace_sdlxliff,
@@ -262,3 +274,175 @@ def test_sdlxliff_segment_limit_fails_closed(tmp_path: Path) -> None:
             settings=settings,
         )
     assert exc.value.code == DiagnosticErrorCode.SDLXLIFF_LIMIT_EXCEEDED
+
+
+# ── Inline delimiter pairing and segment-id integrity (review hardening) ───
+
+_MALFORMED_INLINE_CASES: list[tuple[str, object, str]] = [
+    # (case name, fixture factory, expected `reason` in the diagnostic)
+    ("bpt_closed_by_et", bpt_closed_by_et_sdlxliff, "delimiter_pair_mismatch"),
+    ("bx_closed_by_ept", bx_closed_by_ept_sdlxliff, "delimiter_pair_mismatch"),
+    (
+        "delimiter_id_mismatch",
+        delimiter_id_mismatch_sdlxliff,
+        "delimiter_code_id_mismatch",
+    ),
+    (
+        "delimiter_partial_id",
+        delimiter_partial_id_sdlxliff,
+        "delimiter_code_id_missing",
+    ),
+    ("missing_closer", missing_closer_sdlxliff, "unbalanced_inline_codes"),
+    ("missing_opener", missing_opener_sdlxliff, "delimiter_close_without_opener"),
+    ("lone_it", lone_isolated_it_sdlxliff, "isolated_code_without_pair"),
+    ("lone_et", lone_isolated_et_sdlxliff, "isolated_code_without_pair"),
+]
+
+
+@pytest.mark.parametrize(
+    ("case_name", "payload_fn", "expected_reason"),
+    _MALFORMED_INLINE_CASES,
+    ids=[case[0] for case in _MALFORMED_INLINE_CASES],
+)
+def test_sdlxliff_malformed_inline_pairing_fails_closed(
+    tmp_path: Path, case_name: str, payload_fn, expected_reason: str
+) -> None:
+    """Only the documented pairs are accepted; everything else is typed SDLXLIFF_MALFORMED."""
+    settings = _settings(tmp_path, f"inline_{case_name}.db")
+    path = _write(tmp_path, f"{case_name}.sdlxliff", payload_fn())
+    with pytest.raises(CatDomainError) as exc:
+        parse_document_package(
+            path,
+            path.name,
+            source_locale="en-US",
+            target_locale="fa-AF",
+            settings=settings,
+        )
+    assert exc.value.code == DiagnosticErrorCode.SDLXLIFF_MALFORMED
+    assert exc.value.diagnostics["reason"] == expected_reason
+    # The diagnostic must point at the exact code that broke the contract.
+    assert exc.value.diagnostics.get("mid") == "1"
+    assert exc.value.recovery_hint is not None
+
+
+def test_sdlxliff_mismatched_pair_reports_both_elements_and_expected_closer(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path, "inline_detail.db")
+    path = _write(tmp_path, "detail.sdlxliff", bpt_closed_by_et_sdlxliff())
+    with pytest.raises(CatDomainError) as exc:
+        parse_document_package(
+            path,
+            path.name,
+            source_locale="en-US",
+            target_locale="fa-AF",
+            settings=settings,
+        )
+    diagnostics = exc.value.diagnostics
+    assert diagnostics["opened_element"] == "bpt"
+    assert diagnostics["closed_element"] == "et"
+    assert diagnostics["expected_closer"] == "ept"
+    assert diagnostics["opened_id"] == diagnostics["closed_id"] == "1"
+
+
+def test_sdlxliff_valid_it_et_pair_is_accepted(tmp_path: Path) -> None:
+    """Positive control: a matched <it>/<et> pair is a supported delimiter code."""
+    settings = _settings(tmp_path, "inline_valid_it.db")
+    path = _write(tmp_path, "valid-it.sdlxliff", paired_it_et_sdlxliff())
+    result = parse_document_package(
+        path, path.name, source_locale="en-US", target_locale="fa-AF", settings=settings
+    )
+    node = next(nd for nd in result.nodes if nd.segments)
+    segment = node.segments[0]
+    assert "g1" in segment.source_text  # paired code modelled as a platform tag
+    registry = node.locator_json["tag_registry"]
+    assert registry["g1"]["native_ref"]["xliff_element"] == "it"
+    assert registry["g1"]["native_ref"]["close_element"] == "et"
+
+
+def test_sdlxliff_isolated_code_policy_is_documented() -> None:
+    """The rejected-but-valid XLIFF form must be documented, not silently dropped."""
+    doc = (
+        Path(__file__).resolve().parents[3] / "docs" / "sdlxliff-trados-workflow.md"
+    ).read_text(encoding="utf-8")
+    assert "isolated" in doc.lower()
+    assert "it" in doc and "et" in doc
+    assert "SDLXLIFF_MALFORMED" in doc
+
+
+_DUPLICATE_SEGMENT_ID_CASES = [
+    ("duplicate_target_mid", duplicate_target_mid_sdlxliff),
+    (
+        "duplicate_target_mid_completes_set",
+        lambda: duplicate_target_mid_sdlxliff(duplicate_completes_set=True),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("case_name", "payload_fn"),
+    _DUPLICATE_SEGMENT_ID_CASES,
+    ids=[case[0] for case in _DUPLICATE_SEGMENT_ID_CASES],
+)
+def test_sdlxliff_duplicate_target_segment_ids_fail_closed(
+    tmp_path: Path, case_name: str, payload_fn
+) -> None:
+    settings = _settings(tmp_path, f"dup_{case_name}.db")
+    path = _write(tmp_path, f"{case_name}.sdlxliff", payload_fn())
+    with pytest.raises(CatDomainError) as exc:
+        parse_document_package(
+            path,
+            path.name,
+            source_locale="en-US",
+            target_locale="fa-AF",
+            settings=settings,
+        )
+    assert exc.value.code == DiagnosticErrorCode.SDLXLIFF_DUPLICATE_SEGMENT_ID
+    assert exc.value.diagnostics["reason"] == "duplicate_target_segment_id"
+    # Every declared mid is reported, so the duplicate is visible in the error.
+    assert (
+        len(exc.value.diagnostics["target_mids"])
+        == len(set(exc.value.diagnostics["target_mids"])) + 1
+    )
+
+
+def test_sdlxliff_target_mark_without_mid_fails_closed(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, "target_no_mid.db")
+    path = _write(
+        tmp_path, "target-no-mid.sdlxliff", target_mark_without_mid_sdlxliff()
+    )
+    with pytest.raises(CatDomainError) as exc:
+        parse_document_package(
+            path,
+            path.name,
+            source_locale="en-US",
+            target_locale="fa-AF",
+            settings=settings,
+        )
+    assert exc.value.code == DiagnosticErrorCode.SDLXLIFF_MISSING_SEGMENT_ID
+    assert exc.value.diagnostics["reason"] == "target_segment_mark_without_mid"
+
+
+def test_sdlxliff_export_never_normalizes_a_malformed_delimiter_pair() -> None:
+    """Export re-emits exactly the recorded pair; a non-canonical closer is refused."""
+    from app.filters.sdlxliff.inline import emit_segment_inline
+
+    container = etree.Element("{urn:oasis:names:tc:xliff:document:1.2}mrk")
+    registry = {
+        "g1": {
+            "native_ref": {
+                "kind": "paired",
+                "xliff_element": "bpt",
+                "close_element": "et",  # tampered: bpt must be closed by ept
+                "xliff_id": "1",
+            }
+        }
+    }
+    with pytest.raises(CatDomainError) as exc:
+        emit_segment_inline(container, "<g1>text</g1>", registry)
+    assert exc.value.code == DiagnosticErrorCode.EXPORT_RECONSTRUCTION_FAILED
+    assert exc.value.diagnostics["element"] == "bpt"
+    assert exc.value.diagnostics["recorded_close_element"] == "et"
+    assert exc.value.diagnostics["expected_close_element"] == "ept"
+    # Nothing was written before the refusal: no half-normalized '<ept>' pair in the document.
+    assert len(container) == 0

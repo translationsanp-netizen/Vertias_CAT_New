@@ -19,6 +19,7 @@ treated as ordinary paired codes.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 from lxml import etree
@@ -185,23 +186,44 @@ def remap_tagged_codes(
     *,
     source_registry: dict[str, Any],
     target_registry: dict[str, Any],
+    scope_codes: Iterable[str] | None = None,
 ) -> str | None:
     """Re-express target tagged text using the source segment's tag codes.
 
     Studio pairs inline codes by ``id``, so the target's code for ``<g id="1">`` is the same
     code as the source's. Platform tag codes are generated per extractor pass, so a carried-over
     target must be remapped onto the source registry before it can be edited and re-exported.
-    Returns ``None`` when a target code has no source counterpart (structural mismatch).
+
+    ``scope_codes`` restricts the lookup to the codes minted while walking **this** segment.
+    The registry is unit-scoped (platform tag codes must be unique per node), but Studio code
+    ids are only unique per segment, so two segments of one unit may both contain
+    ``<g id="1">`` with different attributes. Without a scope, an identity lookup would match
+    whichever segment was parsed first and silently attribute another segment's code —
+    therefore callers must always pass the segment's own codes, and the function refuses
+    (returns ``None``) rather than guessing when the scoped identity is ambiguous.
+
+    Returns ``None`` when a target code has no (unique) source counterpart in scope.
     """
     ast, issues = parse_tagged_text_to_ast(tagged)
     if ast is None or issues:
         return None
 
+    scope = set(scope_codes) if scope_codes is not None else set(source_registry)
     by_identity: dict[tuple[str, str], str] = {}
-    for code, spec in source_registry.items():
-        by_identity.setdefault(
-            _code_identity(_spec_field(spec, "native_ref", {}) or {}), code
-        )
+    ambiguous: set[tuple[str, str]] = set()
+    for code in scope:
+        spec = source_registry.get(code)
+        if spec is None:
+            continue
+        identity = _code_identity(_spec_field(spec, "native_ref", {}) or {})
+        if identity in by_identity:
+            # Two codes with the same (element, id) inside one segment: the pairing is
+            # ambiguous, so carry-over must fail closed instead of picking one.
+            ambiguous.add(identity)
+            continue
+        by_identity[identity] = code
+    for identity in ambiguous:
+        by_identity.pop(identity, None)
 
     mapping: dict[str, str] = {}
 
@@ -218,6 +240,8 @@ def remap_tagged_codes(
             if is_comment_native(native):
                 continue  # comment anchor: transparent, preserved by the exporter
             identity = _code_identity(native)
+            if identity in ambiguous:
+                return False
             source_code = by_identity.get(identity)
             if source_code is None:
                 return False

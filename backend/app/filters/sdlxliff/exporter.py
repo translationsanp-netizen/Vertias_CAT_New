@@ -163,16 +163,66 @@ def reconstruct_sdlxliff_document(
                 continue
 
             source_marks: dict[str, etree._Element] = {}
-            if seg_source is not None:
-                for mark in marks:
-                    source_marks[str(mark.get("mid") or "").strip()] = mark
+            for mark in marks:
+                mid_value = str(mark.get("mid") or "").strip()
+                if mid_value in source_marks:
+                    raise CatDomainError(
+                        DiagnosticErrorCode.SDLXLIFF_DUPLICATE_SEGMENT_ID,
+                        (
+                            f"Cannot export SDLXLIFF trans-unit '{tu_key}': its <seg-source> "
+                            f'declares segment id mid="{mid_value}" more than once.'
+                        ),
+                        stage=ProcessingStage.RECONSTRUCT_DOCUMENT,
+                        http_status=422,
+                        diagnostics={
+                            "tu_key": tu_key,
+                            "mid": mid_value,
+                            "reason": "duplicate_source_segment_id",
+                        },
+                    )
+                source_marks[mid_value] = mark
             target_el = find_child(tu, "target")
             existing_marks: dict[str, etree._Element] = {}
             if target_el is not None:
                 for mark in seg_marks(target_el):
                     mid_value = str(mark.get("mid") or "").strip()
-                    if mid_value:
-                        existing_marks[mid_value] = mark
+                    if not mid_value:
+                        raise CatDomainError(
+                            DiagnosticErrorCode.SDLXLIFF_MISSING_SEGMENT_ID,
+                            (
+                                f"Cannot export SDLXLIFF trans-unit '{tu_key}': a <target> "
+                                'segment mark has no "mid" attribute to pair it with.'
+                            ),
+                            stage=ProcessingStage.RECONSTRUCT_DOCUMENT,
+                            http_status=422,
+                            diagnostics={
+                                "tu_key": tu_key,
+                                "reason": "target_segment_mark_without_mid",
+                            },
+                        )
+                    if mid_value in existing_marks:
+                        # Never collapse two target marks into one: that would silently drop
+                        # a translation from the deliverable.
+                        raise CatDomainError(
+                            DiagnosticErrorCode.SDLXLIFF_DUPLICATE_SEGMENT_ID,
+                            (
+                                f"Cannot export SDLXLIFF trans-unit '{tu_key}': its <target> "
+                                f'declares segment id mid="{mid_value}" more than once, so the '
+                                "translation to write is ambiguous."
+                            ),
+                            stage=ProcessingStage.RECONSTRUCT_DOCUMENT,
+                            http_status=422,
+                            recovery_hint=(
+                                "Re-save the source SDLXLIFF in SDL Trados Studio so each "
+                                "target segment mark appears exactly once, then re-import it."
+                            ),
+                            diagnostics={
+                                "tu_key": tu_key,
+                                "mid": mid_value,
+                                "reason": "duplicate_target_segment_id",
+                            },
+                        )
+                    existing_marks[mid_value] = mark
 
             seg_defs_el = find_sdl_child(tu, "seg-defs")
             seg_def_by_id: dict[str, etree._Element] = {}

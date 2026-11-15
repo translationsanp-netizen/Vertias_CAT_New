@@ -671,6 +671,251 @@ def target_marks_mismatch_sdlxliff() -> bytes:
     return build_sdlxliff(body)
 
 
+def duplicate_target_mid_sdlxliff(*, duplicate_completes_set: bool = False) -> bytes:
+    """Two ``<target>`` marks with the same ``mid``.
+
+    ``duplicate_completes_set=True`` builds the nastiest shape: the target carries the
+    duplicated mark *plus* every source id, so the target's id **set** still equals the source
+    set and a naive set comparison would accept the file while silently dropping a mark.
+    """
+    if duplicate_completes_set:
+        target = (
+            '<mrk mtype="seg" mid="1">یک</mrk>'
+            '<mrk mtype="seg" mid="1">یک (تکراری)</mrk>'
+            '<mrk mtype="seg" mid="2">دو.</mrk>'
+        )
+    else:
+        target = '<mrk mtype="seg" mid="1">یک</mrk><mrk mtype="seg" mid="1">یک</mrk>'
+    body = _file(
+        body_inner=(
+            '<trans-unit id="dup-target"><source>One two.</source><seg-source>'
+            '<mrk mtype="seg" mid="1">One</mrk><mrk mtype="seg" mid="2">two.</mrk>'
+            f"</seg-source><target>{target}</target>"
+            + _seg_defs(
+                [
+                    {"mid": "1", "conf": "Translated"},
+                    {"mid": "2", "conf": "Translated"},
+                ]
+            )
+            + "</trans-unit>"
+        )
+    )
+    return build_sdlxliff(body)
+
+
+def target_mark_without_mid_sdlxliff() -> bytes:
+    """A ``<target>`` segmentation mark with no ``mid``: it cannot be paired."""
+    body = _file(
+        body_inner=(
+            '<trans-unit id="no-mid-target"><source>One.</source><seg-source>'
+            '<mrk mtype="seg" mid="1">One.</mrk></seg-source>'
+            '<target><mrk mtype="seg">یک.</mrk></target>'
+            + _seg_defs([{"mid": "1", "conf": "Translated"}])
+            + "</trans-unit>"
+        )
+    )
+    return build_sdlxliff(body)
+
+
+def unsegmented_target_text_sdlxliff() -> bytes:
+    """``<target>`` text that lives outside any segment mark (cannot be paired)."""
+    body = _file(
+        body_inner=(
+            '<trans-unit id="unsegmented-target"><source>One.</source><seg-source>'
+            '<mrk mtype="seg" mid="1">One.</mrk></seg-source>'
+            "<target>یک.</target>"
+            + _seg_defs([{"mid": "1", "conf": "Translated"}])
+            + "</trans-unit>"
+        )
+    )
+    return build_sdlxliff(body)
+
+
+def _raw_pair_unit(unit_id: str, source_inner: str, target_inner: str) -> bytes:
+    """Build a unit whose inline markup is written verbatim (for malformed-pair fixtures)."""
+    return build_sdlxliff(
+        _file(
+            body_inner=(
+                f'<trans-unit id="{unit_id}"><source>raw text</source>'
+                f'<seg-source><mrk mtype="seg" mid="1">{source_inner}</mrk></seg-source>'
+                f'<target><mrk mtype="seg" mid="1">{target_inner}</mrk></target>'
+                + _seg_defs([{"mid": "1", "conf": "Draft"}])
+                + "</trans-unit>"
+            )
+        )
+    )
+
+
+def bpt_closed_by_et_sdlxliff() -> bytes:
+    """``<bpt id="1">`` closed by ``<et>`` — a different delimiter pair."""
+    return _raw_pair_unit(
+        "bad-pair-bpt-et",
+        '<bpt id="1" ctype="bold">&lt;b&gt;</bpt>bold<et id="1">&lt;/b&gt;</et> end',
+        "",
+    )
+
+
+def bx_closed_by_ept_sdlxliff() -> bytes:
+    """``<bx id="2"/>`` closed by ``<ept>``."""
+    return _raw_pair_unit(
+        "bad-pair-bx-ept",
+        '<bx id="2" ctype="link"/>link<ept id="2" ctype="link">&lt;/a&gt;</ept> end',
+        "",
+    )
+
+
+def delimiter_id_mismatch_sdlxliff() -> bytes:
+    """``<bpt id="1">`` closed by ``<ept id="9">``."""
+    return _raw_pair_unit(
+        "bad-id-pair",
+        '<bpt id="1" ctype="bold">&lt;b&gt;</bpt>bold<ept id="9">&lt;/b&gt;</ept> end',
+        "",
+    )
+
+
+def delimiter_partial_id_sdlxliff() -> bytes:
+    """Only one half of the pair carries an ``id``: the pairing cannot be verified."""
+    return _raw_pair_unit(
+        "partial-id-pair",
+        '<bpt id="1" ctype="bold">&lt;b&gt;</bpt>bold<ept>&lt;/b&gt;</ept> end',
+        "",
+    )
+
+
+def missing_closer_sdlxliff() -> bytes:
+    """``<bpt>`` with no closing element at all."""
+    return _raw_pair_unit(
+        "missing-closer",
+        '<bpt id="1" ctype="bold">&lt;b&gt;</bpt>bold text end',
+        "",
+    )
+
+
+def missing_opener_sdlxliff() -> bytes:
+    """``<ept>`` with no opening element at all."""
+    return _raw_pair_unit(
+        "missing-opener",
+        'plain text end<ept id="1">&lt;/b&gt;</ept>',
+        "",
+    )
+
+
+def lone_isolated_it_sdlxliff() -> bytes:
+    """A standalone isolated ``<it/>`` code (valid XLIFF 1.2, unsupported here)."""
+    return _raw_pair_unit(
+        "lone-it",
+        'before <it id="1" ctype="x-term"/> after',
+        "",
+    )
+
+
+def lone_isolated_et_sdlxliff() -> bytes:
+    """A standalone isolated ``<et/>`` code with no counterpart."""
+    return _raw_pair_unit(
+        "lone-et",
+        'before <et id="1" ctype="x-term"/> after',
+        "",
+    )
+
+
+def paired_it_et_sdlxliff() -> bytes:
+    """A valid, matched ``it``/``et`` pair (supported)."""
+    return build_sdlxliff(
+        _file(
+            body_inner=(
+                '<trans-unit id="paired-it-et"><source>before marked after</source>'
+                '<seg-source><mrk mtype="seg" mid="1">before '
+                '<it id="7" ctype="x-term">&lt;term&gt;</it>marked'
+                '<et id="7" ctype="x-term">&lt;/term&gt;</et> after</mrk></seg-source>'
+                '<target><mrk mtype="seg" mid="1"></mrk></target>'
+                + _seg_defs([{"mid": "1", "conf": "Draft"}])
+                + "</trans-unit>"
+            )
+        )
+    )
+
+
+def reused_inline_id_sdlxliff() -> bytes:
+    """Two segments of one unit reuse inline code id ``1`` with different semantics.
+
+    Segment ``mid="1"`` uses ``<g id="1" ctype="bold">``; segment ``mid="2"`` uses
+    ``<g id="1" ctype="italic">``. Studio scopes code ids per segment, so each segment must
+    keep its own code identity (a unit-wide lookup would bind segment 2 to segment 1's tag).
+    Both segments ship an approved translation that keeps the code.
+    """
+    body = _file(
+        body_inner=(
+            '<trans-unit id="reused-inline-id">'
+            "<source>Bold phrase.Italic phrase.</source>"
+            "<seg-source>"
+            '<mrk mtype="seg" mid="1"><g id="1" ctype="bold">Bold phrase.</g></mrk>'
+            '<mrk mtype="seg" mid="2"><g id="1" ctype="italic">Italic phrase.</g></mrk>'
+            "</seg-source>"
+            "<target>"
+            '<mrk mtype="seg" mid="1"><g id="1" ctype="bold">عبارت پررنگ.</g></mrk>'
+            '<mrk mtype="seg" mid="2"><g id="1" ctype="italic">عبارت مورب.</g></mrk>'
+            "</target>"
+            + _seg_defs(
+                [
+                    {"mid": "1", "conf": "Translated"},
+                    {"mid": "2", "conf": "Translated"},
+                ]
+            )
+            + "</trans-unit>"
+        )
+    )
+    return build_sdlxliff(body)
+
+
+def reused_inline_id_same_shape_sdlxliff() -> bytes:
+    """Two segments reuse code id ``1`` with *identical* markup shape but different content.
+
+    The shapes are indistinguishable by ``(element, id)`` alone (that is exactly the ambiguity
+    a unit-wide identity lookup cannot resolve), so only segment-scoped resolution can pair
+    each segment with its own code. Both targets are approved translations.
+    """
+    body = _file(
+        body_inner=(
+            '<trans-unit id="reused-same-shape">'
+            "<source>Bold one.Bold two.</source>"
+            "<seg-source>"
+            '<mrk mtype="seg" mid="1"><g id="1" ctype="bold">Bold one.</g></mrk>'
+            '<mrk mtype="seg" mid="2"><g id="1" ctype="bold">Bold two.</g></mrk>'
+            "</seg-source>"
+            "<target>"
+            '<mrk mtype="seg" mid="1"><g id="1" ctype="bold">یکی پررنگ.</g></mrk>'
+            '<mrk mtype="seg" mid="2"><g id="1" ctype="bold">دو پررنگ.</g></mrk>'
+            "</target>"
+            + _seg_defs(
+                [
+                    {"mid": "1", "conf": "Translated"},
+                    {"mid": "2", "conf": "Translated"},
+                ]
+            )
+            + "</trans-unit>"
+        )
+    )
+    return build_sdlxliff(body)
+
+
+def duplicated_inline_id_in_one_segment_sdlxliff() -> bytes:
+    """One segment repeats the same code identity (``<g id="1">`` twice, different types)."""
+    body = _file(
+        body_inner=(
+            '<trans-unit id="ambiguous-inline-id"><source>a b</source>'
+            '<seg-source><mrk mtype="seg" mid="1">'
+            '<g id="1" ctype="bold">a</g><g id="1" ctype="italic">b</g>'
+            "</mrk></seg-source>"
+            '<target><mrk mtype="seg" mid="1">'
+            '<g id="1" ctype="bold">الف</g><g id="1" ctype="italic">ب</g>'
+            "</mrk></target>"
+            + _seg_defs([{"mid": "1", "conf": "Translated"}])
+            + "</trans-unit>"
+        )
+    )
+    return build_sdlxliff(body)
+
+
 def wrong_namespace_sdlxliff() -> bytes:
     body = _file(
         body_inner=_unit(

@@ -421,13 +421,63 @@ def parse_sdlxliff_document(
                 stats_extra["segments_with_outside_content"] += 1
 
             seg_defs = read_seg_defs(tu)
+            source_mids = {str(m.get("mid") or "").strip() for m in marks}
+            # A `<target>` with no segment marks at all is a valid supported shape (an
+            # untranslated unit): it simply carries no translations.
             target_marks: dict[str, etree._Element] = {}
             if target_el is not None:
                 for mark in seg_marks(target_el):
                     mid_value = str(mark.get("mid") or "").strip()
-                    if mid_value:
-                        target_marks[mid_value] = mark
-                source_mids = {str(m.get("mid") or "").strip() for m in marks}
+                    if not mid_value:
+                        raise CatDomainError(
+                            DiagnosticErrorCode.SDLXLIFF_MISSING_SEGMENT_ID,
+                            (
+                                f"SDLXLIFF trans-unit '{unit_id}' in '{part}' has a <target> "
+                                'segment mark without a "mid" attribute; it cannot be paired '
+                                "with a source segment."
+                            ),
+                            stage=ProcessingStage.INTERCHANGE_PARSE,
+                            http_status=400,
+                            recovery_hint=(
+                                "Re-save the file in SDL Trados Studio so every target segment "
+                                "mark carries the source segment's mid."
+                            ),
+                            diagnostics={
+                                "unit_id": unit_id,
+                                "part_name": part,
+                                "reason": "target_segment_mark_without_mid",
+                            },
+                        )
+                    if mid_value in target_marks:
+                        # Two target marks with the same mid would make the source->target
+                        # pairing ambiguous; keeping one and dropping the other would
+                        # silently discard a translation, so the unit is rejected.
+                        raise CatDomainError(
+                            DiagnosticErrorCode.SDLXLIFF_DUPLICATE_SEGMENT_ID,
+                            (
+                                f"SDLXLIFF trans-unit '{unit_id}' in '{part}' declares the "
+                                f'target segment id mid="{mid_value}" more than once; target '
+                                "marks must pair 1:1 with the source segments."
+                            ),
+                            stage=ProcessingStage.INTERCHANGE_PARSE,
+                            http_status=400,
+                            recovery_hint=(
+                                "Re-save the file in SDL Trados Studio so the target contains "
+                                "exactly one mark per source segment, then upload it again."
+                            ),
+                            diagnostics={
+                                "unit_id": unit_id,
+                                "part_name": part,
+                                "reason": "duplicate_target_segment_id",
+                                "mid": mid_value,
+                                "source_mids": sorted(source_mids),
+                                "target_mids": sorted(
+                                    str(m.get("mid") or "").strip()
+                                    for m in seg_marks(target_el)
+                                ),
+                            },
+                        )
+                    target_marks[mid_value] = mark
                 if target_marks and set(target_marks) != source_mids:
                     raise CatDomainError(
                         DiagnosticErrorCode.SDLXLIFF_UNSUPPORTED_STRUCTURE,
@@ -450,6 +500,25 @@ def parse_sdlxliff_document(
                             "target_mids": sorted(target_marks),
                         },
                     )
+
+            if (
+                target_el is not None
+                and not target_marks
+                and "".join(target_el.itertext()).strip()
+            ):
+                # Unsegmented target text cannot be paired with any segment: it stays in the
+                # file untouched and is reported instead of being silently ignored.
+                warnings.append(
+                    {
+                        "code": "sdlxliff.target_without_segment_marks",
+                        "part_name": part,
+                        "message": (
+                            f"Trans-unit '{unit_id}' carries <target> text outside any "
+                            '<mrk mtype="seg"> mark; that text is preserved but cannot be '
+                            "paired with a segment, so it was not imported."
+                        ),
+                    }
+                )
 
             segments: list[Any] = []
             glue_plan: list[dict[str, Any]] = []
@@ -517,7 +586,7 @@ def parse_sdlxliff_document(
                 # One extractor per unit: platform tag codes stay unique across the unit's
                 # segments, matching the single node-level tag_registry.
                 src_tagged = unit_extractor.extract_segment(mark, mid)
-                file_inline_ids.extend(unit_extractor.inline_code_ids)
+                file_inline_ids.extend(unit_extractor.code_ids_by_mid.get(mid, []))
 
                 locked = seg_def is not None and seg_def.locked
                 if locked:
@@ -609,6 +678,13 @@ def parse_sdlxliff_document(
                                     raw_target_tagged,
                                     source_registry=unit_extractor.registry,
                                     target_registry=target_extract.registry,
+                                    # Identity is resolved inside THIS segment: Studio code
+                                    # ids are only unique per segment, so a unit-wide lookup
+                                    # could bind a later segment's target to an earlier
+                                    # segment's tag.
+                                    scope_codes=unit_extractor.codes_by_mid.get(
+                                        mid, []
+                                    ),
                                 )
                                 if mapped is None:
                                     ok, reason = False, "target_inline_code_unpairable"
@@ -680,8 +756,9 @@ def parse_sdlxliff_document(
                         "part_name": part,
                         "message": (
                             f"Trans-unit '{unit_id}' reuses inline code id(s) "
-                            f"{duplicate_ids[:10]} across segments; Studio normally scopes code "
-                            "ids per unit, so rewritten segments keep the ids they had."
+                            f"{duplicate_ids[:10]} across segments. Studio code ids are only "
+                            "unique per segment, so identity, target carry-over and export all "
+                            "resolve inline codes inside the segment that declared them."
                         ),
                     }
                 )

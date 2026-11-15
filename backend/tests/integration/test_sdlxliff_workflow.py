@@ -33,7 +33,9 @@ from tests.fixtures.sdlxliff_factory import (
     basic_sdlxliff,
     comments_and_context_sdlxliff,
     duplicate_mid_sdlxliff,
+    duplicate_target_mid_sdlxliff,
     duplicate_unit_id_sdlxliff,
+    duplicated_inline_id_in_one_segment_sdlxliff,
     inline_codes_sdlxliff,
     missing_mid_sdlxliff,
     multifile_sdlxliff,
@@ -43,12 +45,16 @@ from tests.fixtures.sdlxliff_factory import (
     placeholder_mismatch_target_sdlxliff,
     plain_xliff_renamed_sdlxliff,
     protected_and_metadata_sdlxliff,
+    reused_inline_id_same_shape_sdlxliff,
+    reused_inline_id_sdlxliff,
     rtl_sdlxliff,
     sdl_inline_namespaced_sdlxliff,
     state_variants_sdlxliff,
     target_language_mismatch_sdlxliff,
+    target_mark_without_mid_sdlxliff,
     target_marks_mismatch_sdlxliff,
     unsegmented_sdlxliff,
+    unsegmented_target_text_sdlxliff,
     unsupported_inline_sdlxliff,
     wrong_namespace_sdlxliff,
     wrong_version_sdlxliff,
@@ -828,6 +834,302 @@ def test_sdlxliff_partial_comment_anchor_fails_export_closed(tmp_path: Path) -> 
         assert (
             "comment anchor" in res.text.lower()
             or "EXPORT_RECONSTRUCTION_FAILED" in res.text
+        )
+
+
+# ── Duplicate target segment ids ──────────────────────────────────────────
+
+
+def test_sdlxliff_duplicate_target_segment_ids_are_rejected(tmp_path: Path) -> None:
+    """Two <target> marks with the same mid must never be collapsed into one."""
+    settings = _settings(tmp_path, "sdl_dup_target.db")
+    path = tmp_path / "dup-target.sdlxliff"
+    path.write_bytes(duplicate_target_mid_sdlxliff())
+    with pytest.raises(CatDomainError) as excinfo:
+        parse_document_package(
+            path,
+            path.name,
+            source_locale="en-US",
+            target_locale="fa-AF",
+            settings=settings,
+        )
+    assert excinfo.value.code == DiagnosticErrorCode.SDLXLIFF_DUPLICATE_SEGMENT_ID
+    assert excinfo.value.diagnostics["reason"] == "duplicate_target_segment_id"
+    assert excinfo.value.diagnostics["mid"] == "1"
+    # The diagnostic shows the real mark list (with the duplicate), not a de-duplicated one.
+    assert excinfo.value.diagnostics["target_mids"] == ["1", "1"]
+
+
+def test_sdlxliff_duplicate_target_ids_rejected_even_when_id_set_matches_source(
+    tmp_path: Path,
+) -> None:
+    """The nastiest shape: the target id *set* still equals the source set.
+
+    A naive ``set(target) == set(source)`` comparison accepts this file, and any dict-based
+    lookup silently drops the second mark. Duplicate detection runs before the dict is built,
+    so the unit is rejected instead.
+    """
+    settings = _settings(tmp_path, "sdl_dup_target_set.db")
+    payload = duplicate_target_mid_sdlxliff(duplicate_completes_set=True)
+    path = tmp_path / "dup-target-set.sdlxliff"
+    path.write_bytes(payload)
+
+    root = etree.fromstring(payload.lstrip(b"\xef\xbb\xbf"))
+    target_mids = [
+        mark.get("mid")
+        for mark in root.iter(f"{{{SDLXL_NS}}}mrk")
+        if mark.getparent().tag.endswith("target")
+    ]
+    assert sorted(set(target_mids)) == ["1", "2"]  # set comparison alone would pass
+    assert target_mids.count("1") == 2  # ...but the mark list is not 1:1
+
+    with pytest.raises(CatDomainError) as excinfo:
+        parse_document_package(
+            path,
+            path.name,
+            source_locale="en-US",
+            target_locale="fa-AF",
+            settings=settings,
+        )
+    assert excinfo.value.code == DiagnosticErrorCode.SDLXLIFF_DUPLICATE_SEGMENT_ID
+    assert excinfo.value.diagnostics["reason"] == "duplicate_target_segment_id"
+    assert excinfo.value.diagnostics["target_mids"] == ["1", "1", "2"]
+
+
+def test_sdlxliff_target_mark_without_mid_is_rejected(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, "sdl_target_no_mid.db")
+    path = tmp_path / "target-no-mid.sdlxliff"
+    path.write_bytes(target_mark_without_mid_sdlxliff())
+    with pytest.raises(CatDomainError) as excinfo:
+        parse_document_package(
+            path,
+            path.name,
+            source_locale="en-US",
+            target_locale="fa-AF",
+            settings=settings,
+        )
+    assert excinfo.value.code == DiagnosticErrorCode.SDLXLIFF_MISSING_SEGMENT_ID
+    assert excinfo.value.diagnostics["reason"] == "target_segment_mark_without_mid"
+
+
+def test_sdlxliff_empty_target_and_unsegmented_target_text_are_handled(
+    tmp_path: Path,
+) -> None:
+    """A `<target>` with no marks is valid; unpaired target text is reported, never imported."""
+    settings = _settings(tmp_path, "sdl_target_shapes.db")
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        project_id = _create_project(client, "SDLXLIFF Target Shapes")
+        # No target marks at all (the factory writes <target></target>) → plain untranslated doc.
+        doc = _upload(client, project_id, no_seg_defs_sdlxliff(), "no-marks.sdlxliff")
+        segments = _segments(client, doc["id"])
+        assert segments and all(not (s["target_text"] or "").strip() for s in segments)
+
+        # Target text outside any segment mark: preserved untouched, reported, never imported.
+        doc2 = _upload(
+            client,
+            project_id,
+            unsegmented_target_text_sdlxliff(),
+            "unsegmented-target.sdlxliff",
+        )
+        assert "sdlxliff.target_without_segment_marks" in _warnings(app, doc2["id"])
+        assert all(
+            (s["target_text"] or "") == "" for s in _segments(client, doc2["id"])
+        )
+        report = _export(client, doc2["id"])
+        assert report["validation"]["no_op_byte_identical"] is True
+        out = client.get(
+            f"/api/v1/artifacts/{report['export_artifact_id']}/download"
+        ).content
+        assert out == unsegmented_target_text_sdlxliff()
+
+
+def test_sdlxliff_export_refuses_ambiguous_target_marks(tmp_path: Path) -> None:
+    """Direct export call with duplicate target marks must fail closed, not collapse them."""
+    from app.filters.base import NodeExportInput
+    from app.filters.sdlxliff.exporter import reconstruct_sdlxliff_document
+
+    settings = _settings(tmp_path, "sdl_dup_target_export.db")
+    source = Path(tmp_path / "source.sdlxliff")
+    source.write_bytes(basic_sdlxliff())
+    parsed = parse_document_package(
+        source,
+        source.name,
+        source_locale="en-US",
+        target_locale="fa-AF",
+        settings=settings,
+    )
+    node = next(nd for nd in parsed.nodes if nd.segments)
+
+    # A tampered source carrying two target marks for the same mid.
+    tampered = Path(tmp_path / "tampered.sdlxliff")
+    # Duplicate the first <target> mark inside <target> (Studio merge/split corruption shape).
+    root = etree.fromstring(basic_sdlxliff().lstrip(b"\xef\xbb\xbf"))
+    target = next(root.iter(f"{{{SDLXL_NS}}}target"))
+    first_mark = target[0]
+    import copy as _copy
+
+    target.append(_copy.deepcopy(first_mark))
+    tampered.write_bytes(etree.tostring(root, xml_declaration=True, encoding="UTF-8"))
+    tampered_mids = [mark.get("mid") for mark in target]
+    assert tampered_mids.count(tampered_mids[0]) == 2
+
+    inputs = [
+        NodeExportInput(
+            node_id=node.structural_path,
+            part_name=node.part_name,
+            structural_path=node.structural_path,
+            locator_json=node.locator_json,
+            segments=[
+                (seg.ordinal_in_node, 1, seg.source_text, f"{seg.source_text} edited")
+                for seg in node.segments
+            ],
+            statuses=["translated"] * len(node.segments),
+        )
+    ]
+    with pytest.raises(CatDomainError) as excinfo:
+        reconstruct_sdlxliff_document(
+            tampered,
+            inputs,
+            filename=tampered.name,
+            target_locale="fa-AF",
+            settings=settings,
+        )
+    assert excinfo.value.code == DiagnosticErrorCode.SDLXLIFF_DUPLICATE_SEGMENT_ID
+    assert excinfo.value.diagnostics["reason"] == "duplicate_target_segment_id"
+
+
+# ── Segment-scoped inline code identity ───────────────────────────────────
+
+
+def test_sdlxliff_reused_inline_id_keeps_per_segment_identity(tmp_path: Path) -> None:
+    """Two segments reuse Studio code id 1 with different markup: each keeps its own code."""
+    settings = _settings(tmp_path, "sdl_reused_id.db")
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        project_id = _create_project(client, "SDLXLIFF ReusedId")
+        doc = _upload(
+            client, project_id, reused_inline_id_sdlxliff(), "reused.sdlxliff"
+        )
+        segments = _segments(client, doc["id"])
+        assert [s["source_plain"] for s in segments] == [
+            "Bold phrase.",
+            "Italic phrase.",
+        ]
+        # Both approved translations survive: each segment validated against its OWN code.
+        assert all(s["target_text"] for s in segments)
+        assert _stats(app, doc["id"])["sdlxliff"]["targets_imported"] == 2
+
+        with Session(app.state.db_manager.engine) as db:
+            locator = db.execute(
+                text(
+                    "SELECT locator_json FROM document_nodes WHERE document_id = :d "
+                    "AND translatable = 1"
+                ),
+                {"d": doc["id"]},
+            ).scalar_one()
+        import json as _json
+
+        registry = (_json.loads(locator) if isinstance(locator, str) else locator)[
+            "tag_registry"
+        ]
+        ctypes = sorted(
+            meta["native_ref"]["attributes"].get("ctype") for meta in registry.values()
+        )
+        # Two distinct platform codes, each bound to the Studio code its own segment declared.
+        assert ctypes == ["bold", "italic"]
+
+        for index, seg in enumerate(segments):
+            _save(client, seg, f"{seg['source_text']} ویرایش", f"sdl-reused-{index}")
+
+        report = _export(client, doc["id"])
+        assert report["validation"]["valid"] is True
+        out = client.get(
+            f"/api/v1/artifacts/{report['export_artifact_id']}/download"
+        ).content
+        root = etree.fromstring(out.lstrip(b"\xef\xbb\xbf"))
+        target_marks = {
+            mark.get("mid"): mark
+            for mark in root.iter(f"{{{SDLXL_NS}}}mrk")
+            if mark.getparent().tag.endswith("target")
+        }
+        bold_g = target_marks["1"].find(f"{{{SDLXL_NS}}}g")
+        italic_g = target_marks["2"].find(f"{{{SDLXL_NS}}}g")
+        # Studio's own ids are reused verbatim (`id="1"` in both segments)...
+        assert bold_g.get("id") == italic_g.get("id") == "1"
+        # ...while each keeps the formatting it had: no cross-segment binding.
+        assert bold_g.get("ctype") == "bold"
+        assert italic_g.get("ctype") == "italic"
+
+
+def test_sdlxliff_reused_inline_id_same_shape_imports_and_exports_per_segment(
+    tmp_path: Path,
+) -> None:
+    """Identical markup shapes: only per-segment scoping can pair each segment correctly.
+
+    With a unit-wide ``(element, id)`` lookup both segments bound to the first segment's code,
+    which is only visible on export when the second segment's attributes change.
+    """
+    settings = _settings(tmp_path, "sdl_reused_shape.db")
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        project_id = _create_project(client, "SDLXLIFF ReusedShape")
+        doc = _upload(
+            client, project_id, reused_inline_id_same_shape_sdlxliff(), "shape.sdlxliff"
+        )
+        segments = _segments(client, doc["id"])
+        assert [s["source_plain"] for s in segments] == ["Bold one.", "Bold two."]
+        assert _stats(app, doc["id"])["sdlxliff"]["targets_imported"] == 2
+
+        for index, seg in enumerate(segments):
+            _save(client, seg, f"{seg['source_text']} ویرایش", f"sdl-shape-{index}")
+
+        report = _export(client, doc["id"])
+        out = client.get(
+            f"/api/v1/artifacts/{report['export_artifact_id']}/download"
+        ).content
+        root = etree.fromstring(out.lstrip(b"\xef\xbb\xbf"))
+        target_marks = {
+            mark.get("mid"): mark
+            for mark in root.iter(f"{{{SDLXL_NS}}}mrk")
+            if mark.getparent().tag.endswith("target")
+        }
+        first = target_marks["1"].find(f"{{{SDLXL_NS}}}g")
+        second = target_marks["2"].find(f"{{{SDLXL_NS}}}g")
+        assert first.get("id") == second.get("id") == "1"
+        assert first.get("ctype") == second.get("ctype") == "bold"
+        assert "ویرایش" in "".join(target_marks["1"].itertext())
+        assert "ویرایش" in "".join(target_marks["2"].itertext())
+
+
+def test_sdlxliff_ambiguous_inline_identity_within_one_segment_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """Duplicate code identity *inside* one segment cannot be paired → not carried over."""
+    settings = _settings(tmp_path, "sdl_ambiguous_id.db")
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        project_id = _create_project(client, "SDLXLIFF AmbiguousId")
+        doc = _upload(
+            client,
+            project_id,
+            duplicated_inline_id_in_one_segment_sdlxliff(),
+            "ambiguous.sdlxliff",
+        )
+        stats = _stats(app, doc["id"])["sdlxliff"]
+        assert stats["targets_imported"] == 0
+        assert stats["targets_rejected"] == 1
+        assert "sdlxliff.target_rejected_structural" in _warnings(app, doc["id"])
+        segments = _segments(client, doc["id"])
+        assert segments[0]["target_text"] == ""
+        # Both distinct codes stay addressable for a human edit (g1 and g2 are separate tags).
+        assert (
+            "<g1>" in segments[0]["source_text"]
+            and "<g2>" in segments[0]["source_text"]
         )
 
 

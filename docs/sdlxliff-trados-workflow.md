@@ -82,11 +82,11 @@ attribute). The `.sdlxliff` extension alone is never treated as proof (`SDLXLIFF
 | `<group>` nesting, `<sdl:cxts>`/`<sdl:cxt>`/`<sdl:node>` | Traversed (units found at any depth); context kept as metadata | Never rewritten | same test |
 | `<trans-unit id>` (Studio GUIDs) | Unit key = `part#tu-<index>:<id>`; duplicate ids rejected | Unchanged | `test_sdlxliff_rejects_unsupported_structures` |
 | `<seg-source><mrk mtype="seg" mid="N">` | **One CAT segment per mark**, identity = `mid` | Rewritten in place, same `mid` | `test_sdlxliff_ingest_segment_identity_and_studio_state` |
-| `<target><mrk mtype="seg" mid="N">` | Target marks must mirror the source mark set; content carried over under §3 policy | Only changed marks rewritten; missing marks created in `mid` order | `test_sdlxliff_inline_codes_and_placeholders_round_trip` |
+| `<target><mrk mtype="seg" mid="N">` | Target marks must mirror the source mark set; **duplicate `mid`s are rejected before any lookup**, so one target mark can never overwrite another (even when the id *set* still matches). An empty `<target>` with no marks is valid | Only changed marks rewritten; missing marks created in `mid` order | `test_sdlxliff_duplicate_target_segment_ids_are_rejected`, `test_sdlxliff_duplicate_target_ids_rejected_even_when_id_set_matches_source`, `test_sdlxliff_target_mark_without_mid_is_rejected` |
 | `<sdl:seg-defs><sdl:seg id conf origin percent locked text-match>` | `conf` → platform status (§4); `locked` → not editable | For **rewritten** segments only: `conf`, `origin="interactive"`, `percent="100"`; all other attributes/children preserved | `test_sdlxliff_translated_export_reimport_and_delivery_record` |
 | Unit **without** `<sdl:seg-defs>` (Studio tolerates this) | Imported normally; nothing is presented as an existing translation | Zero-change export is byte-identical; a rewritten segment gains exactly one new `<sdl:seg>` after `<target>` (existing records must all survive) | `test_sdlxliff_unit_without_seg_defs_imports_and_gains_state_on_export` |
 | `<sdl:prev-origin>`, `<sdl:value key="…">` (SegmentIdentityHash, created_on, modified_on, ProjectTranslationHash…) | Metadata only | Preserved verbatim | same test |
-| Inline `g`, `bpt`/`ept`, `bx`/`ex`, `it`/`et`, `ph`, `x` | Mapped to platform tags; original XLIFF `id`s and attributes stored in `native_ref` | Re-emitted with the **original ids/attributes** (delimiter pairs re-emit both halves with their code text) | `test_sdlxliff_inline_codes_and_placeholders_round_trip` |
+| Inline `g`, `bpt`/`ept`, `bx`/`ex`, `it`/`et`, `ph`, `x` | Mapped to platform tags; original XLIFF `id`s and attributes stored in `native_ref`. Delimiter codes are only accepted as their **exact documented pair** with matching `id`s (`bpt`→`ept`, `bx`→`ex`, `it`→`et`) | Re-emitted with the **original ids/attributes** and the **exact recorded open/close pair** (a non-canonical closer is refused, never normalized); identifier scope is the segment (§2.4) | `test_sdlxliff_inline_codes_and_placeholders_round_trip`, `test_sdlxliff_malformed_inline_pairing_fails_closed`, `test_sdlxliff_valid_it_et_pair_is_accepted` |
 | `<mrk mtype="x-sdl-comment" sdl:cid="…">` comment anchors | Transparent: the text is translatable, the anchor is not a tag the translator must keep | Re-wrapped around the rewritten text (same `sdl:cid`), so the comment survives | `test_sdlxliff_protected_units_comments_and_vendor_metadata` |
 | `<note>` | Exposed as context (`sdlxliff.unit_notes_preserved`) | Verbatim | same test |
 | `<source>` (unsegmented plain text) | Metadata only — never translatable | Verbatim (post-export verified) | `test_sdlxliff_translated_export_reimport_and_delivery_record` |
@@ -102,6 +102,7 @@ attribute). The `.sdlxliff` extension alone is never treated as proof (`SDLXLIFF
 | `<alt-trans>` | Preserved verbatim (never used for carry-over) |
 | Unknown SDL elements/attributes (`<sdl:vendor-metadata>`, `sdl:vendor-attribute`, future vendor children) | Preserved; reported through `sdlxliff.ignored_unit_metadata`. **Never silently stripped**: post-export verification fails the export if the count of SDL elements or SDL namespaced attributes decreases |
 | Text **outside** `<mrk mtype="seg">` (leading/inter-segment text, paragraph-level codes) | Preserved byte-for-byte; reported with `sdlxliff.content_outside_segments`. Only text inside the marks is translatable |
+| `<target>` text that is not inside any `<mrk mtype="seg">` (unsegmented target text) | Never imported (`targets_imported` unchanged), preserved byte-for-byte, reported with `sdlxliff.target_without_segment_marks`; zero-change export stays byte-identical |
 | Locked segments (`<sdl:seg locked="true">`) | Preserved with content and lock; excluded from the editable segments (breadcrumb reports `N of M segment(s)`) |
 
 ### 2.3 Explicitly unsupported and safely rejected (fail closed, no approximation)
@@ -114,10 +115,13 @@ attribute). The `.sdlxliff` extension alone is never treated as proof (`SDLXLIFF
 | Translatable unit without `<seg-source>` | `SDLXLIFF_UNSUPPORTED_STRUCTURE` (`translatable_unit_without_seg_source`) — Studio always segments translatable units; guessing one segment would produce a file Studio re-segments |
 | `<seg-source>` with no `mtype="seg"` marks | `SDLXLIFF_UNSUPPORTED_STRUCTURE` |
 | `<target>` marks that do not mirror the source mark set | `SDLXLIFF_UNSUPPORTED_STRUCTURE` (`target_segment_set_mismatch`) |
+| Duplicate `<target>` `mid` (incl. cases where the id *set* still equals the source set) | `SDLXLIFF_DUPLICATE_SEGMENT_ID` (`duplicate_target_segment_id`) — detected before the target lookup dict is built; the export path refuses the same shape on `<seg-source>`/`<target>` |
+| `<target>` mark without `mid` | `SDLXLIFF_MISSING_SEGMENT_ID` (`target_segment_mark_without_mid`) |
 | Nested `<mrk mtype="seg">` | `SDLXLIFF_UNSUPPORTED_STRUCTURE` |
 | Missing `mid`, duplicate `mid` within a file, duplicate `trans-unit id` | `SDLXLIFF_MISSING_SEGMENT_ID`, `SDLXLIFF_DUPLICATE_SEGMENT_ID`, `SDLXLIFF_DUPLICATE_UNIT_ID` |
 | Inline elements outside `g/bpt/ept/bx/ex/it/et/ph/x/mrk` (e.g. `sub`, `sdl:ph`) | `SDLXLIFF_UNSUPPORTED_INLINE` / `XLIFF_NAMESPACE_MISMATCH` |
-| Unbalanced or id-mismatched delimiter codes | `SDLXLIFF_MALFORMED` |
+| Delimiter pair closed by the wrong element (`bpt`…`et`, `bx`…`ept`), missing/partial `id`, close without opener, unclosed opener | `SDLXLIFF_MALFORMED` (`delimiter_pair_mismatch`, `delimiter_code_id_mismatch`, `delimiter_code_id_missing`, `delimiter_close_without_opener`, `unbalanced_inline_codes`) |
+| **Isolated codes** — a lone `<it/>` or `<et/>` (OASIS XLIFF 1.2 allows standalone isolated codes) | `SDLXLIFF_MALFORMED` (`isolated_code_without_pair`). The platform models inline codes as paired-or-void; re-emitting an isolated code as `<g>`/`<x>` would rewrite the vendor markup, so this valid form is **documented as unsupported and rejected explicitly** rather than approximated. A matched `<it>`/`<et>` pair is supported |
 | DTD/ENTITY (XXE), depth/size violations | `XML_ENTITY_OR_DTD_DISALLOWED`, `XML_DEPTH_EXCEEDED`/`XML_MALFORMED`, `XML_PART_TOO_LARGE` |
 | Segment / unit ceilings (`max_sdlxliff_segments`, `max_sdlxliff_trans_units`) | `SDLXLIFF_LIMIT_EXCEEDED` |
 | A translation that lost or renamed source inline codes/placeholders | `EXPORT_RECONSTRUCTION_FAILED` (see §5) |
@@ -127,6 +131,24 @@ attribute). The `.sdlxliff` extension alone is never treated as proof (`SDLXLIFF
 out of scope. Note also that `.xlf`/`.xliff` uploads keep their existing routing to the
 **generic** XLIFF filter even when they contain SDL namespaces — the generic filter's
 behaviour is intentionally unchanged.
+
+### 2.4 Segment-scoped inline identity (Studio reuses code ids)
+
+Studio numbers inline codes per segment: `mid="1"` and `mid="2"` of the same trans-unit may
+both contain `id="1"`, with different attributes or content. One extractor still serves the
+whole unit (so platform tag codes stay unique: `g1`, `g2`, …), but each code is recorded under
+the `mid` that produced it and inline identity is resolved **inside one segment only**.
+
+| Case | Behaviour |
+| --- | --- |
+| Same `id`, different markup (`bold` vs `italic`) across segments | Each segment keeps its own code; targets are validated against, and exported with, that segment's attributes (`test_sdlxliff_reused_inline_id_keeps_per_segment_identity`) |
+| Same `id`, indistinguishable markup shape across segments | Still resolved per segment; export matches the source shape exactly (`test_sdlxliff_reused_inline_id_same_shape_imports_and_exports_per_segment`) |
+| Same identity **twice inside one segment** | Ambiguous → fail closed: the codes are dropped from the identity index, the target is not carried over (`sdlxliff.target_rejected_structural`), and the source tags stay addressable for a human edit |
+
+A unit-wide lookup would bind every reused id to whichever code was seen first — a silent
+cross-segment formatting swap that also makes a perfectly valid target look un-pairable
+(the pre-fix behaviour reproduced in the PR review). The scope is therefore the segment, and
+ambiguity is a rejection, never a guess.
 
 ## 3. Target carry-over policy (`origin='import'`)
 
@@ -140,7 +162,7 @@ hold; otherwise it stays untouched in the source bytes and a warning explains wh
 | Segment not locked | required |
 | `conf` ∈ `Translated`, `ApprovedTranslation`, `ApprovedSignOff`, `RejectedSignOff` | imported |
 | `conf` ∈ `Draft`, `RejectedTranslation`, unknown vendor value, or absent | **not imported** (`sdlxliff.target_state_not_imported` / `sdlxliff.unknown_conf_state`) — unapproved or unrecognised content is never presented as finished work |
-| Target inline-code multiset + protected placeholder contents match the source mark (Studio pairs codes by `id`) | required, else `sdlxliff.target_rejected_structural` |
+| Target inline-code multiset + protected placeholder contents match **its own** source segment mark (Studio pairs codes by `id`, and ids are segment-scoped) | required, else `sdlxliff.target_rejected_structural` |
 | Target uses unsupported inline markup | not imported |
 
 ## 4. Studio state ↔ platform status
@@ -181,6 +203,11 @@ and their `<sdl:seg>` state records are rewritten.
 4. **Fail closed on tag loss**: a translation whose inline-code multiset or placeholder
    content differs from its source segment is refused (`EXPORT_RECONSTRUCTION_FAILED`);
    the platform QA gate additionally blocks such segments before the filter runs.
+5. **No silent normalization of malformed markup**: a delimiter code is re-emitted as exactly
+   the pair recorded at import (open element, close element, both `id`s). A recorded closer
+   that is not the documented counterpart aborts the export
+   (`EXPORT_RECONSTRUCTION_FAILED`) *before* anything is written, and duplicate target
+   `mid`s abort the export (`SDLXLIFF_DUPLICATE_SEGMENT_ID`) instead of collapsing marks.
 
 **Not claimed (documented limitations):**
 
@@ -221,8 +248,8 @@ and their `<sdl:seg>` state records are rewritten.
 
 ```bash
 cd backend
-.venv/bin/python -m pytest tests/integration/test_sdlxliff_workflow.py -q         # 29 tests
-.venv/bin/python -m pytest tests/security/test_sdlxliff_import_security.py -q     # 20 tests
+.venv/bin/python -m pytest tests/integration/test_sdlxliff_workflow.py -q         # 37 tests
+.venv/bin/python -m pytest tests/security/test_sdlxliff_import_security.py -q     # 35 tests
 # Non-regression of the generic filter:
 .venv/bin/python -m pytest tests/integration/test_xliff_interchange_workflow.py \
     tests/security/test_xliff_import_security.py -q
@@ -236,6 +263,21 @@ mismatch, a unit without `<sdl:seg-defs>`, a partial comment anchor, and adversa
 (plain XLIFF renamed, duplicate ids, missing `mid`, nested segmentation, unsupported inline,
 vendor-namespaced inline, unsegmented unit, target mark mismatch, wrong namespace/version,
 XXE, deep nesting, empty).
+
+Review-hardening fixtures added for the three fail-closed rules:
+
+| Fixture | Shape |
+| --- | --- |
+| `duplicate_target_mid_sdlxliff(duplicate_completes_set=True)` | Two target marks share `mid="1"`; the id *set* still equals the source set |
+| `target_mark_without_mid_sdlxliff` | A target mark with no `mid` |
+| `unsegmented_target_text_sdlxliff` | Target text outside every segment mark |
+| `bpt_closed_by_et_sdlxliff` / `bx_closed_by_ept_sdlxliff` | Delimiter opener closed by the wrong element |
+| `delimiter_id_mismatch_sdlxliff` / `delimiter_partial_id_sdlxliff` | Mismatched / half-only code ids |
+| `missing_closer_sdlxliff` / `missing_opener_sdlxliff` | Unbalanced pair |
+| `lone_isolated_it_sdlxliff` / `lone_isolated_et_sdlxliff` | Standalone isolated code (rejected form) |
+| `paired_it_et_sdlxliff` | Matched isolated pair (supported control) |
+| `reused_inline_id_sdlxliff` / `reused_inline_id_same_shape_sdlxliff` | Two segments reuse Studio id `1` (different / identical markup) |
+| `duplicated_inline_id_in_one_segment_sdlxliff` | Same identity twice inside one segment (ambiguous) |
 
 ## 8. Deferred
 

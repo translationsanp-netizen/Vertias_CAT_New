@@ -14,6 +14,26 @@ expresses formatting with ordinary XLIFF 1.2 inline elements. Two rules matter f
 Nested ``<mrk>`` elements that are *not* segmentation marks (Studio comment anchors such as
 ``<mrk mtype="x-sdl-comment" sdl:cid="3">``, terminology marks, …) are preserved as paired
 tags, so rewriting a translated segment keeps its comment anchors and inline metadata.
+
+**Exact delimiter pairing.** Delimiter-style codes are only accepted as their documented
+open/close pair — ``bpt``→``ept``, ``bx``→``ex``, ``it``→``et`` — and the closing element
+must carry the same ``id`` as its opener. A mismatched pair (``<bpt id="1">…</et>``), a
+missing id on either half, or a lone isolated code is rejected with ``SDLXLIFF_MALFORMED``
+rather than normalized into another pair on export, because re-emitting a different element
+than the file contained would silently rewrite the vendor's markup.
+
+**Isolated codes (`it`/`et`) are supported only as a matched pair.** OASIS XLIFF 1.2 also
+allows a *standalone* ``<it/>``/``<et/>`` (an isolated code with no counterpart), but the
+platform models inline codes as either paired or void codes, and re-emitting a lone isolated
+code as a ``<g>``/``<x>`` would change the document's markup. That valid-but-unverified form
+is therefore rejected explicitly (``SDLXLIFF_MALFORMED`` with
+``reason="isolated_code_without_pair"``) and documented as unsupported in
+``docs/sdlxliff-trados-workflow.md`` instead of being approximated.
+
+**Segment-scoped identity.** One extractor serves a whole trans-unit so platform tag codes
+stay unique across its segments, but every code is also recorded under the segment (``mid``)
+that produced it (``codes_by_mid``). Inline-code identity is therefore always resolved inside
+one segment, never across segments that happen to reuse the same Studio ``id``.
 """
 
 from __future__ import annotations
@@ -39,9 +59,15 @@ from app.filters.sdlxliff.dialect import (
 from app.interchange.xliff import XLIFF_NS
 
 # Delimiter-style paired codes: the element carries the code's textual representation and
-# the document text flows BETWEEN the open/close siblings.
-_OPEN_DELIMITER_CODES = {"bpt", "bx", "it"}
-_CLOSE_DELIMITER_CODES = {"ept", "ex", "et"}
+# the document text flows BETWEEN the open/close siblings. The pairing is exact — a closing
+# element may only close its documented opener (`bpt`→`ept`, `bx`→`ex`, `it`→`et`).
+DELIMITER_PAIR_OPEN_TO_CLOSE: dict[str, str] = {"bpt": "ept", "bx": "ex", "it": "et"}
+DELIMITER_PAIR_CLOSE_TO_OPEN: dict[str, str] = {
+    close: open_ for open_, close in DELIMITER_PAIR_OPEN_TO_CLOSE.items()
+}
+_OPEN_DELIMITER_CODES = set(DELIMITER_PAIR_OPEN_TO_CLOSE)
+_CLOSE_DELIMITER_CODES = set(DELIMITER_PAIR_CLOSE_TO_OPEN)
+_ISOLATED_CODES = {"it", "et"}
 
 SUPPORTED_INLINE = "g, bpt/ept, bx/ex, it/et, ph, x, nested mrk (non-seg)"
 
@@ -62,6 +88,10 @@ class SdlInlineExtractor:
         self.comment_marks = 0
         self.nested_marks = 0
         self.inline_code_ids: list[str] = []
+        # mid -> platform tag codes minted while walking that segment, and mid -> the
+        # Studio inline ids seen there. Identity/remapping is always resolved per segment.
+        self.codes_by_mid: dict[str, list[str]] = {}
+        self.code_ids_by_mid: dict[str, list[str]] = {}
 
     # ── tag minting ──────────────────────────────────────────────────────
     def _register(
@@ -157,24 +187,68 @@ class SdlInlineExtractor:
 
     # ── traversal ────────────────────────────────────────────────────────
     def extract_segment(self, container: etree._Element, mid: str) -> str:
-        """Extract one segment mark, sharing this unit's code numbering."""
+        """Extract one segment mark, sharing this unit's code numbering.
+
+        Codes minted here are recorded under ``mid`` so target carry-over can resolve
+        inline-code identity inside this segment only.
+        """
         self.mid = mid
-        return self.extract(container)
+        codes_before = set(self.registry)
+        ids_before = len(self.inline_code_ids)
+        tagged = self.extract(container)
+        self.codes_by_mid[mid] = [
+            code for code in self.registry if code not in codes_before
+        ]
+        self.code_ids_by_mid[mid] = list(self.inline_code_ids[ids_before:])
+        return tagged
 
     def extract(self, container: etree._Element) -> str:
         parts: list[str] = []
         self._walk(container, parts)
         if self._open:
+            unclosed = [element for _code, _id, element in self._open]
+            isolated = [name for name in unclosed if name in _ISOLATED_CODES]
+            if isolated:
+                raise CatDomainError(
+                    DiagnosticErrorCode.SDLXLIFF_MALFORMED,
+                    (
+                        f"SDLXLIFF segment {self.mid} of trans-unit '{self.unit_id}' contains "
+                        f"a standalone isolated inline code "
+                        f"('<{isolated[0]}/>' without its "
+                        f"'<{DELIMITER_PAIR_OPEN_TO_CLOSE.get(isolated[0]) or DELIMITER_PAIR_CLOSE_TO_OPEN.get(isolated[0], '?')}'"
+                        " counterpart). VeritasCAT supports isolated codes only as a matched "
+                        "it/et pair; re-emitting a lone isolated code would change the "
+                        "document's markup."
+                    ),
+                    stage=ProcessingStage.INTERCHANGE_PARSE,
+                    http_status=400,
+                    recovery_hint=(
+                        "Open the file in SDL Trados Studio and re-save it (Studio writes "
+                        "matched pairs / standard g, x or ph codes), or remove the standalone "
+                        "isolated code before uploading."
+                    ),
+                    diagnostics={
+                        "unit": self.unit_id,
+                        "mid": self.mid,
+                        "reason": "isolated_code_without_pair",
+                        "unclosed_elements": unclosed,
+                    },
+                )
             raise CatDomainError(
                 DiagnosticErrorCode.SDLXLIFF_MALFORMED,
                 (
                     f"SDLXLIFF segment {self.mid} of trans-unit '{self.unit_id}' has "
                     f"unbalanced inline codes (unclosed: "
-                    f"{', '.join(code for code, _i, _e in self._open)})."
+                    f"{', '.join(f'<{element}>' for element in unclosed)})."
                 ),
                 stage=ProcessingStage.INTERCHANGE_PARSE,
                 http_status=400,
-                diagnostics={"unit": self.unit_id, "mid": self.mid},
+                diagnostics={
+                    "unit": self.unit_id,
+                    "mid": self.mid,
+                    "reason": "unbalanced_inline_codes",
+                    "unclosed_elements": unclosed,
+                },
             )
         return "".join(parts)
 
@@ -209,23 +283,99 @@ class SdlInlineExtractor:
                 parts.append(f"<{code}>")
             elif name in _CLOSE_DELIMITER_CODES:
                 # `ept`/`ex`/`et` intentionally reuse their opener's id, so no id recording.
+                expected_open = DELIMITER_PAIR_CLOSE_TO_OPEN[name]
                 if not self._open:
+                    isolated_hint = (
+                        " A standalone isolated code is not supported; isolated codes are "
+                        "only accepted as a matched it/et pair."
+                        if name in _ISOLATED_CODES
+                        else ""
+                    )
                     raise CatDomainError(
                         DiagnosticErrorCode.SDLXLIFF_MALFORMED,
                         (
                             f"SDLXLIFF segment {self.mid} of trans-unit '{self.unit_id}' "
-                            f"closes inline code '{name}' without an opener."
+                            f"closes inline code '<{name}>' without a matching "
+                            f"'<{expected_open}>' opener.{isolated_hint}"
+                        ),
+                        stage=ProcessingStage.INTERCHANGE_PARSE,
+                        http_status=400,
+                        recovery_hint=(
+                            "Re-save the file in SDL Trados Studio so inline codes are emitted "
+                            "as complete, matched pairs."
+                        ),
+                        diagnostics={
+                            "unit": self.unit_id,
+                            "mid": self.mid,
+                            "reason": (
+                                "isolated_code_without_pair"
+                                if name in _ISOLATED_CODES
+                                else "delimiter_close_without_opener"
+                            ),
+                            "element": name,
+                            "expected_opener": expected_open,
+                        },
+                    )
+                code, opened_id, opened_name = self._open.pop()
+
+                # Exact pair compatibility: <bpt> may only be closed by <ept>, <bx> by <ex>,
+                # <it> by <et>. Anything else would have to be rewritten as a different
+                # element on export, which is a silent markup change.
+                if opened_name in _OPEN_DELIMITER_CODES and (
+                    DELIMITER_PAIR_OPEN_TO_CLOSE[opened_name] != name
+                ):
+                    raise CatDomainError(
+                        DiagnosticErrorCode.SDLXLIFF_MALFORMED,
+                        (
+                            f"SDLXLIFF segment {self.mid} of trans-unit '{self.unit_id}' has "
+                            f"a mismatched inline code pair: '<{opened_name}>' must be closed "
+                            f"by '<{DELIMITER_PAIR_OPEN_TO_CLOSE[opened_name]}>' but was "
+                            f"closed by '<{name}>'."
+                        ),
+                        stage=ProcessingStage.INTERCHANGE_PARSE,
+                        http_status=400,
+                        recovery_hint=(
+                            "Correct the malformed inline code pair (bpt/ept, bx/ex, it/et) in "
+                            "SDL Trados Studio and re-save the file."
+                        ),
+                        diagnostics={
+                            "unit": self.unit_id,
+                            "mid": self.mid,
+                            "reason": "delimiter_pair_mismatch",
+                            "opened_element": opened_name,
+                            "closed_element": name,
+                            "expected_closer": DELIMITER_PAIR_OPEN_TO_CLOSE.get(
+                                opened_name
+                            ),
+                            "opened_id": opened_id,
+                            "closed_id": child.get("id"),
+                        },
+                    )
+
+                # Code ids are the pairing contract, so they must be present on both halves
+                # and identical. A half-open id cannot be verified and is rejected too.
+                ext_id = child.get("id")
+                if (opened_id is None) != (ext_id is None):
+                    raise CatDomainError(
+                        DiagnosticErrorCode.SDLXLIFF_MALFORMED,
+                        (
+                            f"SDLXLIFF segment {self.mid} of trans-unit '{self.unit_id}' has "
+                            f"an inline code pair '<{opened_name}>'/'<{name}>' with an id on "
+                            f"only one half (opener id={opened_id!r}, closer id={ext_id!r}); "
+                            "the pair cannot be verified."
                         ),
                         stage=ProcessingStage.INTERCHANGE_PARSE,
                         http_status=400,
                         diagnostics={
                             "unit": self.unit_id,
                             "mid": self.mid,
-                            "element": name,
+                            "reason": "delimiter_code_id_missing",
+                            "opened_element": opened_name,
+                            "closed_element": name,
+                            "opened_id": opened_id,
+                            "closed_id": ext_id,
                         },
                     )
-                code, opened_id, _opened_name = self._open.pop()
-                ext_id = child.get("id")
                 if (
                     ext_id is not None
                     and opened_id is not None
@@ -235,13 +385,25 @@ class SdlInlineExtractor:
                         DiagnosticErrorCode.SDLXLIFF_MALFORMED,
                         (
                             f"SDLXLIFF segment {self.mid} of trans-unit '{self.unit_id}' has "
-                            f"an inline code id mismatch: opened '{opened_id}', closed by "
-                            f"'{ext_id}'."
+                            f"an inline code id mismatch: '<{opened_name}>' opened id "
+                            f"'{opened_id}' but '<{name}>' closed id '{ext_id}'."
                         ),
                         stage=ProcessingStage.INTERCHANGE_PARSE,
                         http_status=400,
-                        diagnostics={"unit": self.unit_id, "mid": self.mid},
+                        diagnostics={
+                            "unit": self.unit_id,
+                            "mid": self.mid,
+                            "reason": "delimiter_code_id_mismatch",
+                            "opened_element": opened_name,
+                            "closed_element": name,
+                            "opened_id": opened_id,
+                            "closed_id": ext_id,
+                        },
                     )
+
+                # Record the exact closing element so export re-emits the same pair and can
+                # never substitute a different delimiter element.
+                self.registry[code].native_ref["close_element"] = name
                 self.registry[code].native_ref["close_attributes"] = attribute_snapshot(
                     child
                 )
@@ -400,6 +562,32 @@ def emit_segment_inline(
 
             element_name = str(native.get("xliff_element") or "g")
             if element_name in CLOSE_ELEMENT_FOR:
+                # Re-emit exactly the pair the document contained: a delimiter opener whose
+                # recorded closer is not the documented counterpart would mean the parse-time
+                # pairing guarantee was bypassed, so export refuses instead of normalizing.
+                canonical_closer = DELIMITER_PAIR_OPEN_TO_CLOSE[element_name]
+                recorded_closer = str(native.get("close_element") or canonical_closer)
+                if recorded_closer != canonical_closer:
+                    raise CatDomainError(
+                        DiagnosticErrorCode.EXPORT_RECONSTRUCTION_FAILED,
+                        (
+                            f"Refusing to export inline code '<{element_name} "
+                            f"id={native.get('xliff_id')!r}>': its recorded closing element "
+                            f"'{recorded_closer}' is not the documented counterpart "
+                            f"'{canonical_closer}'."
+                        ),
+                        stage=ProcessingStage.RECONSTRUCT_DOCUMENT,
+                        http_status=422,
+                        recovery_hint=(
+                            "Re-import the SDLXLIFF file; its inline code pairing must be "
+                            "bpt/ept, bx/ex or it/et."
+                        ),
+                        diagnostics={
+                            "element": element_name,
+                            "recorded_close_element": recorded_closer,
+                            "expected_close_element": canonical_closer,
+                        },
+                    )
                 open_el = etree.SubElement(parent, qname(XLIFF_NS, element_name))
                 _set_attributes(open_el, native.get("attributes") or {})
                 code_text = str(native.get("code_text") or "")
