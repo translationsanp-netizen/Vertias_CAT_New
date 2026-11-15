@@ -191,6 +191,26 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, dict[str, Any]] = {
             "XLIFF imports are hardened XML (XXE/DTD/entity/depth/size guards) before parsing.",
         ],
     },
+    "sdlxliff": {
+        "format": "sdlxliff",
+        "support_status": "unsupported",
+        "supported": False,
+        "canonical_extension": ".sdlxliff",
+        "pdf_export_filter": None,
+        "adapter_id": None,
+        "fidelity_tier": None,
+        "fidelity_label": "Unsupported for Tier-2 Visual Rendering (Tier-1 Structural Preview Active)",
+        "honest_explanation": (
+            "SDLXLIFF is SDL Trados Studio's bilingual working container (Studio segments "
+            'inside <mrk mtype="seg" mid="N">, per-segment confirmation state and Studio '
+            "metadata). It has no page geometry, so LibreOffice cannot render meaningful "
+            "pages from it and no page preview is fabricated; use Tier-1 Structural Preview "
+            "to inspect segments, Studio state and preserved inline codes."
+        ),
+        "security_notes": [
+            "SDLXLIFF imports use the hardened XML boundary (XXE/DTD/entity/depth/size guards) plus duplicate segment-id and unsupported-vendor-structure rejection.",
+        ],
+    },
     "po": {
         "format": "po",
         "support_status": "unsupported",

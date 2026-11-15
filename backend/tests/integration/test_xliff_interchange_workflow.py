@@ -446,6 +446,7 @@ def test_xliff_multifile_and_format_regression(tmp_path: Path) -> None:
         "po",
         "pot",
         "resx",
+        "sdlxliff",
     }
     assert EXTENSION_TO_FORMAT[".xlf"] == "xliff"
     assert EXTENSION_TO_FORMAT[".xliff"] == "xliff"

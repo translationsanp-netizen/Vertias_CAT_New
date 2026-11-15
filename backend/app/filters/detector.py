@@ -82,6 +82,7 @@ SUPPORTED_DOCUMENT_FORMATS: tuple[str, ...] = (
     "po",
     "pot",
     "resx",
+    "sdlxliff",
 )
 
 FORMAT_MEDIA_TYPES: dict[str, str] = {
@@ -99,6 +100,7 @@ FORMAT_MEDIA_TYPES: dict[str, str] = {
     "po": "text/x-gettext-translation; charset=utf-8",
     "pot": "text/x-gettext-translation-template; charset=utf-8",
     "resx": "application/x-dotnet-resx+xml; charset=utf-8",
+    "sdlxliff": "application/x-sdlxliff+xml; charset=utf-8",
 }
 
 FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
@@ -116,6 +118,7 @@ FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
     "po": ".po",
     "pot": ".pot",
     "resx": ".resx",
+    "sdlxliff": ".sdlxliff",
 }
 
 EXTENSION_TO_FORMAT: dict[str, str] = {
@@ -137,6 +140,7 @@ EXTENSION_TO_FORMAT: dict[str, str] = {
     ".po": "po",
     ".pot": "pot",
     ".resx": "resx",
+    ".sdlxliff": "sdlxliff",
 }
 
 
@@ -454,7 +458,7 @@ def detect_and_validate_document(
             stage=ProcessingStage.FORMAT_DETECT,
             recovery_hint=(
                 "Supported formats: .docx, .xlsx, .pptx, .html, .xml, .md, .json, .pdf, "
-                ".idml, .xlf, .xliff, .yml, .yaml, .po, .pot, and .resx."
+                ".idml, .xlf, .xliff, .sdlxliff, .yml, .yaml, .po, .pot, and .resx."
             ),
             diagnostics={
                 "filename": filename,
@@ -638,6 +642,51 @@ def detect_and_validate_document(
             package_warnings=[],
             media_type=FORMAT_MEDIA_TYPES["idml"],
             canonical_extension=".idml",
+        )
+
+    if fmt == "sdlxliff":
+        # SDL Trados Studio bilingual format: routed to its own filter, never to the
+        # generic XLIFF 1.2 filter (segment identity lives in <mrk mtype="seg" mid="…">).
+        from app.filters.sdlxliff import dialect as _sdlxliff_dialect
+
+        _sdl_text, _sdl_bom, sdl_raw = validate_utf8_text_document_safety(
+            file_path, filename, settings, check_html_dtd=False
+        )
+        if sdl_raw.startswith(b"\xef\xbb\xbf"):
+            sdl_raw = sdl_raw[3:]
+        sdl_root = safe_xml_fromstring(
+            sdl_raw,
+            filename,
+            max_bytes=settings.max_single_xml_bytes,
+            max_depth=settings.max_xml_depth,
+        )
+        _sdlxliff_dialect.validate_dialect_root(sdl_root, filename)
+        return DetectedDocumentPackage(
+            detected_format="sdlxliff",
+            filter_id="sdlxliff-studio-v1",
+            filter_version="1.0.0",
+            entry_names=[filename],
+            part_inventory=[
+                {
+                    "part_name": filename,
+                    "size_bytes": len(sdl_raw),
+                    "compress_size": len(sdl_raw),
+                    "content_type": FORMAT_MEDIA_TYPES["sdlxliff"],
+                    "translatable": True,
+                }
+            ],
+            package_warnings=[
+                {
+                    "code": "sdlxliff.dialect_detected",
+                    "message": (
+                        "SDL Trados Studio bilingual (SDLXLIFF 1.0) detected via SDL "
+                        f"namespace '{_sdlxliff_dialect.SDL_NS}' evidence: "
+                        f"{', '.join(_sdlxliff_dialect.sdl_evidence(sdl_root)[:6])}."
+                    ),
+                }
+            ],
+            media_type=FORMAT_MEDIA_TYPES["sdlxliff"],
+            canonical_extension=".sdlxliff",
         )
 
     if fmt == "xliff":

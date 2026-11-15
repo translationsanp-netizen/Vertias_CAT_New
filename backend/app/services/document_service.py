@@ -1348,14 +1348,15 @@ def export_document_native(
     # XLIFF deliverables use export_format='xliff12' (delivery constraint) while the
     # job taxonomy uses the long-standing 'export_xliff' job type.
     # Reuse existing job taxonomy entries: XLIFF deliverables use 'export_xliff'
-    # (delivery format 'xliff12'); YAML / gettext PO / .NET RESX deliverables use the
-    # generic 'export_document' (avoids an extra check-constraint migration for job types).
+    # (delivery format 'xliff12'); YAML / gettext PO / .NET RESX / SDLXLIFF deliverables use
+    # the generic 'export_document' (avoids an extra check-constraint migration for job types).
     job_type_name = {
         "xliff12": "export_xliff",
         "yaml": "export_document",
         "po": "export_document",
         "pot": "export_document",
         "resx": "export_document",
+        "sdlxliff": "export_document",
     }.get(summary.export_format, f"export_{summary.export_format}")
     audit_action_name = (
         "document.exported_docx"

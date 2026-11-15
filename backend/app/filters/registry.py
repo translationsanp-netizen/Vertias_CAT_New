@@ -134,6 +134,18 @@ def parse_document_package(
             extraction_options=extraction_options,
             settings=settings,
         )
+    if fmt == "sdlxliff":
+        from app.filters.sdlxliff.parser import parse_sdlxliff_document
+
+        return parse_sdlxliff_document(
+            file_path,
+            filename,
+            source_locale=source_locale,
+            target_locale=target_locale,
+            segmentation_profile_version=segmentation_profile_version,
+            extraction_options=extraction_options,
+            settings=settings,
+        )
     if fmt in {"po", "pot"}:
         return parse_gettext_document(
             file_path,
@@ -268,6 +280,16 @@ def reconstruct_document_package(
         )
     if fmt == "xliff":
         return reconstruct_xliff_document(
+            source_path,
+            export_nodes,
+            filename=filename,
+            target_locale=target_locale,
+            settings=settings,
+        )
+    if fmt == "sdlxliff":
+        from app.filters.sdlxliff.exporter import reconstruct_sdlxliff_document
+
+        return reconstruct_sdlxliff_document(
             source_path,
             export_nodes,
             filename=filename,
