@@ -26,9 +26,11 @@ Upload (.yml/.yaml)
   → exporter (backend/app/filters/yaml_filter/exporter.py) — round-trip skeleton
       zero-change export = original bytes (byte-for-byte, comments/BOM included)
       translated export mutates ONLY targeted leaf strings in the ruamel
-      round-trip tree; copy-on-write detachment isolates alias paths; comments,
+      round-trip tree; path-level copy-on-write detachment isolates every shared
+      mapping (outer, nested, merge-target) on each translated path; comments,
       key order, arrays, non-string values and locale roots are preserved;
-      post-export skeleton validation + per-translated-path value verification
+      pre-serialization isolation guard + post-export skeleton validation +
+      per-translated-path value verification
 ```
 
 Key invariants:
@@ -86,17 +88,37 @@ Key invariants:
   supported. Every key path that reaches a shared value is extracted as its own CAT
   node (`shared_block.greeting` and `aliased_block.greeting` are distinct segments),
   and merge-key targets are readable leaves.
-- **Export is copy-on-write.** ruamel resolves aliases to *shared* mapping objects, so
-  assigning a translation through one alias path would otherwise rewrite every other
-  path sharing that node. Before a leaf is written, the shallowest shared mapping on
-  that path is replaced with a private copy (path detachment), so sibling alias paths
-  keep their original values. This is verified after export by skeleton identity **and**
-  by reading back every translated key path (`translated_values_verified`).
-- **Detaching materializes the alias.** The output then contains an explicit copy at
-  the translated location instead of `*anchor`; those locations are listed in
-  `validation.materialized_alias_paths`. Alias preservation is never claimed for a
-  materialized path. Alias/anchor pairs that are not on a translated path stay
-  aliased (and zero-change export stays byte-identical).
+- **Export is path-level copy-on-write.** ruamel resolves aliases to *shared* mapping
+  objects, so assigning a translation through one alias path would otherwise rewrite
+  every other path sharing that node. Before a leaf is written, **every** mapping along
+  that key path (leaf parent included) is checked, and each one with more than one
+  incoming reference is replaced by a private copy.
+  Detaching only the *first* shared ancestor is not sufficient: `copy.deepcopy`
+  preserves the internal alias relations of the subtree it copies, so an outer shared
+  mapping can still contain a nested shared mapping (or a merge-key target) on the same
+  path, and the write would leak through that one. Reference counts are therefore
+  recalculated after every detachment — the original loses one receiver, and the fresh
+  copy's subtree is re-measured, including nodes still shared *inside* the copy.
+  Example: for `en.section.first.title` under
+  `section: &section {first: &shared …, second: *shared}` + `other: *section`, both
+  `en/section` and `en/section/first` are materialized, and `section.second.title` plus
+  the whole `other` branch keep their original values.
+- **Isolation is validated before serialization.** A fail-closed guard re-counts
+  references on the composed tree and refuses the export
+  (`EXPORT_PACKAGE_VALIDATION_FAILED`, reason `translated_path_not_isolated`, with
+  `key_path` + `shared_key_path`) if any translated path still passes through a shared
+  mapping. After serialization, skeleton identity and exact per-path value verification
+  (`translated_values_verified`) confirm the written result.
+- **Detaching materializes the alias.** The output contains an explicit copy at the
+  translated location instead of `*anchor`; those locations are listed in
+  `validation.materialized_alias_paths` (every one of them, not just the outermost).
+  `validation.severed_alias_paths` additionally lists the *other* locations that no
+  longer share the materialized node — their values are unchanged, but their alias
+  relationship with the translated path is gone, so alias preservation is never
+  claimed for them. Alias names inherited by a copy are dropped so the emitter assigns
+  a fresh unique name (`&id001`) instead of duplicating the source anchor (duplicate
+  anchor names shadow on re-parse). Alias/anchor pairs that are not on a translated
+  path stay aliased (and zero-change export stays byte-identical).
 - **Cyclic aliases are rejected before composition.** A self-referencing anchor
   (`en: &messages {greeting: Hello, self: *messages}`) makes the value graph infinite.
   ruamel's round-trip constructor does not raise on such a graph — it silently
@@ -128,7 +150,7 @@ Key invariants:
 | Duplicate keys (silent data loss) | `allow_duplicate_keys=False` → `YAML_DUPLICATE_KEY` with line number |
 | Alias/anchor expansion bombs | Event-level alias-token cap (`max_yaml_aliases`, default 1000) **before** composition + memoized tree walk + ruamel's shared-reference resolution (verified against a nested-doubling bomb — no exponential materialization) |
 | Cyclic aliases (infinite value graph, silent `null` substitution) | Event-stream pre-composition cycle rejection → `YAML_UNSUPPORTED_STRUCTURE` / `cyclic_alias_reference` with key path, ancestor path, anchor and line/column |
-| Alias/merge path cross-writes on export | Copy-on-write path detachment + skeleton identity + per-path translated-value verification → `EXPORT_PACKAGE_VALIDATION_FAILED` if isolation ever fails |
+| Alias/merge path cross-writes on export (including nested aliases) | Path-level copy-on-write detachment (every shared mapping on the path, counts re-measured after each copy) + pre-serialization isolation guard + skeleton identity + per-path translated-value verification → `EXPORT_PACKAGE_VALIDATION_FAILED` / `translated_path_not_isolated` if isolation ever fails |
 | Depth / node bombs | `max_yaml_depth` (64) and `max_yaml_nodes` (100 000) → `YAML_LIMIT_EXCEEDED` with reason + key path |
 | Non-string keys, non-mapping root, empty docs | `YAML_UNSUPPORTED_STRUCTURE` with structured diagnostics |
 | Mis-uploaded config files | Kubernetes / Docker Compose / GitHub Actions signatures → `UNSUPPORTED_FORMAT_V1` with the reason |
@@ -140,7 +162,7 @@ are synthetic (zero customer data).
 ## 4. Testing & evidence
 
 ```bash
-# YAML suites (38 tests: 21 security + 17 workflow)
+# YAML suites (46 tests: 21 security + 25 workflow)
 cd backend && ./.venv/bin/pytest \
   tests/security/test_yaml_import_security.py \
   tests/integration/test_yaml_localization_workflow.py -v
@@ -170,6 +192,16 @@ different values stay independent (and untouched alias pairs stay aliased); expo
 fails closed if detachment is bypassed; and translated exports are asserted on **real
 bytes** — `EF BB BF` present with BOM (plain and CRLF variants), absent without, BOM
 no-change export byte-identical, and every output re-imported.
+Nested-alias coverage (path-level copy-on-write): a translated leaf under a nested
+shared alias leaves its sibling alias path **and** the outer alias branch unchanged; two
+nested alias paths translated differently keep both translations; three-plus alias paths
+sharing nested mappings (fan-out, and a fan-out inside an aliased outer mapping);
+nested merge-key mappings with independent translations (merge source untouched);
+a merge-key mapping that is itself aliased; mixed outer+inner aliases with an
+independent key; determinism and re-import for each; accurate
+`materialized_alias_paths`/`severed_alias_paths` reporting; and a regression test that
+re-introduces the "first shared ancestor only" bug and proves the isolation guard
+refuses the export (`translated_path_not_isolated`).
 
 ## 5. Migration
 
