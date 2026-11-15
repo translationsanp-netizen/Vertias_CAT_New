@@ -89,6 +89,11 @@ describe("Multi-Format Workspace, Preview, and Export UI", () => {
     expect(resolveFormatExtension("xliff")).toBe(".xlf");
     expect(resolveFormatExtension(null, "bilingual.xlf")).toBe(".xlf");
     expect(formatExportFormatLabel("xliff")).toBe("XLIFF 1.2 (.xlf)");
+    expect(SUPPORTED_SOURCE_ACCEPT).toContain(".yaml");
+    expect(SUPPORTED_SOURCE_ACCEPT).toContain(".yml");
+    expect(resolveFormatExtension("yaml")).toBe(".yaml");
+    expect(resolveFormatExtension(null, "messages.yml")).toBe(".yml");
+    expect(formatExportFormatLabel("yaml")).toBe("YAML Localization (.yaml)");
 
     expect(resolveFormatExtension("docx")).toBe(".docx");
     expect(resolveFormatExtension("xlsx")).toBe(".xlsx");

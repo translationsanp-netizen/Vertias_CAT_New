@@ -152,6 +152,26 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, dict[str, Any]] = {
             "Rejected before sidecar invocation to prevent misleading layout representation or XSLT/entity processing.",
         ],
     },
+    "yaml": {
+        "format": "yaml",
+        "support_status": "unsupported",
+        "supported": False,
+        "canonical_extension": ".yaml",
+        "pdf_export_filter": None,
+        "adapter_id": None,
+        "fidelity_tier": None,
+        "fidelity_label": "Unsupported for Tier-2 Visual Rendering (Tier-1 Structural Preview Active)",
+        "honest_explanation": (
+            "YAML localization dictionaries (Vue i18n / Rails locale files) are "
+            "key-value resource trees without page geometry, typography or pagination. "
+            "LibreOffice cannot render meaningful pages from them, so no page preview "
+            "is fabricated; use Tier-1 Structural Preview to inspect key paths, "
+            "pluralization leaves and protected placeholders."
+        ),
+        "security_notes": [
+            "YAML imports use safe round-trip parsing with duplicate-key, alias, depth, node and custom-tag rejection.",
+        ],
+    },
     "xliff": {
         "format": "xliff",
         "support_status": "unsupported",

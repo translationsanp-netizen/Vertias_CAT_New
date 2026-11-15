@@ -27,7 +27,7 @@ from app.segmentation.srx_segmenter import SegmentedPiece, segment_paragraph_tag
 # Matches common localization & template placeholders across Office, HTML, XML, Markdown, and JSON:
 # - {{mustache_var}}, {{{triple_var}}}
 # - {icu_or_python_token} / {0}
-# - %s, %d, %1$s, %.2f, %(named)s
+# - %s, %d, %1$s, %.2f, %(named)s, %{name} (Rails interpolation)
 # - $t(nested.key) (i18next)
 # - ${template_var}
 UNIVERSAL_PLACEHOLDER_RE = re.compile(
@@ -35,6 +35,7 @@ UNIVERSAL_PLACEHOLDER_RE = re.compile(
     r"|\{\{[A-Za-z0-9_.\-\s]+\}\}"
     r"|\$\{[A-Za-z_][A-Za-z0-9_.\-]*\}"
     r"|\$t\([A-Za-z0-9_.\-:]+\)"
+    r"|%\{[^{}\s]{1,64}\}"  # Rails-style interpolation %{name}
     r"|\{(?:[0-9]+|[A-Za-z_][A-Za-z0-9_.\-]*)\}"
     r"|%\([A-Za-z0-9_]+\)[sdif]"
     r"|%(?:\d+\$)?(?:\.\d+)?[sdif]"
@@ -217,13 +218,14 @@ def build_segments_for_tagged_block(
     glue_plan: list[dict[str, Any]] = []
     cur_global = starting_global_ordinal
 
-    for sl in seg_slices:
-        s_plain = render_plain_text(sl.tagged_text, tag_registry)
+    def _emit_piece(piece: SegmentedPiece) -> None:
+        nonlocal cur_global
+        s_plain = render_plain_text(piece.tagged_text, tag_registry)
         if not s_plain.strip():
-            continue
+            return
         ord_in_node = len(segments_out)
         s_norm = normalize_for_matching(s_plain, source_locale)
-        t_sig = compute_tag_signature(sl.tagged_text)
+        t_sig = compute_tag_signature(piece.tagged_text)
         s_hash = compute_source_hash(s_norm)
         n_key = compute_natural_key(
             part_name,
@@ -232,16 +234,16 @@ def build_segments_for_tagged_block(
             segmentation_profile_version,
         )
         wc, cc = count_words_and_chars(s_plain)
-        seg_tags = build_segment_tag_specs(sl.tagged_text, tag_registry)
+        seg_tags = build_segment_tag_specs(piece.tagged_text, tag_registry)
 
         cur_global += 1
         segments_out.append(
             ExtractedSegmentData(
                 ordinal=cur_global,
                 ordinal_in_node=ord_in_node,
-                following_glue=sl.following_glue,
+                following_glue=piece.following_glue,
                 natural_key=n_key,
-                source_text=sl.tagged_text,
+                source_text=piece.tagged_text,
                 source_plain=s_plain,
                 source_norm=s_norm,
                 source_hash=s_hash,
@@ -255,9 +257,18 @@ def build_segments_for_tagged_block(
         glue_plan.append(
             {
                 "ordinal_in_node": ord_in_node,
-                "following_glue": sl.following_glue,
+                "following_glue": piece.following_glue,
             }
         )
+
+    for sl in seg_slices:
+        _emit_piece(sl)
+
+    if not segments_out and plain_probe:
+        # Sentence segmentation can yield no slices for tag-only or punctuation-free
+        # content (e.g. a fully protected placeholder). Never silently drop text whose
+        # plain rendering is non-empty: fall back to a single unit.
+        _emit_piece(SegmentedPiece(tagged_text=tagged_block_text, following_glue=""))
 
     return segments_out, glue_plan, cur_global
 

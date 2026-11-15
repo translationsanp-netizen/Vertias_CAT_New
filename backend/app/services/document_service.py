@@ -1347,11 +1347,13 @@ def export_document_native(
 
     # XLIFF deliverables use export_format='xliff12' (delivery constraint) while the
     # job taxonomy uses the long-standing 'export_xliff' job type.
-    job_type_name = (
-        "export_xliff"
-        if summary.export_format == "xliff12"
-        else f"export_{summary.export_format}"
-    )
+    # Reuse existing job taxonomy entries: XLIFF deliverables use 'export_xliff'
+    # (delivery format 'xliff12'); YAML deliverables use the generic 'export_document'
+    # (avoids an extra check-constraint migration for a job type).
+    job_type_name = {
+        "xliff12": "export_xliff",
+        "yaml": "export_document",
+    }.get(summary.export_format, f"export_{summary.export_format}")
     audit_action_name = (
         "document.exported_docx"
         if summary.export_format == "docx"

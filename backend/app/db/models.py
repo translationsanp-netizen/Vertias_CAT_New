@@ -1444,7 +1444,7 @@ class ExportDelivery(Base):
     __tablename__ = "export_deliveries"
     __table_args__ = (
         CheckConstraint(
-            "export_format IN ('docx','xlsx','pptx','html','xml','md','json','idml','pdf_translated_docx','xliff12')",
+            "export_format IN ('docx','xlsx','pptx','html','xml','md','json','idml','yaml','pdf_translated_docx','xliff12')",
             name="ck_deliveries_format",
         ),
         Index("ix_deliveries_project_created", "project_id", "created_at"),

@@ -289,6 +289,11 @@ class Settings(BaseSettings):
     ocr_worker_default_dpi: int = 200
     ocr_worker_max_pages_per_request: int = 25
 
+    # Post-v1 YAML localization security limits (Report §11.5 / §24.1)
+    max_yaml_depth: int = 64
+    max_yaml_nodes: int = 100_000
+    max_yaml_aliases: int = 1_000
+
     # Phase 5 Enterprise MT/LLM Gateway (Report §23.1–23.2)
     # The mock provider is always available (offline, credential-free). External
     # providers are optional and disabled unless their base URL is explicitly set.
