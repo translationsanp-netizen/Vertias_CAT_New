@@ -239,7 +239,7 @@ export type PdfExtractionMode = "auto" | "native" | "ocr" | "hybrid";
 export type PdfExtractionProvenance = "native" | "ocr" | "hybrid" | "unreadable";
 
 export const SUPPORTED_SOURCE_ACCEPT =
-  ".docx,.xlsx,.pptx,.html,.htm,.xml,.md,.markdown,.json,.pdf,.idml,.xlf,.xliff,.yaml,.yml";
+  ".docx,.xlsx,.pptx,.html,.htm,.xml,.md,.markdown,.json,.pdf,.idml,.xlf,.xliff,.yaml,.yml,.po,.pot,.resx";
 
 export function resolveFormatExtension(
   format?: string | null,
@@ -258,6 +258,9 @@ export function resolveFormatExtension(
   if (cleanFmt === "json") return ".json";
   if (cleanFmt === "idml") return ".idml";
   if (cleanFmt === "yaml") return lowerName.endsWith(".yml") ? ".yml" : ".yaml";
+  if (cleanFmt === "po") return ".po";
+  if (cleanFmt === "pot") return ".pot";
+  if (cleanFmt === "resx") return ".resx";
   if (cleanFmt === "docx") return ".docx";
   if (lowerName.endsWith(".pdf")) return ".docx";
 
@@ -274,6 +277,9 @@ export function resolveFormatExtension(
     ".idml",
     ".yaml",
     ".yml",
+    ".po",
+    ".pot",
+    ".resx",
     ".docx",
   ]) {
     if (lowerName.endsWith(ext)) return ext;
@@ -306,6 +312,12 @@ export function formatExportFormatLabel(format: string): string {
       return "XLIFF 1.2 (.xlf)";
     case "yaml":
       return "YAML Localization (.yaml)";
+    case "po":
+      return "GNU gettext Catalog (.po)";
+    case "pot":
+      return "Gettext Template (.pot)";
+    case "resx":
+      return ".NET RESX Resources (.resx)";
     case "xliff12":
       return "XLIFF 1.2 (.xlf)";
     default:

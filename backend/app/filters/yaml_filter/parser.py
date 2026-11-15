@@ -51,6 +51,7 @@ from app.filters.base import (
     build_segments_for_tagged_block,
     finalize_parsed_document,
     serialize_tag_registry,
+    tag_text_with_icu_protection,
 )
 from app.filters.detector import detect_and_validate_document
 from app.filters.docx.parser import ExtractedNodeData, ParsedDocxResult
@@ -133,66 +134,10 @@ def _tag_yaml_string(
 ) -> str:
     """Protect ICU compound messages as whole units, then standard placeholders/inline tags.
 
-    ICU (`{count, plural, one {...} other {...}}`) contains nested braces and spaces,
-    so a single regex cannot capture it safely. A balanced-brace scanner protects the
-    entire construct as one `<phN/>` placeholder (never partially translated), while
-    all non-ICU regions go through the JSON filter's proven inline-tag + placeholder
-    converter. ICU spans are processed in document order so placeholder numbering is
-    deterministic. Malformed (unbalanced) ICU openers fail closed.
+    Implemented once in `app.filters.base.tag_text_with_icu_protection` and shared with
+    the gettext PO filter (both formats carry ICU/MessageFormat strings inside values).
     """
-    if not raw:
-        return raw
-
-    out: list[str] = []
-    pos = 0
-    for match in _ICU_OPEN_RE.finditer(raw):
-        start = match.start()
-        if start < pos:
-            continue
-        depth = 0
-        end = None
-        for i in range(start, len(raw)):
-            ch = raw[i]
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    end = i + 1
-                    break
-        if end is None:
-            raise CatDomainError(
-                DiagnosticErrorCode.YAML_UNSUPPORTED_STRUCTURE,
-                (
-                    "Malformed ICU message: unbalanced braces in "
-                    f"'{raw[start : start + 60]}'."
-                ),
-                stage=ProcessingStage.SEGMENT_EXTRACT,
-                http_status=400,
-                recovery_hint="Fix the ICU message syntax before uploading.",
-                diagnostics={"reason": "invalid_icu_message"},
-            )
-        if start > pos:
-            out.append(
-                convert_json_string_to_tagged(raw[pos:start], tag_registry, counters)
-            )
-        raw_icu = raw[start:end]
-        code = f"ph{counters[2]}"
-        counters[2] += 1
-        tag_registry[code] = TagSpec(
-            tag_code=code,
-            kind="placeholder",
-            pair_code=None,
-            display_label=raw_icu[:32],
-            native_ref={"kind": "yaml_icu_message", "raw": raw_icu},
-            protected_text=raw_icu,
-        )
-        out.append(f"<{code}/>")
-        pos = end
-
-    if pos < len(raw):
-        out.append(convert_json_string_to_tagged(raw[pos:], tag_registry, counters))
-    return "".join(out)
+    return tag_text_with_icu_protection(raw, tag_registry, counters)
 
 
 def parse_yaml_document(

@@ -170,7 +170,7 @@ def _assert_png_non_blank_and_valid(png_bytes: bytes, *, min_width: int = 400, m
 
 
 def test_capability_matrix_parity_between_backend_and_sidecar() -> None:
-    """Verify 100% parity between sidecar and backend capability matrices across all 10 formats."""
+    """Verify 100% parity between sidecar and backend capability matrices across all 13 formats."""
     sidecar_caps = {item["format"]: item for item in list_visual_format_capabilities()}
     assert set(sidecar_caps.keys()) == {
         "docx",
@@ -183,6 +183,9 @@ def test_capability_matrix_parity_between_backend_and_sidecar() -> None:
         "idml",
         "xliff",
         "yaml",
+        "po",
+        "pot",
+        "resx",
     }
     assert set(VISUAL_FORMAT_CAPABILITY_MATRIX.keys()) == set(sidecar_caps.keys())
 

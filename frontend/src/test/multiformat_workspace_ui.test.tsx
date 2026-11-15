@@ -72,7 +72,7 @@ describe("Multi-Format Workspace, Preview, and Export UI", () => {
     vi.restoreAllMocks();
   });
 
-  it("maps format extensions and export labels across all 7 native formats and XLIFF", () => {
+  it("maps format extensions and export labels across native formats, XLIFF, YAML, gettext and RESX", () => {
     expect(SUPPORTED_SOURCE_ACCEPT).toContain(".docx");
     expect(SUPPORTED_SOURCE_ACCEPT).toContain(".xlsx");
     expect(SUPPORTED_SOURCE_ACCEPT).toContain(".pptx");
@@ -94,6 +94,17 @@ describe("Multi-Format Workspace, Preview, and Export UI", () => {
     expect(resolveFormatExtension("yaml")).toBe(".yaml");
     expect(resolveFormatExtension(null, "messages.yml")).toBe(".yml");
     expect(formatExportFormatLabel("yaml")).toBe("YAML Localization (.yaml)");
+    expect(SUPPORTED_SOURCE_ACCEPT).toContain(".po");
+    expect(SUPPORTED_SOURCE_ACCEPT).toContain(".pot");
+    expect(SUPPORTED_SOURCE_ACCEPT).toContain(".resx");
+    expect(resolveFormatExtension("po")).toBe(".po");
+    expect(resolveFormatExtension(null, "messages.po")).toBe(".po");
+    expect(resolveFormatExtension(null, "messages.pot")).toBe(".pot");
+    expect(resolveFormatExtension("resx")).toBe(".resx");
+    expect(resolveFormatExtension(null, "Strings.resx")).toBe(".resx");
+    expect(formatExportFormatLabel("po")).toBe("GNU gettext Catalog (.po)");
+    expect(formatExportFormatLabel("pot")).toBe("Gettext Template (.pot)");
+    expect(formatExportFormatLabel("resx")).toBe(".NET RESX Resources (.resx)");
 
     expect(resolveFormatExtension("docx")).toBe(".docx");
     expect(resolveFormatExtension("xlsx")).toBe(".xlsx");

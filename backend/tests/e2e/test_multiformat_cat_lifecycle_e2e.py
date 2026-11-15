@@ -60,7 +60,7 @@ def test_full_multiformat_cat_review_delivery_and_client_handover_lifecycle(tmp_
     app = create_app(settings)
 
     with TestClient(app) as client:
-        # 1. Verify /api/v1/health advertises all 7 native document formats
+        # 1. Verify /api/v1/health advertises every supported document format
         health = client.get("/api/v1/health").json()
         assert health["status"] == "healthy"
         assert set(health["supported_formats_v1"]["documents"]) == {
@@ -74,6 +74,9 @@ def test_full_multiformat_cat_review_delivery_and_client_handover_lifecycle(tmp_
             "idml",
             "xliff",
             "yaml",
+            "po",
+            "pot",
+            "resx",
         }
 
         actors = client.get("/api/v1/actors").json()["items"]

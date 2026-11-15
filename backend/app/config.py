@@ -293,6 +293,9 @@ class Settings(BaseSettings):
     max_yaml_depth: int = 64
     max_yaml_nodes: int = 100_000
     max_yaml_aliases: int = 1_000
+    # Post-v1 gettext / .NET RESX resource filters
+    max_gettext_entries: int = 100_000
+    max_resx_resources: int = 100_000
 
     # Phase 5 Enterprise MT/LLM Gateway (Report §23.1–23.2)
     # The mock provider is always available (offline, credential-free). External
