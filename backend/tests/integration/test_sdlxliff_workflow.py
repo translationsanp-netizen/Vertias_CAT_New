@@ -31,6 +31,7 @@ from app.services.visual_preview_service import get_backend_visual_format_capabi
 from tests.fixtures.sdlxliff_factory import (
     SDL_NS,
     basic_sdlxliff,
+    bpt_ept_outside_containers_sdlxliff,
     comments_and_context_sdlxliff,
     duplicate_mid_sdlxliff,
     duplicate_target_mid_sdlxliff,
@@ -1215,6 +1216,43 @@ def test_sdlxliff_nested_mrk_accepts_a_matched_it_et_pair(tmp_path: Path) -> Non
         assert container.get("mtype") == "x-term"
         assert [etree.QName(child).localname for child in container] == ["it", "et"]
         assert container[0].get("id") == container[1].get("id") == "3"
+
+
+def test_sdlxliff_delimiter_pair_outside_containers_round_trips(tmp_path: Path) -> None:
+    """Positive control for the crossing check: a pair at the top level is not "crossing"."""
+    settings = _settings(tmp_path, "sdl_pair_outside.db")
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        project_id = _create_project(client, "SDLXLIFF Pair Outside")
+        doc = _upload(
+            client,
+            project_id,
+            bpt_ept_outside_containers_sdlxliff(),
+            "pair-outside.sdlxliff",
+        )
+        segments = _segments(client, doc["id"])
+        assert len(segments) == 1
+        assert segments[0]["source_text"].count("<g") == 1
+
+        _save(client, segments[0], "ببینید <g1>پررنگ</g1> اینجا", "sdl-pair-outside")
+        report = _export(client, doc["id"])
+        assert report["validation"]["valid"] is True
+        out = client.get(
+            f"/api/v1/artifacts/{report['export_artifact_id']}/download"
+        ).content
+        mark = next(
+            m
+            for m in etree.fromstring(out.lstrip(b"\xef\xbb\xbf")).iter(
+                f"{{{SDLXL_NS}}}mrk"
+            )
+            if m.get("mid") == "1" and m.getparent().tag.endswith("target")
+        )
+        # Top-level delimiter pair re-emitted verbatim: bpt then ept, no container invented.
+        assert [etree.QName(child).localname for child in mark] == ["bpt", "ept"]
+        assert mark[0].get("id") == mark[1].get("id") == "1"
+        assert mark[0].text == "<b>" and mark[1].text == "</b>"
+        assert "پررنگ" in (mark[0].tail or "")
 
 
 # ── Rejection of unsupported / unsafe structures ──────────────────────────

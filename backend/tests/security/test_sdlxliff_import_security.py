@@ -25,22 +25,29 @@ from app.main import create_app
 from tests.fixtures.sdlxliff_factory import (
     basic_sdlxliff,
     bpt_closed_by_et_sdlxliff,
+    bpt_ept_outside_containers_sdlxliff,
+    bpt_in_g_closed_outside_sdlxliff,
     bx_closed_by_ept_sdlxliff,
+    bx_in_mrk_closed_outside_sdlxliff,
     deep_nesting_sdlxliff,
     delimiter_crossing_container_sdlxliff,
     delimiter_id_mismatch_sdlxliff,
+    delimiter_in_sibling_container_sdlxliff,
     delimiter_partial_id_sdlxliff,
+    delimiters_in_nested_containers_sdlxliff,
     duplicate_mid_sdlxliff,
     duplicate_target_mid_sdlxliff,
     duplicate_unit_id_sdlxliff,
     empty_sdlxliff,
     ept_inside_g_without_bpt_sdlxliff,
     ex_inside_mrk_without_bx_sdlxliff,
+    g_with_valid_bpt_ept_sdlxliff,
     lone_isolated_et_sdlxliff,
     lone_isolated_it_sdlxliff,
     missing_closer_sdlxliff,
     missing_mid_sdlxliff,
     missing_opener_sdlxliff,
+    nested_mrk_with_valid_it_et_sdlxliff,
     nested_seg_mark_sdlxliff,
     paired_it_et_sdlxliff,
     plain_xliff_renamed_sdlxliff,
@@ -551,4 +558,233 @@ def test_sdlxliff_crossed_delimiter_pair_is_rejected(tmp_path: Path) -> None:
     assert diagnostics["reason"] == "delimiter_pair_crosses_container"
     assert diagnostics["opened_element"] == "bpt"
     assert diagnostics["closed_element"] == "ept"
-    assert diagnostics["open_container"] == "g"
+    # Opened outside every container, closed from inside the `g`.
+    assert diagnostics["crossing_direction"] == "opened_outside_closed_inside"
+    assert diagnostics["opened_container"] is None
+    assert diagnostics["closing_container"] == "g"
+    assert diagnostics["opened_container_path"] == []
+    assert diagnostics["closing_container_path"] == ["g"]
+
+
+# ── Container crossing in BOTH directions (reverse-boundary regression) ────
+#
+# The forward direction (`<bpt/><g>…<ept/></g>`) was already rejected, but the reverse one
+# (`<g><bpt/>…</g><ept/>`) crashed: the diagnostic read `self._containers[-1]` while the stack
+# was already empty, raising `IndexError: list index out of range` -> HTTP 500. Both
+# directions must now produce the same typed diagnostic, built only from the recorded
+# opening path and the live (bounds-checked) closing path.
+
+_CROSSING_CASES: list[tuple[str, object, str, str, str]] = [
+    # (case, fixture, opened element, opening container, closing container)
+    #   opened outside, closed inside  -> already covered, kept for parity
+    ("outside_to_inside", delimiter_crossing_container_sdlxliff, "bpt", None, "g"),
+    #   opened inside, closed outside  -> the reverse direction that used to crash
+    ("inside_to_outside_g", bpt_in_g_closed_outside_sdlxliff, "bpt", "g", None),
+    ("inside_to_outside_mrk", bx_in_mrk_closed_outside_sdlxliff, "bx", "mrk", None),
+    #   sibling containers at the same depth (a depth-only check would miss this)
+    ("sibling_containers", delimiter_in_sibling_container_sdlxliff, "bpt", "g", "g"),
+]
+
+
+@pytest.mark.parametrize(
+    (
+        "case_name",
+        "payload_fn",
+        "opened_element",
+        "opened_container",
+        "closing_container",
+    ),
+    _CROSSING_CASES,
+    ids=[case[0] for case in _CROSSING_CASES],
+)
+def test_sdlxliff_crossing_pair_fails_closed_in_both_directions(
+    tmp_path: Path,
+    case_name: str,
+    payload_fn,
+    opened_element: str,
+    opened_container: str | None,
+    closing_container: str | None,
+) -> None:
+    """Never an unhandled exception, never a 500: always SDLXLIFF_MALFORMED/400."""
+    settings = _settings(tmp_path, f"cross_{case_name}.db")
+    path = _write(tmp_path, f"{case_name}.sdlxliff", payload_fn())
+    with pytest.raises(CatDomainError) as exc:
+        parse_document_package(
+            path,
+            path.name,
+            source_locale="en-US",
+            target_locale="fa-AF",
+            settings=settings,
+        )
+    error = exc.value
+    assert error.code == DiagnosticErrorCode.SDLXLIFF_MALFORMED
+    assert error.http_status == 400
+    diagnostics = error.diagnostics
+    assert diagnostics["reason"] == "delimiter_pair_crosses_container"
+    assert diagnostics["opened_element"] == opened_element
+    # Real container context on both sides, never a stack index.
+    assert diagnostics["opened_container"] == opened_container
+    assert diagnostics["closing_container"] == closing_container
+    assert diagnostics["opened_container_path"] == (
+        [] if opened_container is None else [opened_container]
+    )
+    assert diagnostics["closing_container_path"] == (
+        [] if closing_container is None else [closing_container]
+    )
+    assert diagnostics["opened_container_depth"] == len(
+        diagnostics["opened_container_path"]
+    )
+    assert diagnostics["closing_container_depth"] == len(
+        diagnostics["closing_container_path"]
+    )
+    assert error.recovery_hint is not None
+
+
+def test_sdlxliff_crossing_diagnostic_reports_direction(tmp_path: Path) -> None:
+    """The direction key distinguishes the two crossing shapes."""
+    expected = {
+        "forward": (
+            delimiter_crossing_container_sdlxliff,
+            "opened_outside_closed_inside",
+        ),
+        "reverse_g": (bpt_in_g_closed_outside_sdlxliff, "opened_inside_closed_outside"),
+        "reverse_mrk": (
+            bx_in_mrk_closed_outside_sdlxliff,
+            "opened_inside_closed_outside",
+        ),
+        "sibling": (
+            delimiter_in_sibling_container_sdlxliff,
+            "opened_in_a_sibling_container",
+        ),
+    }
+    for case_name, (payload_fn, direction) in expected.items():
+        settings = _settings(tmp_path, f"dir_{case_name}.db")
+        path = _write(tmp_path, f"dir_{case_name}.sdlxliff", payload_fn())
+        with pytest.raises(CatDomainError) as exc:
+            parse_document_package(
+                path,
+                path.name,
+                source_locale="en-US",
+                target_locale="fa-AF",
+                settings=settings,
+            )
+        assert exc.value.diagnostics["crossing_direction"] == direction, case_name
+        assert exc.value.diagnostics["reason"] == "delimiter_pair_crosses_container"
+
+
+@pytest.mark.parametrize(
+    ("case_name", "payload_fn"),
+    [
+        ("inside_to_outside_g", bpt_in_g_closed_outside_sdlxliff),
+        ("inside_to_outside_mrk", bx_in_mrk_closed_outside_sdlxliff),
+    ],
+    ids=["inside_to_outside_g", "inside_to_outside_mrk"],
+)
+def test_sdlxliff_reverse_crossing_is_a_400_not_a_500(
+    tmp_path: Path, case_name: str, payload_fn
+) -> None:
+    """The exact shape that used to raise IndexError must be an ordinary client error."""
+    settings = _settings(tmp_path, f"rev_api_{case_name}.db")
+    app = create_app(settings)
+    with TestClient(app) as client:
+        project = client.post(
+            "/api/v1/projects",
+            json={
+                "name": "SDLXLIFF Reverse Crossing",
+                "source_locale": "en-US",
+                "target_locale": "fa-AF",
+            },
+        ).json()
+        res = client.post(
+            f"/api/v1/projects/{project['id']}/documents",
+            files={
+                "file": (
+                    f"{case_name}.sdlxliff",
+                    payload_fn(),
+                    "application/x-sdlxliff+xml",
+                )
+            },
+        )
+        assert res.status_code == 400, (res.status_code, res.text[:400])
+        assert res.status_code != 500
+        assert "SDLXLIFF_MALFORMED" in res.text
+        assert "delimiter_pair_crosses_container" in res.text
+        assert "IndexError" not in res.text
+        assert "list index out of range" not in res.text
+
+
+@pytest.mark.parametrize(
+    ("case_name", "payload_fn"),
+    [
+        ("outside", bpt_ept_outside_containers_sdlxliff),
+        ("nested", delimiters_in_nested_containers_sdlxliff),
+        ("inside_g", g_with_valid_bpt_ept_sdlxliff),
+        ("inside_mrk", nested_mrk_with_valid_it_et_sdlxliff),
+    ],
+    ids=["outside", "nested", "inside_g", "inside_mrk"],
+)
+def test_sdlxliff_pairs_that_do_not_cross_are_accepted(
+    tmp_path: Path, case_name: str, payload_fn
+) -> None:
+    """Positive controls: a pair entirely outside or entirely inside containers is fine."""
+    settings = _settings(tmp_path, f"ok_{case_name}.db")
+    path = _write(tmp_path, f"ok_{case_name}.sdlxliff", payload_fn())
+    result = parse_document_package(
+        path, path.name, source_locale="en-US", target_locale="fa-AF", settings=settings
+    )
+    node = next(nd for nd in result.nodes if nd.segments)
+    assert node.segments and node.segments[0].source_text
+    # Delimiter codes are modelled as paired platform tags, never as void codes.
+    paired = [
+        spec
+        for spec in node.locator_json["tag_registry"].values()
+        if spec["native_ref"].get("close_element")
+    ]
+    assert paired, case_name
+
+
+# Malformed inline orderings that must always be *typed* rejections. Any IndexError,
+# KeyError or other builtin escaping the extractor would surface here as a test error.
+_MALFORMED_ORDERINGS = {
+    "bpt_in_g_ept_outside": '<g id="9"><bpt id="1">&lt;b&gt;</bpt>T</g><ept id="1">&lt;/b&gt;</ept>',
+    "bx_in_mrk_ex_outside": '<mrk mtype="x-term" id="5"><bx id="2"/>T</mrk><ex id="2"/>',
+    "bpt_outside_ept_in_g": '<bpt id="1">&lt;b&gt;</bpt><g id="2">T<ept id="1">&lt;/b&gt;</ept></g>',
+    "pair_across_siblings": '<g id="1"><bpt id="3">&lt;b&gt;</bpt>a</g><g id="2">b<ept id="3">&lt;/b&gt;</ept></g>',
+    "ept_in_g_no_bpt": '<g id="1">T<ept id="1">&lt;/b&gt;</ept></g>',
+    "ex_in_mrk_no_bx": '<mrk mtype="x-term" id="5">T<ex id="2"/></mrk>',
+    "crossing_two_levels": (
+        '<g id="1"><g id="2"><bpt id="4">&lt;b&gt;</bpt>T</g></g><ept id="4">&lt;/b&gt;</ept>'
+    ),
+    "unclosed_bpt_in_g_closed_at_eof": '<g id="1"><bpt id="1">&lt;b&gt;</bpt>T</g>',
+    "close_then_open_same_id": '<g id="1"><ept id="1">&lt;/b&gt;</ept><bpt id="1">&lt;b&gt;</bpt></g>',
+}
+
+
+@pytest.mark.parametrize("case_name", sorted(_MALFORMED_ORDERINGS))
+def test_sdlxliff_malformed_orderings_never_raise_builtin_exceptions(
+    case_name: str,
+) -> None:
+    """Every malformed ordering is a typed CatDomainError (never IndexError/KeyError/500)."""
+    from lxml import etree
+
+    from app.filters.sdlxliff.inline import extract_segment_inline
+
+    ns = "urn:oasis:names:tc:xliff:document:1.2"
+    sdl = "http://sdl.com/FileTypes/SdlXliff/1.0"
+    container = etree.fromstring(
+        f'<mrk xmlns="{ns}" xmlns:sdl="{sdl}" mtype="seg" mid="1">'
+        f"{_MALFORMED_ORDERINGS[case_name]}</mrk>"
+    )
+    try:
+        extract_segment_inline(container, unit_id="torture", mid="1")
+    except CatDomainError as exc:
+        assert exc.code == DiagnosticErrorCode.SDLXLIFF_MALFORMED
+        assert exc.diagnostics.get("reason")
+        assert exc.http_status == 400
+    # Anything other than CatDomainError is exactly what this test exists to catch.
+    except Exception as exc:
+        raise AssertionError(
+            f"{case_name} leaked an unhandled {type(exc).__name__}: {exc}"
+        ) from exc
+    else:
+        raise AssertionError(f"{case_name} was accepted but must fail closed")

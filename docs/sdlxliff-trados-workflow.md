@@ -122,7 +122,7 @@ attribute). The `.sdlxliff` extension alone is never treated as proof (`SDLXLIFF
 | Inline elements outside `g/bpt/ept/bx/ex/it/et/ph/x/mrk` (e.g. `sub`, `sdl:ph`) | `SDLXLIFF_UNSUPPORTED_INLINE` / `XLIFF_NAMESPACE_MISMATCH` |
 | Delimiter pair closed by the wrong element (`bpt`…`et`, `bx`…`ept`), missing/partial `id`, close without opener, unclosed opener | `SDLXLIFF_MALFORMED` (`delimiter_pair_mismatch`, `delimiter_code_id_mismatch`, `delimiter_code_id_missing`, `delimiter_close_without_opener`, `unbalanced_inline_codes`) |
 | A closing delimiter inside a `g`/`mrk` container whose opener is missing (`<g><ept/></g>`, `<mrk><ex/></mrk>`) | `SDLXLIFF_MALFORMED` (`delimiter_close_without_opener`, naming the delimiter contract). The closer can only consume a *delimiter* opener, never the container entry — before the stack separation this produced a nonsensical `<g>`/`<ept>` diagnostic followed by an unhandled `IndexError` (HTTP 500) |
-| A delimiter pair that crosses a container boundary (`<bpt/> … <g> … <ept/> </g>`) | `SDLXLIFF_MALFORMED` (`delimiter_pair_crosses_container`) — re-emitting it would corrupt the nesting |
+| A delimiter pair that crosses a container boundary — **either direction** (`<bpt/> … <g> … <ept/></g>`, `<g><bpt/>…</g><ept/>`), or closes in a sibling container at the same depth | `SDLXLIFF_MALFORMED` (`delimiter_pair_crosses_container`) — re-emitting it would corrupt the nesting; the diagnostic names the opening and closing container and the `crossing_direction` |
 | **Isolated codes** — a lone `<it/>` or `<et/>` (OASIS XLIFF 1.2 allows standalone isolated codes) | `SDLXLIFF_MALFORMED` (`isolated_code_without_pair`). The platform models inline codes as paired-or-void; re-emitting an isolated code as `<g>`/`<x>` would rewrite the vendor markup, so this valid form is **documented as unsupported and rejected explicitly** rather than approximated. A matched `<it>`/`<et>` pair is supported |
 | DTD/ENTITY (XXE), depth/size violations | `XML_ENTITY_OR_DTD_DISALLOWED`, `XML_DEPTH_EXCEEDED`/`XML_MALFORMED`, `XML_PART_TOO_LARGE` |
 | Segment / unit ceilings (`max_sdlxliff_segments`, `max_sdlxliff_trans_units`) | `SDLXLIFF_LIMIT_EXCEEDED` |
@@ -163,7 +163,17 @@ closer are siblings around the text. They are tracked in two separate stacks
    or `<ex/>` inside a `g`/`mrk` can no longer consume the container entry (which previously
    caused an `IndexError`/HTTP 500 on the container's own pop) — it is a typed
    `SDLXLIFF_MALFORMED` (`delimiter_close_without_opener`).
-2. A delimiter pair may not cross a container boundary (`delimiter_pair_crosses_container`).
+2. A delimiter pair may not cross a container boundary in **either** direction —
+   opened outside and closed inside (`<bpt/> … <g> … <ept/></g>`), opened inside and closed
+   outside (`<g><bpt/>…</g><ept/>`), or opened in one container and closed in a *sibling*
+   container at the same depth (`delimiter_pair_crosses_container`). Each delimiter records
+   the container path `((tag_code, element), …)` it was opened in, so the diagnostic is built
+   purely from that recorded path plus the live, bounds-checked stack: it reports
+   `opened_container`, `closing_container`, both paths, both depths and `crossing_direction`
+   (`opened_outside_closed_inside` / `opened_inside_closed_outside` /
+   `opened_in_a_sibling_container`). The reverse direction previously indexed `_containers[-1]`
+   after the container had already closed — an empty stack, an unhandled `IndexError` and an
+   HTTP 500. No stack entry is ever indexed without a bounds check now.
 3. A delimiter opener is popped **only after** every pairing/id check passes, so a malformed
    closer leaves the stack consistent for the diagnostic itself.
 
@@ -269,8 +279,8 @@ and their `<sdl:seg>` state records are rewritten.
 
 ```bash
 cd backend
-.venv/bin/python -m pytest tests/integration/test_sdlxliff_workflow.py -q         # 39 tests
-.venv/bin/python -m pytest tests/security/test_sdlxliff_import_security.py -q     # 40 tests
+.venv/bin/python -m pytest tests/integration/test_sdlxliff_workflow.py -q         # 40 tests
+.venv/bin/python -m pytest tests/security/test_sdlxliff_import_security.py -q     # 60 tests
 # Non-regression of the generic filter:
 .venv/bin/python -m pytest tests/integration/test_xliff_interchange_workflow.py \
     tests/security/test_xliff_import_security.py -q
@@ -305,7 +315,10 @@ Review-hardening fixtures added for the three fail-closed rules:
 | `duplicated_inline_id_in_one_segment_sdlxliff` | Same identity twice inside one segment (ambiguous) |
 | `ept_inside_g_without_bpt_sdlxliff` / `ex_inside_mrk_without_bx_sdlxliff` | Lone closer inside a `g` / non-seg `mrk` container (stack-consumption regression) |
 | `g_with_valid_bpt_ept_sdlxliff` / `nested_mrk_with_valid_it_et_sdlxliff` | Valid delimiter pair inside a `g` / nested `mrk` (positive controls) |
-| `delimiter_crossing_container_sdlxliff` | Delimiter pair crossing a `g` boundary |
+| `delimiter_crossing_container_sdlxliff` | Delimiter opened outside a `g`, closed inside it (forward crossing) |
+| `bpt_in_g_closed_outside_sdlxliff` / `bx_in_mrk_closed_outside_sdlxliff` | Delimiter opened **inside** a `g`/nested `mrk`, closed outside it (reverse crossing — the crash shape) |
+| `delimiter_in_sibling_container_sdlxliff` | Delimiter opened in one `g`, closed in a sibling `g` at the same depth |
+| `bpt_ept_outside_containers_sdlxliff` / `delimiters_in_nested_containers_sdlxliff` | Matched pairs entirely outside / entirely inside containers (positive controls) |
 
 ## 8. Deferred
 

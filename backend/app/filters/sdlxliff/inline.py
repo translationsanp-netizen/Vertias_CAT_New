@@ -91,9 +91,13 @@ class SdlInlineExtractor:
         self._containers: list[
             tuple[str, str | None, str]
         ] = []  # (tag_code, xliff id, element)
+        # (tag_code, xliff id, element, container path at open). The path — not just its
+        # length — is recorded so a pair that is reopened in a *sibling* container after its
+        # opener's container closed is caught too, and so the crossing diagnostic can name
+        # both sides without indexing a stack that may already be empty.
         self._delimiters: list[
-            tuple[str, str | None, str, int]
-        ] = []  # (tag_code, xliff id, element, container depth at open)
+            tuple[str, str | None, str, tuple[tuple[str, str], ...]]
+        ] = []
         self.comment_marks = 0
         self.nested_marks = 0
         self.inline_code_ids: list[str] = []
@@ -188,6 +192,10 @@ class SdlInlineExtractor:
         )
         return code
 
+    def _container_path(self) -> tuple[tuple[str, str], ...]:
+        """Container nesting at the current walk position: ((tag_code, element), …)."""
+        return tuple((code, element) for code, _id, element in self._containers)
+
     def _protect_text(self, text: str) -> str:
         if not text:
             return ""
@@ -216,7 +224,7 @@ class SdlInlineExtractor:
         self._walk(container, parts)
         unclosed_all = list(self._containers) + [
             (code, xliff_id, element)
-            for code, xliff_id, element, _depth in self._delimiters
+            for code, xliff_id, element, _path in self._delimiters
         ]
         if unclosed_all:
             unclosed = [element for _code, _id, element in unclosed_all]
@@ -293,7 +301,7 @@ class SdlInlineExtractor:
                 # is kept so the exported code is byte-faithful when the segment is rewritten.
                 self.registry[code].native_ref["code_text"] = child.text or ""
                 self._delimiters.append(
-                    (code, child.get("id"), name, len(self._containers))
+                    (code, child.get("id"), name, self._container_path())
                 )
                 parts.append(f"<{code}>")
             elif name in _CLOSE_DELIMITER_CODES:
@@ -331,18 +339,25 @@ class SdlInlineExtractor:
                             "expected_opener": expected_open,
                         },
                     )
-                code, opened_id, opened_name, opened_depth = self._delimiters[-1]
+                code, opened_id, opened_name, opened_path = self._delimiters[-1]
 
-                # A delimiter code may not span across a container: `<bpt/><g>…<ept/></g>`
-                # would re-emit as a crossed pair and corrupt the markup.
-                if opened_depth != len(self._containers):
+                # A delimiter code may not span across a container in *either* direction:
+                #   - opened outside, closed inside   (`<bpt/><g>…<ept/></g>`)
+                #   - opened inside,  closed outside  (`<g><bpt/>…</g><ept/>`)
+                # would both re-emit as a crossed pair and corrupt the markup. Compare the
+                # recorded container path with the current one so sibling containers at the
+                # same depth are caught as well.
+                closing_path = self._container_path()
+                if opened_path != closing_path:
                     raise CatDomainError(
                         DiagnosticErrorCode.SDLXLIFF_MALFORMED,
                         (
                             f"SDLXLIFF segment {self.mid} of trans-unit '{self.unit_id}' has "
                             f"a crossed inline code pair: '<{opened_name}>' (id "
-                            f"{opened_id!r}) is closed by '<{name}>' from inside a "
-                            f"'{self._containers[-1][2]}' container that it does not enclose."
+                            f"{opened_id!r}) was opened {_describe_container_path(opened_path)} "
+                            f"but '<{name}>' closes it "
+                            f"{_describe_container_path(closing_path)}, so the pair does not "
+                            "nest inside the container structure."
                         ),
                         stage=ProcessingStage.INTERCHANGE_PARSE,
                         http_status=400,
@@ -358,7 +373,25 @@ class SdlInlineExtractor:
                             "closed_element": name,
                             "opened_id": opened_id,
                             "closed_id": child.get("id"),
-                            "open_container": self._containers[-1][2],
+                            # Both sides are derived from the recorded path and the live
+                            # stack; neither is indexed without a bounds check.
+                            "opened_container": opened_path[-1][1]
+                            if opened_path
+                            else None,
+                            "closing_container": (
+                                closing_path[-1][1] if closing_path else None
+                            ),
+                            "opened_container_path": [
+                                name for _code, name in opened_path
+                            ],
+                            "closing_container_path": [
+                                name for _code, name in closing_path
+                            ],
+                            "opened_container_depth": len(opened_path),
+                            "closing_container_depth": len(closing_path),
+                            "crossing_direction": _crossing_direction(
+                                opened_path, closing_path
+                            ),
                         },
                     )
 
@@ -516,6 +549,28 @@ class SdlInlineExtractor:
                 )
             if child.tail:
                 parts.append(self._protect_text(child.tail))
+
+
+def _describe_container_path(path: tuple[tuple[str, str], ...]) -> str:
+    """Human-readable description of a container path (never indexes an empty stack)."""
+    if not path:
+        return "outside any container"
+    # The platform tag code is included so two *sibling* containers of the same kind are
+    # distinguishable in the message (`<g g1>` vs `<g g2>`).
+    rendered = " > ".join(f"<{element} {code}>" for code, element in path)
+    return f"inside container {rendered}"
+
+
+def _crossing_direction(
+    opened_path: tuple[tuple[str, str], ...],
+    closing_path: tuple[tuple[str, str], ...],
+) -> str:
+    """Classify how a delimiter pair crosses a container boundary."""
+    if len(opened_path) < len(closing_path):
+        return "opened_outside_closed_inside"
+    if len(opened_path) > len(closing_path):
+        return "opened_inside_closed_outside"
+    return "opened_in_a_sibling_container"
 
 
 def extract_segment_inline(

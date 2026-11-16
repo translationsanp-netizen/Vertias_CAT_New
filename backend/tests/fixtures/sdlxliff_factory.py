@@ -970,6 +970,62 @@ def delimiter_crossing_container_sdlxliff() -> bytes:
     )
 
 
+def bpt_in_g_closed_outside_sdlxliff() -> bytes:
+    """``bpt`` opened inside a ``g`` and closed *after* the ``g`` (reverse crossing).
+
+    Regression shape: the opener records container depth 1, the closer sees depth 0, and the
+    crossing diagnostic then indexed an empty container stack — an unhandled ``IndexError``.
+    """
+    return _container_unit(
+        "bpt-in-g-closed-outside",
+        '<g id="9" ctype="bold"><bpt id="1" ctype="bold">&lt;b&gt;</bpt>Text</g>'
+        '<ept id="1" ctype="bold">&lt;/b&gt;</ept>',
+        "",
+    )
+
+
+def bx_in_mrk_closed_outside_sdlxliff() -> bytes:
+    """``bx`` opened inside a non-segmentation ``mrk`` and closed after it."""
+    return _container_unit(
+        "bx-in-mrk-closed-outside",
+        '<mrk mtype="x-term" id="5"><bx id="2" ctype="link"/>link</mrk>'
+        '<ex id="2" ctype="link"/>',
+        "",
+    )
+
+
+def delimiter_in_sibling_container_sdlxliff() -> bytes:
+    """``bpt`` opened in one ``g`` and closed inside a *sibling* ``g`` (same depth)."""
+    return _container_unit(
+        "pair-across-siblings",
+        '<g id="1" ctype="bold"><bpt id="3" ctype="bold">&lt;b&gt;</bpt>a</g>'
+        '<g id="2" ctype="bold">b<ept id="3" ctype="bold">&lt;/b&gt;</ept></g>',
+        "",
+    )
+
+
+def bpt_ept_outside_containers_sdlxliff() -> bytes:
+    """Positive control: a matched ``bpt``/``ept`` pair entirely outside any container."""
+    return _container_unit(
+        "pair-outside-containers",
+        'see <bpt id="1" ctype="bold">&lt;b&gt;</bpt>bold<ept id="1" ctype="bold">'
+        "&lt;/b&gt;</ept> here",
+        "",
+    )
+
+
+def delimiters_in_nested_containers_sdlxliff() -> bytes:
+    """Positive control: matched pairs inside a ``g`` and inside a nested ``mrk``."""
+    return _container_unit(
+        "pairs-in-nested-containers",
+        '<g id="1" ctype="link">a<bpt id="2" ctype="bold">&lt;b&gt;</bpt>b'
+        '<ept id="2" ctype="bold">&lt;/b&gt;</ept>'
+        '<mrk mtype="x-term" id="3">c<it id="4" ctype="italic">&lt;i&gt;</it>d'
+        '<et id="4" ctype="italic">&lt;/i&gt;</et></mrk></g>',
+        "",
+    )
+
+
 def duplicated_inline_id_in_one_segment_sdlxliff() -> bytes:
     """One segment repeats the same code identity (``<g id="1">`` twice, different types)."""
     body = _file(
