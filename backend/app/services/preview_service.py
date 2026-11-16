@@ -210,6 +210,14 @@ def build_verified_document_preview(
             "Structure outside the segment marks is shown as preserved-but-not-editable; this is "
             "a bilingual working file, not a page-layout document."
         ),
+        "xliff2": (
+            "Tier 1 — Verified XLIFF 2.0 Bilingual Preview: Renders XLIFF 2.0 "
+            "<file>/<group>/<unit>/<segment>/<ignorable> structure, per-segment sources, "
+            "targets and core inline codes (cp, ph, pc, sc/ec, mrk, sm/em) from the "
+            "SHA-256-verified file. XLIFF 2.0 is a bilingual interchange container, not a "
+            "page-layout document: there is no visual page geometry to render, and optional "
+            "XLIFF 2.0 modules are shown as preserved-but-not-interpreted."
+        ),
         "po": (
             "Tier 1 — Verified Gettext Catalog Preview: Renders msgctxt/msgid identity, "
             "translator and extracted comments, source references, fuzzy/obsolete flags, "

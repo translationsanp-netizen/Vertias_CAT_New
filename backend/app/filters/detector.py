@@ -83,6 +83,7 @@ SUPPORTED_DOCUMENT_FORMATS: tuple[str, ...] = (
     "pot",
     "resx",
     "sdlxliff",
+    "xliff2",
 )
 
 FORMAT_MEDIA_TYPES: dict[str, str] = {
@@ -101,6 +102,9 @@ FORMAT_MEDIA_TYPES: dict[str, str] = {
     "pot": "text/x-gettext-translation-template; charset=utf-8",
     "resx": "application/x-dotnet-resx+xml; charset=utf-8",
     "sdlxliff": "application/x-sdlxliff+xml; charset=utf-8",
+    # XLIFF 2.0 shares the registered XLIFF media type; the format key keeps the version
+    # explicit so exports/deliveries are never mislabelled as XLIFF 1.2.
+    "xliff2": "application/xliff+xml",
 }
 
 FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
@@ -119,6 +123,7 @@ FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
     "pot": ".pot",
     "resx": ".resx",
     "sdlxliff": ".sdlxliff",
+    "xliff2": ".xlf",
 }
 
 EXTENSION_TO_FORMAT: dict[str, str] = {
@@ -723,6 +728,12 @@ def detect_and_validate_document(
             if isinstance(xliff_root.tag, str) and xliff_root.tag.startswith("{")
             else ""
         )
+        # OASIS XLIFF 2.0 shares the `.xlf`/`.xliff` extensions with 1.2, so the version is
+        # decided by the *validated root* (namespace + @version), never by the extension.
+        from app.filters.xliff2.dialect import XLIFF2_NS as _XLIFF2_NS
+
+        if root_ns == _XLIFF2_NS:
+            return _detect_xliff2_package(xliff_root, filename, xliff_raw)
         if root_ns != _XLIFF_NS:
             raise CatDomainError(
                 DiagnosticErrorCode.XLIFF_NAMESPACE_MISMATCH,
@@ -751,8 +762,9 @@ def detect_and_validate_document(
             raise CatDomainError(
                 DiagnosticErrorCode.UNSUPPORTED_FORMAT_V1,
                 (
-                    f"XLIFF version '{version or 'unknown'}' is not supported; "
-                    "VeritasCAT supports OASIS XLIFF 1.2 only."
+                    f"XLIFF version '{version or 'unknown'}' is not supported in the OASIS "
+                    "XLIFF 1.2 namespace; VeritasCAT supports OASIS XLIFF 1.2 and OASIS "
+                    "XLIFF 2.0 (which uses its own namespace and filter)."
                 ),
                 stage=ProcessingStage.INTERCHANGE_PARSE,
                 recovery_hint=(
@@ -912,4 +924,49 @@ def detect_and_validate_document(
         package_warnings=[],
         media_type=FORMAT_MEDIA_TYPES[fmt],
         canonical_extension=FORMAT_CANONICAL_EXTENSIONS[fmt],
+    )
+
+
+def _detect_xliff2_package(
+    root: object, filename: str, raw: bytes
+) -> DetectedDocumentPackage:
+    """Build the detection record for an OASIS XLIFF 2.0 document.
+
+    The root namespace/version decision has already been taken by
+    :func:`detect_and_validate_document`; this helper re-validates the root through the
+    dedicated 2.0 dialect module (version + mandatory ``srcLang``) so a 2.0-shaped file with
+    a foreign version fails closed instead of falling through to the 1.2 filter.
+    """
+    from app.filters.xliff2 import dialect as _xliff2_dialect
+
+    version = _xliff2_dialect.validate_root(root, filename)  # type: ignore[arg-type]
+    src_lang = str(root.get("srcLang") or "").strip()  # type: ignore[attr-defined]
+    trg_lang = str(root.get("trgLang") or "").strip()  # type: ignore[attr-defined]
+    return DetectedDocumentPackage(
+        detected_format="xliff2",
+        filter_id="xliff2-core-v1",
+        filter_version="1.0.0",
+        entry_names=[filename],
+        part_inventory=[
+            {
+                "part_name": filename,
+                "size_bytes": len(raw),
+                "compress_size": len(raw),
+                "content_type": FORMAT_MEDIA_TYPES["xliff2"],
+                "translatable": True,
+            }
+        ],
+        package_warnings=[
+            {
+                "code": "xliff2.dialect_detected",
+                "message": (
+                    "OASIS XLIFF 2.0 core document detected via root namespace "
+                    f"'{_xliff2_dialect.XLIFF2_NS}' and version=\"{version}\" "
+                    f"(srcLang '{src_lang}', trgLang '{trg_lang or '(unset)'}'). Optional "
+                    "XLIFF 2.0 modules are preserved but not interpreted."
+                ),
+            }
+        ],
+        media_type=FORMAT_MEDIA_TYPES["xliff2"],
+        canonical_extension=".xlf",
     )

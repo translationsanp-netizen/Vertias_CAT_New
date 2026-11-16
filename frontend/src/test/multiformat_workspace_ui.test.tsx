@@ -111,6 +111,12 @@ describe("Multi-Format Workspace, Preview, and Export UI", () => {
     expect(formatExportFormatLabel("sdlxliff")).toBe(
       "SDL Trados Studio Bilingual (.sdlxliff)"
     );
+    // OASIS XLIFF 2.0 shares the .xlf extension with 1.2 but is labelled honestly.
+    expect(SUPPORTED_SOURCE_ACCEPT).toContain(".xlf");
+    expect(resolveFormatExtension("xliff2")).toBe(".xlf");
+    expect(resolveFormatExtension(null, "bilingual_2.xlf")).toBe(".xlf");
+    expect(formatExportFormatLabel("xliff2")).toBe("XLIFF 2.0 (.xlf)");
+    expect(formatExportFormatLabel("xliff2")).not.toBe(formatExportFormatLabel("xliff12"));
 
     expect(resolveFormatExtension("docx")).toBe(".docx");
     expect(resolveFormatExtension("xlsx")).toBe(".xlsx");

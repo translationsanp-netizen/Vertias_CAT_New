@@ -300,6 +300,12 @@ class Settings(BaseSettings):
     # per-file trans-unit ceiling, both fail-closed with SDLXLIFF_LIMIT_EXCEEDED.
     max_sdlxliff_segments: int = 200_000
     max_sdlxliff_trans_units: int = 100_000
+    # Post-v1 OASIS XLIFF 2.0 specialist filter: per-file unit ceiling, total
+    # segment/ignorable ceiling and <group> nesting ceiling; all fail closed with
+    # XLIFF2_LIMIT_EXCEEDED.
+    max_xliff2_units: int = 100_000
+    max_xliff2_segments: int = 200_000
+    max_xliff2_group_depth: int = 32
 
     # Phase 5 Enterprise MT/LLM Gateway (Report §23.1–23.2)
     # The mock provider is always available (offline, credential-free). External

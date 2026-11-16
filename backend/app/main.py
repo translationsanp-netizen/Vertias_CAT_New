@@ -356,6 +356,7 @@ def create_app(
                     "pot",
                     "resx",
                     "sdlxliff",
+                    "xliff2",
                 ],
                 "pdf_extraction": ["pdf (native/ocr/hybrid -> pdf_translated_docx)"],
                 "interchange": [
@@ -364,6 +365,7 @@ def create_app(
                     "csv (glossary)",
                     "xliff (1.2 export)",
                     "sdlxliff (SDL Trados Studio bilingual)",
+                    "xliff2 (OASIS XLIFF 2.0 core, 2014)",
                 ],
             },
             "limits": {
