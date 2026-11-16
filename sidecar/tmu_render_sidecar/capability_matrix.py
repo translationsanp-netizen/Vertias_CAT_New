@@ -227,6 +227,29 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, VisualFormatCapability] = {
             "Tier-1 Verified SDLXLIFF Bilingual Preview remains available for Studio segments, per-segment state and preserved inline codes.",
         ),
     ),
+    "xliff2": VisualFormatCapability(
+        format="xliff2",
+        support_status="unsupported",
+        supported=False,
+        fidelity_tier=None,
+        libreoffice_component=None,
+        pdf_export_filter=None,
+        adapter_id=None,
+        canonical_extension=".xlf",
+        fidelity_label="Unsupported for Tier-2 Visual Rendering (Use Tier-1 Structural XLIFF 2.0 Preview)",
+        honest_explanation=(
+            "XLIFF 2.0 is a bilingual interchange container of units, segments and "
+            "ignorables, not a paginated document; LibreOffice has no meaningful page layout "
+            "to render from it."
+        ),
+        limitations=(
+            (
+                "Tier-1 Verified XLIFF 2.0 Bilingual Preview remains available for unit/segment "
+                "structure, states and inline codes; optional XLIFF 2.0 modules are preserved but "
+                "not interpreted."
+            ),
+        ),
+    ),
     "po": VisualFormatCapability(
         format="po",
         support_status="unsupported",

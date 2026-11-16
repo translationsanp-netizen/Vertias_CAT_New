@@ -71,7 +71,14 @@ def test_xliff_rejects_doctype_and_entities(tmp_path: Path) -> None:
     assert exc.value.stage == ProcessingStage.XML_PARSE
 
 
-def test_xliff_rejects_version_2_0(tmp_path: Path) -> None:
+def test_xliff_rejects_version_mismatch_in_1_2_namespace(tmp_path: Path) -> None:
+    """A 1.2-namespaced document declaring another version is still rejected.
+
+    XLIFF 2.0 is supported, but only through its own validated root
+    (namespace + version, see `tests/integration/test_xliff2_workflow.py`); an
+    XLIFF 1.2 namespace carrying `version="2.0"` is not a valid document of either
+    standard, so it stays rejected instead of being guessed into a filter.
+    """
     settings = _settings(tmp_path)
     path = _write(tmp_path, "v2.xlf", version2_xliff())
     with pytest.raises(CatDomainError) as exc:

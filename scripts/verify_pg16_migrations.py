@@ -5,7 +5,7 @@
 neither `TMU_CAT_TEST_POSTGRES_URL` nor `pgserver` is available. A green step that only
 skipped its tests would be a false claim of migration evidence, so this checker reads the
 JUnit XML produced by the run and fails on any skip, failure, empty run, or a missing
-migration-0020 test case.
+migration-0020/0021 test cases.
 
 Usage: verify_pg16_migrations.py <junit.xml> [required-test-substring ...]
 """
@@ -15,7 +15,10 @@ from __future__ import annotations
 import sys
 import xml.etree.ElementTree as ET
 
-DEFAULT_REQUIRED = "test_pg16_migration_0020_sdlxliff_constraint_and_downgrade_guard"
+DEFAULT_REQUIRED = (
+    "test_pg16_migration_0020_sdlxliff_constraint_and_downgrade_guard",
+    "test_pg16_migration_0021_xliff2_constraint_and_downgrade_guard",
+)
 
 
 def main(argv: list[str]) -> int:
@@ -49,7 +52,10 @@ def main(argv: list[str]) -> int:
         print(f"::error::Required PostgreSQL 16 test(s) did not run: {', '.join(missing)}")
         return 1
 
-    print("0020_sdlxliff_format migration evidence: present, executed and passing.")
+    print(
+        "0020_sdlxliff_format and 0021_xliff2_format migration evidence: present, executed "
+        "and passing."
+    )
     return 0
 
 

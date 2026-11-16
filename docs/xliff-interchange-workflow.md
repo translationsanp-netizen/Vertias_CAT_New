@@ -73,7 +73,10 @@ between them), `<ph>` (placeholder, inner text = protected text), `<x/>` (standa
 **Fail-closed:** any other inline element → `XLIFF_UNSUPPORTED_INLINE` (HTTP 400) with
 the element name and supported list — unknown vendor markup is never silently dropped.
 Unbalanced/mismatched codes and missing `<source>` → `XML_MALFORMED`.
-XLIFF 2.0 / SDLXLIFF / MXLIFF dialects → `UNSUPPORTED_FORMAT_V1` (§16.2 rule 1).
+XLIFF 1.x other than 1.2, SDLXLIFF / MXLIFF vendor dialects → `UNSUPPORTED_FORMAT_V1`
+(§16.2 rule 1). **XLIFF 2.0 is not routed here**: it has its own validated-root filter
+(`backend/app/filters/xliff2/`, `docs/xliff2-interchange-workflow.md`), and a 1.2-namespaced
+document that declares `version="2.0"` stays rejected instead of being guessed.
 
 **Metadata:** `<note>` preserved untouched; other unknown trans-unit children
 (e.g. `<alt-trans>`) preserved by the skeleton exporter and reported once per file
@@ -141,9 +144,11 @@ and none is fabricated.
 
 ## 8. Known limitations / deferred
 
-- Vendor dialects (SDLXLIFF, MXLIFF, MQXLIFF, TXLF, Across XLIFF) and XLIFF 2.x are
-  **not accepted** — fail closed with a re-export hint (Report §16.2 defers dialect
-  breadth); core OASIS 1.2 only.
+- Vendor dialects (SDLXLIFF, MXLIFF, MQXLIFF, TXLF, Across XLIFF) and XLIFF 2.1/2.2 are
+  **not accepted** by *this* filter — fail closed with a re-export hint (Report §16.2
+  defers dialect breadth); core OASIS 1.2 only. SDLXLIFF has its own filter, and OASIS
+  XLIFF **2.0** has its own filter (`docs/xliff2-interchange-workflow.md`); the two never
+  share parsing or export code.
 - One segment per trans-unit (no SRX re-splitting) — deliberate for interchange
   identity; very long units remain single segments.
 - `alt-trans` alternatives and unknown trans-unit metadata are preserved in the file

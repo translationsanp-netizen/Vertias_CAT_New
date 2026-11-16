@@ -179,7 +179,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0020_sdlxliff_format"
+            assert rev == "0021_xliff2_format"
 
             tables = set(inspect(conn).get_table_names())
             assert len(tables - {"alembic_version"}) == 46
@@ -271,7 +271,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0020_sdlxliff_format"
+            assert rev2 == "0021_xliff2_format"
             assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 46
     finally:
         engine3.dispose()
@@ -3851,3 +3851,189 @@ def _seed_sdlxliff_delivery_graph(
     session.add(delivery)
     session.commit()
     return {"delivery_id": delivery.id, "document_id": document.id}
+
+
+# ── Migration 0021 (OASIS XLIFF 2.0) on live PostgreSQL 16 ─────────────────
+
+
+def test_pg16_migration_0021_xliff2_constraint_and_downgrade_guard(
+    pg16_admin_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """0021 on live PG16: step-wise upgrade, the `xliff2` constraint, and the downgrade guard.
+
+    Proves on a real PostgreSQL 16 server (not SQLite, not a mock):
+    1. `0020_sdlxliff_format` does **not** accept `export_format='xliff2'`;
+    2. stepping to `0021_xliff2_format` adds exactly that value and nothing else changed
+       (`sdlxliff` and every earlier format survive the constraint rewrite);
+    3. an `xliff2` delivery row is accepted at 0021 while an unknown format is still rejected;
+    4. downgrading `0021 -> 0020` while such a row exists fails closed and mutates nothing;
+    5. after the row is gone the downgrade succeeds and `xliff2` is rejected again while
+       `sdlxliff` (introduced by 0020) is still accepted;
+    6. re-upgrading restores the constraint (chain remains reversible).
+    """
+    pg_url = _create_isolated_pg_database(pg16_admin_url, "mig0021")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    settings = Settings(
+        database_url=pg_url,
+        storage_root=tmp_path / "storage_0021",
+        storage_backend="local",
+    )
+
+    def _constraint_def(conn: object) -> str:
+        return str(
+            conn.execute(  # type: ignore[attr-defined]
+                text(
+                    "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                    "WHERE conname = 'ck_deliveries_format'"
+                )
+            ).scalar_one()
+        )
+
+    # 1. Stop at the revision immediately before the XLIFF 2.0 migration.
+    command.upgrade(cfg, "0020_sdlxliff_format")
+    engine = create_engine(pg_url, future=True)
+    try:
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0020_sdlxliff_format"
+            )
+            constraint_def = _constraint_def(conn)
+        assert "'xliff2'" not in constraint_def, constraint_def
+        assert "'sdlxliff'" in constraint_def and "'xliff12'" in constraint_def
+
+        # `xliff2` is genuinely rejected by the 0020 CHECK constraint on PG16.
+        with Session(engine) as session:
+            seeded = _seed_sdlxliff_delivery_graph(session, settings)
+        with pytest.raises(IntegrityError):
+            with Session(engine) as session:
+                session.execute(
+                    text(
+                        "UPDATE export_deliveries SET export_format = 'xliff2' "
+                        "WHERE id = :id"
+                    ),
+                    {"id": seeded["delivery_id"]},
+                )
+                session.commit()
+
+        # 2. Step to 0021 explicitly (not just `head`).
+        command.upgrade(cfg, "0021_xliff2_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0021_xliff2_format"
+            )
+            upgraded_def = _constraint_def(conn)
+        assert "'xliff2'" in upgraded_def, upgraded_def
+        for fmt in (
+            "docx",
+            "xlsx",
+            "pptx",
+            "html",
+            "xml",
+            "md",
+            "json",
+            "idml",
+            "yaml",
+            "po",
+            "pot",
+            "resx",
+            "pdf_translated_docx",
+            "xliff12",
+            "sdlxliff",
+        ):
+            assert f"'{fmt}'" in upgraded_def, (fmt, upgraded_def)
+
+        # 3. The constraint now accepts a real XLIFF 2.0 delivery record...
+        with Session(engine) as session:
+            session.execute(
+                text(
+                    "UPDATE export_deliveries SET export_format = 'xliff2' WHERE id = :id"
+                ),
+                {"id": seeded["delivery_id"]},
+            )
+            session.commit()
+            stored = session.execute(
+                text("SELECT export_format FROM export_deliveries WHERE id = :id"),
+                {"id": seeded["delivery_id"]},
+            ).scalar_one()
+        assert stored == "xliff2"
+        # ...while an unknown format is still refused (the constraint is not loosened).
+        with pytest.raises(IntegrityError):
+            with Session(engine) as session:
+                session.execute(
+                    text(
+                        "UPDATE export_deliveries SET export_format = 'xliff21' "
+                        "WHERE id = :id"
+                    ),
+                    {"id": seeded["delivery_id"]},
+                )
+                session.commit()
+
+        # 4. Downgrade must fail closed while an XLIFF 2.0 delivery is recorded.
+        with pytest.raises(RuntimeError, match="Refusing to downgrade migration 0021"):
+            command.downgrade(cfg, "0020_sdlxliff_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0021_xliff2_format"
+            )
+            assert "'xliff2'" in _constraint_def(conn)
+            assert (
+                conn.execute(
+                    text("SELECT export_format FROM export_deliveries WHERE id = :id"),
+                    {"id": seeded["delivery_id"]},
+                ).scalar_one()
+                == "xliff2"
+            )
+
+        # 5. Once no XLIFF 2.0 delivery remains, the downgrade is clean and re-narrows.
+        with Session(engine) as session:
+            session.execute(
+                text(
+                    "UPDATE export_deliveries SET export_format = 'sdlxliff' WHERE id = :id"
+                ),
+                {"id": seeded["delivery_id"]},
+            )
+            session.commit()
+        command.downgrade(cfg, "0020_sdlxliff_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0020_sdlxliff_format"
+            )
+            narrowed_def = _constraint_def(conn)
+        assert "'xliff2'" not in narrowed_def, narrowed_def
+        assert "'sdlxliff'" in narrowed_def, narrowed_def
+        with pytest.raises(IntegrityError):
+            with Session(engine) as session:
+                session.execute(
+                    text(
+                        "UPDATE export_deliveries SET export_format = 'xliff2' WHERE id = :id"
+                    ),
+                    {"id": seeded["delivery_id"]},
+                )
+                session.commit()
+
+        # 6. Re-upgrade restores the XLIFF 2.0 support.
+        command.upgrade(cfg, "0021_xliff2_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0021_xliff2_format"
+            )
+            assert "'xliff2'" in _constraint_def(conn)
+    finally:
+        engine.dispose()

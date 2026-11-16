@@ -234,7 +234,8 @@ export type NativeDocumentFormat =
   | "md"
   | "json"
   | "pdf"
-  | "sdlxliff";
+  | "sdlxliff"
+  | "xliff2";
 
 export type PdfExtractionMode = "auto" | "native" | "ocr" | "hybrid";
 export type PdfExtractionProvenance = "native" | "ocr" | "hybrid" | "unreadable";
@@ -249,7 +250,7 @@ export function resolveFormatExtension(
   const cleanFmt = (format || "").trim().toLowerCase();
   const lowerName = (filename || "").trim().toLowerCase();
 
-  if (cleanFmt === "xliff12" || cleanFmt === "xliff") return ".xlf";
+  if (cleanFmt === "xliff12" || cleanFmt === "xliff" || cleanFmt === "xliff2") return ".xlf";
   if (cleanFmt === "pdf" || cleanFmt === "pdf_translated_docx") return ".docx";
   if (cleanFmt === "xlsx") return ".xlsx";
   if (cleanFmt === "pptx") return ".pptx";
@@ -323,6 +324,8 @@ export function formatExportFormatLabel(format: string): string {
       return ".NET RESX Resources (.resx)";
     case "sdlxliff":
       return "SDL Trados Studio Bilingual (.sdlxliff)";
+    case "xliff2":
+      return "XLIFF 2.0 (.xlf)";
     case "xliff12":
       return "XLIFF 1.2 (.xlf)";
     default:

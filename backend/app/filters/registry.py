@@ -1,4 +1,4 @@
-"""Unified Multi-Format CAT Filter Registry (`docx`, `xlsx`, `pptx`, `html`, `xml`, `md`, `json`, `idml`, `xliff`, `yaml`, `po`, `pot`, `resx`).
+"""Unified Multi-Format CAT Filter Registry (`docx`, `xlsx`, `pptx`, `html`, `xml`, `md`, `json`, `pdf`, `idml`, `xliff`, `xliff2`, `yaml`, `po`, `pot`, `resx`, `sdlxliff`).
 
 Dispatches source document parsing and deterministic native reconstruction across all
 supported CAT formats while enforcing archive/UTF-8/XML security invariants.
@@ -138,6 +138,21 @@ def parse_document_package(
         from app.filters.sdlxliff.parser import parse_sdlxliff_document
 
         return parse_sdlxliff_document(
+            file_path,
+            filename,
+            source_locale=source_locale,
+            target_locale=target_locale,
+            segmentation_profile_version=segmentation_profile_version,
+            extraction_options=extraction_options,
+            settings=settings,
+        )
+    if fmt == "xliff2":
+        # OASIS XLIFF 2.0 is a dedicated filter: it shares the `.xlf`/`.xliff` extension
+        # with XLIFF 1.2 but not the document model, so it never routes through the 1.2
+        # filter, the SDLXLIFF filter or the 1.2 audit-exchange exporter.
+        from app.filters.xliff2.parser import parse_xliff2_document
+
+        return parse_xliff2_document(
             file_path,
             filename,
             source_locale=source_locale,
@@ -290,6 +305,16 @@ def reconstruct_document_package(
         from app.filters.sdlxliff.exporter import reconstruct_sdlxliff_document
 
         return reconstruct_sdlxliff_document(
+            source_path,
+            export_nodes,
+            filename=filename,
+            target_locale=target_locale,
+            settings=settings,
+        )
+    if fmt == "xliff2":
+        from app.filters.xliff2.exporter import reconstruct_xliff2_document
+
+        return reconstruct_xliff2_document(
             source_path,
             export_nodes,
             filename=filename,
