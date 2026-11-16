@@ -26,7 +26,7 @@ def main(argv: list[str]) -> int:
         print("usage: verify_pg16_migrations.py <junit.xml> [required-substring ...]")
         return 2
     report_path = argv[1]
-    required = argv[2:] or [DEFAULT_REQUIRED]
+    required = argv[2:] or list(DEFAULT_REQUIRED)
 
     try:
         root = ET.parse(report_path).getroot()
