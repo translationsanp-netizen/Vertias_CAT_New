@@ -83,6 +83,7 @@ SUPPORTED_DOCUMENT_FORMATS: tuple[str, ...] = (
     "pot",
     "resx",
     "sdlxliff",
+    "mqxliff",
     "xliff2",
 )
 
@@ -102,6 +103,9 @@ FORMAT_MEDIA_TYPES: dict[str, str] = {
     "pot": "text/x-gettext-translation-template; charset=utf-8",
     "resx": "application/x-dotnet-resx+xml; charset=utf-8",
     "sdlxliff": "application/x-sdlxliff+xml; charset=utf-8",
+    # memoQ bilingual exports are OASIS XLIFF 1.2 documents with a vendor namespace; the
+    # format key keeps them explicitly separate from plain XLIFF 1.2.
+    "mqxliff": "application/x-mqxliff+xml; charset=utf-8",
     # XLIFF 2.0 shares the registered XLIFF media type; the format key keeps the version
     # explicit so exports/deliveries are never mislabelled as XLIFF 1.2.
     "xliff2": "application/xliff+xml",
@@ -123,6 +127,7 @@ FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
     "pot": ".pot",
     "resx": ".resx",
     "sdlxliff": ".sdlxliff",
+    "mqxliff": ".mqxliff",
     "xliff2": ".xlf",
 }
 
@@ -146,6 +151,36 @@ EXTENSION_TO_FORMAT: dict[str, str] = {
     ".pot": "pot",
     ".resx": "resx",
     ".sdlxliff": "sdlxliff",
+    ".mqxliff": "mqxliff",
+}
+
+# Vendor bilingual extensions that VeritasCAT recognises but deliberately does not import.
+# Each one gets a precise, format-specific diagnostic instead of a generic "unsupported
+# format" message, because the user's next step differs per dialect.
+VENDOR_DIALECT_EXTENSION_HINTS: dict[str, dict[str, str]] = {
+    ".mqxlz": {
+        "code": "mqxliff_package",
+        "message": (
+            "'.mqxlz' is a compressed memoQ bilingual package (a ZIP holding "
+            "'document.mqxliff' plus 'skeleton.xml'), not an interchange document."
+        ),
+        "hint": (
+            "In memoQ, export the bilingual document as MQXLIFF ('Export bilingual' with the "
+            "XLIFF/MQXLIFF option) and upload the resulting '.mqxliff' file instead."
+        ),
+    },
+    ".mxliff": {
+        "code": "phrase_mxliff",
+        "message": (
+            "'.mxliff' is Phrase/Memsource MXLIFF, a different vendor dialect "
+            "('m:' namespace, 'm:status'/'m:confirmed'/'m:locked'), not memoQ MQXLIFF."
+        ),
+        "hint": (
+            "VeritasCAT does not support Phrase MXLIFF. Export the project as OASIS XLIFF "
+            "1.2/2.0 from Phrase and upload that '.xlf' file, or exchange memoQ bilingual "
+            "documents as '.mqxliff'."
+        ),
+    },
 }
 
 
@@ -405,6 +440,45 @@ def detect_and_validate_pptx(archive_path: Path, filename: str, settings: Settin
     )
 
 
+
+def _detect_mqxliff_package(
+    root: Any,
+    filename: str,
+    raw: bytes,
+    evidence: list[str],
+) -> DetectedDocumentPackage:
+    """Build the detected-package record for a validated memoQ MQXLIFF document."""
+    from app.filters.mqxliff.dialect import MQ_NS
+
+    return DetectedDocumentPackage(
+        detected_format="mqxliff",
+        filter_id="mqxliff-memoq-v1",
+        filter_version="1.0.0",
+        entry_names=[filename],
+        part_inventory=[
+            {
+                "part_name": filename,
+                "size_bytes": len(raw),
+                "compress_size": len(raw),
+                "content_type": FORMAT_MEDIA_TYPES["mqxliff"],
+                "translatable": True,
+            }
+        ],
+        package_warnings=[
+            {
+                "code": "mqxliff.dialect_detected",
+                "message": (
+                    "memoQ bilingual (MQXLIFF) detected via memoQ namespace "
+                    f"'{MQ_NS}' usage: {', '.join(evidence[:8])}."
+                ),
+                "evidence": evidence,
+            }
+        ],
+        media_type=FORMAT_MEDIA_TYPES["mqxliff"],
+        canonical_extension=".mqxliff",
+    )
+
+
 def detect_and_validate_document(
     file_path: Path,
     filename: str,
@@ -457,13 +531,28 @@ def detect_and_validate_document(
                 recovery_hint="Rename the file with a '.pdf' extension before uploading.",
                 diagnostics={"filename": filename, "extension": ext, "detected_signature": "pdf"},
             )
+        vendor_hint = VENDOR_DIALECT_EXTENSION_HINTS.get(ext)
+        if vendor_hint is not None:
+            raise CatDomainError(
+                DiagnosticErrorCode.MQXLIFF_PACKAGE_UNSUPPORTED,
+                f"Uploaded '{filename}': {vendor_hint['message']}",
+                stage=ProcessingStage.FORMAT_DETECT,
+                recovery_hint=vendor_hint["hint"],
+                diagnostics={
+                    "filename": filename,
+                    "extension": ext,
+                    "vendor_dialect": vendor_hint["code"],
+                    "reason": "unsupported_vendor_bilingual_container",
+                },
+            )
         raise CatDomainError(
             DiagnosticErrorCode.UNSUPPORTED_FORMAT_V1,
             f"File extension '{ext or '(none)'}' is not a supported CAT source document format.",
             stage=ProcessingStage.FORMAT_DETECT,
             recovery_hint=(
                 "Supported formats: .docx, .xlsx, .pptx, .html, .xml, .md, .json, .pdf, "
-                ".idml, .xlf, .xliff, .sdlxliff, .yml, .yaml, .po, .pot, and .resx."
+                ".idml, .xlf, .xliff, .sdlxliff, .mqxliff, .yml, .yaml, .po, .pot, and "
+                ".resx."
             ),
             diagnostics={
                 "filename": filename,
@@ -649,8 +738,28 @@ def detect_and_validate_document(
             canonical_extension=".idml",
         )
 
+    if fmt == "mqxliff":
+        # memoQ bilingual format: routed to its own filter, never to the generic XLIFF 1.2
+        # filter (one trans-unit per memoQ segment, memoQ state on the unit itself).
+        from app.filters.mqxliff import dialect as _mqxliff_dialect
+
+        _mq_text, _mq_bom, mq_raw = validate_utf8_text_document_safety(
+            file_path, filename, settings, check_html_dtd=False
+        )
+        if mq_raw.startswith(b"\xef\xbb\xbf"):
+            mq_raw = mq_raw[3:]
+        mq_root = safe_xml_fromstring(
+            mq_raw,
+            filename,
+            max_bytes=settings.max_single_xml_bytes,
+            max_depth=settings.max_xml_depth,
+        )
+        _mqxliff_dialect.validate_dialect_root(mq_root, filename)
+        return _detect_mqxliff_package(
+            mq_root, filename, mq_raw, _mqxliff_dialect.mq_evidence(mq_root)
+        )
+
     if fmt == "sdlxliff":
-        # SDL Trados Studio bilingual format: routed to its own filter, never to the
         # generic XLIFF 1.2 filter (segment identity lives in <mrk mtype="seg" mid="…">).
         from app.filters.sdlxliff import dialect as _sdlxliff_dialect
 
@@ -734,6 +843,19 @@ def detect_and_validate_document(
 
         if root_ns == _XLIFF2_NS:
             return _detect_xliff2_package(xliff_root, filename, xliff_raw)
+        # Report §16.2 rule 1: XLIFF is imported by *dialect* detection, not by extension.
+        # A memoQ MQXLIFF document saved as `.xlf`/`.xliff` carries memoQ namespace usage and
+        # must go to the memoQ filter; a plain XLIFF 1.2 file (including memoQ's own "plain
+        # XLIFF for other tools" export) carries none and keeps the generic path.
+        if root_ns == _XLIFF_NS:
+            from app.filters.mqxliff import dialect as _mq_dialect
+
+            mq_evidence = _mq_dialect.mq_evidence(xliff_root)
+            if mq_evidence:
+                _mq_dialect.validate_dialect_root(xliff_root, filename)
+                return _detect_mqxliff_package(
+                    xliff_root, filename, xliff_raw, mq_evidence
+                )
         if root_ns != _XLIFF_NS:
             raise CatDomainError(
                 DiagnosticErrorCode.XLIFF_NAMESPACE_MISMATCH,

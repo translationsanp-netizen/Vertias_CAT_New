@@ -179,7 +179,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0021_xliff2_format"
+            assert rev == "0022_mqxliff_format"
 
             tables = set(inspect(conn).get_table_names())
             assert len(tables - {"alembic_version"}) == 46
@@ -271,7 +271,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0021_xliff2_format"
+            assert rev2 == "0022_mqxliff_format"
             assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 46
     finally:
         engine3.dispose()
@@ -4035,5 +4035,197 @@ def test_pg16_migration_0021_xliff2_constraint_and_downgrade_guard(
                 == "0021_xliff2_format"
             )
             assert "'xliff2'" in _constraint_def(conn)
+    finally:
+        engine.dispose()
+
+
+def test_pg16_migration_0022_mqxliff_constraint_and_downgrade_guard(
+    pg16_admin_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """0022 on live PG16: step-wise upgrade, the `mqxliff` constraint, and the downgrade guard.
+
+    Proves on a real PostgreSQL 16 server (not SQLite, not a mock):
+    1. `0021_xliff2_format` does **not** accept `export_format='mqxliff'`;
+    2. stepping to `0022_mqxliff_format` adds exactly that value and every earlier format
+       (`xliff2` included) survives the constraint rewrite;
+    3. an `mqxliff` delivery row is accepted at 0022 while an unknown format is still
+       rejected, and `processing_jobs.ck_jobs_type` was not touched (the memoQ filter reuses
+       the generic `export_document` job type);
+    4. downgrading `0022 -> 0021` while such a row exists fails closed and mutates nothing;
+    5. after the row is gone the downgrade succeeds and `mqxliff` is rejected again while
+       `xliff2` (introduced by 0021) is still accepted;
+    6. re-upgrading restores the constraint (chain remains reversible).
+    """
+    pg_url = _create_isolated_pg_database(pg16_admin_url, "mig0022")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    settings = Settings(
+        database_url=pg_url,
+        storage_root=tmp_path / "storage_0022",
+        storage_backend="local",
+    )
+
+    def _constraint_def(conn: object, name: str = "ck_deliveries_format") -> str:
+        return str(
+            conn.execute(  # type: ignore[attr-defined]
+                text(
+                    "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                    "WHERE conname = :name"
+                ),
+                {"name": name},
+            ).scalar_one()
+        )
+
+    # 1. Stop at the revision immediately before the memoQ migration.
+    command.upgrade(cfg, "0021_xliff2_format")
+    engine = create_engine(pg_url, future=True)
+    try:
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0021_xliff2_format"
+            )
+            constraint_def = _constraint_def(conn)
+            jobs_def = _constraint_def(conn, "ck_jobs_type")
+        assert "'mqxliff'" not in constraint_def, constraint_def
+        assert "'xliff2'" in constraint_def and "'sdlxliff'" in constraint_def
+
+        # `mqxliff` is genuinely rejected by the 0021 CHECK constraint on PG16.
+        with Session(engine) as session:
+            seeded = _seed_sdlxliff_delivery_graph(session, settings)
+        with pytest.raises(IntegrityError):
+            with Session(engine) as session:
+                session.execute(
+                    text(
+                        "UPDATE export_deliveries SET export_format = 'mqxliff' "
+                        "WHERE id = :id"
+                    ),
+                    {"id": seeded["delivery_id"]},
+                )
+                session.commit()
+
+        # 2. Step to 0022 explicitly (not just `head`).
+        command.upgrade(cfg, "0022_mqxliff_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0022_mqxliff_format"
+            )
+            upgraded_def = _constraint_def(conn)
+            upgraded_jobs_def = _constraint_def(conn, "ck_jobs_type")
+        assert "'mqxliff'" in upgraded_def, upgraded_def
+        for fmt in (
+            "docx",
+            "xlsx",
+            "pptx",
+            "html",
+            "xml",
+            "md",
+            "json",
+            "idml",
+            "yaml",
+            "po",
+            "pot",
+            "resx",
+            "pdf_translated_docx",
+            "xliff12",
+            "sdlxliff",
+            "xliff2",
+        ):
+            assert f"'{fmt}'" in upgraded_def, (fmt, upgraded_def)
+        # The memoQ workflow reuses the existing export job type: no job-schema change.
+        assert upgraded_jobs_def == jobs_def
+
+        # 3. The constraint now accepts a real memoQ delivery record...
+        with Session(engine) as session:
+            session.execute(
+                text(
+                    "UPDATE export_deliveries SET export_format = 'mqxliff' WHERE id = :id"
+                ),
+                {"id": seeded["delivery_id"]},
+            )
+            session.commit()
+            stored = session.execute(
+                text("SELECT export_format FROM export_deliveries WHERE id = :id"),
+                {"id": seeded["delivery_id"]},
+            ).scalar_one()
+        assert stored == "mqxliff"
+        # ...while an unknown format is still refused (the constraint is not loosened).
+        with pytest.raises(IntegrityError):
+            with Session(engine) as session:
+                session.execute(
+                    text(
+                        "UPDATE export_deliveries SET export_format = 'mqxliff2' "
+                        "WHERE id = :id"
+                    ),
+                    {"id": seeded["delivery_id"]},
+                )
+                session.commit()
+
+        # 4. Downgrade must fail closed while a memoQ delivery is recorded.
+        with pytest.raises(RuntimeError, match="Refusing to downgrade migration 0022"):
+            command.downgrade(cfg, "0021_xliff2_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0022_mqxliff_format"
+            )
+            assert "'mqxliff'" in _constraint_def(conn)
+            assert (
+                conn.execute(
+                    text("SELECT export_format FROM export_deliveries WHERE id = :id"),
+                    {"id": seeded["delivery_id"]},
+                ).scalar_one()
+                == "mqxliff"
+            )
+
+        # 5. Once no memoQ delivery remains, the downgrade is clean and re-narrows.
+        with Session(engine) as session:
+            session.execute(
+                text(
+                    "UPDATE export_deliveries SET export_format = 'xliff2' WHERE id = :id"
+                ),
+                {"id": seeded["delivery_id"]},
+            )
+            session.commit()
+        command.downgrade(cfg, "0021_xliff2_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0021_xliff2_format"
+            )
+            narrowed_def = _constraint_def(conn)
+        assert "'mqxliff'" not in narrowed_def, narrowed_def
+        assert "'xliff2'" in narrowed_def and "'sdlxliff'" in narrowed_def
+        with pytest.raises(IntegrityError):
+            with Session(engine) as session:
+                session.execute(
+                    text(
+                        "UPDATE export_deliveries SET export_format = 'mqxliff' "
+                        "WHERE id = :id"
+                    ),
+                    {"id": seeded["delivery_id"]},
+                )
+                session.commit()
+
+        # 6. Re-upgrade restores the memoQ support.
+        command.upgrade(cfg, "0022_mqxliff_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0022_mqxliff_format"
+            )
+            assert "'mqxliff'" in _constraint_def(conn)
     finally:
         engine.dispose()

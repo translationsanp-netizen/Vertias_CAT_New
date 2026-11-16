@@ -388,8 +388,15 @@ def safe_xml_fromstring(
     *,
     max_bytes: int = 25 * 1024 * 1024,
     max_depth: int = 256,
+    strip_cdata: bool = True,
 ) -> etree._Element:
-    """Parse XML with XXE, DTD, entity expansion, network, and depth guards."""
+    """Parse XML with XXE, DTD, entity expansion, network, and depth guards.
+
+    ``strip_cdata=False`` keeps CDATA sections as ``CDATA`` nodes so a re-serialization
+    re-emits them as CDATA instead of escaping their markup into text. Only formats whose
+    payload is *defined* as CDATA-embedded XML need it (memoQ ``mq:details``); every other
+    caller keeps the historical default.
+    """
     if len(xml_bytes) > max_bytes:
         raise CatDomainError(
             DiagnosticErrorCode.XML_PART_TOO_LARGE,
@@ -416,6 +423,7 @@ def safe_xml_fromstring(
         huge_tree=False,
         collect_ids=False,
         remove_pis=False,
+        strip_cdata=strip_cdata,
     )
     try:
         root = etree.fromstring(xml_bytes, parser=parser)
