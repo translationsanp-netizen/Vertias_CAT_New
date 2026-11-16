@@ -13,10 +13,27 @@ Hard boundaries (deliberate, documented in ``docs/phase5-mt-llm-gateway.md``):
   installation. It is imported lazily on first use; when it is missing the adapter
   reports itself as unavailable/disabled instead of failing application startup.
   Install it only where you want local MT: ``pip install -e 'backend[argos]'``.
+- **One model directory for discovery *and* inference.** A configured
+  ``TMU_CAT_MT_ARGOS_PACKAGES_DIR`` is applied to the engine's own settings
+  (``package_data_dir``/``package_dirs``) before the engine is imported, so the
+  catalog scan and ``get_installed_languages()`` read the same directory. The
+  engine's language cache is cleared whenever the discovered package set changes or
+  ``refresh()`` is called. With no custom directory the engine's default behavior
+  (``ARGOS_PACKAGES_DIR`` or the XDG data directory) is preserved untouched.
 - **No network.** The adapter never imports ``argostranslate.apis`` (the HTTP
   client), never calls ``update_package_index``/``get_available_packages`` and
   never calls ``install_from_path``/``install_from_url``. Model discovery reads the
   local package directory only; provisioning models is an explicit operator action.
+  Because the engine itself is not offline-safe by default, the adapter additionally
+  refuses (a) engine configurations whose own code paths use the network
+  (``model_provider`` != OPENNMT; ``chunk_type=SPACY``, which downloads a spaCy model
+  at import; ``chunk_type=STANZA`` and the stanza default of 1.9.x/1.10.x, where
+  ``stanza.Pipeline`` always refetches its ``resources.json`` over HTTP) and (b)
+  installed models that do not bundle a usable MiniSBD sentence-boundary model —
+  Argos would otherwise download one on first use. Those cases fail closed with a
+  typed ``engine_configuration_unsupported`` /
+  ``sentence_splitting_resource_missing`` non-retryable error and are never served by
+  a network fetch.
 - **No fabricated language coverage.** Supported pairs are derived from the models
   that are actually installed. An installed ``en->fa`` model does not imply
   ``en->prs``, ``en->ps`` or any other pair, and nothing is advertised for
@@ -40,6 +57,7 @@ from __future__ import annotations
 import importlib
 import importlib.metadata
 import logging
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -140,38 +158,289 @@ class ArgosRuntime(Protocol):
     def translate(self, text: str, *, from_code: str, to_code: str) -> str:
         """Translate ``text`` with one locally installed model (never via the network)."""
 
+    def invalidate_caches(self) -> None:
+        """Drop any engine-side language/route cache (called after re-provisioning)."""
+
 
 class ArgosRuntimeUnavailable(RuntimeError):
     """The optional ``argostranslate`` dependency cannot be imported."""
 
 
+class ArgosOfflineGuardError(RuntimeError):
+    """The engine would have to leave the machine (or is configured to). Fail closed.
+
+    ``reason`` is a stable machine token used in typed provider diagnostics:
+    ``engine_configuration_unsupported`` (the engine is configured for a network model
+    provider, or for a sentence splitter that always touches the network / cannot serve
+    a translation) or ``sentence_splitting_resource_missing`` (no locally installed
+    sentence-boundary resource, so the engine would download one on first use).
+    """
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+# The engine keeps its package directory in process-global settings. This snapshot
+# records the *original* (environment/XDG default) value so a runtime without a
+# configured directory keeps Argos's default behavior even if another runtime in the
+# same process applied a custom directory earlier (production runs one adapter per
+# process; this matters for correctness and for tests).
+_ENGINE_DEFAULTS: dict[str, Any] | None = None
+_ENGINE_LOCK = threading.Lock()
+
+
 class ArgosPythonRuntime:
     """Default runtime: the real ``argostranslate`` package, imported lazily.
 
-    Only two engine entry points are used: ``package.get_installed_packages`` (a
-    local directory scan) and ``translate.get_translation_from_codes`` +
-    ``ITranslation.translate`` (in-process inference). Everything that could touch
-    the network — ``update_package_index``, ``get_available_packages``,
-    ``install_from_path``, ``install_from_url``, ``argostranslate.apis`` — is
-    deliberately never referenced.
+    Verified engine contract (argostranslate 1.9.6 – 1.11.0):
+
+    * ``package.get_installed_packages(path: Path = None)`` — with ``path=None`` it
+      scans ``settings.package_dirs``; an explicit ``path`` is treated as an
+      *iterable of directories* in every pinned version (1.9.6 and 1.11.0 alike), so a
+      bare ``Path`` raises ``TypeError``. The adapter therefore **never passes a
+      path** and configures the engine's package directory itself, which keeps
+      discovery and inference on the *same* directory.
+    * ``translate.get_installed_languages()`` resolves models from
+      ``settings.package_dirs`` only, and caches the result: ``functools.lru_cache``
+      in 1.10+/1.11 plus a module-global ``installed_translates`` list that is reused
+      per ``"<from>-<to>"`` key in every version. The adapter applies the configured
+      directory to those settings and clears *both* caches whenever the discovered
+      package set changes (provisioning/removal) or ``refresh()`` is called, so
+      inference can never resolve a model from a different directory or from a stale
+      language/translation list.
+    * Sentence-boundary resources are acquired lazily and are **not** offline-safe:
+      ``stanza.Pipeline`` is built without a ``download_method`` (so stanza's default
+      refetches ``resources.json`` over HTTP even when the data is on disk), and
+      1.11.x's ``MiniSBDSentencizer`` downloads a language model through
+      ``minisbd.models.get_model_file()`` when the package bundles no
+      ``minisbd/*.onnx``. Only a packaged MiniSBD model (1.11.x) or a locally
+      installed ``sbd`` model (1.9.x/1.10.x with stanza disabled) is served; anything
+      else is refused before a sentencizer is built.
+    * ``settings.model_provider`` may be switched to a network backend
+      (``libretranslate``/``openai``), in which case ``get_installed_languages()``
+      itself performs HTTP calls. ``chunk_type=SPACY`` downloads a spaCy model at
+      *import* of ``argostranslate.sbd``; ``chunk_type=STANZA`` always refetches
+      stanza resources; ``chunk_type=NONE`` leaves the engine unable to serve any
+      package. All of these are rejected before their code paths can run.
+
+    Nothing here calls ``update_package_index``/``get_available_packages``/
+    ``install_from_*``/``argostranslate.apis``/``argostranslate.networking``.
     """
 
     def __init__(self, packages_dir: str = "") -> None:
         self._packages_dir = packages_dir.strip()
+        self._applied_dir = ""
+        self._package_signature: tuple[tuple[str, str, str], ...] = ()
 
-    def _modules(self) -> tuple[Any, Any]:
+    # -- module access & configuration ---------------------------------------
+
+    def _settings(self) -> Any:
         try:
-            package_module = importlib.import_module("argostranslate.package")
-            translate_module = importlib.import_module("argostranslate.translate")
+            settings = importlib.import_module("argostranslate.settings")
         except Exception as exc:  # noqa: BLE001 - any engine import failure disables the adapter
             raise ArgosRuntimeUnavailable(type(exc).__name__) from None
-        return package_module, translate_module
+        self._apply_packages_dir(settings)
+        self._guard_configuration(settings)
+        return settings
+
+    @staticmethod
+    def _engine_defaults(settings: Any) -> dict[str, Any]:
+        """Snapshot the engine's environment-derived defaults exactly once."""
+        global _ENGINE_DEFAULTS
+        with _ENGINE_LOCK:
+            if _ENGINE_DEFAULTS is None:
+                _ENGINE_DEFAULTS = {
+                    "package_data_dir": getattr(settings, "package_data_dir", None),
+                    "package_dirs": list(getattr(settings, "package_dirs", []) or []),
+                }
+            return _ENGINE_DEFAULTS
+
+    def _apply_packages_dir(self, settings: Any) -> None:
+        """Point the *engine* at the configured directory (discovery **and** inference).
+
+        ``get_installed_packages(path=None)`` and ``get_installed_languages()`` both
+        read ``settings.package_dirs``, which is why the directory is applied there
+        instead of being passed to the discovery call (an explicit ``path`` is treated
+        as an iterable of directories in every pinned version, so a bare ``Path`` is
+        not portable). With no configured directory the snapshot of the engine's
+        original defaults is restored.
+        """
+        defaults = self._engine_defaults(settings)
+        if self._packages_dir:
+            target_dir: Any = Path(self._packages_dir)
+            desired_dirs: list[Any] = [target_dir]
+        else:
+            target_dir = defaults["package_data_dir"]
+            desired_dirs = list(defaults["package_dirs"])
+        if (
+            self._applied_dir == self._packages_dir
+            and getattr(settings, "package_data_dir", None) == target_dir
+            and list(getattr(settings, "package_dirs", []) or []) == desired_dirs
+        ):
+            return
+        # These are exactly the attributes the engine reads in
+        # ``get_installed_packages(path=None)`` and ``get_installed_languages()``.
+        settings.package_data_dir = target_dir
+        settings.package_dirs = desired_dirs
+        self._applied_dir = self._packages_dir
+        self._package_signature = ()
+        self.invalidate_caches()
+
+    def _guard_configuration(self, settings: Any) -> None:
+        """Refuse engine configurations whose *own* code paths use the network.
+
+        Verified against the pinned engine sources:
+
+        * ``model_provider`` other than ``OPENNMT`` makes
+          ``translate.get_installed_languages()`` build LIBRETRANSLATE/OPENAI
+          translations that perform HTTP calls.
+        * 1.11.x: ``chunk_type == SPACY`` imports ``argostranslate.sbd`` which calls
+          ``argostranslate.networking.cache_spacy()`` (``spacy.cli.download``) at
+          import; ``chunk_type == STANZA`` builds ``stanza.Pipeline`` whose default
+          ``download_method`` refetches ``resources.json`` over HTTP even when the
+          data is on disk; ``chunk_type == NONE`` leaves ``Sentencizer`` unset so the
+          engine raises ``NotImplementedError`` and serves no package at all.
+        * 1.9.x/1.10.x have no ``ChunkType``: ``translate.apply_packaged_translation``
+          builds ``stanza.Pipeline`` whenever ``settings.stanza_available`` is truthy,
+          which is the engine default (``ARGOS_STANZA_AVAILABLE`` unset) — the same
+          unconditional network fetch.
+        """
+        model_provider = getattr(settings, "model_provider", None)
+        opennmt = getattr(getattr(settings, "ModelProvider", None), "OPENNMT", None)
+        if (
+            opennmt is not None
+            and model_provider is not None
+            and model_provider != opennmt
+        ):
+            raise ArgosOfflineGuardError(
+                "engine_configuration_unsupported",
+                "The installed Argos engine is configured for a network model "
+                "provider; only the local OPENNMT provider is supported offline.",
+            )
+        chunk_type_cls = getattr(settings, "ChunkType", None)
+        if chunk_type_cls is None:
+            # 1.9.x / 1.10.x: only ``stanza_available`` selects a splitter.
+            if bool(getattr(settings, "stanza_available", False)):
+                raise ArgosOfflineGuardError(
+                    "engine_configuration_unsupported",
+                    "This Argos engine version always refreshes stanza's "
+                    "sentence-splitting resources over the network when "
+                    "ARGOS_STANZA_AVAILABLE is not disabled; only offline sentence "
+                    "splitting is supported.",
+                )
+            return
+        chunk_name = getattr(getattr(settings, "chunk_type", None), "name", "")
+        if chunk_name == "SPACY":
+            raise ArgosOfflineGuardError(
+                "engine_configuration_unsupported",
+                "The installed Argos engine is configured with the spaCy sentence "
+                "splitter, which downloads a spaCy model at import time.",
+            )
+        if chunk_name == "STANZA":
+            raise ArgosOfflineGuardError(
+                "engine_configuration_unsupported",
+                "The installed Argos engine is configured with the stanza sentence "
+                "splitter, which always refreshes stanza's resources over the network.",
+            )
+        if chunk_name == "NONE":
+            raise ArgosOfflineGuardError(
+                "engine_configuration_unsupported",
+                "The installed Argos engine cannot serve translations with sentence "
+                "splitting disabled (chunk_type=NONE).",
+            )
+
+    def _package_module(self) -> Any:
+        self._settings()  # configuration guard must run before any engine I/O path
+        try:
+            return importlib.import_module("argostranslate.package")
+        except Exception as exc:  # noqa: BLE001 - any engine import failure disables the adapter
+            raise ArgosRuntimeUnavailable(type(exc).__name__) from None
+
+    def _translate_module(self) -> Any:
+        self._settings()  # guard before importing sbd (SPACY downloads at import)
+        try:
+            return importlib.import_module("argostranslate.translate")
+        except Exception as exc:  # noqa: BLE001 - any engine import failure disables the adapter
+            raise ArgosRuntimeUnavailable(type(exc).__name__) from None
+
+    # -- cache handling -------------------------------------------------------
+
+    def invalidate_caches(self) -> None:
+        """Drop the engine's cached language/translation resolution state.
+
+        Two different caches exist in the pinned range and both must be dropped, or a
+        provisioned/replaced/removed model can still be resolved from the previous
+        state:
+
+        * ``translate.get_installed_languages`` — ``functools.lru_cache``-wrapped in
+          1.10+/1.11 (cleared through ``cache_clear``); plain function in 1.9.6.
+        * ``translate.installed_translates`` — a module-global list present in *all*
+          versions. ``get_installed_languages`` reuses an entry by
+          ``"<from>-<to>"`` key instead of rebuilding it, so a replaced package keeps
+          serving the old ``PackageTranslation`` (and, after a removal, a path that no
+          longer exists) unless this list is emptied too.
+        """
+        translate_module = sys.modules.get("argostranslate.translate")
+        clear = getattr(
+            getattr(translate_module, "get_installed_languages", None),
+            "cache_clear",
+            None,
+        )
+        if callable(clear):
+            clear()
+        installed = getattr(translate_module, "installed_translates", None)
+        if isinstance(installed, list) and installed:
+            installed.clear()
+        self._package_signature = ()
+
+    def _packages(self) -> list[Any]:
+        """Installed ``Package`` objects from the configured directory (no path arg)."""
+        package_module = self._package_module()
+        resolver = getattr(package_module, "get_installed_packages", None)
+        if not callable(resolver):  # pragma: no cover - defensive
+            raise ArgosRuntimeUnavailable("get_installed_packages is missing")
+        # ``path=None`` => the engine's own ``settings.package_dirs``, which
+        # ``_settings()`` has pointed at the configured directory. Passing an explicit
+        # path is NOT portable: it is treated as an iterable of directories in every
+        # pinned version, so a bare ``Path`` raises ``TypeError``.
+        raw = list(resolver() or [])
+        signature = tuple(
+            sorted(
+                (
+                    str(getattr(p, "from_code", "")),
+                    str(getattr(p, "to_code", "")),
+                    str(getattr(p, "package_path", "")),
+                )
+                for p in raw
+            )
+        )
+        if signature != self._package_signature:
+            # Models were provisioned/removed since the last call: the engine's
+            # cached language list would otherwise be stale.
+            self.invalidate_caches()
+            self._package_signature = signature
+        return raw
+
+    # -- contract -------------------------------------------------------------
 
     def availability(self) -> tuple[bool, str]:
         try:
-            self._modules()
+            self._packages()
         except ArgosRuntimeUnavailable as exc:
             return False, f"argostranslate is not installed ({exc})."
+        except ArgosOfflineGuardError as exc:
+            return (
+                False,
+                f"Argos engine configuration is not offline-safe ({exc.reason}).",
+            )
+        except OSError as exc:
+            # A configured directory that is missing/unreadable must not break the
+            # catalog; report it as unavailable without leaking the path.
+            return (
+                False,
+                f"Argos model directory is not readable ({type(exc).__name__}).",
+            )
         version = _resolved_version()
         return True, (
             f"argostranslate {version} is installed (offline, local models only)."
@@ -180,15 +449,8 @@ class ArgosPythonRuntime:
         )
 
     def installed_packages(self) -> list[ArgosPackageRecord]:
-        package_module, _translate_module = self._modules()
-        resolver = getattr(package_module, "get_installed_packages", None)
-        if not callable(resolver):  # pragma: no cover - defensive
-            raise ArgosRuntimeUnavailable("get_installed_packages is missing")
-        # Local directory scan only. An explicit directory is used when configured,
-        # otherwise the engine's own default (a local data directory).
-        raw = resolver(Path(self._packages_dir)) if self._packages_dir else resolver()
         records: list[ArgosPackageRecord] = []
-        for item in raw or ():
+        for item in self._packages():
             if str(getattr(item, "type", "translate")) != "translate":
                 continue
             records.append(
@@ -202,8 +464,82 @@ class ArgosPythonRuntime:
             )
         return records
 
+    @staticmethod
+    def _local_sbd_model(pkg: Any) -> Path | None:
+        """Return the packaged MiniSBD ``.onnx`` the engine would load, if any.
+
+        1.11.x ``MiniSBDSentencizer`` only uses a packaged model when
+        ``<package>/minisbd`` contains a ``.onnx`` file. Otherwise it resolves a
+        language model through ``minisbd.models.get_model_file()``, which downloads
+        it into the MiniSBD cache on first use (``urllib.request.urlretrieve``).
+        """
+        sbd_dir = Path(str(getattr(pkg, "package_path", "") or "")) / "minisbd"
+        try:
+            for candidate in sorted(sbd_dir.iterdir()):
+                if candidate.suffix == ".onnx" and candidate.is_file():
+                    return candidate
+        except OSError:
+            return None
+        return None
+
+    def _assert_local_sentence_splitting(
+        self, pkg: Any, settings: Any, packages: list[Any]
+    ) -> None:
+        """Refuse a model whose sentence splitter would have to be downloaded.
+
+        Verified against the pinned engine sources:
+
+        * 1.11.x picks the sentencizer in ``PackageTranslation.__init__``. Only a
+          packaged MiniSBD model is local: a ``stanza``/``spacy``-only package or a
+          package with no ``minisbd/*.onnx`` falls through to a MiniSBD model
+          download, and ``StanzaSentencizer`` always refetches stanza's
+          ``resources.json`` over HTTP.
+        * 1.9.x/1.10.x (no ``packaged_sbd_path``) build ``stanza.Pipeline`` when
+          ``stanza_available`` is truthy (rejected in ``_guard_configuration``) and
+          otherwise translate through an installed ``sbd`` model package, which is
+          local.
+        """
+        if hasattr(pkg, "packaged_sbd_path"):  # 1.11.x ``Package`` shape
+            packaged = getattr(pkg, "packaged_sbd_path", None)
+            if (
+                packaged is None
+                or Path(str(packaged)).name != "minisbd"
+                or self._local_sbd_model(pkg) is None
+            ):
+                raise ArgosOfflineGuardError(
+                    "sentence_splitting_resource_missing",
+                    "The installed Argos model does not bundle a usable MiniSBD "
+                    "sentence-boundary model; the engine would download one, so "
+                    "translation is refused.",
+                )
+            return
+        # 1.9.x/1.10.x ``Package`` shape: ``stanza_available`` is already rejected,
+        # so the engine needs a locally installed ``sbd`` model package.
+        if not any(
+            str(getattr(item, "type", "translate")) == "sbd" for item in packages
+        ):
+            raise ArgosOfflineGuardError(
+                "sentence_splitting_resource_missing",
+                "No local Argos sentence-boundary (sbd) model is installed; the "
+                "engine would download one, so translation is refused.",
+            )
+
     def translate(self, text: str, *, from_code: str, to_code: str) -> str:
-        _package_module, translate_module = self._modules()
+        all_packages = self._packages()
+        packages = [
+            p
+            for p in all_packages
+            if str(getattr(p, "type", "translate")) == "translate"
+            and _norm_code(getattr(p, "from_code", "")) == from_code
+            and _norm_code(getattr(p, "to_code", "")) == to_code
+        ]
+        if not packages:
+            raise LookupError("no installed route")
+        # Fail closed BEFORE the engine builds a translator/sentencizer.
+        self._assert_local_sentence_splitting(
+            packages[0], self._settings(), all_packages
+        )
+        translate_module = self._translate_module()
         resolver = getattr(translate_module, "get_translation_from_codes", None)
         if not callable(resolver):  # pragma: no cover - defensive
             raise ArgosRuntimeUnavailable("get_translation_from_codes is missing")
@@ -316,7 +652,19 @@ class ArgosTranslateProvider(MtProviderAdapter):
     # -- local discovery -------------------------------------------------------
 
     def refresh(self) -> None:
-        """Drop the cached discovery result (used after operator re-provisioning)."""
+        """Drop cached discovery *and* engine-side language/translation state.
+
+        Operators re-provision models out-of-band; after that this adapter's snapshot
+        and both engine caches (``get_installed_languages``'s ``lru_cache`` and the
+        module-global ``installed_translates`` list) must be dropped, otherwise
+        inference could keep resolving a stale language list or a replaced package.
+        """
+        invalidate = getattr(self._runtime, "invalidate_caches", None)
+        if callable(invalidate):
+            try:
+                invalidate()
+            except Exception:  # noqa: BLE001 - cache clearing must never break the catalog
+                logger.warning("Argos runtime cache invalidation failed")
         with self._lock:
             self._snapshot_cache = None
             self._snapshot_at = 0.0
@@ -347,6 +695,14 @@ class ArgosTranslateProvider(MtProviderAdapter):
             )
         try:
             available, detail = self._runtime.availability()
+        except ArgosOfflineGuardError as exc:
+            # The installed engine is configured in a way that would use the network.
+            return _Snapshot(
+                available=False,
+                packages=(),
+                detail=f"Argos engine configuration is not offline-safe ({exc.reason}).",
+                version="",
+            )
         except Exception as exc:  # noqa: BLE001 - never crash the catalog / request path
             return _Snapshot(
                 available=False,
@@ -709,6 +1065,19 @@ class ArgosTranslateProvider(MtProviderAdapter):
                     )
         except MtProviderError:
             raise
+        except ArgosOfflineGuardError as exc:
+            # The engine would have to download something (sentence splitter) or is
+            # configured for a network backend: refuse, never fetch.
+            raise self._error(
+                MtErrorKind.PROVIDER_ERROR,
+                (
+                    "Argos Translate cannot translate offline with the installed "
+                    "model/configuration; nothing was downloaded."
+                ),
+                reason=exc.reason,
+                source_code=route.source_code,
+                target_code=route.target_code,
+            ) from None
         except (LookupError, AttributeError):
             # ``LookupError`` is raised by the default runtime when no route exists;
             # ``AttributeError`` is what the engine raises for a missing language.

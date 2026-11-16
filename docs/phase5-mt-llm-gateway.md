@@ -114,6 +114,46 @@ limiting and fallback policy. No gateway code path was redesigned.
 - Discovery results are cached for 30 s (`refresh()` clears them) so a catalog render does
   not stat the model directory for every request.
 
+**Model directory: one directory for discovery *and* inference.**
+
+| Situation | Behaviour (verified against the pinned engine sources) |
+| --- | --- |
+| `TMU_CAT_MT_ARGOS_PACKAGES_DIR` set | The runtime applies that directory to the engine's **own** settings (`settings.package_data_dir` *and* `settings.package_dirs`) before any engine module is used, then calls `get_installed_packages()` **without an argument** and lets `get_installed_languages()` resolve inference from the same settings. The catalog and the translator therefore read exactly the same directory — a custom directory is never used only for reporting. Models that exist only in the engine's default directory are not advertised and cannot be resolved. |
+| Not set | Nothing is applied: the engine's own default (`ARGOS_PACKAGES_DIR`, else `~/.local/share/argos-translate/packages`) stays in force. The original value is snapshotted on first use and restored if a runtime without a custom directory is created later in the same process. |
+| `get_installed_packages(path)` argument | Never used. In 1.9.6 **and** 1.11.0 the argument is an *iterable of directories* (`for directory in packages_path`), so a bare `Path` raises `TypeError`; only `path=None` (⇒ `settings.package_dirs`) is portable across the pinned range. |
+| Engine language cache | Cleared whenever the discovered-package signature changes (provisioning/removal) and on `refresh()`. Two caches exist: `translate.get_installed_languages` (`lru_cache` in 1.10+/1.11, plain function in 1.9.6) **and** the module-global `translate.installed_translates` list, which `get_installed_languages()` reuses per `"<from>-<to>"` key in every version. Clearing only the `lru_cache` (what the engine's own `install_from_path`/`uninstall` do) would keep serving a replaced or removed model, so the adapter empties both. |
+| Directory missing/unreadable | Reported as `available=false` (“Argos model directory is not readable”) instead of raising; the catalog and the other providers keep working. |
+
+**Offline guarantee — proven against the real engine, not assumed.**
+
+The engine is *not* offline-safe by default. Every network-capable path reachable from
+discovery, warm-up or translation was identified in the pinned sources and is either
+unused or refused up front:
+
+| Network-capable path | Where it lives (pinned engine) | How it is prevented |
+| --- | --- | --- |
+| Package index refresh / model download / install | `package.update_package_index`, `AvailablePackage.download`, `install_from_path`, `install_from_url`, `networking.get` | Never called: discovery uses only `get_installed_packages()` (an AST-level test asserts the adapter never even names these APIs) |
+| Engine HTTP client | `argostranslate.apis` (imported by `translate` itself) | Never called by the adapter |
+| Remote model providers | `settings.model_provider` ≠ `OPENNMT` ⇒ `get_installed_languages()` performs HTTP | Refused: `engine_configuration_unsupported` |
+| spaCy sentence splitter | `chunk_type=SPACY` ⇒ importing `argostranslate.sbd` calls `networking.cache_spacy()` (`spacy.cli.download`) | Refused: `engine_configuration_unsupported` |
+| stanza sentence splitter | `stanza.Pipeline(dir=…)` — Argos passes no `download_method`, so stanza's default `DOWNLOAD_RESOURCES` refetches `resources.json` over HTTP **even when the resources are already on disk** (`chunk_type=STANZA` in 1.11; `stanza_available` defaults to *enabled* in 1.9.x/1.10.x) | Refused: `engine_configuration_unsupported` |
+| MiniSBD model | `MiniSBDSentencizer` uses `<package>/minisbd/*.onnx` only when that file exists, otherwise `minisbd.models.get_model_file(<lang>)` downloads it on the first `split_sentences` | Refused **before** the engine builds any translator/sentencizer: `sentence_splitting_resource_missing` |
+| Legacy `sbd` fallback | 1.9.x/1.10.x with stanza disabled: `sbd.get_sbd_package()` → `assert … is not None` | Requires an installed local `sbd` model package; refused otherwise |
+
+The guard runs before `get_translation_from_codes()`, so for a refused model the engine
+never constructs a `PackageTranslation`/`Sentencizer` and no lazy acquisition can start
+(the real-engine suite asserts `get_installed_languages()` is not even called). Nothing is
+downloaded, cached or written as a fallback: the request fails with a **non-retryable**
+typed error and the catalog reports why.
+
+**Required local resources** (operator-provisioned; this platform never fetches them):
+
+| Configuration | Requirement |
+| --- | --- |
+| Recommended: `argostranslate` 1.11.x | Models must bundle their own MiniSBD model (`<package>/minisbd/<lang>.onnx`). This is the only fully offline sentence-splitting configuration. |
+| `argostranslate` 1.9.x/1.10.x | Requires `ARGOS_STANZA_AVAILABLE=false` **and** an installed `sbd` model package next to the translation models; the stanza-enabled default of that line cannot be served offline. |
+| Filesystem side effect | Importing `argostranslate.settings` creates the engine's own data/cache/download directories (`~/.local/share/argos-translate`, `~/.cache/argos-translate`) even when a custom package directory is configured — filesystem only, never network. |
+
 **Failure classification (distinct, typed, retryable only where retrying helps).**
 
 | Condition | `MtProviderError` | HTTP / code |
@@ -126,6 +166,8 @@ limiting and fallback policy. No gateway code path was redesigned.
 | Empty / whitespace-only payload | `PROVIDER_ERROR`, `reason=empty_payload` | `502 MT_PROVIDER_ERROR` |
 | Engine raised while translating | `PROVIDER_ERROR`, `reason=translation_failed`, `error_type` only | `502 MT_PROVIDER_ERROR` |
 | Engine returned empty text | `INVALID_RESPONSE`, `reason=empty_translation` | `502 MT_INVALID_PROVIDER_RESPONSE` |
+| Engine configured for a network-capable backend (`model_provider` ≠ `OPENNMT`, `chunk_type` ∈ {`STANZA`, `SPACY`, `NONE`}, or the 1.9.x/1.10.x stanza default) | `PROVIDER_ERROR`, `reason=engine_configuration_unsupported` | `502 MT_PROVIDER_ERROR` |
+| Installed model has no locally usable sentence-boundary model (the engine would download one) | `PROVIDER_ERROR`, `reason=sentence_splitting_resource_missing` | `502 MT_PROVIDER_ERROR` |
 
 Every failure is non-retryable by design: a missing dependency/model or a deterministic
 in-process engine error does not improve by retrying, so it must not consume the retry
@@ -138,6 +180,12 @@ cannot preempt a running model evaluation. Glyph/idiom quality, glossary support
 `sentencepiece`/`stanza` model files are the engine's responsibility; the project glossary
 is not injected into Argos (it is prompt-based context for LLM adapters only). Model
 warm-up cost is paid on the first request per process.
+
+Known engine limitations, stated rather than hidden: the stanza and spaCy sentence
+splitters of the engine always touch the network (see above), so a deployment that
+requires them cannot be served by this adapter; sentence-boundary quality and the
+`.onnx`/`stanza`/`spacy` resources themselves are the operator's responsibility; and
+absence of a local resource produces a refusal, never a download.
 
 ---
 
@@ -311,13 +359,22 @@ backend suite + migration chain, and frontend typecheck/tests/production build, 
 every pull request to `main` (alongside the existing Phase 3/Phase 4 Docker workflows).
 
 ```bash
-# Backend — MT gateway suites (92 tests: 52 unit + 12 security + 28 workflow)
+# Backend — MT gateway suites
 cd backend && ./.venv/bin/pytest \
   tests/unit/test_mt_provider_registry.py \
   tests/unit/test_mt_argos_provider.py \
+  tests/unit/test_mt_argos_runtime.py \
   tests/security/test_mt_gateway_security.py \
   tests/integration/test_mt_gateway_workflow.py \
   tests/integration/test_mt_argos_workflow.py -v
+
+# Argos adapter against the *real* engine (optional; skipped when the extra is absent).
+# The extra pulls ~1 GB of inference dependencies, so it is deliberately not part of
+# the default/CI installation; the stub suite above runs everywhere.
+python -m venv /tmp/argos_venv
+/tmp/argos_venv/bin/pip install "argostranslate>=1.9.6,<2.0.0" "pytest>=8"
+cd backend && PYTHONPATH=. /tmp/argos_venv/bin/python -m pytest \
+  tests/unit/test_mt_argos_real_engine.py -v
 
 # Full backend suite (includes embedded PostgreSQL 16.2 migration/security tests)
 cd backend && ./.venv/bin/pytest -q
@@ -343,16 +400,40 @@ preservation, origin=`mt` acceptance and overwrite protection, cross-tenant isol
 authentication, payload/batch limits, cache hit/miss/TTL, retry/timeout/auth
 single-attempt semantics, explicit fallback, rate limit, circuit breaker, concurrent
 gateway access, and frontend provider selection/suggestion display/loading/failure/
-accept/reject/editor regression. The Argos increment adds offline-only coverage
-(`tests/unit/test_mt_argos_provider.py`, `tests/integration/test_mt_argos_workflow.py`):
+accept/reject/editor regression. The Argos increment adds offline-only coverage:
 contract + registry registration, dependency-missing vs model-missing vs
 unsupported-pair vs translation-failure classification, installed-model discovery and
 pair reporting, BCP 47 tag→engine-code matching (including the explicit `prs` alias and
 no fabricated Pashto/Arabic coverage), pivot opt-in, empty/oversized payloads, model
-policy, secret/content-free diagnostics, a synthetic `sys.modules` engine proving that
-discovery and translation touch no network and install nothing, plus gateway-level tag
-restoration, fabricated-token rejection, usage attribution, project pinning/authorization,
-batch human-work protection, fallback attribution and frontend catalog rendering.
+policy, secret/content-free diagnostics (`tests/unit/test_mt_argos_provider.py`), plus
+gateway-level tag restoration, fabricated-token rejection, usage attribution, project
+pinning/authorization, batch human-work protection, fallback attribution and frontend
+catalog rendering (`tests/integration/test_mt_argos_workflow.py`).
+
+The Argos runtime is covered on two levels:
+
+- `tests/unit/test_mt_argos_runtime.py` — the default runtime against a faithful stub of
+  the engine modules (same settings attributes, same `get_installed_packages(path=None)`
+  semantics, a real `lru_cache`-wrapped `get_installed_languages`, network entry points
+  that raise). Proves: custom-directory discovery/inference agreement, no
+  default-directory leakage, no `path` argument, provisioning/removal invalidation of
+  **both** engine caches, first-request warm-up with zero network calls, and fail-closed
+  behaviour for every unsupported SBD/backend configuration.
+- `tests/unit/test_mt_argos_real_engine.py` — the same guarantees against the genuine
+  `argostranslate` installation, with **outbound sockets blocked** and
+  `urllib.request.urlopen/urlretrieve` patched to raise. Verifies the pinned API
+  contract (a bare `Path` argument raises `TypeError`; `get_installed_packages()` reads
+  `settings.package_dirs`), discovery/inference agreement on a custom directory, engine
+  cache refresh after re-provisioning, refusal of stanza/spaCy/remote-provider
+  configurations, and that a model without a local MiniSBD resource is refused before
+  the engine resolves any language.
+
+**CI limitation (stated explicitly):** the default CI job and the developer venv install
+`backend[dev]` only, so `test_mt_argos_real_engine.py` is **skipped** there (it
+`importorskip`s the optional dependency). It is executed manually against
+`argostranslate==1.11.0` and `==1.9.6` in dedicated virtualenvs, and those results are
+reported with the PR. Making it part of CI would mean adding the ~1 GB inference stack to
+the default job, which this change deliberately does not do.
 
 ---
 

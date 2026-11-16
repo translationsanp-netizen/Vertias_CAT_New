@@ -9,7 +9,6 @@ downloaded, no network call is made, and no real translation engine runs.
 from __future__ import annotations
 
 import sys
-from types import SimpleNamespace
 
 import pytest
 
@@ -18,8 +17,6 @@ from app.domain.identifiers import canonicalize_bcp47
 from app.mt.argos_provider import (
     MODEL_ID_PREFIX,
     ArgosPackageRecord,
-    ArgosPythonRuntime,
-    ArgosRuntimeUnavailable,
     ArgosTranslateProvider,
 )
 from app.mt.base import MtErrorKind, MtLanguagePair, MtProviderError, MtTranslateRequest
@@ -49,6 +46,7 @@ class FakeArgosRuntime:
         self._output = output
         self.calls: list[tuple[str, str, str]] = []
         self.discovery_calls = 0
+        self.invalidations = 0
 
     def availability(self) -> tuple[bool, str]:
         return self._available, self._detail
@@ -56,6 +54,9 @@ class FakeArgosRuntime:
     def installed_packages(self) -> list[ArgosPackageRecord]:
         self.discovery_calls += 1
         return list(self.packages)
+
+    def invalidate_caches(self) -> None:
+        self.invalidations += 1
 
     def translate(self, text: str, *, from_code: str, to_code: str) -> str:
         self.calls.append((text, from_code, to_code))
@@ -314,15 +315,19 @@ def test_pashto_and_arabic_are_only_reported_when_installed() -> None:
 
     with_models = _provider(FakeArgosRuntime([EN_FA, EN_PS, AR_EN]))
     caps = with_models.capabilities()
-    assert {
-        (p.source, p.target) for p in caps.supported_pairs
-    } == {("en", "fa"), ("en", "ps"), ("ar", "en")}
+    assert {(p.source, p.target) for p in caps.supported_pairs} == {
+        ("en", "fa"),
+        ("en", "ps"),
+        ("ar", "en"),
+    }
     assert with_models.supports_pair("en-US", "ps-AF") is True
     assert with_models.supports_pair("ar", "en-US") is True
 
 
 def test_region_tagged_engine_models_still_match() -> None:
-    provider = _provider(FakeArgosRuntime([ArgosPackageRecord(from_code="pt-BR", to_code="en")]))
+    provider = _provider(
+        FakeArgosRuntime([ArgosPackageRecord(from_code="pt-BR", to_code="en")])
+    )
     assert provider.supports_pair("pt-BR", "en-US") is True
     assert provider.supports_pair("pt-PT", "en-US") is False
 
@@ -331,18 +336,14 @@ def test_language_alias_mapping_is_explicit_and_opt_in() -> None:
     # ``prs`` (Dari) has no Argos model; a fa model is only used when the operator
     # says so explicitly. No implicit aliasing is performed by the adapter.
     assert _provider(FakeArgosRuntime([EN_FA])).supports_pair("en-US", "prs") is False
-    aliased = _provider(
-        FakeArgosRuntime([EN_FA]), language_aliases="prs:fa, ps-AF:ps"
-    )
+    aliased = _provider(FakeArgosRuntime([EN_FA]), language_aliases="prs:fa, ps-AF:ps")
     assert aliased.supports_pair("en-US", "prs") is True
     result = aliased.translate(_request(target="prs"))
     assert result.model_id == f"{MODEL_ID_PREFIX}en->fa"
 
 
 def test_pair_allowlist_restricts_and_never_advertises_absent_models() -> None:
-    provider = _provider(
-        FakeArgosRuntime([EN_FA, EN_PS]), pairs="en-US:fa-AF"
-    )
+    provider = _provider(FakeArgosRuntime([EN_FA, EN_PS]), pairs="en-US:fa-AF")
     caps = provider.capabilities()
     assert caps.supported_pairs == (MtLanguagePair(source="en-US", target="fa-AF"),)
     assert provider.supports_pair("en-US", "fa-AF") is True
@@ -501,141 +502,31 @@ def test_capabilities_supported_pairs_agree_with_call_time_matching() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Default (real) runtime against a synthetic engine module tree
+# Engine cache invalidation (engine-level contract: test_mt_argos_runtime.py)
 # ---------------------------------------------------------------------------
 
 
-class _FakeInstalledPackage:
-    def __init__(self, from_code: str, to_code: str, package_version: str = "1.9") -> None:
-        self.from_code = from_code
-        self.to_code = to_code
-        self.package_version = package_version
-        self.from_name = from_code.upper()
-        self.to_name = to_code.upper()
-        self.type = "translate"
+def test_refresh_invalidates_engine_caches_after_reprovisioning() -> None:
+    runtime = FakeArgosRuntime([EN_FA])
+    provider = _provider(runtime)
+    assert provider.capabilities().enabled is True
+    assert runtime.invalidations == 0
 
+    provider.refresh()
+    assert runtime.invalidations == 1
+    provider.capabilities()  # re-discovers after the refresh
 
-class _FakeTranslation:
-    def __init__(self, from_code: str, to_code: str) -> None:
-        self.from_code = from_code
-        self.to_code = to_code
+    # A runtime without the hook is still supported (duck-typed seam).
+    class MinimalRuntime:
+        def availability(self):
+            return True, "minimal"
 
-    def translate(self, text: str) -> str:
-        return f"<{self.from_code}->{self.to_code}>{text}"
+        def installed_packages(self):
+            return [EN_FA]
 
+        def translate(self, text, *, from_code, to_code):
+            return text
 
-@pytest.fixture()
-def fake_argos_modules(monkeypatch):
-    """Install a synthetic ``argostranslate`` tree that records forbidden calls."""
-    calls: dict[str, int] = {
-        "get_installed_packages": 0,
-        "network": 0,
-        "install": 0,
-        "index": 0,
-        "translate": 0,
-    }
-    packages = [_FakeInstalledPackage("en", "fa"), _FakeInstalledPackage("en", "ps")]
-    routes = {("en", "fa"): _FakeTranslation("en", "fa")}
-
-    def get_installed_packages(path=None):
-        calls["get_installed_packages"] += 1
-        assert path is None or str(path) == "/nonexistent-ignored"
-        return list(packages)
-
-    def get_translation_from_codes(src: str, dst: str):
-        calls["translate"] += 1
-        route = routes.get((src, dst))
-        if route is None:
-            raise AttributeError("no such language")
-        return route
-
-    def _forbidden(*args, **kwargs):
-        raise AssertionError("the Argos adapter must never call this")
-
-    package_module = SimpleNamespace(
-        get_installed_packages=get_installed_packages,
-        update_package_index=_forbidden,
-        get_available_packages=_forbidden,
-        install_from_path=_forbidden,
-        install_from_url=_forbidden,
-    )
-    translate_module = SimpleNamespace(get_translation_from_codes=get_translation_from_codes)
-    monkeypatch.setitem(sys.modules, "argostranslate", SimpleNamespace())
-    monkeypatch.setitem(sys.modules, "argostranslate.package", package_module)
-    monkeypatch.setitem(sys.modules, "argostranslate.translate", translate_module)
-    return SimpleNamespace(calls=calls, packages=packages, routes=routes)
-
-
-def test_default_runtime_discovers_and_translates_without_network(fake_argos_modules) -> None:
-    import urllib.request
-
-    def _no_network(*args, **kwargs):
-        raise AssertionError("the Argos adapter must never perform network I/O")
-
-    original = urllib.request.urlopen
-    urllib.request.urlopen = _no_network  # type: ignore[assignment]
-    try:
-        runtime = ArgosPythonRuntime()
-        available, detail = runtime.availability()
-        assert available is True
-        assert "offline" in detail
-
-        provider = _provider(runtime)
-        caps = provider.capabilities()
-        assert caps.models == (f"{MODEL_ID_PREFIX}en->fa", f"{MODEL_ID_PREFIX}en->ps")
-        result = provider.translate(_request("Hello"))
-        assert result.translated_text == "<en->fa>Hello"
-        assert result.model_id == f"{MODEL_ID_PREFIX}en->fa"
-
-        # Discovery happened; nothing install/index/network related was touched,
-        # and no model was installed as a side effect.
-        assert fake_argos_modules.calls["get_installed_packages"] >= 1
-        assert fake_argos_modules.calls["network"] == 0
-        assert fake_argos_modules.calls["install"] == 0
-        assert fake_argos_modules.calls["index"] == 0
-        assert len(fake_argos_modules.packages) == 2  # unchanged
-    finally:
-        urllib.request.urlopen = original  # type: ignore[assignment]
-
-
-def test_default_runtime_reports_missing_route_as_model_unavailable(
-    fake_argos_modules,
-) -> None:
-    provider = _provider(ArgosPythonRuntime())
-    # en->ps is installed but has no route object in the fake engine.
-    with pytest.raises(MtProviderError) as exc:
-        provider.translate(_request(target="ps-AF"))
-    assert exc.value.diagnostics["reason"] == "model_unavailable"
-    assert exc.value.diagnostics["target_code"] == "ps"
-
-
-def test_default_runtime_passes_packages_dir_explicitly(monkeypatch, tmp_path) -> None:
-    seen: dict[str, object] = {}
-
-    def get_installed_packages(path=None):
-        seen["path"] = path
-        return [_FakeInstalledPackage("en", "fa")]
-
-    monkeypatch.setitem(sys.modules, "argostranslate", SimpleNamespace())
-    monkeypatch.setitem(
-        sys.modules,
-        "argostranslate.package",
-        SimpleNamespace(get_installed_packages=get_installed_packages),
-    )
-    monkeypatch.setitem(
-        sys.modules, "argostranslate.translate", SimpleNamespace()
-    )
-    runtime = ArgosPythonRuntime(packages_dir=str(tmp_path / "models"))
-    records = runtime.installed_packages()
-    assert [r.model_id for r in records] == [f"{MODEL_ID_PREFIX}en->fa"]
-    assert str(seen["path"]).endswith("models")  # local directory scan only
-
-
-def test_default_runtime_unavailable_when_engine_import_fails(monkeypatch) -> None:
-    monkeypatch.setitem(sys.modules, "argostranslate.package", None)
-    runtime = ArgosPythonRuntime()
-    available, detail = runtime.availability()
-    assert available is False
-    assert "not installed" in detail
-    with pytest.raises(ArgosRuntimeUnavailable):
-        runtime.installed_packages()
+    provider = _provider(MinimalRuntime())  # type: ignore[arg-type]
+    provider.refresh()  # must not raise
+    assert provider.capabilities().enabled is True
