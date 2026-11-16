@@ -8,8 +8,12 @@ structural attributes, ``<notes>``/``<originalData>``/``<skeleton>`` presence, s
 (by hash) and the source inline-code inventory — so the exporter can re-parse its own output
 and prove the skeleton survived.
 
-Target content and per-segment ``state``/``subState`` are deliberately excluded: those are
-exactly what a changed export is allowed to modify.
+Target **text/inline content** and per-segment ``state``/``subState`` are deliberately
+excluded: those are exactly what a changed export is allowed to modify. Target *attributes*
+are **not** excluded — every ``<target>`` attribute (``order``, ``xml:lang``, ``xml:space``,
+foreign/vendor attributes …) is recorded and compared, so a changed export can never drop or
+renumber ``target/@order`` without failing validation. Only the attribute map is compared,
+never the target text itself.
 """
 
 from __future__ import annotations
@@ -149,6 +153,16 @@ def document_inventory(root: etree._Element) -> dict[str, Any]:
                         ),
                         "source_sha256": _sha256(_serialize(source_el)),
                         "source_inline": inline_inventory(source_el),
+                        # Attribute-only snapshot of the target (never its text/inline
+                        # payload): `order` and every other target attribute must survive a
+                        # changed export byte-for-byte in value. An absent target records an
+                        # empty mapping, which is also what a target created by the exporter
+                        # carries.
+                        "target_attributes": (
+                            attribute_snapshot(target_el)
+                            if target_el is not None
+                            else {}
+                        ),
                         "target_present": target_el is not None,
                         "target_inline": inline_inventory(target_el),
                     }

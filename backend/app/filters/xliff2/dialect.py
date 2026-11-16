@@ -9,8 +9,13 @@ not a version bump of the same document model:
   ``<trans-unit>``; ``<group>`` may nest arbitrarily deep;
 * inline content is expressed with ``<cp>``, ``<ph>``, ``<pc>``, ``<sc>``/``<ec>``,
   ``<mrk>`` and ``<sm>``/``<em>`` — there is no ``bpt``/``ept``/``bx``/``ex``/``it``/``x``;
-* per-segment translation state lives on ``<target state="…" subState="…">`` with the
-  closed vocabulary ``initial|translated|reviewed|final``;
+* per-segment translation state lives on the ``<segment>`` (or ``<ignorable>``) element
+  itself — ``<segment state="…" subState="…">`` (§4.2.2.6, §4.3.1.22–23) — *not* on its
+  ``<target>`` child, with the closed vocabulary ``initial|translated|reviewed|final``;
+* ``<target>`` may carry the optional ``order`` attribute (§4.3.1.24, §4.8.2) describing
+  the order in which target content parts are composed, independently of the sibling
+  ``<segment>``/``<ignorable>`` order. It is validated here and preserved verbatim; this
+  platform does not reorder content by it (reported, never silently reinterpreted);
 * optional *modules* (``metadata``, ``glossary``, ``matches``, ``fs``, ``resourcedata``,
   ``changetracking``, ``sizerestriction``, ``validation``) each own a namespace and may
   appear anywhere in the document.
@@ -48,7 +53,7 @@ XLIFF_1X_NAMESPACES = {
     "urn:oasis:names:tc:xliff:document:1.2",
 }
 
-# The nine optional modules defined by XLIFF 2.0 (each ``urn:oasis:names:tc:xliff:<name>:2.0``).
+# The eight optional modules defined by XLIFF 2.0 (each ``urn:oasis:names:tc:xliff:<name>:2.0``).
 MODULE_NAMES = (
     "matches",
     "glossary",
@@ -87,7 +92,8 @@ TRANSLATE_VALUES = {"yes", "no"}
 CAN_RESEGMENT_VALUES = {"yes", "no"}
 XML_SPACE_VALUES = {"default", "preserve"}
 
-# `<target state="…">` closed vocabulary (default when absent: ``initial``).
+# `<segment state="…">` closed vocabulary (default when absent: ``initial``). The attribute
+# lives on `<segment>`/`<ignorable>` — never on `<target>`.
 XLIFF2_STATES = ("initial", "translated", "reviewed", "final")
 # Only these states may be carried into the CAT model as revision-1 translations.
 IMPORTABLE_STATES = {"translated", "reviewed", "final"}
@@ -110,6 +116,15 @@ NON_APPROVED_SUBSTATE_VALUES = {
 }
 
 _HEX_RE = re.compile(r"^[0-9A-Fa-f]{4,6}$")
+# `<target order="…">` is a positive integer (§4.3.1.24). The `xs:int` lexical space allows
+# surrounding whitespace and an optional sign, so `order=" +4"` is a valid declaration of 4;
+# "0", "-1", "1.0", "1e3" and "" are not positive integers and are rejected, never coerced.
+_POSITIVE_INTEGER_RE = re.compile(r"^\+?[1-9][0-9]*$")
+
+# The only `<target>` attribute this filter interprets. Every other target attribute
+# (`xml:lang`, `xml:space`, foreign/vendor attributes …) is preserved verbatim and is
+# compared structurally after a changed export.
+TARGET_ORDER_ATTRIBUTE = "order"
 _SUBSTATE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*:[^\s:]+$")
 
 
@@ -321,7 +336,11 @@ def validate_xml_space(el: etree._Element, context: str) -> None:
 
 
 def validate_state(el: etree._Element | None, context: str) -> tuple[str, str]:
-    """Validate ``state``/``subState`` on a ``<target>``; return ``(state, subState)``.
+    """Validate ``state``/``subState`` of a ``<segment>``/``<ignorable>`` container.
+
+    Both attributes belong to the container element itself (XLIFF 2.0 §4.2.2.6 segment,
+    §4.3.1.22 ``state``, §4.3.1.23 ``subState``); they are **not** attributes of the
+    container's ``<target>`` child. Returns ``(state, subState)``.
 
     An absent ``state`` means ``initial`` (spec default). ``subState`` requires an explicit
     ``state`` and must use the ``prefix:sub-value`` form.
@@ -341,7 +360,7 @@ def validate_state(el: etree._Element | None, context: str) -> tuple[str, str]:
             ),
             diagnostics={
                 "context": context,
-                "element": "target",
+                "element": localname(el.tag),
                 "state": str(raw_state),
                 "allowed_states": list(XLIFF2_STATES),
             },
@@ -356,7 +375,7 @@ def validate_state(el: etree._Element | None, context: str) -> tuple[str, str]:
                 ),
                 diagnostics={
                     "context": context,
-                    "element": "target",
+                    "element": localname(el.tag),
                     "subState": sub_state,
                 },
             )
@@ -364,12 +383,12 @@ def validate_state(el: etree._Element | None, context: str) -> tuple[str, str]:
             raise _error(
                 DiagnosticErrorCode.XLIFF2_MALFORMED,
                 (
-                    f'XLIFF 2.0 <target> in {context} declares subState="{sub_state}"; it '
-                    'must use the "prefix:sub-value" form.'
+                    f"XLIFF 2.0 <{localname(el.tag)}> in {context} declares "
+                    f'subState="{sub_state}"; it must use the "prefix:sub-value" form.'
                 ),
                 diagnostics={
                     "context": context,
-                    "element": "target",
+                    "element": localname(el.tag),
                     "subState": sub_state,
                 },
             )
@@ -394,6 +413,144 @@ def sub_state_is_approved(sub_state: str) -> bool:
         marker in normalized
         for marker in ("draft", "reject", "untranslat", "needs-translat", "in-progress")
     )
+
+
+def validate_target_order(
+    target_el: etree._Element, *, container_count: int, context: str
+) -> int:
+    """Validate one explicit ``<target order="…">`` value (§4.3.1.24, §4.8.2).
+
+    The attribute is OPTIONAL and, per the specification, is a **positive integer** whose
+    value lies between ``1`` and ``N`` — where ``N`` is the sum of the ``<segment>`` and
+    ``<ignorable>`` children of the enclosing ``<unit>`` (§4.8.2 "Segments Order").
+    Resolved-value uniqueness inside the unit (including a collision with the *implicit*
+    order of a target that omits the attribute) is enforced by
+    :func:`resolve_unit_target_orders`.
+
+    Returns the declared integer value. The *lexical* form is never rewritten or renumbered:
+    validation is read-only, and export re-emits the original attribute byte for byte (so
+    ``order="+4"`` stays ``order="+4"`` even though it resolves to 4).
+    """
+    raw = target_el.get(TARGET_ORDER_ATTRIBUTE)
+    value = str(raw).strip() if raw is not None else ""
+    if not _POSITIVE_INTEGER_RE.match(value):
+        raise _error(
+            DiagnosticErrorCode.XLIFF2_INVALID_TARGET_ORDER,
+            (
+                f'XLIFF 2.0 <target> in {context} declares order="{raw}"; the specification '
+                "defines target/@order as a positive integer (§4.3.1.24), so it must be an "
+                'integer of 1 or greater (for example order="3").'
+            ),
+            recovery_hint=(
+                "Emit target/@order as a positive integer, or remove the attribute to keep the "
+                "implicit sibling order."
+            ),
+            diagnostics={
+                "context": context,
+                "element": "target",
+                "attribute": TARGET_ORDER_ATTRIBUTE,
+                "value": "" if raw is None else str(raw),
+                "reason": "not_a_positive_integer",
+            },
+        )
+    order = int(value)
+    if order > container_count:
+        raise _error(
+            DiagnosticErrorCode.XLIFF2_INVALID_TARGET_ORDER,
+            (
+                f'XLIFF 2.0 <target> in {context} declares order="{order}", but the enclosing '
+                f"<unit> contains {container_count} <segment>/<ignorable> element(s); §4.8.2 "
+                "defines the value as an integer from 1 to N, where N is that count."
+            ),
+            recovery_hint=(
+                "Use an order value within 1..N for the enclosing <unit>, or remove the "
+                "attribute to keep the implicit sibling order."
+            ),
+            diagnostics={
+                "context": context,
+                "element": "target",
+                "attribute": TARGET_ORDER_ATTRIBUTE,
+                "order": order,
+                "container_count": container_count,
+                "reason": "order_exceeds_unit_container_count",
+            },
+        )
+    return order
+
+
+def resolve_unit_target_orders(
+    containers: list[tuple[str, etree._Element]], *, context: str
+) -> tuple[dict[int, int], dict[int, int], bool]:
+    """Resolve every ``<target order>`` of one ``<unit>``.
+
+    Returns ``(explicit, resolved, reordered)`` keyed by the container index:
+
+    * ``explicit`` — only the targets that declare the attribute;
+    * ``resolved`` — the effective order of every target: the declared value, or the
+      *implicit* sibling position (1-based) when the attribute is absent (§4.3.1.24);
+    * ``reordered`` — whether any resolved value differs from the sibling position, i.e.
+      the document really describes a target composition order different from the source.
+
+    Resolved values are resolved exactly as the specification requires (declared value or
+    sibling position) and are never renumbered. A duplicate resolved value is rejected:
+    the declared values MUST be unique within the unit, and an explicit value that collides
+    with another target's implicit position leaves the composition order ambiguous, which
+    this filter refuses to interpret rather than silently reorder or renumber.
+    """
+    container_count = len(containers)
+    explicit: dict[int, int] = {}
+    resolved: dict[int, int] = {}
+    seen: dict[int, tuple[int, str]] = {}
+    for index, (_kind, container_el) in enumerate(containers):
+        target_el = child_element(container_el, "target")
+        if target_el is None:
+            continue
+        if target_el.get(TARGET_ORDER_ATTRIBUTE) is None:
+            order = index + 1  # implicit: the sibling position within the <unit>
+            origin = "implicit"
+        else:
+            order = validate_target_order(
+                target_el, container_count=container_count, context=context
+            )
+            explicit[index] = order
+            origin = "explicit"
+        if order in seen:
+            first_index, first_origin = seen[order]
+            raise _error(
+                DiagnosticErrorCode.XLIFF2_INVALID_TARGET_ORDER,
+                (
+                    f"XLIFF 2.0 {context} resolves two <target> elements to order {order} "
+                    f"(container #{first_index + 1} {first_origin}, container #{index + 1} "
+                    f"{origin}). Declared target order values MUST be unique within the "
+                    "enclosing <unit> (§4.3.1.24), and a target without the attribute "
+                    "implicitly takes its sibling position, so the composition order would "
+                    "be ambiguous."
+                ),
+                recovery_hint=(
+                    "Declare a unique target/@order for every target in the <unit>, or remove "
+                    "the attribute from all of them to fall back to sibling order."
+                ),
+                diagnostics={
+                    "context": context,
+                    "element": "target",
+                    "attribute": TARGET_ORDER_ATTRIBUTE,
+                    "order": order,
+                    "reason": "duplicate_resolved_order",
+                    "conflicting_containers": [first_index + 1, index + 1],
+                    "conflicting_origins": [first_origin, origin],
+                },
+            )
+        seen[order] = (index, origin)
+        resolved[index] = order
+    reordered = any(order != index + 1 for index, order in resolved.items())
+    return explicit, resolved, reordered
+
+
+def validate_unit_target_orders(
+    containers: list[tuple[str, etree._Element]], *, context: str
+) -> None:
+    """Validate the resolved ``<target order>`` values of one ``<unit>`` (no return value)."""
+    resolve_unit_target_orders(containers, context=context)
 
 
 def validate_hex(value: str, context: str) -> str:
@@ -485,6 +642,7 @@ __all__ = [
     "MODULE_NAMES",
     "MODULE_NAMESPACES",
     "STATE_TO_SEGMENT_STATUS",
+    "TARGET_ORDER_ATTRIBUTE",
     "TRANSLATE_VALUES",
     "XLIFF2_NS",
     "XLIFF2_STATES",
@@ -500,11 +658,14 @@ __all__ = [
     "register_identifier",
     "require_core_ns",
     "require_identifier",
+    "resolve_unit_target_orders",
     "sub_state_is_approved",
     "validate_flag_attribute",
     "validate_hex",
     "validate_root",
     "validate_state",
+    "validate_target_order",
+    "validate_unit_target_orders",
     "validate_xml_space",
 ]
 

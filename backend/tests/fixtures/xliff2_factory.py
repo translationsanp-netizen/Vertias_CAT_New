@@ -86,19 +86,31 @@ def segment_xml(
     state: str | None = None,
     substate: str | None = None,
     attrs: str = "",
+    target_attrs: str = "",
 ) -> str:
     id_attr = f' id="{sid}"' if sid else ""
     state_attr = f' state="{state}"' if state else ""
     substate_attr = f' subState="{substate}"' if substate else ""
-    target_xml = f"<target>{target}</target>" if target is not None else ""
+    target_xml = (
+        f"<target{target_attrs}>{target if target is not None else ''}</target>"
+        if (target is not None or target_attrs)
+        else ""
+    )
     return (
         f"<segment{id_attr}{state_attr}{substate_attr}{attrs}>"
         f"<source>{source}</source>{target_xml}</segment>"
     )
 
 
-def ignorable_xml(source: str, *, iid: str = "i1") -> str:
-    return f'<ignorable id="{iid}"><source>{source}</source></ignorable>'
+def ignorable_xml(
+    source: str, *, iid: str = "i1", target: str | None = None, target_attrs: str = ""
+) -> str:
+    target_xml = (
+        f"<target{target_attrs}>{target if target is not None else ''}</target>"
+        if (target is not None or target_attrs)
+        else ""
+    )
+    return f'<ignorable id="{iid}"><source>{source}</source>{target_xml}</ignorable>'
 
 
 # ── valid documents ─────────────────────────────────────────────────────────
@@ -202,6 +214,165 @@ def protected_content_xliff2() -> bytes:
         attrs=' translate="yes"',
     )
     return build_xliff2(body)
+
+
+def target_order_xliff2() -> bytes:
+    """Non-monotonic ``<target order>`` across segments **and** an ignorable.
+
+    One unit with six containers (five ``<segment>`` + one ``<ignorable>``, so N = 6 in the
+    §4.8.2 sense) whose target composition order is the permutation ``5, 1, 3, 2, 6, 4`` —
+    the first three values are the non-monotonic ``5, 1, 3`` case. Every target also carries
+    ``xml:lang``/``xml:space`` and one carries a vendor-namespaced attribute, so target
+    attribute preservation can be asserted alongside ``order``.
+    """
+    body = file_xml(
+        unit_xml(
+            segment_xml(
+                "Segment one.",
+                target="قطعه یک.",
+                sid="s1",
+                state="translated",
+                target_attrs=' order="5" xml:lang="fa-AF" xml:space="preserve"',
+            )
+            + segment_xml(
+                "Segment two.",
+                target="قطعه دو.",
+                sid="s2",
+                state="translated",
+                target_attrs=' order="1" acme:origin="mt"',
+            )
+            + segment_xml(
+                "Segment three.",
+                target="قطعه سه.",
+                sid="s3",
+                state="translated",
+                target_attrs=' order="3"',
+            )
+            + ignorable_xml(" ", iid="i1", target=" ", target_attrs=' order="2"')
+            + segment_xml(
+                "Segment four.",
+                target="قطعه چهار.",
+                sid="s4",
+                state="translated",
+                target_attrs=' order="6"',
+            )
+            + segment_xml(
+                "Segment five.",
+                target="قطعه پنج.",
+                sid="s5",
+                state="reviewed",
+                target_attrs=' order="4" xml:space="preserve"',
+            ),
+            uid="u-order",
+        )
+    )
+    return build_xliff2(body, extra_ns=f' xmlns:acme="{VENDOR_NS}"')
+
+
+def target_order_implicit_xliff2() -> bytes:
+    """Valid mixed form: the first target relies on its implicit order, the second moves.
+
+    Container #1 carries no ``order`` (implicit value 1), container #2 declares ``order="3"``
+    and container #3 has no target at all — unique resolved values within 1..3, so the
+    document is valid even though the sequence is not a complete permutation.
+    """
+    return build_xliff2(
+        file_xml(
+            unit_xml(
+                segment_xml("First.", target="اول.", sid="s1", state="translated")
+                + segment_xml(
+                    "Second.",
+                    target="دوم.",
+                    sid="s2",
+                    state="translated",
+                    target_attrs=' order="3"',
+                )
+                + segment_xml("Third.", sid="s3"),
+                uid="u-mixed",
+            )
+        )
+    )
+
+
+def duplicate_target_order_xliff2(order: str = "2") -> bytes:
+    """Two targets declare the same explicit ``order`` (violates §4.3.1.24 uniqueness)."""
+    return build_xliff2(
+        file_xml(
+            unit_xml(
+                segment_xml(
+                    "First.",
+                    target="اول.",
+                    sid="s1",
+                    state="translated",
+                    target_attrs=f' order="{order}"',
+                )
+                + segment_xml(
+                    "Second.",
+                    target="دوم.",
+                    sid="s2",
+                    state="translated",
+                    target_attrs=f' order="{order}"',
+                ),
+                uid="u-dup-order",
+            )
+        )
+    )
+
+
+def target_order_conflicts_implicit_xliff2() -> bytes:
+    """An explicit ``order`` collides with another target's *implicit* sibling position."""
+    return build_xliff2(
+        file_xml(
+            unit_xml(
+                segment_xml("First.", target="اول.", sid="s1", state="translated")
+                + segment_xml(
+                    "Second.",
+                    target="دوم.",
+                    sid="s2",
+                    state="translated",
+                    target_attrs=' order="1"',
+                ),
+                uid="u-implicit-conflict",
+            )
+        )
+    )
+
+
+def target_order_out_of_range_xliff2(order: str = "9") -> bytes:
+    """``order`` above N (the unit has two containers, so only 1..2 are valid)."""
+    return build_xliff2(
+        file_xml(
+            unit_xml(
+                segment_xml(
+                    "First.",
+                    target="اول.",
+                    sid="s1",
+                    state="translated",
+                    target_attrs=f' order="{order}"',
+                )
+                + segment_xml("Second.", sid="s2"),
+                uid="u-range",
+            )
+        )
+    )
+
+
+def target_order_invalid_value_xliff2(value: str = "0") -> bytes:
+    """``order`` is not a positive integer (§4.3.1.24 "Value description")."""
+    return build_xliff2(
+        file_xml(
+            unit_xml(
+                segment_xml(
+                    "First.",
+                    target="اول.",
+                    sid="s1",
+                    state="translated",
+                    target_attrs=f' order="{value}"',
+                ),
+                uid="u-bad-order",
+            )
+        )
+    )
 
 
 def metadata_and_modules_xliff2() -> bytes:

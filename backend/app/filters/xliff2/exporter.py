@@ -11,7 +11,9 @@ Guarantees and their exact scope
    the file already carries, the original uploaded bytes (BOM included) are returned
    unchanged — ``no_op_byte_identical = True`` in the validation report.
 2. **Changed export preserves the skeleton**: ``<skeleton>``, ``<notes>``,
-   ``<originalData>``, module/vendor extension elements, namespace declarations, attributes,
+   ``<originalData>``, module/vendor extension elements, namespace declarations, attributes
+   (including every ``<target>`` attribute such as ``order``, ``xml:lang`` and
+   ``xml:space``),
    ``<ignorable>`` content, protected (``translate="no"``) units and all ``<source>`` content
    are untouched. Only affected ``<target>`` elements and the owning ``<segment>`` state
    attributes change. A changed export is therefore **not** claimed to be byte-identical; it
@@ -56,6 +58,7 @@ from app.filters.xliff2.dialect import (
     qname,
     unit_key_for,
     validate_root,
+    validate_unit_target_orders,
 )
 from app.filters.xliff2.inline import InlineExtractor, write_inline
 from app.filters.xliff2.signature import diff_structures, document_inventory
@@ -200,6 +203,10 @@ def reconstruct_xliff2_document(
             segments_total += sum(1 for kind, _ in containers if kind == "segment")
             ignorables_total += sum(1 for kind, _ in containers if kind == "ignorable")
             unit_id = str(unit_el.get("id") or "")
+            # Same validation the importer applied: a skeleton whose `<target order>` values
+            # are invalid/ambiguous is refused instead of being rewritten, and the values
+            # themselves are never renumbered (they are re-emitted untouched).
+            validate_unit_target_orders(containers, context=f"unit '{unit_id}'")
 
             for ordinal_in_node, revision_no, _source_tagged, target_tagged in sorted(
                 node.segments, key=lambda item: item[0]

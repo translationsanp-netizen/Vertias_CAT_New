@@ -18,7 +18,13 @@ Import contract
   document's ``trgLang`` matches the project target, the segment ``state`` is
   ``translated``/``reviewed``/``final`` (never ``initial``), ``subState`` does not mark it as
   draft/rejected, and its inline structure matches its own ``<source>``. Anything else is
-  reported and left untouched in the source file.
+  reported and left untouched in the source file. ``state``/``subState`` are attributes of
+  the ``<segment>``/``<ignorable>`` container (XLIFF 2.0 §4.2.2.6), **not** of ``<target>``.
+* **Target ordering is validated, preserved — and explicitly not applied.** Each target
+  keeps the exact ``<target order="…">`` value it declares (§4.3.1.24, §4.8.2); the values
+  are validated (positive integer, 1..N within the unit, unique once the implicit sibling
+  order of un-annotated targets is resolved) and reported as *not interpreted* for
+  presentation/reordering. Nothing is ever renumbered or normalised.
 * **``translate="no"``** (file/group/unit) becomes a non-translatable inventory node.
 * RTL text (``ps-AF``, ``fa-AF``, ``ar``…) passes through the shared Unicode-safe pipeline
   unchanged; XLIFF 2.0 carries no presentation direction that could be lost.
@@ -46,6 +52,7 @@ from app.filters.xliff2.dialect import (
     CAN_RESEGMENT_VALUES,
     IMPORTABLE_STATES,
     STATE_TO_SEGMENT_STATUS,
+    TARGET_ORDER_ATTRIBUTE,
     TRANSLATE_VALUES,
     XLIFF2_NS,
     attribute_snapshot,
@@ -64,6 +71,7 @@ from app.filters.xliff2.dialect import (
     register_identifier,
     require_core_ns,
     require_identifier,
+    resolve_unit_target_orders,
     segment_key_for,
     sub_state_is_approved,
     unit_key_for,
@@ -260,6 +268,8 @@ def parse_xliff2_document(
         "targets_rejected": 0,
         "targets_language_skipped": 0,
         "state_without_target": 0,
+        "target_order_attributes": 0,
+        "reordered_units": 0,
         "inline_codes": 0,
         "protected_spans": 0,
         "sub_flow_codes": 0,
@@ -351,6 +361,9 @@ def parse_xliff2_document(
 
         group_depth = _validate_groups(file_el, file_key=file_key, settings=settings)
         stats["groups"] = max(stats["groups"], group_depth)
+        file_target_order_attributes = 0
+        file_units_with_order = 0
+        file_reordered_units = 0
         seen_unit_ids: dict[str, str] = {}
         units = iter_units(file_el)
         if len(units) > settings.max_xliff2_units:
@@ -457,6 +470,21 @@ def parse_xliff2_document(
                 )
                 continue
 
+            # `<target order>` (§4.3.1.24 / §4.8.2): validated exactly as the specification
+            # resolves it (declared value, else the sibling position) and never renumbered.
+            # A value outside 1..N, a non-integer, or a resolved duplicate is a typed
+            # rejection instead of a silent reinterpretation of the target composition order.
+            explicit_orders, resolved_orders, unit_reordered = (
+                resolve_unit_target_orders(containers, context=unit_context)
+            )
+            if explicit_orders:
+                file_units_with_order += 1
+                file_target_order_attributes += len(explicit_orders)
+                stats["target_order_attributes"] += len(explicit_orders)
+                if unit_reordered:
+                    file_reordered_units += 1
+                    stats["reordered_units"] += 1
+
             extractor = InlineExtractor(unit_id=unit_id, context=unit_context)
             segments: list[Any] = []
             segment_map: list[dict[str, Any]] = []
@@ -549,6 +577,16 @@ def parse_xliff2_document(
                         "translatable": True,
                         "target_imported": bool(initial_target),
                         "import_decision": reason or "imported",
+                        # Validated `<target order>` metadata (§4.8.2). Recorded for
+                        # transparency only: this platform presents segments in document
+                        # order and never reorders content by it, and the value is never
+                        # rewritten (export re-emits the original attribute verbatim).
+                        "target_order_attribute": (
+                            str(target_el.get(TARGET_ORDER_ATTRIBUTE) or "")
+                            if target_el is not None
+                            else ""
+                        ),
+                        "resolved_target_order": resolved_orders.get(container_index),
                     }
                 )
                 seg_index += 1
@@ -616,6 +654,29 @@ def parse_xliff2_document(
                     translatable=True,
                     segments=segments,
                 )
+            )
+
+        if file_target_order_attributes:
+            warnings.append(
+                {
+                    "code": "xliff2.target_order_not_interpreted",
+                    "part_name": file_key,
+                    "message": (
+                        f"{file_target_order_attributes} <target> element(s) in "
+                        f"{file_units_with_order} unit(s) declare an explicit "
+                        f'"{TARGET_ORDER_ATTRIBUTE}" attribute'
+                        + (
+                            f", and {file_reordered_units} unit(s) describe a target "
+                            "composition order that differs from the document order"
+                            if file_reordered_units
+                            else ""
+                        )
+                        + ". The values are validated and preserved verbatim on export, but "
+                        "this platform presents and edits segments in document order: it does "
+                        "not reorder segments or target content according to "
+                        f'<target {TARGET_ORDER_ATTRIBUTE}="…">.'
+                    ),
+                }
             )
 
         if stats["protected_units"]:

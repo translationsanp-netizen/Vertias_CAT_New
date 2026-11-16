@@ -3,9 +3,10 @@
 Covers root-namespace/version detection, ``file``/``group``/``unit``/``segment``/``ignorable``
 structure and stable identity, the full 2.0 inline vocabulary, ``state``/``subState`` carry-over
 gating, protected (``translate="no"``/``<mrk translate="no">``) content, notes/originalData/
-module/vendor preservation, zero-change byte identity, changed export + skeleton reconstruction,
-deterministic repeated export, re-import identity stability, delivery/job persistence, capability
-declarations and RTL handling.
+module/vendor preservation, ``target/@order`` validation and preservation (never reordering),
+zero-change byte identity, changed export + skeleton reconstruction, deterministic repeated
+export, re-import identity stability, delivery/job persistence, capability declarations and RTL
+handling.
 
 All fixtures are synthetic (`tests/fixtures/xliff2_factory.py`); no staging or production
 system is touched.
@@ -31,6 +32,7 @@ from app.main import create_app
 from app.services.preview_service import build_verified_document_preview  # noqa: F401
 from app.services.visual_preview_service import get_backend_visual_format_capability
 from tests.fixtures.xliff2_factory import (
+    VENDOR_NS,
     XLIFF2_NS,
     basic_xliff2,
     bom_xliff2,
@@ -45,9 +47,14 @@ from tests.fixtures.xliff2_factory import (
     state_variants_xliff2,
     structurally_invalid_target_xliff2,
     target_language_mismatch_xliff2,
+    target_order_implicit_xliff2,
+    target_order_xliff2,
 )
 
 XLIFF2_MEDIA_TYPE = "application/xliff+xml"
+# lxml expands the reserved xml: prefix to Clark notation.
+XML_LANG = "{http://www.w3.org/XML/1998/namespace}lang"
+XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 
 
 def _settings(tmp_path: Path, name: str = "xliff2_wf.db") -> Settings:
@@ -151,6 +158,32 @@ def _export_nodes(parsed, *, translated: dict[int, str] | None = None, statuses=
             )
         )
     return nodes
+
+
+def _container_target_attrs(payload: bytes) -> list[dict[str, str]]:
+    """Attribute maps of every ``<target>`` in document (container) order."""
+    root = etree.fromstring(payload)
+    out: list[dict[str, str]] = []
+    for container in root.iter():
+        if not isinstance(container.tag, str):
+            continue
+        if container.tag not in {
+            f"{{{XLIFF2_NS}}}segment",
+            f"{{{XLIFF2_NS}}}ignorable",
+        }:
+            continue
+        target = container.find(f"{{{XLIFF2_NS}}}target")
+        out.append(dict(target.attrib) if target is not None else {})
+    return out
+
+
+def _target_texts(payload: bytes) -> list[str]:
+    root = etree.fromstring(payload)
+    return [
+        "".join(el.itertext())
+        for el in root.iter(f"{{{XLIFF2_NS}}}target")
+        if el is not None
+    ]
 
 
 # ── Detection ───────────────────────────────────────────────────────────────
@@ -566,6 +599,245 @@ def test_xliff2_export_refuses_a_foreign_skeleton(tmp_path: Path) -> None:
         )
     assert exc.value.code == DiagnosticErrorCode.XLIFF2_NAMESPACE_MISMATCH
     assert exc.value.http_status == 400
+
+
+# ── target/@order (XLIFF 2.0 §4.3.1.24, §4.8.2) ─────────────────────────────
+
+
+def test_xliff2_target_order_keeps_source_target_association(tmp_path: Path) -> None:
+    """Non-monotonic ``target/@order`` is metadata: segments keep their own target."""
+    parsed, _path, _settings_used = _parse(tmp_path, target_order_xliff2())
+    stats = parsed.stats["xliff2"]
+    assert stats["units"] == 1
+    assert stats["segments"] == 5
+    assert stats["ignorables"] == 1
+    assert stats["containers"] == 6
+    assert stats["targets_imported"] == 5
+    assert stats["target_order_attributes"] == 6
+    assert stats["reordered_units"] == 1
+
+    unit = parsed.nodes[0]
+    # Segments stay in document (source) order — the target order is NOT applied.
+    pairs = [(seg.source_plain, seg.initial_target) for seg in unit.segments]
+    assert pairs == [
+        ("Segment one.", "قطعه یک."),
+        ("Segment two.", "قطعه دو."),
+        ("Segment three.", "قطعه سه."),
+        ("Segment four.", "قطعه چهار."),
+        ("Segment five.", "قطعه پنج."),
+    ]
+    # The validated metadata is recorded per segment (5, 1, 3, 6, 4 — the ignorable holds 2).
+    assert [
+        item["resolved_target_order"] for item in unit.locator_json["segment_map"]
+    ] == [
+        5,
+        1,
+        3,
+        6,
+        4,
+    ]
+    assert [
+        item["target_order_attribute"] for item in unit.locator_json["segment_map"]
+    ] == ["5", "1", "3", "6", "4"]
+
+    # The limitation is reported, never silently claimed as order-aware processing.
+    warning = next(
+        w for w in parsed.warnings if w["code"] == "xliff2.target_order_not_interpreted"
+    )
+    assert "does not reorder segments" in warning["message"]
+    assert "preserved verbatim on export" in warning["message"]
+
+
+def test_xliff2_changed_export_preserves_target_order_and_attributes(
+    tmp_path: Path,
+) -> None:
+    payload = target_order_xliff2()
+    parsed, path, settings = _parse(tmp_path, payload)
+    assert [a["order"] for a in _container_target_attrs(payload)] == [
+        "5",
+        "1",
+        "3",
+        "2",
+        "6",
+        "4",
+    ]
+
+    segment = parsed.nodes[0].segments[1]  # "Segment two." → target order="1"
+    nodes = _export_nodes(
+        parsed,
+        translated={segment.ordinal: "قطعه دو بازنویسی شد."},
+        statuses={segment.ordinal: "confirmed"},
+    )
+    summary = reconstruct_document_package(
+        path,
+        nodes,
+        detected_format="xliff2",
+        filename="sample.xlf",
+        target_locale="fa-AF",
+        settings=settings,
+    )
+    assert summary.validation_report["segments_rewritten"] == 1
+    assert summary.validation_report["structure_inventory_equal"] is True
+    assert summary.validation_report["source_texts_unchanged"] is True
+    assert summary.validation_report["changed_export_byte_identical"] is False
+
+    # Exact order values (never renumbered) and every other target attribute survive.
+    attrs = _container_target_attrs(summary.output_bytes)
+    assert [a["order"] for a in attrs] == ["5", "1", "3", "2", "6", "4"]
+    assert attrs[0] == {"order": "5", XML_LANG: "fa-AF", XML_SPACE: "preserve"}
+    assert attrs[1] == {"order": "1", f"{{{VENDOR_NS}}}origin": "mt"}
+    assert attrs[2] == {"order": "3"}
+    assert attrs[3] == {"order": "2"}  # the <ignorable> target
+    assert attrs[4] == {"order": "6"}
+    assert attrs[5] == {"order": "4", XML_SPACE: "preserve"}
+
+    # Only the rewritten target's text changed; everyone else is byte-stable.
+    texts = _target_texts(summary.output_bytes)
+    assert texts == [
+        "قطعه یک.",
+        "قطعه دو بازنویسی شد.",
+        "قطعه سه.",
+        " ",
+        "قطعه چهار.",
+        "قطعه پنج.",
+    ]
+    # The uploaded skeleton is never rewritten in place.
+    assert path.read_bytes() == payload
+
+    # Re-import: same identity, same source/target association, same order metadata.
+    reparsed, _re_path, _re_settings = _parse(
+        tmp_path, summary.output_bytes, name="reexport.xlf"
+    )
+    assert [seg.natural_key for n in parsed.nodes for seg in n.segments] == [
+        seg.natural_key for n in reparsed.nodes for seg in n.segments
+    ]
+    assert [seg.source_plain for n in reparsed.nodes for seg in n.segments] == [
+        "Segment one.",
+        "Segment two.",
+        "Segment three.",
+        "Segment four.",
+        "Segment five.",
+    ]
+    assert [seg.initial_target for n in reparsed.nodes for seg in n.segments] == [
+        "قطعه یک.",
+        "قطعه دو بازنویسی شد.",
+        "قطعه سه.",
+        "قطعه چهار.",
+        "قطعه پنج.",
+    ]
+    assert [seg.initial_status for n in reparsed.nodes for seg in n.segments] == [
+        "translated",
+        "confirmed",
+        "translated",
+        "translated",
+        "reviewed",
+    ]
+    assert [
+        item["resolved_target_order"]
+        for item in reparsed.nodes[0].locator_json["segment_map"]
+    ] == [5, 1, 3, 6, 4]
+
+
+def test_xliff2_target_order_zero_change_export_is_byte_identical(
+    tmp_path: Path,
+) -> None:
+    for payload in (
+        target_order_xliff2(),
+        # An explicit '+' sign is a valid `xs:int` lexical form: accepted, never normalised.
+        target_order_xliff2().replace(b'order="4"', b'order="+4"'),
+    ):
+        parsed, path, settings = _parse(tmp_path, payload)
+        summary = reconstruct_document_package(
+            path,
+            _zero_revision_nodes(parsed),
+            detected_format="xliff2",
+            filename="sample.xlf",
+            target_locale="fa-AF",
+            settings=settings,
+        )
+        assert summary.validation_report["no_op_byte_identical"] is True
+        assert summary.output_bytes == payload
+        assert (
+            hashlib.sha256(summary.output_bytes).hexdigest()
+            == hashlib.sha256(payload).hexdigest()
+        )
+
+
+def test_xliff2_target_order_mixed_with_implicit_order(tmp_path: Path) -> None:
+    """A target without ``order`` keeps its implicit sibling position (§4.3.1.24)."""
+    parsed, path, settings = _parse(tmp_path, target_order_implicit_xliff2())
+    stats = parsed.stats["xliff2"]
+    assert stats["target_order_attributes"] == 1
+    assert stats["reordered_units"] == 1
+    unit = parsed.nodes[0]
+    assert [
+        (item["target_order_attribute"], item["resolved_target_order"])
+        for item in unit.locator_json["segment_map"]
+    ] == [("", 1), ("3", 3), ("", None)]  # segment #3 carries no target at all
+
+    segment = unit.segments[0]
+    nodes = _export_nodes(
+        parsed,
+        translated={segment.ordinal: "اول بازنویسی شد."},
+        statuses={segment.ordinal: "translated"},
+    )
+    summary = reconstruct_document_package(
+        path,
+        nodes,
+        detected_format="xliff2",
+        filename="sample.xlf",
+        target_locale="fa-AF",
+        settings=settings,
+    )
+    attrs = _container_target_attrs(summary.output_bytes)
+    assert attrs[0] == {}  # still implicit: exporting never invents an order attribute
+    assert attrs[1] == {"order": "3"}
+
+
+def test_xliff2_target_attributes_are_part_of_the_structural_inventory(
+    tmp_path: Path,
+) -> None:
+    """Target *attributes* are compared after export; target text never is."""
+    from app.filters.xliff2.signature import diff_structures, document_inventory
+
+    root = etree.fromstring(target_order_xliff2())
+    inventory = document_inventory(root)
+    container = inventory["files"][0]["units"][0]["containers"][1]
+    assert container["target_attributes"] == {
+        "order": "1",
+        f"{{{VENDOR_NS}}}origin": "mt",
+    }
+
+    # Changing only the target text is exactly what a changed export may do: no diff.
+    target = root.findall(f".//{{{XLIFF2_NS}}}target")[1]
+    target.text = "متن تازه"
+    text_only = document_inventory(root)
+    assert diff_structures(inventory, text_only) == []
+
+    # Dropping/renumbering a target attribute is a structural difference.
+    target.attrib["order"] = "5"
+    mutated = document_inventory(root)
+    differences = diff_structures(inventory, mutated)
+    assert differences
+    assert any("target_attributes" in item for item in differences)
+
+    # The exporter's own validator therefore fails closed instead of shipping the change.
+    from app.filters.xliff2.exporter import _validate_export
+
+    with pytest.raises(CatDomainError) as exc:
+        _validate_export(
+            etree.tostring(root),
+            filename="sample.xlf",
+            settings=_settings(tmp_path),
+            expected_inventory=inventory,
+            expected_targets={},
+            rewritten_count=0,
+        )
+    assert exc.value.code == DiagnosticErrorCode.EXPORT_PACKAGE_VALIDATION_FAILED
+    assert any(
+        "target_attributes" in item
+        for item in exc.value.diagnostics.get("differences", [])
+    )
 
 
 # ── RTL handling ────────────────────────────────────────────────────────────

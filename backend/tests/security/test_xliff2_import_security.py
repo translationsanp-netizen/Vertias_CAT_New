@@ -32,6 +32,7 @@ from tests.fixtures.xliff2_factory import (
     duplicate_file_id_xliff2,
     duplicate_inline_id_xliff2,
     duplicate_segment_id_xliff2,
+    duplicate_target_order_xliff2,
     duplicate_unit_id_xliff2,
     invalid_data_ref_xliff2,
     invalid_state_xliff2,
@@ -45,6 +46,10 @@ from tests.fixtures.xliff2_factory import (
     placeholder_with_content_xliff2,
     substate_without_state_xliff2,
     target_before_source_xliff2,
+    target_order_conflicts_implicit_xliff2,
+    target_order_invalid_value_xliff2,
+    target_order_out_of_range_xliff2,
+    target_order_xliff2,
     two_targets_xliff2,
     unclosed_inline_xliff2,
     unit_without_segment_xliff2,
@@ -249,6 +254,86 @@ def test_xliff2_crossing_codes_report_both_open_codes(tmp_path: Path) -> None:
     assert len(exc.value.diagnostics.get("open_codes", [])) == 2
 
 
+# ── target/@order (XLIFF 2.0 §4.3.1.24, §4.8.2) ─────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("payload_fn", "reason"),
+    [
+        (duplicate_target_order_xliff2, "duplicate_resolved_order"),
+        (target_order_conflicts_implicit_xliff2, "duplicate_resolved_order"),
+        (target_order_out_of_range_xliff2, "order_exceeds_unit_container_count"),
+        (target_order_invalid_value_xliff2, "not_a_positive_integer"),
+    ],
+)
+def test_xliff2_invalid_target_order_is_rejected_with_reason(
+    tmp_path: Path, payload_fn, reason: str
+) -> None:
+    """Unsafe/ambiguous target ordering is rejected, never silently reinterpreted."""
+    settings = _settings(tmp_path, f"order_{payload_fn.__name__}.db")
+    with pytest.raises(CatDomainError) as exc:
+        _parse(tmp_path, payload_fn(), settings=settings, name="order.xlf")
+    assert exc.value.code == DiagnosticErrorCode.XLIFF2_INVALID_TARGET_ORDER
+    assert exc.value.stage == ProcessingStage.INTERCHANGE_PARSE
+    assert exc.value.http_status == 400
+    assert exc.value.diagnostics.get("reason") == reason
+    assert exc.value.diagnostics.get("attribute") == "order"
+    assert exc.value.diagnostics.get("context")
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "1.0", "1e3", "abc", ""])
+def test_xliff2_target_order_must_be_a_positive_integer(
+    tmp_path: Path, value: str
+) -> None:
+    settings = _settings(tmp_path, "order_value.db")
+    with pytest.raises(CatDomainError) as exc:
+        _parse(
+            tmp_path,
+            target_order_invalid_value_xliff2(value=value),
+            settings=settings,
+            name="order_value.xlf",
+        )
+    assert exc.value.code == DiagnosticErrorCode.XLIFF2_INVALID_TARGET_ORDER
+    assert exc.value.diagnostics.get("reason") == "not_a_positive_integer"
+    assert exc.value.diagnostics.get("value") == value
+
+
+@pytest.mark.parametrize("order", ["3", "9", "100"])
+def test_xliff2_target_order_above_unit_container_count_is_rejected(
+    tmp_path: Path, order: str
+) -> None:
+    settings = _settings(tmp_path, "order_range.db")
+    with pytest.raises(CatDomainError) as exc:
+        _parse(
+            tmp_path,
+            target_order_out_of_range_xliff2(order=order),
+            settings=settings,
+            name="order_range.xlf",
+        )
+    assert exc.value.code == DiagnosticErrorCode.XLIFF2_INVALID_TARGET_ORDER
+    assert exc.value.diagnostics.get("reason") == "order_exceeds_unit_container_count"
+    assert exc.value.diagnostics.get("order") == int(order)
+    assert exc.value.diagnostics.get("container_count") == 2
+
+
+def test_xliff2_valid_non_monotonic_target_order_is_not_rejected(
+    tmp_path: Path,
+) -> None:
+    """Positive control: §4.8.2 explicitly allows target order to differ from source order."""
+    parsed = _parse(
+        tmp_path, target_order_xliff2(), settings=_settings(tmp_path, "order_ok.db")
+    )
+    stats = parsed.stats["xliff2"]
+    assert stats["target_order_attributes"] == 6
+    assert stats["reordered_units"] == 1
+    assert stats["targets_imported"] == 5
+    # The values are validated but never rewritten in the parsed source.
+    assert b'order="5"' in target_order_xliff2()
+    assert any(
+        w["code"] == "xliff2.target_order_not_interpreted" for w in parsed.warnings
+    )
+
+
 # ── Limits ──────────────────────────────────────────────────────────────────
 
 
@@ -275,6 +360,8 @@ def test_xliff2_unit_and_segment_limits_fail_closed(tmp_path: Path) -> None:
         (crossing_inline_xliff2, "XLIFF2_INLINE_MALFORMED"),
         (vendor_inline_xliff2, "XLIFF2_UNSUPPORTED_INLINE"),
         (doctype_xliff2, "XML_ENTITY_OR_DTD_DISALLOWED"),
+        (duplicate_target_order_xliff2, "XLIFF2_INVALID_TARGET_ORDER"),
+        (target_order_out_of_range_xliff2, "XLIFF2_INVALID_TARGET_ORDER"),
     ],
 )
 def test_xliff2_api_upload_returns_typed_4xx(

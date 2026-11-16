@@ -74,13 +74,16 @@ XLIFF 2.x support in general.
 | `file` | `id` (required), `original`, `canResegment`, `translate`, `srcDir`, `trgDir`, `xml:space` | `skeleton`? `notes`? then `unit`/`group`+ |
 | `group` | `id` (required), `name`, `canResegment`, `translate`, `srcDir`, `trgDir`, `type`, `xml:space` | nested `group`/`unit` |
 | `unit` | `id` (required), `name`, `canResegment`, `translate`, `srcDir`, `trgDir`, `type`, `xml:space` | `notes`? `originalData`? then `segment`/`ignorable`+ (≥1 `segment`) |
-| `segment`/`ignorable` | `id` (optional), `canResegment`, `state`, `subState`, `xml:space` | exactly one `source`, then 0–1 `target` |
-| `source`/`target` | `dir`, `xml:space` | text + core inline elements |
+| `segment`/`ignorable` | `id` (optional), `canResegment`, **`state`, `subState`** (on the container, never on `<target>`), `xml:space` | exactly one `source`, then 0–1 `target` |
+| `source` | `xml:space` | text + core inline elements |
+| `target` | **`order`** (validated, preserved verbatim), `xml:lang`, `xml:space`; foreign/vendor attributes preserved | text + core inline elements |
 | `originalData`/`data` | `data@id` (required), `dir`, `xml:space` | `data`+ |
 | `notes`/`note` | `note@id` (unique in enclosing `notes`) | preserved verbatim |
 
 `yes`/`no` flags and `xml:space` values are validated; an invalid value is a typed
-`XLIFF2_MALFORMED`, never silently defaulted.
+`XLIFF2_MALFORMED`, never silently defaulted. `state`/`subState` are **attributes of the
+`<segment>`/`<ignorable>` element** (XLIFF 2.0 §4.2.2.6, §4.3.1.22–23) — this filter reads
+and writes them there, and never looks for them on `<target>`.
 
 ### Identity model
 
@@ -95,6 +98,23 @@ XLIFF 2.x support in general.
 Import and export derive keys with the same functions (`app/filters/xliff2/dialect.py`), so
 import → edit → export → re-import keeps `natural_key` stable (proved by
 `test_xliff2_identity_is_deterministic_across_repeated_imports` and the API re-import test).
+
+### Target ordering (`target/@order`, §4.3.1.24 / §4.8.2)
+
+XLIFF 2.0 lets a `<target>` declare its position in the **target composition order**, which
+may differ from the sibling `<segment>`/`<ignorable>` order (aligner output, reordered
+translations). The specification defines: a **positive integer**, default *implicit* (the
+target simply corresponds to its sibling position within the `<unit>`), the value **unique
+within the enclosing `<unit>`**, and — §4.8.2 — a value from **1 to N**, where N is the number
+of `<segment>` + `<ignorable>` children of that `<unit>`.
+
+| Aspect | Behaviour in this filter |
+| --- | --- |
+| Reading | The association between a segment and *its own* `<target>` is never changed: text is imported from the target that is a child of the same `<segment>`. Values are only validated and recorded (`segment_map[…].target_order_attribute`, `.resolved_target_order`). |
+| Validation | `XLIFF2_INVALID_TARGET_ORDER`, always with a `reason`: `not_a_positive_integer` (`"0"`, `"-1"`, `"1.0"`, `"1e3"`, `"abc"`, `""`), `order_exceeds_unit_container_count` (value > N) and `duplicate_resolved_order` — the last one also covers a collision with the *implicit* position of a target that omits the attribute (`<target>order="1"</target>` on container #2 while container #1's target is unannotated). Values are resolved exactly as the specification says (declared value, else sibling position) and an ambiguous result is refused, never reinterpreted. |
+| Lexical form | Never normalised. An optional `+` sign and surrounding whitespace are `xs:int`-valid (`order="+4"` resolves to 4) and are re-emitted **byte for byte**; nothing is renumbered or rewritten. |
+| Export | Target attributes are not touched at all: only the `<target>` *content* of rewritten segments and the owning `<segment state>` change. The values are also re-validated against the skeleton before writing, and `signature.py` compares every target attribute after the rewrite, so a dropped or renumbered `order` fails the export (`EXPORT_PACKAGE_VALIDATION_FAILED`). |
+| **Limitation (explicit)** | **Target ordering is not interpreted.** This platform presents, edits and exports segments in document (source) order; it does not reorder segments or compose target content by `target/@order`. A document that reorders targets is imported, translated and exported faithfully — with all `order` values preserved — and the limitation is reported per file with `xliff2.target_order_not_interpreted` (the warning states the count and whether the described order actually differs from the document order). No order-aware processing is claimed. |
 
 ### Inline vocabulary (2.0 semantics only)
 
@@ -129,7 +149,8 @@ scalar validity, `dataRef`/`dataRefStart`/`dataRefEnd` resolvability against the
 | `<unit>` with several `<segment>`s | one CAT segment per `<segment>`, ordinal = document order | only affected targets rewritten | `test_xliff2_changed_export_preserves_skeleton_and_is_deterministic` |
 | `<ignorable>` | **not** a segment; inline structure validated, content preserved | untouched | `test_xliff2_structure_groups_units_segments_and_ignorables` |
 | `segment/@id` optional | ordinal-based key when absent | unchanged | `test_xliff2_minimal_document_and_optional_segment_id` |
-| `state`/`subState` | mapped to platform status (§3) | written for rewritten segments only; stale `subState` cleared | `test_xliff2_target_carry_over_states`, `test_xliff2_export_clears_stale_substate_when_state_changes` |
+| `state`/`subState` (**on `<segment>`/`<ignorable>`) | mapped to platform status (§3) | written for rewritten segments only; stale `subState` cleared | `test_xliff2_target_carry_over_states`, `test_xliff2_export_clears_stale_substate_when_state_changes` |
+| `target/@order` | validated (§4.8.2) and recorded per segment; **never applied** to reorder anything | every target attribute re-emitted verbatim, `order` never renumbered | `test_xliff2_target_order_keeps_source_target_association`, `test_xliff2_changed_export_preserves_target_order_and_attributes`, `test_xliff2_target_order_zero_change_export_is_byte_identical`, `test_xliff2_target_order_mixed_with_implicit_order` |
 | Full core inline vocabulary | mapped to platform tags with a per-unit `TagSpec` registry | re-emitted from the source elements / attribute snapshots | `test_xliff2_inline_vocabulary_is_preserved_and_typed` |
 | `<originalData>`/`<data>` | `data` ids validated, `dataRef`s resolved | verbatim | `test_xliff2_notes_original_data_modules_and_vendor_extensions` |
 | `<notes>`/`<note>` (file + unit) | validated ids, exposed as context | verbatim | same test |
@@ -147,6 +168,7 @@ scalar validity, `dataRef`/`dataRefStart`/`dataRefEnd` resolvability against the
 | `<skeleton>` | Preserved; the original (non-XLIFF) format is never reconstructed |
 | `<notes>`/`<note>` bodies | Preserved; exposed as context only |
 | `subFlows`/`subFlowsStart`/`subFlowsEnd` | Attribute values preserved; sub-flow content is **not** modelled as separate segments (reported with `xliff2.sub_flows_not_interpreted`) |
+| `target/@order` (and every other `<target>` attribute) | Validated against §4.8.2, preserved verbatim, compared after export; the **target composition order itself is not interpreted** — segments are presented and edited in document order (reported with `xliff2.target_order_not_interpreted`) |
 
 ### 2.3 Explicitly unsupported and safely rejected (fail closed)
 
@@ -162,11 +184,12 @@ scalar validity, `dataRef`/`dataRefStart`/`dataRefEnd` resolvability against the
 | Inline element outside the 2.0 vocabulary (`g`, `bpt`, `x`, `it`…), vendor/mixed-namespace inline markup, nested markup inside `<ph>`, non-empty `<ph>` | `XLIFF2_UNSUPPORTED_INLINE` / `XLIFF2_INLINE_MALFORMED` |
 | Missing/duplicate inline id, dangling `startRef`, crossing `sc`/`ec` or `sm`/`em`, unclosed marker, missing `startRef` | `XLIFF2_INVALID_REFERENCE`, `XLIFF2_INLINE_MALFORMED` |
 | `dataRef*` naming no `<data>` of the unit | `XLIFF2_INVALID_REFERENCE` |
+| `target/@order` not a positive integer, higher than the unit's `<segment>`+`<ignorable>` count, or colliding with another (declared or implicit) resolved order | `XLIFF2_INVALID_TARGET_ORDER` (`reason` = `not_a_positive_integer` / `order_exceeds_unit_container_count` / `duplicate_resolved_order`) |
 | Unit/segment/group ceilings | `XLIFF2_LIMIT_EXCEEDED` |
 
 A rejected document never produces a partially imported file and never an HTTP 500: every case
 above is a typed `CatDomainError` with a stage, HTTP status, recovery hint and diagnostics
-(`tests/security/test_xliff2_import_security.py`, 38 tests).
+(`tests/security/test_xliff2_import_security.py`, 54 tests).
 
 ---
 
@@ -285,7 +308,7 @@ content of segments that carry an active translation, plus their `<segment state
 | --- | --- |
 | Detector (`app/filters/detector.py`) | `.xlf`/`.xliff` → root QName + namespace + `version` decide `xliff` (1.2) vs `xliff2` (2.0); 2.0 root is re-validated (`srcLang`, version) with `filter_id=xliff2-core-v1` |
 | Registry (`app/filters/registry.py`) | `parse_xliff2_document` / `reconstruct_xliff2_document` dispatch (lazy imports) |
-| Diagnostics (`app/domain/diagnostics.py`) | 9 new `XLIFF2_*` codes |
+| Diagnostics (`app/domain/diagnostics.py`) | 10 new `XLIFF2_*` codes |
 | Limits (`app/config.py`) | `max_xliff2_units=100_000`, `max_xliff2_segments=200_000`, `max_xliff2_group_depth=32` |
 | Delivery (`app/services/document_service.py`) | `xliff2 → export_document` job type; delivery `export_format="xliff2"`, extension `.xlf` |
 | Migration | `0021_xliff2_format` extends `ck_deliveries_format` with `'xliff2'` (mirrors `0019`/`0020`; downgrade fails closed while XLIFF 2.0 deliveries exist; `ck_jobs_type` untouched). Verified on live PostgreSQL 16 by `test_pg16_migration_0021_xliff2_constraint_and_downgrade_guard` (step-wise `0020 → 0021`, accept/reject behaviour, downgrade guard, re-upgrade). Both CI jobs assert the head revision `0021_xliff2_format`, and `scripts/verify_pg16_migrations.py` fails the step if the suite skipped or the 0020/0021 tests are missing |
@@ -300,8 +323,8 @@ content of segments that carry an active translation, plus their `<segment state
 
 ```bash
 cd backend
-.venv/bin/python -m pytest tests/integration/test_xliff2_workflow.py -q          # 23 tests
-.venv/bin/python -m pytest tests/security/test_xliff2_import_security.py -q      # 38 tests
+.venv/bin/python -m pytest tests/integration/test_xliff2_workflow.py -q          # 28 tests
+.venv/bin/python -m pytest tests/security/test_xliff2_import_security.py -q      # 54 tests
 # Non-regression of the existing interchange filters:
 .venv/bin/python -m pytest tests/integration/test_xliff_interchange_workflow.py \
     tests/security/test_xliff_import_security.py \
@@ -321,7 +344,10 @@ variants, and adversarial shapes (wrong namespace/version, missing `srcLang`, du
 ids, dangling `startRef`, crossing/unclosed markers, dangling `dataRef`, vendor inline markup,
 1.2 inline vocabulary, non-empty `ph`, unsupported core elements, unit without segment, target
 before source, two targets, invalid state/subState, deep groups, many units, DTD/XXE,
-malformed XML).
+malformed XML), plus `target/@order` variants (a full non-monotonic permutation over segments +
+an ignorable with `xml:lang`/`xml:space`/vendor target attributes, an implicit-order mix, a
+duplicate, a value exceeding the unit container count and out-of-vocabulary values including
+`0`, `-1`, `1.0`, `1e3` and the empty string).
 
 ---
 
@@ -332,5 +358,8 @@ malformed XML).
 - Interpretation of the optional modules (`metadata`, `glossary`, `matches`, `changetracking`,
   `validation`, `sizerestriction`, `fs`, `resourcedata`).
 - `subFlows` modelling as separate segments.
+- **Order-aware presentation**: composing/reordering segments by `target/@order`. The values are
+  validated, preserved and reported today; acting on them is intentionally out of scope, and the
+  warning `xliff2.target_order_not_interpreted` is emitted instead of implying otherwise.
 - Reconstruction of the original non-XLIFF document from `<skeleton>`.
 - Import/export of XLIFF 2.0 *packages* (project packages / `.xliff` bundles).
