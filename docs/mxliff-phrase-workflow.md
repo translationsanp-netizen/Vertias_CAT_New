@@ -279,7 +279,7 @@ cd frontend && npm run typecheck && npm test && npm run build
 | PostgreSQL 16 suite (`backend/tests/postgres`) | **17 passed**, 0 failed, 0 skipped |
 | `scripts/verify_migrations.sh` | PASSED — base → `0023_mxliff_format` → base → `0023_mxliff_format` (head asserted) |
 | frontend | `npm run typecheck` clean, `npm test` **62 passed / 3 skipped** (pre-existing skips), `npm run build` OK |
-| lint | `ruff check` clean on every new/modified file |
+| lint | `ruff check` clean on every **new** file (`filters/mxliff/*`, the fixture factory, both test files, `0023_mxliff_format.py`, `scripts/verify_pg16_migrations.py`). The modified pre-existing files keep their pre-existing rule profile (`ISC004` implicit concatenation in `capability_matrix.py`, `SIM117` nested `with` in the PG16 suite — the new entries follow the same local style as their neighbours); `ruff check` is not a CI gate in this repository |
 
 ## 9. Limitations (honest scope)
 
