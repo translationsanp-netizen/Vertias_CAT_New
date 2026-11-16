@@ -29,7 +29,7 @@ from __future__ import annotations
 import functools
 import json
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
@@ -61,27 +61,40 @@ class _StubPackage:
     to_name: str = "Persian"
     package_version: str = "1.9"
     type: str = "translate"
+    # ``Package.load_metadata_from_json`` reads ``from_codes`` from metadata only
+    # (``[]`` when absent) — it is *not* derived from ``from_code``.
+    from_codes: list[str] = field(default_factory=list)
 
 
 def _write_package(
-    root: Path, src: str, tgt: str, *, bundled_sbd: str | None = None
+    root: Path,
+    src: str,
+    tgt: str,
+    *,
+    bundled_sbd: str | None = None,
+    package_type: str = "translate",
+    from_codes: list[str] | None = None,
 ) -> Path:
     """Create a minimal (.argosmodel-style) package directory."""
-    directory = root / f"translate-{src}_{tgt}"
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / "metadata.json").write_text(
-        json.dumps(
-            {
-                "package_version": "1.9",
-                "argos_version": "1.9",
-                "from_code": src,
-                "to_code": tgt,
-                "from_name": src.upper(),
-                "to_name": tgt.upper(),
-                "type": "translate",
-            }
-        )
+    name = (
+        f"translate-{src}_{tgt}"
+        if package_type == "translate"
+        else f"{package_type}-{src}"
     )
+    directory = root / name
+    directory.mkdir(parents=True, exist_ok=True)
+    metadata: dict[str, object] = {
+        "package_version": "1.9",
+        "argos_version": "1.9",
+        "from_code": src,
+        "to_code": tgt,
+        "from_name": src.upper(),
+        "to_name": tgt.upper(),
+        "type": package_type,
+    }
+    if from_codes is not None:
+        metadata["from_codes"] = from_codes
+    (directory / "metadata.json").write_text(json.dumps(metadata))
     if bundled_sbd:
         (directory / bundled_sbd).mkdir(exist_ok=True)
         (directory / bundled_sbd / "model.onnx").write_bytes(b"stub")
@@ -144,6 +157,7 @@ class _StubEngine:
                         to_name=metadata["to_name"],
                         package_version=metadata["package_version"],
                         type=metadata.get("type", "translate"),
+                        from_codes=list(metadata.get("from_codes", [])),
                     )
                     # Mirror ``Package.__init__`` in 1.11.x: the attribute exists and is
                     # None unless the model directory actually bundles an SBD model.
@@ -162,8 +176,19 @@ class _StubEngine:
 
         def get_installed_languages() -> list[SimpleNamespace]:
             # Mirrors the real implementation: reads only ``settings.package_dirs``.
+            packages = get_installed_packages()
+            if not settings.packaged_sbd_attribute and not settings.stanza_available:
+                # 1.9.x/1.10.x: keep only packages whose ``from_code`` is declared by
+                # an installed ``sbd`` package (``union(sbd.from_codes)``).
+                covered: set[str] = set()
+                for pkg in packages:
+                    if pkg.type == "sbd":
+                        covered.update(pkg.from_codes)
+                packages = [pkg for pkg in packages if pkg.from_code in covered]
             languages: dict[str, SimpleNamespace] = {}
-            for pkg in get_installed_packages():
+            for pkg in packages:
+                if pkg.type != "translate":
+                    continue
                 for code in (pkg.from_code, pkg.to_code):
                     languages.setdefault(
                         code, SimpleNamespace(code=code, translations=[])
@@ -578,22 +603,164 @@ def test_legacy_engine_without_sbd_package_fails_closed(engine) -> None:
     assert engine.stub.network == []
 
 
-def test_legacy_engine_with_local_sbd_package_is_allowed(engine) -> None:
-    """An installed local ``sbd`` model keeps the 1.9.x/1.10.x path fully offline."""
+def _legacy(engine) -> None:
+    """Switch the stub to the 1.9.x/1.10.x ``Package`` shape."""
+    engine.settings.packaged_sbd_attribute = False
+
+
+def _sbd(root: Path, codes: list[str], *, declare: bool = True) -> Path:
+    """Create a local ``sbd`` model package declaring ``codes`` in ``from_codes``."""
+    return _write_package(
+        root,
+        codes[0] if codes else "en",
+        codes[0] if codes else "en",
+        package_type="sbd",
+        from_codes=codes if declare else None,
+    )
+
+
+def test_legacy_engine_with_matching_sbd_package_resolves_the_route(engine) -> None:
+    """A local ``sbd`` package declaring the source language keeps 1.9.x offline-capable.
+
+    This is the positive case: the adapter's advertised models and the engine's own
+    ``get_installed_languages()``/``get_translation_from_codes()`` agree.
+    """
     custom = engine.tmp_path / "operator-models"
     custom.mkdir()
     _write_package(custom, "en", "fa")
-    engine.settings.packaged_sbd_attribute = False  # 1.9.x/1.10.x shape
-    sbd_package = _write_package(custom, "en", "en")
-    metadata = json.loads((sbd_package / "metadata.json").read_text())
-    metadata["type"] = "sbd"
-    (sbd_package / "metadata.json").write_text(json.dumps(metadata))
+    _sbd(custom, ["en", "fr"])
+    _legacy(engine)
 
     runtime = ArgosPythonRuntime(packages_dir=str(custom))
+    assert [(r.from_code, r.to_code) for r in runtime.installed_packages()] == [
+        ("en", "fa")
+    ]
     assert runtime.translate("Hello", from_code="en", to_code="fa").startswith(
         "[en->fa]"
     )
+
+    # Agreement with the engine's own resolution.
+    translate_module = sys.modules["argostranslate.translate"]
+    assert sorted(lang.code for lang in _engine_languages()) == ["en", "fa"]
+    assert translate_module.get_translation_from_codes("en", "fa").pkg.from_code == "en"
     assert engine.stub.network == []
+
+
+def test_legacy_unrelated_sbd_package_does_not_make_the_model_usable(engine) -> None:
+    """An ``sbd`` package that declares another language is not coverage.
+
+    1.9.x filters every package by ``from_code in union(sbd.from_codes)``, so the
+    translation model is unresolvable; it must not be advertised and must fail closed.
+    """
+    custom = engine.tmp_path / "operator-models"
+    custom.mkdir()
+    _write_package(custom, "en", "fa")
+    _sbd(custom, ["ar"])
+    _legacy(engine)
+
+    runtime = ArgosPythonRuntime(packages_dir=str(custom))
+    assert runtime.installed_packages() == []
+    with pytest.raises(ArgosOfflineGuardError) as exc:
+        runtime.translate("Hello", from_code="en", to_code="fa")
+    assert exc.value.reason == "sentence_splitting_resource_missing"
+
+    # ... and the engine agrees: no language and no translation is resolvable.
+    assert _engine_languages() == []
+    with pytest.raises(AttributeError):
+        sys.modules["argostranslate.translate"].get_translation_from_codes("en", "fa")
+
+    provider = _provider(engine, str(custom))
+    caps = provider.capabilities()
+    assert caps.models == ()
+    assert caps.enabled is False and caps.configured is False
+    assert provider.supports_pair("en-US", "fa-AF") is False
+    with pytest.raises(MtProviderError) as provider_exc:
+        provider.translate(_request())
+    # The engine itself is fine; it simply has no usable model left.
+    assert provider_exc.value.diagnostics["reason"] == "model_unavailable"
+    assert engine.stub.network == []
+
+
+def test_legacy_multiple_sbd_packages_use_their_union_coverage(engine) -> None:
+    """Coverage is the union over all installed ``sbd`` packages, per source code."""
+    custom = engine.tmp_path / "operator-models"
+    custom.mkdir()
+    _write_package(custom, "en", "fa")
+    _write_package(custom, "de", "en")
+    _sbd(custom, ["ar"])  # declares an unrelated language
+    _sbd(custom, ["fr", "en"])  # covers ``en`` among others
+    _legacy(engine)
+
+    runtime = ArgosPythonRuntime(packages_dir=str(custom))
+    # ``en`` is covered by exactly one of the two sbd packages, ``de`` by none.
+    assert [(r.from_code, r.to_code) for r in runtime.installed_packages()] == [
+        ("en", "fa")
+    ]
+    assert runtime.translate("Hello", from_code="en", to_code="fa").startswith(
+        "[en->fa]"
+    )
+    with pytest.raises(ArgosOfflineGuardError):
+        runtime.translate("Hallo", from_code="de", to_code="en")
+
+    assert sorted(lang.code for lang in _engine_languages()) == ["en", "fa"]
+    assert engine.stub.network == []
+
+
+def test_legacy_sbd_package_without_from_codes_covers_nothing(engine) -> None:
+    """``from_codes`` is metadata-only: an sbd package without it covers no language."""
+    custom = engine.tmp_path / "operator-models"
+    custom.mkdir()
+    _write_package(custom, "en", "fa")
+    _sbd(custom, ["en"], declare=False)
+    _legacy(engine)
+
+    runtime = ArgosPythonRuntime(packages_dir=str(custom))
+    assert runtime.installed_packages() == []
+    with pytest.raises(ArgosOfflineGuardError):
+        runtime.translate("Hello", from_code="en", to_code="fa")
+    assert _engine_languages() == []
+    assert engine.stub.network == []
+
+
+def test_legacy_sbd_coverage_is_required_per_source_language(engine) -> None:
+    """Coverage follows the model's *source* code, not the target or the package name."""
+    custom = engine.tmp_path / "operator-models"
+    custom.mkdir()
+    # Target ``en`` is covered, but the model's source is ``fa``.
+    _write_package(custom, "fa", "en")
+    _sbd(custom, ["en"])
+    _legacy(engine)
+
+    runtime = ArgosPythonRuntime(packages_dir=str(custom))
+    assert runtime.installed_packages() == []
+    with pytest.raises(ArgosOfflineGuardError):
+        runtime.translate("salam", from_code="fa", to_code="en")
+    assert engine.stub.network == []
+
+
+def test_legacy_unresolvable_models_are_reported_not_hidden(engine) -> None:
+    """Operator-facing detail names the missing SBD coverage (no path, no content)."""
+    custom = engine.tmp_path / "operator-models"
+    custom.mkdir()
+    _write_package(custom, "en", "fa")
+    _sbd(custom, ["ar"])
+    _legacy(engine)
+
+    provider = _provider(engine, str(custom))
+    caps = provider.capabilities()
+    assert caps.models == () and caps.enabled is False
+    assert "sbd" in caps.detail
+    assert "Nothing is downloaded automatically" in caps.detail
+    assert str(custom) not in caps.detail  # never leak the filesystem path
+    assert provider.health().status == "degraded"
+
+    # With coverage the note disappears and the model is advertised.
+    _sbd(custom, ["en"])
+    provider.refresh()
+    caps = provider.capabilities()
+    assert caps.models == ("argos:en->fa",)
+    assert caps.enabled is True
+    assert "sbd" not in caps.detail
 
 
 # ---------------------------------------------------------------------------

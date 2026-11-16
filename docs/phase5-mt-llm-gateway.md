@@ -138,7 +138,7 @@ unused or refused up front:
 | spaCy sentence splitter | `chunk_type=SPACY` ⇒ importing `argostranslate.sbd` calls `networking.cache_spacy()` (`spacy.cli.download`) | Refused: `engine_configuration_unsupported` |
 | stanza sentence splitter | `stanza.Pipeline(dir=…)` — Argos passes no `download_method`, so stanza's default `DOWNLOAD_RESOURCES` refetches `resources.json` over HTTP **even when the resources are already on disk** (`chunk_type=STANZA` in 1.11; `stanza_available` defaults to *enabled* in 1.9.x/1.10.x) | Refused: `engine_configuration_unsupported` |
 | MiniSBD model | `MiniSBDSentencizer` uses `<package>/minisbd/*.onnx` only when that file exists, otherwise `minisbd.models.get_model_file(<lang>)` downloads it on the first `split_sentences` | Refused **before** the engine builds any translator/sentencizer: `sentence_splitting_resource_missing` |
-| Legacy `sbd` fallback | 1.9.x/1.10.x with stanza disabled: `sbd.get_sbd_package()` → `assert … is not None` | Requires an installed local `sbd` model package; refused otherwise |
+| Legacy `sbd` fallback | 1.9.x/1.10.x with stanza disabled: `sbd.get_sbd_package()` → `assert … is not None`, and the model must have passed the `from_codes` filter described below | Requires an installed local `sbd` model package **that declares the model's source language**; refused and not advertised otherwise |
 
 The guard runs before `get_translation_from_codes()`, so for a refused model the engine
 never constructs a `PackageTranslation`/`Sentencizer` and no lazy acquisition can start
@@ -151,8 +151,41 @@ typed error and the catalog reports why.
 | Configuration | Requirement |
 | --- | --- |
 | Recommended: `argostranslate` 1.11.x | Models must bundle their own MiniSBD model (`<package>/minisbd/<lang>.onnx`). This is the only fully offline sentence-splitting configuration. |
-| `argostranslate` 1.9.x/1.10.x | Requires `ARGOS_STANZA_AVAILABLE=false` **and** an installed `sbd` model package next to the translation models; the stanza-enabled default of that line cannot be served offline. |
+| `argostranslate` 1.9.x/1.10.x (legacy, narrower support) | Requires `ARGOS_STANZA_AVAILABLE=false` **and** an installed `sbd` model package whose `from_codes` metadata declares the translation model's **source** language (see the compatibility boundary below). The stanza-enabled default of that line cannot be served offline. |
 | Filesystem side effect | Importing `argostranslate.settings` creates the engine's own data/cache/download directories (`~/.local/share/argos-translate`, `~/.cache/argos-translate`) even when a custom package directory is configured — filesystem only, never network. |
+
+**Legacy (1.9.x/1.10.x) sentence-boundary compatibility boundary.**
+
+That engine line has no packaged sentence splitter. With `ARGOS_STANZA_AVAILABLE=false`
+(the only configuration that can run offline) it translates through an installed `sbd`
+model package, and `translate.get_installed_languages()` first applies this filter:
+
+```python
+sbd_available_codes = set()
+for sbd_package in filter(lambda x: x.type == "sbd", packages):
+    sbd_available_codes |= set(sbd_package.from_codes)
+packages = [p for p in packages if p.from_code in sbd_available_codes]
+```
+
+So support is **per source language**, and `from_codes` comes from the package's
+`metadata.json` (`[]` when absent — it is *not* derived from `from_code`). The adapter
+implements exactly this rule (`_legacy_sbd_source_codes` /
+`_resolvable_translate_packages`) and therefore:
+
+| Legacy situation | Catalog (`models` / `supported_pairs`) | Inference |
+| --- | --- | --- |
+| `sbd` package declares the model's source code (e.g. `sbd` with `from_codes=["en","fr"]`, model `en->fa`) | advertised: `argos:en->fa` | resolves through the local `sbd` model |
+| Only an unrelated `sbd` package (e.g. `from_codes=["ar"]`) | **not** advertised; detail explains the missing coverage | typed non-retryable refusal (`model_unavailable`) — the engine resolves nothing |
+| Several `sbd` packages | coverage is the **union** of their `from_codes`, per source code | resolves exactly the covered sources |
+| `sbd` package without `from_codes` | covers nothing (matches the engine) | refused |
+| No `sbd` package at all | not advertised | refused |
+| `ARGOS_STANZA_AVAILABLE` left at its default (`true`) | engine unusable offline → `engine_configuration_unsupported` | refused |
+
+Discovery and inference agree because both derive from the same package list and the
+same coverage set: nothing that the legacy engine would filter out is ever advertised,
+and nothing advertised is unresolvable. The recommendation stays 1.11.x, where a model
+carries its own MiniSBD model and no cross-package coverage rule applies. 1.11.x behavior
+is unchanged by this rule (installed `sbd` packages are not consulted there).
 
 **Failure classification (distinct, typed, retryable only where retrying helps).**
 
@@ -414,19 +447,23 @@ The Argos runtime is covered on two levels:
 
 - `tests/unit/test_mt_argos_runtime.py` — the default runtime against a faithful stub of
   the engine modules (same settings attributes, same `get_installed_packages(path=None)`
-  semantics, a real `lru_cache`-wrapped `get_installed_languages`, network entry points
-  that raise). Proves: custom-directory discovery/inference agreement, no
-  default-directory leakage, no `path` argument, provisioning/removal invalidation of
-  **both** engine caches, first-request warm-up with zero network calls, and fail-closed
-  behaviour for every unsupported SBD/backend configuration.
+  semantics, the same `from_code in union(sbd.from_codes)` legacy filter, a real
+  `lru_cache`-wrapped `get_installed_languages`, network entry points that raise).
+  Proves: custom-directory discovery/inference agreement, no default-directory leakage,
+  no `path` argument, provisioning/removal invalidation of **both** engine caches,
+  first-request warm-up with zero network calls, fail-closed behaviour for every
+  unsupported SBD/backend configuration, and the legacy SBD coverage rule (matching,
+  non-matching, `from_codes`-less and multiple `sbd` packages, per source language,
+  with discovery/inference agreement).
 - `tests/unit/test_mt_argos_real_engine.py` — the same guarantees against the genuine
   `argostranslate` installation, with **outbound sockets blocked** and
   `urllib.request.urlopen/urlretrieve` patched to raise. Verifies the pinned API
   contract (a bare `Path` argument raises `TypeError`; `get_installed_packages()` reads
   `settings.package_dirs`), discovery/inference agreement on a custom directory, engine
   cache refresh after re-provisioning, refusal of stanza/spaCy/remote-provider
-  configurations, and that a model without a local MiniSBD resource is refused before
-  the engine resolves any language.
+  configurations, that a model without a local MiniSBD resource is refused before the
+  engine resolves any language, and that on the legacy line an unrelated `sbd` package
+  neither advertises nor resolves the model while a matching one does.
 
 **CI limitation (stated explicitly):** the default CI job and the developer venv install
 `backend[dev]` only, so `test_mt_argos_real_engine.py` is **skipped** there (it

@@ -102,24 +102,38 @@ def engine(monkeypatch, tmp_path):
 
 
 def _write_package(
-    root, src: str, tgt: str, *, bundled_sbd: str | None = None, onnx: bool = True
+    root,
+    src: str,
+    tgt: str,
+    *,
+    bundled_sbd: str | None = None,
+    onnx: bool = True,
+    package_type: str = "translate",
+    from_codes: list[str] | None = None,
+    name: str | None = None,
 ):
     """Create a minimal installed-package directory (metadata + optional SBD model)."""
-    directory = root / f"translate-{src}_{tgt}"
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / "metadata.json").write_text(
-        json.dumps(
-            {
-                "package_version": "1.9",
-                "argos_version": "1.9",
-                "from_code": src,
-                "to_code": tgt,
-                "from_name": src.upper(),
-                "to_name": tgt.upper(),
-                "type": "translate",
-            }
+    directory = root / (
+        name
+        or (
+            f"translate-{src}_{tgt}"
+            if package_type == "translate"
+            else f"{package_type}-{src}"
         )
     )
+    directory.mkdir(parents=True, exist_ok=True)
+    metadata: dict[str, object] = {
+        "package_version": "1.9",
+        "argos_version": "1.9",
+        "from_code": src,
+        "to_code": tgt,
+        "from_name": src.upper(),
+        "to_name": tgt.upper(),
+        "type": package_type,
+    }
+    if from_codes is not None:
+        metadata["from_codes"] = from_codes
+    (directory / "metadata.json").write_text(json.dumps(metadata))
     if bundled_sbd:
         (directory / bundled_sbd).mkdir(exist_ok=True)
         if onnx:
@@ -151,6 +165,34 @@ def _package_module():
 
 def _engine_language_codes(engine) -> list[str]:
     return sorted(lang.code for lang in engine.translate.get_installed_languages())
+
+
+def _refusal_reason(engine_shape: str) -> str:
+    """Reason a model with no usable local sentence splitter is refused.
+
+    1.11.x: the model is advertised, then refused at translation time because its
+    packaged MiniSBD model is missing (``sentence_splitting_resource_missing``).
+    1.9.x/1.10.x: without a local ``sbd`` package covering the source language the
+    model is not resolvable at all, so it is never advertised and the request fails as
+    ``model_unavailable`` — also a refuse-not-download outcome.
+    """
+    return (
+        "sentence_splitting_resource_missing"
+        if engine_shape == "modern"
+        else "model_unavailable"
+    )
+
+
+def _legacy_sbd_coverage(root, codes=("en",)) -> None:
+    """Install a local ``sbd`` model declaring ``codes`` (legacy line only)."""
+    _write_package(
+        root,
+        codes[0],
+        codes[0],
+        package_type="sbd",
+        from_codes=list(codes),
+        name="sbd-" + "-".join(codes),
+    )
 
 
 @pytest.fixture(scope="session")
@@ -222,6 +264,10 @@ def test_custom_directory_discovery_and_inference_agree(
     custom = tmp_path / "operator-models"
     custom.mkdir()
     _write_package(custom, "en", "fa", bundled_sbd="minisbd")
+    if engine_shape == "legacy":
+        # The legacy line resolves a model only when a local ``sbd`` package declares
+        # its source language; this is the offline-capable legacy configuration.
+        _legacy_sbd_coverage(custom, ("en",))
 
     provider = _provider(str(custom))
     caps = provider.capabilities()
@@ -230,30 +276,18 @@ def test_custom_directory_discovery_and_inference_agree(
     assert provider.supports_pair("en-US", "fa-AF") is True
 
     # The engine's own resolution (used for inference) points at the same directory.
-    if engine_shape == "modern":
-        assert _engine_language_codes(engine) == ["en", "fa"]
-        translation = engine.translate.get_translation_from_codes("en", "fa")
-        assert translation.underlying.pkg.package_path.parent == custom
-    else:
-        # 1.9.x/1.10.x drop every package from the language list when stanza is
-        # disabled and no local ``sbd`` model is installed (verified below), so the
-        # engine cannot resolve anything from another directory either.
-        assert _engine_language_codes(engine) == []
+    assert _engine_language_codes(engine) == ["en", "fa"]
+    translation = engine.translate.get_translation_from_codes("en", "fa")
+    assert translation.underlying.pkg.package_path.parent == custom
 
-    # First request never touches the network. On the 1.11.x shape the packaged
-    # MiniSBD model is loaded for real and the synthetic .onnx fails locally; on the
-    # legacy shape the engine has no local sentence-boundary model to use, so the
-    # adapter refuses before inference (stanza is disabled for the test).
+    # First request never touches the network: on both engine lines the sentence
+    # splitter is local, so real inference is reached and fails locally because the
+    # synthetic package has no weights/``model`` directory.
     with pytest.raises(MtProviderError) as exc:
         provider.translate(_request("Hello world."))
     assert exc.value.kind == MtErrorKind.PROVIDER_ERROR
     assert exc.value.retryable is False
-    expected = (
-        "translation_failed"
-        if engine_shape == "modern"
-        else "sentence_splitting_resource_missing"
-    )
-    assert exc.value.diagnostics["reason"] == expected
+    assert exc.value.diagnostics["reason"] == "translation_failed"
     assert blocked_network == []
 
 
@@ -264,6 +298,8 @@ def test_default_directory_models_are_not_advertised(
     custom = tmp_path / "operator-models"
     custom.mkdir()
     _write_package(custom, "en", "fa", bundled_sbd="minisbd")
+    if engine_shape == "legacy":
+        _legacy_sbd_coverage(custom, ("en",))
 
     provider = _provider(str(custom))
     assert provider.capabilities().models == ("argos:en->fa",)
@@ -274,9 +310,15 @@ def test_default_directory_models_are_not_advertised(
         provider.translate(_request(target="ps-AF"))
     assert exc.value.kind == MtErrorKind.UNSUPPORTED_LANGUAGE
 
-    # A provider without a custom directory keeps the engine default behavior.
+    # A provider without a custom directory keeps the engine default behavior. On the
+    # legacy line the default directory holds no local ``sbd`` coverage, so the model
+    # there is (correctly) not advertised either.
     default_provider = ArgosTranslateProvider(runtime=ArgosPythonRuntime())
-    assert default_provider.capabilities().models == ("argos:en->ps",)
+    if engine_shape == "modern":
+        assert default_provider.capabilities().models == ("argos:en->ps",)
+    else:
+        assert default_provider.capabilities().models == ()
+        assert default_provider.supports_pair("en-US", "ps-AF") is False
 
 
 def test_reprovisioning_refreshes_engine_language_state(
@@ -285,25 +327,24 @@ def test_reprovisioning_refreshes_engine_language_state(
     custom = tmp_path / "operator-models"
     custom.mkdir()
     _write_package(custom, "en", "fa", bundled_sbd="minisbd")
+    if engine_shape == "legacy":
+        _legacy_sbd_coverage(custom, ("en",))
 
     provider = _provider(str(custom))
     assert provider.capabilities().models == ("argos:en->fa",)
-    if engine_shape == "modern":
-        assert _engine_language_codes(engine) == ["en", "fa"]
+    assert _engine_language_codes(engine) == ["en", "fa"]
 
     # Operator provisions another model out-of-band, then calls refresh().
     _write_package(custom, "en", "ps", bundled_sbd="minisbd")
     provider.refresh()
     assert provider.capabilities().models == ("argos:en->fa", "argos:en->ps")
-    if engine_shape == "modern":
-        assert _engine_language_codes(engine) == ["en", "fa", "ps"]
+    assert _engine_language_codes(engine) == ["en", "fa", "ps"]
 
     # Removal is reflected too: no ghost language/route survives the refresh.
     (custom / "translate-en_ps").rename(tmp_path / "removed")
     provider.refresh()
     assert provider.capabilities().models == ("argos:en->fa",)
-    if engine_shape == "modern":
-        assert _engine_language_codes(engine) == ["en", "fa"]
+    assert _engine_language_codes(engine) == ["en", "fa"]
 
 
 def test_runtime_never_passes_a_path_argument(engine, tmp_path, monkeypatch) -> None:
@@ -344,12 +385,121 @@ def test_missing_model_directory_is_reported_not_crashed(engine, tmp_path) -> No
 
 
 # ---------------------------------------------------------------------------
+# 2b. Legacy (1.9.x/1.10.x) SBD coverage: the engine's own resolvability gate
+# ---------------------------------------------------------------------------
+
+
+def test_legacy_sbd_coverage_matches_engine_resolution(
+    engine, tmp_path, engine_shape, blocked_network
+):
+    """A local ``sbd`` package that declares the source language enables the route.
+
+    ``get_installed_languages()`` on the legacy line keeps only packages whose
+    ``from_code`` is in ``union(sbd.from_codes)`` while stanza is disabled, so the
+    adapter's advertised catalog and the engine's resolution must agree exactly.
+    """
+    if engine_shape != "legacy":
+        pytest.skip("packaged-MiniSBD line: covered by the 1.11 tests below")
+    custom = tmp_path / "operator-models"
+    custom.mkdir()
+    _write_package(custom, "en", "fa")
+    _write_package(
+        custom, "en", "en", package_type="sbd", from_codes=["en", "fr"], name="sbd-en"
+    )
+
+    provider = _provider(str(custom))
+    assert provider.capabilities().models == ("argos:en->fa",)
+    assert provider.supports_pair("en-US", "fa-AF") is True
+    assert _engine_language_codes(engine) == ["en", "fa"]
+    assert engine.translate.get_translation_from_codes("en", "fa") is not None
+
+    with pytest.raises(MtProviderError) as exc:
+        provider.translate(_request("Hello world."))
+    # Real inference is reached; the synthetic package has no weights/model dir, so
+    # the engine fails locally. Any network attempt would have tripped the fixture.
+    assert exc.value.kind == MtErrorKind.PROVIDER_ERROR
+    assert exc.value.diagnostics["reason"] == "translation_failed"
+    assert blocked_network == []
+
+
+def test_legacy_unrelated_sbd_package_is_not_coverage(
+    engine, tmp_path, engine_shape, blocked_network
+):
+    """An ``sbd`` package for another language must not make a model appear usable."""
+    if engine_shape != "legacy":
+        pytest.skip("packaged-MiniSBD line: sbd packages are not consulted")
+    custom = tmp_path / "operator-models"
+    custom.mkdir()
+    _write_package(custom, "en", "fa")
+    _write_package(
+        custom, "ar", "ar", package_type="sbd", from_codes=["ar"], name="sbd-ar"
+    )
+
+    provider = _provider(str(custom))
+    caps = provider.capabilities()
+    assert caps.models == ()
+    assert caps.enabled is False and caps.configured is False
+    assert provider.supports_pair("en-US", "fa-AF") is False
+    assert _engine_language_codes(engine) == []
+    with pytest.raises(AttributeError):
+        engine.translate.get_translation_from_codes("en", "fa")
+    with pytest.raises(MtProviderError) as exc:
+        provider.translate(_request())
+    assert exc.value.diagnostics["reason"] == "model_unavailable"
+    assert blocked_network == []
+
+
+def test_legacy_multiple_sbd_packages_use_their_union(
+    engine, tmp_path, engine_shape, blocked_network
+):
+    """Coverage is the union over installed ``sbd`` packages, evaluated per source."""
+    if engine_shape != "legacy":
+        pytest.skip("packaged-MiniSBD line: sbd packages are not consulted")
+    custom = tmp_path / "operator-models"
+    custom.mkdir()
+    _write_package(custom, "en", "fa")
+    _write_package(custom, "de", "en")
+    _write_package(
+        custom, "ar", "ar", package_type="sbd", from_codes=["ar"], name="sbd-ar"
+    )
+    _write_package(
+        custom, "fr", "fr", package_type="sbd", from_codes=["fr", "en"], name="sbd-fr"
+    )
+
+    provider = _provider(str(custom))
+    # ``en`` is covered by the second sbd package; ``de`` is covered by neither.
+    assert provider.capabilities().models == ("argos:en->fa",)
+    assert provider.supports_pair("de-DE", "en-US") is False
+    assert _engine_language_codes(engine) == ["en", "fa"]
+    with pytest.raises(MtProviderError) as exc:
+        provider.translate(_request(source="de-DE", target="en-US"))
+    assert exc.value.kind == MtErrorKind.UNSUPPORTED_LANGUAGE
+    assert blocked_network == []
+
+
+def test_modern_engine_ignores_sbd_packages(engine, tmp_path, engine_shape) -> None:
+    """1.11.x behavior is unchanged: shipped ``sbd`` packages are not consulted."""
+    if engine_shape != "modern":
+        pytest.skip("legacy line: covered by the coverage tests above")
+    custom = tmp_path / "operator-models"
+    custom.mkdir()
+    _write_package(custom, "en", "fa", bundled_sbd="minisbd")
+    _write_package(
+        custom, "ar", "ar", package_type="sbd", from_codes=["ar"], name="sbd-ar"
+    )
+
+    provider = _provider(str(custom))
+    assert provider.capabilities().models == ("argos:en->fa",)
+    assert _engine_language_codes(engine) == ["en", "fa"]
+
+
+# ---------------------------------------------------------------------------
 # 3. Offline guarantee: missing sentence-splitting resources fail closed
 # ---------------------------------------------------------------------------
 
 
 def test_package_without_bundled_sbd_fails_closed_before_engine_lookup(
-    engine, tmp_path, monkeypatch, blocked_network
+    engine, tmp_path, monkeypatch, blocked_network, engine_shape
 ) -> None:
     custom = tmp_path / "operator-models"
     custom.mkdir()
@@ -369,7 +519,7 @@ def test_package_without_bundled_sbd_fails_closed_before_engine_lookup(
         provider.translate(_request())
     assert exc.value.kind == MtErrorKind.PROVIDER_ERROR
     assert exc.value.retryable is False
-    assert exc.value.diagnostics["reason"] == "sentence_splitting_resource_missing"
+    assert exc.value.diagnostics["reason"] == _refusal_reason(engine_shape)
     # The engine never built a PackageTranslation/Sentencizer: the refusal happens
     # before any code path that could lazily download a MiniSBD/stanza/spaCy model.
     assert lookups == []
@@ -377,7 +527,7 @@ def test_package_without_bundled_sbd_fails_closed_before_engine_lookup(
 
 
 def test_stanza_bundle_is_refused_because_stanza_always_refetches(
-    engine, tmp_path
+    engine, tmp_path, engine_shape
 ) -> None:
     """``stanza.Pipeline`` (Argos passes no ``download_method``) refetches its index."""
     custom = tmp_path / "operator-models"
@@ -387,10 +537,10 @@ def test_stanza_bundle_is_refused_because_stanza_always_refetches(
     provider = _provider(str(custom))
     with pytest.raises(MtProviderError) as exc:
         provider.translate(_request())
-    assert exc.value.diagnostics["reason"] == "sentence_splitting_resource_missing"
+    assert exc.value.diagnostics["reason"] == _refusal_reason(engine_shape)
 
 
-def test_empty_minisbd_directory_is_refused(engine, tmp_path) -> None:
+def test_empty_minisbd_directory_is_refused(engine, tmp_path, engine_shape) -> None:
     custom = tmp_path / "operator-models"
     custom.mkdir()
     package = _write_package(custom, "en", "fa", bundled_sbd="minisbd", onnx=False)
@@ -399,7 +549,7 @@ def test_empty_minisbd_directory_is_refused(engine, tmp_path) -> None:
     provider = _provider(str(custom))
     with pytest.raises(MtProviderError) as exc:
         provider.translate(_request())
-    assert exc.value.diagnostics["reason"] == "sentence_splitting_resource_missing"
+    assert exc.value.diagnostics["reason"] == _refusal_reason(engine_shape)
 
 
 @pytest.mark.parametrize("provider_name", ["LIBRETRANSLATE", "OPENAI"])

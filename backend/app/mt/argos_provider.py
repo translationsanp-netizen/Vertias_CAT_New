@@ -33,7 +33,9 @@ Hard boundaries (deliberate, documented in ``docs/phase5-mt-llm-gateway.md``):
   Argos would otherwise download one on first use. Those cases fail closed with a
   typed ``engine_configuration_unsupported`` /
   ``sentence_splitting_resource_missing`` non-retryable error and are never served by
-  a network fetch.
+  a network fetch. On the legacy line an installed ``sbd`` package only covers the
+  languages listed in its ``from_codes`` metadata, matching the engine's own
+  resolvability filter, so a model the engine cannot resolve is never advertised.
 - **No fabricated language coverage.** Supported pairs are derived from the models
   that are actually installed. An installed ``en->fa`` model does not imply
   ``en->prs``, ``en->ps`` or any other pair, and nothing is advertised for
@@ -104,6 +106,30 @@ def _parse_model_id(model_id: str) -> tuple[str, str] | None:
     return _norm_code(src), _norm_code(tgt)
 
 
+def _legacy_sbd_source_codes(packages: Any) -> set[str]:
+    """Union of ``from_codes`` declared by installed ``sbd`` packages.
+
+    This mirrors the legacy (1.9.x/1.10.x) sentence-splitting gate exactly:
+    ``translate.get_installed_languages()`` keeps a package only when its
+    ``from_code`` is in ``union(sbd_package.from_codes for installed sbd packages)``
+    while stanza is disabled. An ``sbd`` package therefore only makes the languages
+    it declares resolvable — its mere presence is not coverage.
+
+    ``from_codes`` comes from the package ``metadata.json`` (``[]`` when absent), and
+    the engine unions it verbatim, so a non-sequence value would be iterated as-is;
+    this helper does the same rather than inventing a fallback to ``from_code``.
+    """
+    codes: set[str] = set()
+    for item in packages or ():
+        if str(getattr(item, "type", "translate")) != "sbd":
+            continue
+        for code in getattr(item, "from_codes", None) or ():
+            normalized = _norm_code(code)
+            if normalized:
+                codes.add(normalized)
+    return codes
+
+
 def _resolved_version() -> str:
     try:
         return importlib.metadata.version("argostranslate")
@@ -161,6 +187,13 @@ class ArgosRuntime(Protocol):
     def invalidate_caches(self) -> None:
         """Drop any engine-side language/route cache (called after re-provisioning)."""
 
+    def unresolvable_note(self) -> str:
+        """Optional operator-facing note when installed models are not resolvable.
+
+        Optional member of the seam: the adapter probes it defensively, so injected
+        test runtimes do not have to implement it.
+        """
+
 
 class ArgosRuntimeUnavailable(RuntimeError):
     """The optional ``argostranslate`` dependency cannot be imported."""
@@ -217,6 +250,11 @@ class ArgosPythonRuntime:
       ``minisbd/*.onnx``. Only a packaged MiniSBD model (1.11.x) or a locally
       installed ``sbd`` model (1.9.x/1.10.x with stanza disabled) is served; anything
       else is refused before a sentencizer is built.
+    * On the legacy line a local ``sbd`` package only covers the languages in its
+      ``from_codes`` metadata: with stanza disabled, ``get_installed_languages()``
+      drops every package whose ``from_code`` is not in that union. Discovery and
+      inference therefore both filter on the same coverage set, so a model that the
+      legacy engine cannot resolve is never advertised.
     * ``settings.model_provider`` may be switched to a network backend
       (``libretranslate``/``openai``), in which case ``get_installed_languages()``
       itself performs HTTP calls. ``chunk_type=SPACY`` downloads a spaCy model at
@@ -422,6 +460,62 @@ class ArgosPythonRuntime:
             self._package_signature = signature
         return raw
 
+    def unresolvable_note(self) -> str:
+        """Explain why locally installed translation models are not usable here.
+
+        Only the legacy line can hold translation models that the engine cannot resolve
+        at all (they are then filtered out of discovery); every other refusal keeps the
+        model visible and fails at translation time instead.
+        """
+        try:
+            packages = self._packages()
+            translate = [
+                p
+                for p in packages
+                if str(getattr(p, "type", "translate")) == "translate"
+            ]
+            if not translate or self._resolvable_translate_packages(packages):
+                return ""
+            return (
+                f"{len(translate)} local Argos translation model(s) are installed but "
+                "not resolvable offline with this engine: no locally installed "
+                "sentence-boundary (sbd) model declares their source language. "
+                "Nothing is downloaded automatically."
+            )
+        except (ArgosRuntimeUnavailable, ArgosOfflineGuardError, OSError):
+            return ""
+
+    @staticmethod
+    def _uses_legacy_package_shape(pkg: Any) -> bool:
+        """True for the 1.9.x/1.10.x ``Package`` shape (no ``packaged_sbd_path``)."""
+        return not hasattr(pkg, "packaged_sbd_path")
+
+    def _resolvable_translate_packages(self, packages: list[Any]) -> list[Any]:
+        """Translation models the engine can actually resolve for inference.
+
+        Legacy line (1.9.x/1.10.x, stanza disabled — the only supported legacy
+        configuration): ``get_installed_languages()`` filters every package by
+        ``from_code in union(sbd.from_codes)``, so a translation model whose source
+        language no installed ``sbd`` package declares is unreachable no matter what
+        it contains. Reporting it would advertise a pair the engine cannot serve, so
+        it is excluded here and inferred-inference agrees by construction.
+
+        1.11.x keeps every installed translation package (its per-model sentence
+        splitter is validated before inference instead); that behavior is unchanged.
+        """
+        translate = [
+            p for p in packages if str(getattr(p, "type", "translate")) == "translate"
+        ]
+        if not any(self._uses_legacy_package_shape(p) for p in translate):
+            return translate
+        covered = _legacy_sbd_source_codes(packages)
+        return [
+            p
+            for p in translate
+            if not self._uses_legacy_package_shape(p)
+            or _norm_code(getattr(p, "from_code", "")) in covered
+        ]
+
     # -- contract -------------------------------------------------------------
 
     def availability(self) -> tuple[bool, str]:
@@ -450,9 +544,7 @@ class ArgosPythonRuntime:
 
     def installed_packages(self) -> list[ArgosPackageRecord]:
         records: list[ArgosPackageRecord] = []
-        for item in self._packages():
-            if str(getattr(item, "type", "translate")) != "translate":
-                continue
+        for item in self._resolvable_translate_packages(self._packages()):
             records.append(
                 ArgosPackageRecord(
                     from_code=_norm_code(getattr(item, "from_code", "")),
@@ -496,8 +588,11 @@ class ArgosPythonRuntime:
           ``resources.json`` over HTTP.
         * 1.9.x/1.10.x (no ``packaged_sbd_path``) build ``stanza.Pipeline`` when
           ``stanza_available`` is truthy (rejected in ``_guard_configuration``) and
-          otherwise translate through an installed ``sbd`` model package, which is
-          local.
+          otherwise translate through the installed ``sbd`` model package. That path
+          is only offline-safe for a source language the installed ``sbd`` packages
+          declare in ``from_codes`` — which is also exactly the set the legacy
+          ``get_installed_languages()`` keeps — so coverage is required, not mere
+          presence of an ``sbd`` package.
         """
         if hasattr(pkg, "packaged_sbd_path"):  # 1.11.x ``Package`` shape
             packaged = getattr(pkg, "packaged_sbd_path", None)
@@ -513,15 +608,18 @@ class ArgosPythonRuntime:
                     "translation is refused.",
                 )
             return
-        # 1.9.x/1.10.x ``Package`` shape: ``stanza_available`` is already rejected,
-        # so the engine needs a locally installed ``sbd`` model package.
-        if not any(
-            str(getattr(item, "type", "translate")) == "sbd" for item in packages
-        ):
+        # 1.9.x/1.10.x ``Package`` shape: ``stanza_available`` is already rejected, so
+        # the engine needs a locally installed ``sbd`` model package *that declares
+        # this source language*. Without coverage the legacy engine filters the model
+        # out of the language list entirely, so it can never be served offline.
+        covered = _legacy_sbd_source_codes(packages)
+        source_code = _norm_code(getattr(pkg, "from_code", ""))
+        if source_code not in covered:
             raise ArgosOfflineGuardError(
                 "sentence_splitting_resource_missing",
-                "No local Argos sentence-boundary (sbd) model is installed; the "
-                "engine would download one, so translation is refused.",
+                "No locally installed Argos sentence-boundary (sbd) model covers this "
+                "source language; the legacy engine cannot resolve the model without "
+                "downloading one, so translation is refused.",
             )
 
     def translate(self, text: str, *, from_code: str, to_code: str) -> str:
@@ -750,7 +848,14 @@ class ArgosTranslateProvider(MtProviderAdapter):
         packages = tuple(unique[key] for key in sorted(unique))
 
         if not packages:
-            detail = (
+            note = ""
+            probe = getattr(self._runtime, "unresolvable_note", None)
+            if callable(probe):
+                try:
+                    note = str(probe() or "")
+                except Exception:  # noqa: BLE001 - a diagnostic note must never fail
+                    note = ""
+            detail = note or (
                 "Argos Translate is installed but no translation models are "
                 "installed; install .argosmodel packages explicitly (nothing is "
                 "downloaded automatically)."
