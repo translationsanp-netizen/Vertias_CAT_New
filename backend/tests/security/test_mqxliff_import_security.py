@@ -7,9 +7,9 @@ treated as hostile input. This suite pins:
   cap enforced *without* libxml2's ``huge_tree`` escape hatch, and a per-part size cap);
 * encoding/container hygiene (UTF-8 only, no UTF-16, no binary or empty payloads);
 * dialect fail-closed rules — a ``.mqxliff`` file without memoQ namespace usage is refused
-  rather than being guessed into the generic XLIFF filter, ``.mqxlz``/``.mxliff`` vendor
-  containers are refused with their own diagnostics, and a memoQ file renamed ``.sdlxliff``
-  never becomes an SDL Trados document;
+  rather than being guessed into the generic XLIFF filter, the ``.mqxlz`` vendor package is
+  refused with its own diagnostic, and a memoQ/Phrase file renamed with the other vendor's
+  extension (``.mxliff``/``.mqxliff``/``.sdlxliff``) never becomes that vendor's document;
 * structural rejection of anything that would make segment identity or reconstruction
   ambiguous (duplicate/missing unit ids, ``<seg-source>``/``<mrk mtype="seg">``, nested
   trans-units, foreign-namespace elements, memoQ payload in prose, unsupported inline codes,
@@ -213,25 +213,36 @@ def test_mqxliff_unused_namespace_declaration_is_not_evidence(tmp_path: Path) ->
     ] is True
 
 
-@pytest.mark.parametrize(
-    ("name", "payload", "expected"),
-    [
-        ("memo.mqxlz", b"PK\x03\x04mqxlz-package", DiagnosticErrorCode.MQXLIFF_PACKAGE_UNSUPPORTED),
-        ("memo.mxliff", b"<?xml version='1.0'?><xliff/>", DiagnosticErrorCode.MQXLIFF_PACKAGE_UNSUPPORTED),
-    ],
-    ids=["mqxlz-package", "phrase-mxliff"],
-)
-def test_mqxliff_vendor_containers_are_refused_with_precise_diagnostics(
-    tmp_path: Path, name: str, payload: bytes, expected: DiagnosticErrorCode
+def test_mqxliff_package_container_is_refused_with_precise_diagnostics(
+    tmp_path: Path,
 ) -> None:
     settings = _settings(tmp_path, "vendor.db")
-    path = _write(tmp_path, name, payload)
+    path = _write(tmp_path, "memo.mqxlz", b"PK\x03\x04mqxlz-package")
     with pytest.raises(CatDomainError) as excinfo:
-        detect_and_validate_document(path, name, settings)
-    assert excinfo.value.code is expected
+        detect_and_validate_document(path, "memo.mqxlz", settings)
+    assert excinfo.value.code is DiagnosticErrorCode.MQXLIFF_PACKAGE_UNSUPPORTED
     diagnostics = excinfo.value.diagnostics or {}
-    assert diagnostics["vendor_dialect"] in {"mqxliff_package", "phrase_mxliff"}
+    assert diagnostics["vendor_dialect"] == "mqxliff_package"
     assert excinfo.value.recovery_hint
+
+
+def test_mqxliff_phrase_mxliff_extension_is_now_a_supported_dialect(tmp_path: Path) -> None:
+    """Phrase/Memsource MXLIFF is supported by its own filter, so a memoQ document saved as
+    `.mxliff` is a *dialect confusion* (typed, with a rename hint), not an unsupported vendor
+    container. A bare `<xliff/>` under the same extension is a non-XLIFF document."""
+    settings = _settings(tmp_path, "vendor_phrase.db")
+
+    memoq_as_mxliff = _write(tmp_path, "memo.mxliff", basic_mqxliff())
+    with pytest.raises(CatDomainError) as excinfo:
+        detect_and_validate_document(memoq_as_mxliff, "memo.mxliff", settings)
+    assert excinfo.value.code is DiagnosticErrorCode.MXLIFF_DIALECT_UNRECOGNIZED
+    assert (excinfo.value.diagnostics or {})["reason"] == "memoq_dialect_detected"
+    assert ".mqxliff" in (excinfo.value.recovery_hint or "")
+
+    bare = _write(tmp_path, "bare.mxliff", b"<?xml version='1.0'?><xliff/>")
+    with pytest.raises(CatDomainError) as bare_excinfo:
+        detect_and_validate_document(bare, "bare.mxliff", settings)
+    assert bare_excinfo.value.code is DiagnosticErrorCode.XLIFF_NAMESPACE_MISMATCH
 
 
 def test_mqxliff_named_sdlxliff_never_becomes_a_studio_file(tmp_path: Path) -> None:

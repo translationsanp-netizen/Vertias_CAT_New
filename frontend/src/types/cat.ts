@@ -236,13 +236,14 @@ export type NativeDocumentFormat =
   | "pdf"
   | "sdlxliff"
   | "mqxliff"
+  | "mxliff"
   | "xliff2";
 
 export type PdfExtractionMode = "auto" | "native" | "ocr" | "hybrid";
 export type PdfExtractionProvenance = "native" | "ocr" | "hybrid" | "unreadable";
 
 export const SUPPORTED_SOURCE_ACCEPT =
-  ".docx,.xlsx,.pptx,.html,.htm,.xml,.md,.markdown,.json,.pdf,.idml,.xlf,.xliff,.sdlxliff,.mqxliff,.yaml,.yml,.po,.pot,.resx";
+  ".docx,.xlsx,.pptx,.html,.htm,.xml,.md,.markdown,.json,.pdf,.idml,.xlf,.xliff,.sdlxliff,.mqxliff,.mxliff,.yaml,.yml,.po,.pot,.resx";
 
 export function resolveFormatExtension(
   format?: string | null,
@@ -266,6 +267,7 @@ export function resolveFormatExtension(
   if (cleanFmt === "resx") return ".resx";
   if (cleanFmt === "sdlxliff") return ".sdlxliff";
   if (cleanFmt === "mqxliff") return ".mqxliff";
+  if (cleanFmt === "mxliff") return ".mxliff";
   if (cleanFmt === "docx") return ".docx";
   if (lowerName.endsWith(".pdf")) return ".docx";
 
@@ -287,6 +289,7 @@ export function resolveFormatExtension(
     ".resx",
     ".sdlxliff",
     ".mqxliff",
+    ".mxliff",
     ".docx",
   ]) {
     if (lowerName.endsWith(ext)) return ext;
@@ -329,6 +332,8 @@ export function formatExportFormatLabel(format: string): string {
       return "SDL Trados Studio Bilingual (.sdlxliff)";
     case "mqxliff":
       return "memoQ Bilingual (.mqxliff)";
+    case "mxliff":
+      return "Phrase/Memsource Bilingual (.mxliff)";
     case "xliff2":
       return "XLIFF 2.0 (.xlf)";
     case "xliff12":

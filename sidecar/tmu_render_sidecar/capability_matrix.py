@@ -244,6 +244,27 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, VisualFormatCapability] = {
             "Tier-1 Verified MQXLIFF Bilingual Preview remains available for memoQ segments, per-segment status/lock state and preserved inline codes.",
         ),
     ),
+    "mxliff": VisualFormatCapability(
+        format="mxliff",
+        support_status="unsupported",
+        supported=False,
+        fidelity_tier=None,
+        libreoffice_component=None,
+        pdf_export_filter=None,
+        adapter_id=None,
+        canonical_extension=".mxliff",
+        fidelity_label="Unsupported for Tier-2 Visual Rendering (Use Tier-1 Structural MXLIFF Preview)",
+        honest_explanation=(
+            "Phrase/Memsource MXLIFF is a bilingual working container of Phrase segments, "
+            "confirmation/lock state and text-token inline marks, not a paginated document; "
+            "its embedded in-context preview skeleton is CDATA XHTML authored by Phrase, not "
+            "page geometry, so LibreOffice has no meaningful page layout to render from it."
+        ),
+        limitations=(
+            "Tier-1 Verified MXLIFF Bilingual Preview remains available for Phrase segments, "
+            "per-segment confirmation/lock state and preserved inline marks.",
+        ),
+    ),
     "xliff2": VisualFormatCapability(
         format="xliff2",
         support_status="unsupported",

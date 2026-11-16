@@ -140,8 +140,10 @@ SDLXLIFF parser:
   elements such as `mq:id`, `mq:status`, `mq:docinformation`, `mq:tagdefinition`). A `.mqxliff`
   upload without that usage is refused (`MQXLIFF_DIALECT_UNRECOGNIZED`, with the "plain XLIFF for
   other tools" re-export hint) instead of being guessed into the generic filter; conversely a
-  genuine memoQ file saved as `.xlf`/`.xliff` is routed to this filter. `.mqxlz` (ZIP package) and
-  Phrase `.mxliff` get their own `MQXLIFF_PACKAGE_UNSUPPORTED` diagnostics.
+  genuine memoQ file saved as `.xlf`/`.xliff` is routed to this filter. `.mqxlz` (ZIP package) is
+  refused as `MQXLIFF_PACKAGE_UNSUPPORTED`; a memoQ document renamed `.mxliff` is refused as
+  `MXLIFF_DIALECT_UNRECOGNIZED` (`reason="memoq_dialect_detected"`) with a rename hint, because
+  Phrase/Memsource MXLIFF is now its own supported dialect (see the entry below).
 - **Segment model.** One CAT node and **one CAT segment per `<trans-unit>`** (memoQ already
   segmented the document: no `<seg-source>`, no `<mrk mtype="seg">`), identity
   `<file-key>#tu-<index>:<id>`; `mq:segmentguid` is never used as identity because memoQ does not
@@ -180,4 +182,66 @@ SDLXLIFF parser:
   are explicitly out of scope and documented (`docs/mqxliff-memoq-workflow.md`; Report §16.1–16.2,
   §30.2 Phase 8).
 
-3. **Post-v1 XLIFF 1.2 bidirectional interchange (IMPLEMENTED):** OASIS XLIFF 1.2 import completing the existing export (`backend/app/filters/xliff/`): hardened XML detection (root/version/XXE guards), deterministic `file#tu-index:id` segment identity, supported inline-code mapping (`g`, `bpt/ept`, `bx/ex`, `it/et`, `ph`, `x`, `mrk` unwrap) with fail-closed `XLIFF_UNSUPPORTED_INLINE`, protected `translate="no"` inventory, strict target carry-over (`origin='import'`, language/structural/QA gating), skeleton export preserving notes/vendor metadata byte-for-byte with byte-identical zero-change output and validated translated export, RTL coverage, honest Tier-1-only preview (`docs/xliff-interchange-workflow.md`; Report §16.1–16.2). Vendor dialects MXLIFF/TXLF and XLIFF **2.1/2.2** remain deferred (Report §16.2 rule 1); SDLXLIFF, OASIS XLIFF 2.0 and memoQ MQXLIFF are implemented by their own dedicated filters (see the Phase 8 entries above).
+3. **Post-v1 XLIFF 1.2 bidirectional interchange (IMPLEMENTED):** OASIS XLIFF 1.2 import completing the existing export (`backend/app/filters/xliff/`): hardened XML detection (root/version/XXE guards), deterministic `file#tu-index:id` segment identity, supported inline-code mapping (`g`, `bpt/ept`, `bx/ex`, `it/et`, `ph`, `x`, `mrk` unwrap) with fail-closed `XLIFF_UNSUPPORTED_INLINE`, protected `translate="no"` inventory, strict target carry-over (`origin='import'`, language/structural/QA gating), skeleton export preserving notes/vendor metadata byte-for-byte with byte-identical zero-change output and validated translated export, RTL coverage, honest Tier-1-only preview (`docs/xliff-interchange-workflow.md`; Report §16.1–16.2). Vendor dialects TXLF (Wordfast) and XLIFF **2.1/2.2** remain deferred (Report §16.2 rule 1); SDLXLIFF, OASIS XLIFF 2.0, memoQ MQXLIFF and Phrase/Memsource MXLIFF are implemented by their own dedicated filters (see the Phase 8 entries below).
+
+### Post-v1 Phase 8 — Phrase/Memsource MXLIFF specialist workflow (`0023_mxliff_format` — IMPLEMENTED)
+
+Dedicated Phrase TMS (formerly Memsource) bilingual filter (`backend/app/filters/mxliff/`:
+`dialect.py`, `segments.py`, `inline.py`, `signature.py`, `parser.py`, `exporter.py`). MXLIFF is
+XLIFF 1.2 *shaped* but not XLIFF 1.2 *semantically*: it has no `<seg-source>`, no `<mrk>`
+segmentation, no `state`/`state-qualifier`, and **no XLIFF inline elements at all** — inline
+markup is encoded as `{n}`/`{n>text<n}` tokens inside the text. It is therefore neither a
+`.mxliff` entry in the generic XLIFF filter, an extension of the SDLXLIFF parser, nor a variant
+of the memoQ filter:
+
+- **Dialect detection by evidence, never by extension.** Root `xliff` + OASIS 1.2 namespace +
+  `version="1.2"` **plus** the literal `http://www.memsource.com/mxlf/2.0` namespace declared
+  **and used** (`m:version`, `m:level`, `m:confirmed`, `m:tunit-metadata`, …). A `.mxliff` upload
+  with only a declared-but-unused `m:` prefix, or none at all, is refused
+  (`MXLIFF_DIALECT_UNRECOGNIZED`, reason `mx_namespace_declared_without_usage` /
+  `no_mx_namespace_evidence`) with the "re-export as plain XLIFF for other tools" hint instead of
+  being guessed into the generic filter. Conversely a genuine Phrase file saved as `.xlf`/`.xliff`
+  is routed here, a memoQ file renamed `.mxliff` is refused as dialect confusion, and a Phrase
+  file renamed `.mqxliff` is refused by the memoQ filter with a rename hint.
+- **Segment model.** One CAT node and **one CAT segment per `<trans-unit>`** (Phrase already
+  segmented the document), identity `<file-key>#tu-<index>:<id>`; the TU `@id` prefix
+  (`<task-uid>:<index>`) is *not* stable across re-exports, so it is preserved but never used as
+  identity. Empty units (`<source/>`) and locked/protected units (`m:locked="true"`,
+  `translate="no"`) are preserved and reported, never offered for translation.
+- **State mapping (verified `m:confirmed` × `m:level` model).** There is no `m:status`. Import:
+  `m:confirmed="0"` with text → `translated`; `0 < confirmed < level` → `confirmed`;
+  `level > 1 && confirmed >= level` → `reviewed`; `level == 1 && confirmed >= 1` → `confirmed`;
+  no target and no confirmation → `untranslated` (never imported). Unknown or inconsistent
+  combinations are preserved, reported and refused on export (`MXLIFF_UNKNOWN_STATE`). Export:
+  `draft`/`translated` → `"0"`, `confirmed` → `"1"`, `reviewed` → `str(m:level)` — a `reviewed`
+  segment on a `m:level="1"` file is refused (`MXLIFF_STATE_NOT_REPRESENTABLE`) rather than
+  silently downgraded.
+- **Inline model.** `{n}` → `<xN/>`, `{n>translatable<n}` → `<gN>…</gN>`, letter-id pairs
+  (`{i>…<i}`, intrinsic formatting with no `m:mark` entry) → `<gN>` with `intrinsic=True`,
+  `{n}`/`{{var}}`-style prototype placeholders → `<phN/>`. Crossed, unpaired or unknown marks, and
+  placeholder detail that disagrees with the encodings Phrase documents, raise
+  `MXLIFF_MALFORMED`/`MXLIFF_UNSUPPORTED_INLINE`; nothing is flattened or dropped.
+- **Preservation.** `<m:in-ctx-preview-skel>` (prefixed **or** unprefixed, CDATA XHTML),
+  `<m:metadata-schema>`/`<m:metadata>`, `<m:annotations>`, `<m:comment>`, `<note>`,
+  `<context-group>` (`x-file-part`, `x-key`, `x-max-len`, `sub-trans-unit`), `<m:extra><m:users>`,
+  `<m:tunit-metadata>`/`<m:tunit-target-metadata>`, `<m:latest-trans-props>`, `alt-trans`
+  (`match-quality`, `origin`), `m:score`/`m:gross-score`/`m:trans-origin`/`m:trans-origin-detail`,
+  `m:created-*`/`m:modified-*` and unknown `m:*` items (the namespace is versioned, `m:version`
+  increments) are never rewritten. Phrase is not a VeritasCAT user, so no Phrase metadata is
+  fabricated on export.
+- **Export.** Byte-identical zero-change export (source bytes returned untouched, BOM preserved);
+  changed export rewrites only the affected `<target>` content plus `m:confirmed` (and only the
+  required `m:*` fields), then re-parses the deliverable and verifies the unit inventory,
+  per-unit source signatures, protected-unit state, Phrase element/attribute counts, metadata
+  preservation and the expected translation signature — deviations raise
+  `EXPORT_PACKAGE_VALIDATION_FAILED`; tag-losing translations and multi-segment payloads raise
+  `EXPORT_RECONSTRUCTION_FAILED`. Output is deterministic.
+- **Integration.** Delivery format `mxliff` via `0023_mxliff_format` (only the
+  `ck_deliveries_format` check constraint changes; the job type stays the generic
+  `export_document`), health/capability lists, Tier-1-only preview with an honest "no page
+  geometry, no fabricated page preview" Tier-2 capability in both the backend matrix and the
+  sidecar, and frontend format mapping (`Phrase/Memsource Bilingual (.mxliff)`).
+- **Honest scope.** Bilingual MXLIFF only: `.mxlz`/zipped packages, ICU `sub-trans-unit`
+  semantics, `m:repetition-exception` semantics, comment/annotation *authoring*, match-rate
+  recalculation and any Phrase API integration are explicitly out of scope and documented
+  (`docs/mxliff-phrase-workflow.md`; Report §16.1–16.2, §30.2 Phase 8).

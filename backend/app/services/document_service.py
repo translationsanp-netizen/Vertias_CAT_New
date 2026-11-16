@@ -1359,6 +1359,7 @@ def export_document_native(
         "resx": "export_document",
         "sdlxliff": "export_document",
         "mqxliff": "export_document",
+        "mxliff": "export_document",
         "xliff2": "export_document",
     }.get(summary.export_format, f"export_{summary.export_format}")
     audit_action_name = (

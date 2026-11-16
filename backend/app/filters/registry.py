@@ -1,4 +1,4 @@
-"""Unified Multi-Format CAT Filter Registry (`docx`, `xlsx`, `pptx`, `html`, `xml`, `md`, `json`, `pdf`, `idml`, `xliff`, `xliff2`, `yaml`, `po`, `pot`, `resx`, `sdlxliff`, `mqxliff`).
+"""Unified Multi-Format CAT Filter Registry (`docx`, `xlsx`, `pptx`, `html`, `xml`, `md`, `json`, `pdf`, `idml`, `xliff`, `xliff2`, `yaml`, `po`, `pot`, `resx`, `sdlxliff`, `mqxliff`, `mxliff`).
 
 Dispatches source document parsing and deterministic native reconstruction across all
 supported CAT formats while enforcing archive/UTF-8/XML security invariants.
@@ -141,6 +141,21 @@ def parse_document_package(
         from app.filters.mqxliff.parser import parse_mqxliff_document
 
         return parse_mqxliff_document(
+            file_path,
+            filename,
+            source_locale=source_locale,
+            target_locale=target_locale,
+            segmentation_profile_version=segmentation_profile_version,
+            extraction_options=extraction_options,
+            settings=settings,
+        )
+    if fmt == "mxliff":
+        # Phrase/Memsource bilingual documents are their own dialect (m:confirmed/m:level
+        # state, inline marks as text tokens); never routed through the generic XLIFF, SDLXLIFF
+        # or memoQ MQXLIFF parsers.
+        from app.filters.mxliff.parser import parse_mxliff_document
+
+        return parse_mxliff_document(
             file_path,
             filename,
             source_locale=source_locale,
@@ -320,6 +335,16 @@ def reconstruct_document_package(
         from app.filters.mqxliff.exporter import reconstruct_mqxliff_document
 
         return reconstruct_mqxliff_document(
+            source_path,
+            export_nodes,
+            filename=filename,
+            target_locale=target_locale,
+            settings=settings,
+        )
+    if fmt == "mxliff":
+        from app.filters.mxliff.exporter import reconstruct_mxliff_document
+
+        return reconstruct_mxliff_document(
             source_path,
             export_nodes,
             filename=filename,

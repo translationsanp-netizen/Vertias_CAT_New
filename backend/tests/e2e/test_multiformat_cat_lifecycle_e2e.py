@@ -79,6 +79,7 @@ def test_full_multiformat_cat_review_delivery_and_client_handover_lifecycle(tmp_
             "resx",
             "sdlxliff",
             "mqxliff",
+            "mxliff",
             "xliff2",
         }
 
