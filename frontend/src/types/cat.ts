@@ -233,13 +233,14 @@ export type NativeDocumentFormat =
   | "xml"
   | "md"
   | "json"
-  | "pdf";
+  | "pdf"
+  | "sdlxliff";
 
 export type PdfExtractionMode = "auto" | "native" | "ocr" | "hybrid";
 export type PdfExtractionProvenance = "native" | "ocr" | "hybrid" | "unreadable";
 
 export const SUPPORTED_SOURCE_ACCEPT =
-  ".docx,.xlsx,.pptx,.html,.htm,.xml,.md,.markdown,.json,.pdf,.idml,.xlf,.xliff,.yaml,.yml,.po,.pot,.resx";
+  ".docx,.xlsx,.pptx,.html,.htm,.xml,.md,.markdown,.json,.pdf,.idml,.xlf,.xliff,.sdlxliff,.yaml,.yml,.po,.pot,.resx";
 
 export function resolveFormatExtension(
   format?: string | null,
@@ -261,6 +262,7 @@ export function resolveFormatExtension(
   if (cleanFmt === "po") return ".po";
   if (cleanFmt === "pot") return ".pot";
   if (cleanFmt === "resx") return ".resx";
+  if (cleanFmt === "sdlxliff") return ".sdlxliff";
   if (cleanFmt === "docx") return ".docx";
   if (lowerName.endsWith(".pdf")) return ".docx";
 
@@ -280,6 +282,7 @@ export function resolveFormatExtension(
     ".po",
     ".pot",
     ".resx",
+    ".sdlxliff",
     ".docx",
   ]) {
     if (lowerName.endsWith(ext)) return ext;
@@ -318,6 +321,8 @@ export function formatExportFormatLabel(format: string): string {
       return "Gettext Template (.pot)";
     case "resx":
       return ".NET RESX Resources (.resx)";
+    case "sdlxliff":
+      return "SDL Trados Studio Bilingual (.sdlxliff)";
     case "xliff12":
       return "XLIFF 1.2 (.xlf)";
     default:

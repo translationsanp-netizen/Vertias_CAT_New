@@ -77,6 +77,7 @@ def test_full_multiformat_cat_review_delivery_and_client_handover_lifecycle(tmp_
             "po",
             "pot",
             "resx",
+            "sdlxliff",
         }
 
         actors = client.get("/api/v1/actors").json()["items"]

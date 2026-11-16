@@ -105,6 +105,12 @@ describe("Multi-Format Workspace, Preview, and Export UI", () => {
     expect(formatExportFormatLabel("po")).toBe("GNU gettext Catalog (.po)");
     expect(formatExportFormatLabel("pot")).toBe("Gettext Template (.pot)");
     expect(formatExportFormatLabel("resx")).toBe(".NET RESX Resources (.resx)");
+    expect(SUPPORTED_SOURCE_ACCEPT).toContain(".sdlxliff");
+    expect(resolveFormatExtension("sdlxliff")).toBe(".sdlxliff");
+    expect(resolveFormatExtension(null, "sample.sdlxliff")).toBe(".sdlxliff");
+    expect(formatExportFormatLabel("sdlxliff")).toBe(
+      "SDL Trados Studio Bilingual (.sdlxliff)"
+    );
 
     expect(resolveFormatExtension("docx")).toBe(".docx");
     expect(resolveFormatExtension("xlsx")).toBe(".xlsx");

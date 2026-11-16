@@ -203,6 +203,13 @@ def build_verified_document_preview(
             "a bilingual working document, not a page-layout document; there is no visual "
             "page geometry to render."
         ),
+        "sdlxliff": (
+            "Tier 1 — Verified SDLXLIFF (SDL Trados Studio) Bilingual Preview: Renders Studio "
+            "trans-units, per-segment source/target text with segment ids (mid), confirmation/"
+            "lock state, and preserved inline codes from the SHA-256-verified SDLXLIFF file. "
+            "Structure outside the segment marks is shown as preserved-but-not-editable; this is "
+            "a bilingual working file, not a page-layout document."
+        ),
         "po": (
             "Tier 1 — Verified Gettext Catalog Preview: Renders msgctxt/msgid identity, "
             "translator and extracted comments, source references, fuzzy/obsolete flags, "

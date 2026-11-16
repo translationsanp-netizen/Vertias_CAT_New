@@ -210,6 +210,23 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, VisualFormatCapability] = {
             "targets, states and inline codes.",
         ),
     ),
+    "sdlxliff": VisualFormatCapability(
+        format="sdlxliff",
+        support_status="unsupported",
+        supported=False,
+        fidelity_tier=None,
+        libreoffice_component=None,
+        pdf_export_filter=None,
+        adapter_id=None,
+        canonical_extension=".sdlxliff",
+        fidelity_label="Unsupported for Tier-2 Visual Rendering (Use Tier-1 Structural SDLXLIFF Preview)",
+        honest_explanation=(
+            "SDLXLIFF is SDL Trados Studio's bilingual working container of Studio segments, confirmation records and vendor metadata, not a paginated document; LibreOffice has no meaningful page layout to render from it."
+        ),
+        limitations=(
+            "Tier-1 Verified SDLXLIFF Bilingual Preview remains available for Studio segments, per-segment state and preserved inline codes.",
+        ),
+    ),
     "po": VisualFormatCapability(
         format="po",
         support_status="unsupported",

@@ -1010,7 +1010,8 @@ def test_non_regression_coexistence_with_phase2_formats_and_phase3_visual_previe
         ).json()["id"]
 
         # Phase 3 visual rendering capability matrix stays strictly optional and covers
-        # every supported format (including the post-v1 gettext PO/POT and RESX filters).
+        # every supported format (including the post-v1 gettext PO/POT, RESX and SDLXLIFF
+        # filters).
         from app.services.visual_preview_service import VISUAL_FORMAT_CAPABILITY_MATRIX
 
         assert set(VISUAL_FORMAT_CAPABILITY_MATRIX.keys()) == {
@@ -1027,6 +1028,7 @@ def test_non_regression_coexistence_with_phase2_formats_and_phase3_visual_previe
             "po",
             "pot",
             "resx",
+            "sdlxliff",
         }
 
         uploaded: dict[str, dict] = {}

@@ -179,7 +179,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0019_gettext_resx"
+            assert rev == "0020_sdlxliff_format"
 
             tables = set(inspect(conn).get_table_names())
             assert len(tables - {"alembic_version"}) == 46
@@ -271,7 +271,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0019_gettext_resx"
+            assert rev2 == "0020_sdlxliff_format"
             assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 46
     finally:
         engine3.dispose()
@@ -3571,3 +3571,283 @@ def test_pg16_migration_0015_tiered_pdf_extraction_and_ocr_constraints_and_downg
         with pytest.raises(RuntimeError, match="Refusing to downgrade migration 0015_tiered_pdf_extraction_and_ocr"):
             command.downgrade(cfg, "0014_visual_rendering_sidecar")
 
+# ── Migration 0020 (SDLXLIFF) on live PostgreSQL 16 ───────────────────────
+
+
+def test_pg16_migration_0020_sdlxliff_constraint_and_downgrade_guard(
+    pg16_admin_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """0020 on live PG16: step-wise upgrade, the `sdlxliff` constraint, and the downgrade guard.
+
+    Proves on a real PostgreSQL 16 server (not SQLite, not a mock):
+    1. `0019_gettext_resx` does **not** accept `export_format='sdlxliff'`;
+    2. stepping to `0020_sdlxliff_format` adds exactly that value and nothing else changed;
+    3. an `sdlxliff` delivery row is accepted at 0020 while an unknown format is still rejected;
+    4. downgrading `0020 -> 0019` while such a row exists fails closed and mutates nothing;
+    5. after the row is gone the downgrade succeeds and `sdlxliff` is rejected again;
+    6. re-upgrading restores the constraint (chain remains reversible).
+    """
+    pg_url = _create_isolated_pg_database(pg16_admin_url, "mig0020")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    settings = Settings(
+        database_url=pg_url,
+        storage_root=tmp_path / "storage_0020",
+        storage_backend="local",
+    )
+
+    # 1. Stop at the revision immediately before the SDLXLIFF migration.
+    command.upgrade(cfg, "0019_gettext_resx")
+    engine = create_engine(pg_url, future=True)
+    try:
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0019_gettext_resx"
+            )
+            constraint_def = str(
+                conn.execute(
+                    text(
+                        "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                        "WHERE conname = 'ck_deliveries_format'"
+                    )
+                ).scalar_one()
+            )
+        assert "sdlxliff" not in constraint_def, constraint_def
+        assert "'resx'" in constraint_def and "'xliff12'" in constraint_def
+
+        # `sdlxliff` is genuinely rejected by the 0019 CHECK constraint on PG16.
+        with Session(engine) as session:
+            seeded = _seed_sdlxliff_delivery_graph(session, settings)
+        with pytest.raises(IntegrityError):
+            with Session(engine) as session:
+                session.execute(
+                    text(
+                        "UPDATE export_deliveries SET export_format = 'sdlxliff' "
+                        "WHERE id = :id"
+                    ),
+                    {"id": seeded["delivery_id"]},
+                )
+                session.commit()
+
+        # 2. Step to 0020 explicitly (not just `head`).
+        command.upgrade(cfg, "0020_sdlxliff_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0020_sdlxliff_format"
+            )
+            upgraded_def = str(
+                conn.execute(
+                    text(
+                        "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                        "WHERE conname = 'ck_deliveries_format'"
+                    )
+                ).scalar_one()
+            )
+        assert "'sdlxliff'" in upgraded_def, upgraded_def
+        # Every previously permitted format survives the constraint rewrite.
+        for fmt in (
+            "docx",
+            "xlsx",
+            "pptx",
+            "html",
+            "xml",
+            "md",
+            "json",
+            "idml",
+            "yaml",
+            "po",
+            "pot",
+            "resx",
+            "pdf_translated_docx",
+            "xliff12",
+        ):
+            assert f"'{fmt}'" in upgraded_def, (fmt, upgraded_def)
+
+        # 3. The constraint now accepts a real SDLXLIFF delivery record...
+        with Session(engine) as session:
+            session.execute(
+                text(
+                    "UPDATE export_deliveries SET export_format = 'sdlxliff' WHERE id = :id"
+                ),
+                {"id": seeded["delivery_id"]},
+            )
+            session.commit()
+            stored = session.execute(
+                text("SELECT export_format FROM export_deliveries WHERE id = :id"),
+                {"id": seeded["delivery_id"]},
+            ).scalar_one()
+        assert stored == "sdlxliff"
+        # ...while an unknown format is still refused (the constraint is not loosened).
+        with pytest.raises(IntegrityError):
+            with Session(engine) as session:
+                session.execute(
+                    text(
+                        "UPDATE export_deliveries SET export_format = 'sdlppx' WHERE id = :id"
+                    ),
+                    {"id": seeded["delivery_id"]},
+                )
+                session.commit()
+
+        # 4. Downgrade must fail closed while an SDLXLIFF delivery is recorded.
+        with pytest.raises(RuntimeError, match="Refusing to downgrade migration 0020"):
+            command.downgrade(cfg, "0019_gettext_resx")
+        with engine.connect() as conn:
+            # Nothing was mutated: same revision, same constraint, same row.
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0020_sdlxliff_format"
+            )
+            assert "'sdlxliff'" in str(
+                conn.execute(
+                    text(
+                        "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                        "WHERE conname = 'ck_deliveries_format'"
+                    )
+                ).scalar_one()
+            )
+            assert (
+                conn.execute(
+                    text("SELECT export_format FROM export_deliveries WHERE id = :id"),
+                    {"id": seeded["delivery_id"]},
+                ).scalar_one()
+                == "sdlxliff"
+            )
+
+        # 5. Once no SDLXLIFF delivery remains, the downgrade is clean and re-narrows.
+        with Session(engine) as session:
+            session.execute(
+                text(
+                    "UPDATE export_deliveries SET export_format = 'xliff12' WHERE id = :id"
+                ),
+                {"id": seeded["delivery_id"]},
+            )
+            session.commit()
+        command.downgrade(cfg, "0019_gettext_resx")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0019_gettext_resx"
+            )
+            narrowed_def = str(
+                conn.execute(
+                    text(
+                        "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                        "WHERE conname = 'ck_deliveries_format'"
+                    )
+                ).scalar_one()
+            )
+        assert "sdlxliff" not in narrowed_def, narrowed_def
+        with pytest.raises(IntegrityError):
+            with Session(engine) as session:
+                session.execute(
+                    text(
+                        "UPDATE export_deliveries SET export_format = 'sdlxliff' WHERE id = :id"
+                    ),
+                    {"id": seeded["delivery_id"]},
+                )
+                session.commit()
+
+        # 6. Re-upgrade restores the SDLXLIFF support.
+        command.upgrade(cfg, "0020_sdlxliff_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0020_sdlxliff_format"
+            )
+            assert "'sdlxliff'" in str(
+                conn.execute(
+                    text(
+                        "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                        "WHERE conname = 'ck_deliveries_format'"
+                    )
+                ).scalar_one()
+            )
+    finally:
+        engine.dispose()
+
+
+def _seed_sdlxliff_delivery_graph(
+    session: Session, settings: Settings
+) -> dict[str, str]:
+    """Create the minimal delivery graph (org/project/file/artifact/document/delivery)."""
+    from app.db.models import DocumentModel, ExportDelivery, Project, SourceFileVersion
+    from app.storage.artifacts import LocalImmutableArtifactStore
+
+    org_id = settings.default_org_id
+    org = session.get(Organisation, org_id)
+    if org is None:
+        org = Organisation(
+            id=org_id, name="PG16 0020 Org", slug=f"pg16-0020-{uuid.uuid4().hex[:8]}"
+        )
+        session.add(org)
+        session.flush()
+
+    project = Project(
+        organisation_id=org_id,
+        name=f"PG16 SDLXLIFF 0020 {uuid.uuid4().hex[:6]}",
+        source_locale="en-US",
+        target_locale="fa-AF",
+    )
+    session.add(project)
+    session.flush()
+
+    store = LocalImmutableArtifactStore(
+        settings.storage_root, max_upload_bytes=settings.max_upload_bytes
+    )
+    staged = store.stage_bytes(b"<xliff/>", "sample.sdlxliff")
+    artifact = store.promote_staged_blob(
+        session,
+        staged,
+        organisation_id=org_id,
+        project_id=project.id,
+        kind="source",
+        media_type="application/x-sdlxliff+xml",
+    )
+    sfv = SourceFileVersion(
+        organisation_id=org_id,
+        project_id=project.id,
+        source_artifact_id=artifact.id,
+        logical_filename="sample.sdlxliff",
+        version_number=1,
+        detected_format="sdlxliff",
+        filter_id="sdlxliff-studio-v1",
+        filter_version="1.0.0",
+        segmentation_profile_version="srx-default-v1",
+        source_locale="en-US",
+        target_locale="fa-AF",
+        state="ready",
+    )
+    session.add(sfv)
+    session.flush()
+
+    document = DocumentModel(source_file_version_id=sfv.id, format="sdlxliff")
+    session.add(document)
+    session.flush()
+
+    delivery = ExportDelivery(
+        organisation_id=org_id,
+        project_id=project.id,
+        document_id=document.id,
+        source_file_version_id=sfv.id,
+        artifact_id=artifact.id,
+        export_format="xliff12",  # the 0019-compatible value; flipped to sdlxliff in the test
+        filename="sample_fa-AF.sdlxliff",
+        sha256=artifact.sha256,
+        size_bytes=artifact.size_bytes,
+    )
+    session.add(delivery)
+    session.commit()
+    return {"delivery_id": delivery.id, "document_id": document.id}

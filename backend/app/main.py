@@ -355,9 +355,16 @@ def create_app(
                     "po",
                     "pot",
                     "resx",
+                    "sdlxliff",
                 ],
                 "pdf_extraction": ["pdf (native/ocr/hybrid -> pdf_translated_docx)"],
-                "interchange": ["tmx (1.4b)", "tbx (ISO 30042)", "csv (glossary)", "xliff (1.2 export)"],
+                "interchange": [
+                    "tmx (1.4b)",
+                    "tbx (ISO 30042)",
+                    "csv (glossary)",
+                    "xliff (1.2 export)",
+                    "sdlxliff (SDL Trados Studio bilingual)",
+                ],
             },
             "limits": {
                 "max_upload_bytes": settings.max_upload_bytes,

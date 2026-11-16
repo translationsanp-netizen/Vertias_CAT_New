@@ -296,6 +296,10 @@ class Settings(BaseSettings):
     # Post-v1 gettext / .NET RESX resource filters
     max_gettext_entries: int = 100_000
     max_resx_resources: int = 100_000
+    # Post-v1 SDLXLIFF specialist filter: total segment ("mrk mtype=seg") ceiling and the
+    # per-file trans-unit ceiling, both fail-closed with SDLXLIFF_LIMIT_EXCEEDED.
+    max_sdlxliff_segments: int = 200_000
+    max_sdlxliff_trans_units: int = 100_000
 
     # Phase 5 Enterprise MT/LLM Gateway (Report §23.1–23.2)
     # The mock provider is always available (offline, credential-free). External

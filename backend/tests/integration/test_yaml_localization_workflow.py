@@ -439,6 +439,7 @@ def test_yaml_crlf_and_format_regression(tmp_path: Path) -> None:
         "po",
         "pot",
         "resx",
+        "sdlxliff",
     }
     assert EXTENSION_TO_FORMAT[".yml"] == "yaml"
     assert EXTENSION_TO_FORMAT[".yaml"] == "yaml"

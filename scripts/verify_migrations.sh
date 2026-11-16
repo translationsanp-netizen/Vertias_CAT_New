@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Verify reversible Alembic schema migrations (0001 -> 0002 -> 0003 -> base -> head)
+# Verify reversible Alembic schema migrations (base -> head -> base -> head)
 # on an isolated ephemeral SQLite database without touching runtime or staging data.
+#
+# The chain is asserted against the *expected head revision* so a stale step name or a
+# migration that silently stops short can never be reported as verified. The live
+# PostgreSQL 16 equivalent (including the 0020 downgrade guard) is
+# `backend/tests/postgres/test_postgresql16_security_and_migrations.py`, which the
+# "PostgreSQL 16 migration chain (0001 -> 0020_sdlxliff_format)" CI step runs.
 # ==============================================================================
 set -euo pipefail
+
+EXPECTED_HEAD="${EXPECTED_HEAD:-0020_sdlxliff_format}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_MIG_DIR="$(mktemp -d -t tmu-cat-mig-check-XXXXXX)"
@@ -17,16 +25,39 @@ export TMU_CAT_STORAGE_ROOT="${TMP_MIG_DIR}/artifacts"
 
 cd "${ROOT_DIR}/backend"
 
-echo "==> [1/3] Applying forward migrations (base -> head)..."
+current_rev() {
+  ./.venv/bin/alembic current 2>/dev/null | grep -Eo '[0-9]{4}_[A-Za-z0-9_]+' | head -n 1
+}
+
+assert_head() {
+  local stage="$1"
+  local rev
+  rev="$(current_rev)"
+  if [ "${rev}" != "${EXPECTED_HEAD}" ]; then
+    echo "ERROR: after ${stage} the database is at '${rev}', expected '${EXPECTED_HEAD}'." >&2
+    exit 1
+  fi
+  echo "    ${stage}: revision ${rev} (expected head) OK"
+}
+
+echo "==> Expected head revision: ${EXPECTED_HEAD}"
+echo "==> [1/3] Applying forward migrations (base -> ${EXPECTED_HEAD})..."
 ./.venv/bin/alembic upgrade head
 ./.venv/bin/alembic current
+assert_head "upgrade base -> head"
 
-echo "==> [2/3] Verifying clean rollback (head -> base)..."
+echo "==> [2/3] Verifying clean rollback (${EXPECTED_HEAD} -> base)..."
 ./.venv/bin/alembic downgrade base
 ./.venv/bin/alembic current
+if [ -n "$(current_rev)" ]; then
+  echo "ERROR: downgrade base left revision '$(current_rev)' applied." >&2
+  exit 1
+fi
+echo "    downgrade head -> base: no revision applied OK"
 
-echo "==> [3/3] Re-applying forward migrations (base -> head)..."
+echo "==> [3/3] Re-applying forward migrations (base -> ${EXPECTED_HEAD})..."
 ./.venv/bin/alembic upgrade head
 ./.venv/bin/alembic current
+assert_head "re-upgrade base -> head"
 
-echo "==> Migration forward + rollback + re-upgrade verification PASSED."
+echo "==> Migration forward + rollback + re-upgrade verification PASSED (head=${EXPECTED_HEAD})."
