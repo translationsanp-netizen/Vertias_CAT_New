@@ -99,7 +99,10 @@ class MtProviderRegistry:
                 provider_id=chosen_id,
                 diagnostics={"reason": "provider_disabled", "selection": origin},
             )
-        if not caps.supports_pair(source_locale, target_locale):
+        # Pair support is asked of the adapter so engine-code-based providers can apply
+        # their documented BCP 47 equivalence; the default implementation is exactly
+        # ``caps.supports_pair``, so other adapters are unaffected.
+        if not adapter.supports_pair(source_locale, target_locale):
             raise MtProviderError(
                 MtErrorKind.UNSUPPORTED_LANGUAGE,
                 f"MT provider '{chosen_id}' does not support {source_locale}->{target_locale}.",

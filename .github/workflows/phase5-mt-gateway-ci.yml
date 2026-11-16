@@ -33,12 +33,18 @@ jobs:
           python -m venv backend/.venv
           backend/.venv/bin/pip install --quiet -e "backend[dev]" -e ocr_worker -e sidecar
 
-      - name: MT gateway suites (provider registry, security, workflow)
+      # The Argos runtime suites run against a stub engine here (and, for the real
+      # engine module, self-skip because the optional extra is not installed).
+      - name: MT gateway suites (registry, Argos adapter/runtime, security, workflow)
         run: |
           cd backend && ./.venv/bin/pytest -v \
             tests/unit/test_mt_provider_registry.py \
+            tests/unit/test_mt_argos_provider.py \
+            tests/unit/test_mt_argos_runtime.py \
+            tests/unit/test_mt_argos_real_engine.py \
             tests/security/test_mt_gateway_security.py \
-            tests/integration/test_mt_gateway_workflow.py
+            tests/integration/test_mt_gateway_workflow.py \
+            tests/integration/test_mt_argos_workflow.py
 
       - name: Full backend suite (unit, security, integration, e2e, PostgreSQL 16.2)
         run: |

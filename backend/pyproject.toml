@@ -38,6 +38,12 @@ dev = [
   "reportlab>=4.0.0,<6.0.0",
   "pgserver>=0.1.4,<1.0.0; sys_platform == 'linux'",
 ]
+# Optional offline MT engine (Phase 5 Argos adapter). Never installed by default: it
+# pulls a local neural-MT runtime, and models are provisioned separately by an
+# operator. Enable with: pip install -e '.[argos]'
+argos = [
+  "argostranslate>=1.9.6,<2.0.0",
+]
 
 [tool.setuptools.packages.find]
 where = ["."]

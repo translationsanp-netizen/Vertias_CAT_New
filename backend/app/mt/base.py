@@ -62,7 +62,7 @@ class MtLanguagePair:
 class MtProviderCapabilities:
     provider_id: str
     display_name: str
-    provider_kind: str  # "mock" | "openai_compatible" | "libretranslate" | ...
+    provider_kind: str  # "mock" | "openai_compatible" | "libretranslate" | "argos" | ...
     models: tuple[str, ...]
     # None => the provider claims any language pair (validated again at call time).
     supported_pairs: tuple[MtLanguagePair, ...] | None
@@ -187,3 +187,18 @@ class MtProviderAdapter(ABC):
     @abstractmethod
     def translate(self, request: MtTranslateRequest) -> MtTranslateResult:
         """Execute one translation request or raise :class:`MtProviderError`."""
+
+    def supports_pair(self, source_locale: str, target_locale: str) -> bool:
+        """Call-time language-pair check used by the registry before a provider call.
+
+        The default implementation delegates to :meth:`MtProviderCapabilities.supports_pair`
+        (exact declared-pair membership), so every existing adapter keeps its exact
+        behaviour. Adapters whose declared pairs are expressed in the *provider's own*
+        language codes — for example a local engine that only knows ISO 639 codes —
+        override this with their documented, deterministic tag-equivalence rule.
+
+        Capability honesty is preserved either way: the catalog keeps reporting the
+        concrete declared pairs, so the override can never advertise a pair that is not
+        backed by installed resources.
+        """
+        return self.capabilities().supports_pair(source_locale, target_locale)
