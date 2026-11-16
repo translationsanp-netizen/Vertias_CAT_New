@@ -1,4 +1,4 @@
-"""Unified Multi-Format CAT Filter Registry (`docx`, `xlsx`, `pptx`, `html`, `xml`, `md`, `json`, `pdf`, `idml`, `xliff`, `xliff2`, `yaml`, `po`, `pot`, `resx`, `sdlxliff`).
+"""Unified Multi-Format CAT Filter Registry (`docx`, `xlsx`, `pptx`, `html`, `xml`, `md`, `json`, `pdf`, `idml`, `xliff`, `xliff2`, `yaml`, `po`, `pot`, `resx`, `sdlxliff`, `mqxliff`).
 
 Dispatches source document parsing and deterministic native reconstruction across all
 supported CAT formats while enforcing archive/UTF-8/XML security invariants.
@@ -126,6 +126,21 @@ def parse_document_package(
         )
     if fmt == "xliff":
         return parse_xliff_document(
+            file_path,
+            filename,
+            source_locale=source_locale,
+            target_locale=target_locale,
+            segmentation_profile_version=segmentation_profile_version,
+            extraction_options=extraction_options,
+            settings=settings,
+        )
+    if fmt == "mqxliff":
+        # memoQ bilingual documents are their own dialect (one trans-unit per memoQ segment,
+        # memoQ state on the unit itself); never routed through the generic XLIFF or
+        # SDLXLIFF parsers.
+        from app.filters.mqxliff.parser import parse_mqxliff_document
+
+        return parse_mqxliff_document(
             file_path,
             filename,
             source_locale=source_locale,
@@ -295,6 +310,16 @@ def reconstruct_document_package(
         )
     if fmt == "xliff":
         return reconstruct_xliff_document(
+            source_path,
+            export_nodes,
+            filename=filename,
+            target_locale=target_locale,
+            settings=settings,
+        )
+    if fmt == "mqxliff":
+        from app.filters.mqxliff.exporter import reconstruct_mqxliff_document
+
+        return reconstruct_mqxliff_document(
             source_path,
             export_nodes,
             filename=filename,

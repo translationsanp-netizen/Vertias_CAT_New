@@ -129,8 +129,9 @@ attribute). The `.sdlxliff` extension alone is never treated as proof (`SDLXLIFF
 | A translation that lost or renamed source inline codes/placeholders | `EXPORT_RECONSTRUCTION_FAILED` (see §5) |
 | A comment anchor covering only part of a segment that must be rewritten | `EXPORT_RECONSTRUCTION_FAILED` (the anchor cannot be repositioned safely) |
 
-`MXLIFF`/`MQXLIFF`/`TXLF`, XLIFF 2.x and Studio `.sdltm`/`.sdlppx` package formats remain
-out of scope. Note also that `.xlf`/`.xliff` uploads keep their existing routing to the
+`MXLIFF`/`TXLF`, XLIFF 2.x and Studio `.sdltm`/`.sdlppx` package formats remain out of
+scope for *this* filter; memoQ MQXLIFF has its own filter (`docs/mqxliff-memoq-workflow.md`)
+and a memoQ document named `.sdlxliff` is rejected rather than imported. Note also that `.xlf`/`.xliff` uploads keep their existing routing to the
 **generic** XLIFF filter even when they contain SDL namespaces — the generic filter's
 behaviour is intentionally unchanged.
 
@@ -322,7 +323,8 @@ Review-hardening fixtures added for the three fail-closed rules:
 
 ## 8. Deferred
 
-- MXLIFF (MemoQ), MQXLIFF, TXLF (Transifex), XLIFF 2.x dialects.
+- MXLIFF (Phrase/Memsource), TXLF (Transifex), XLIFF 2.x dialects (memoQ MQXLIFF is
+  implemented by the dedicated `mqxliff` filter, `docs/mqxliff-memoq-workflow.md`).
 - Automatic comment editing/creation (`cmt-defs`), and Studio "confirmation statistics"
   reporting beyond the per-segment state mapping.
 - Studio package (*.sdlppx*/*.sdlrpx*) handling and `.sdltm` memory import.

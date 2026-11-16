@@ -306,6 +306,11 @@ class Settings(BaseSettings):
     max_xliff2_units: int = 100_000
     max_xliff2_segments: int = 200_000
     max_xliff2_group_depth: int = 32
+    # Post-v1 memoQ MQXLIFF specialist filter: per-file trans-unit ceiling and total segment
+    # ceiling (one trans-unit = one segment in memoQ), both fail closed with
+    # MQXLIFF_LIMIT_EXCEEDED.
+    max_mqxliff_trans_units: int = 100_000
+    max_mqxliff_segments: int = 200_000
 
     # Phase 5 Enterprise MT/LLM Gateway (Report §23.1–23.2)
     # The mock provider is always available (offline, credential-free). External

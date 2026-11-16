@@ -210,6 +210,15 @@ def build_verified_document_preview(
             "Structure outside the segment marks is shown as preserved-but-not-editable; this is "
             "a bilingual working file, not a page-layout document."
         ),
+        "mqxliff": (
+            "Tier 1 — Verified memoQ MQXLIFF Bilingual Preview: Renders memoQ "
+            "trans-units (one segment per unit), per-segment source/target text, memoQ "
+            "status/lock state, structural context and preserved inline codes (bpt/ept, g, "
+            "ph, x) from the SHA-256-verified bilingual file. memoQ metadata such as "
+            "translation history, inserted matches and warnings is shown as "
+            "preserved-but-not-editable; an mqxliff has no page geometry, so no page preview "
+            "is fabricated."
+        ),
         "xliff2": (
             "Tier 1 — Verified XLIFF 2.0 Bilingual Preview: Renders XLIFF 2.0 "
             "<file>/<group>/<unit>/<segment>/<ignorable> structure, per-segment sources, "

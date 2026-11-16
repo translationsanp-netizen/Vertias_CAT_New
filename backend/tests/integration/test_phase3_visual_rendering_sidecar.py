@@ -187,6 +187,7 @@ def test_capability_matrix_parity_between_backend_and_sidecar() -> None:
         "pot",
         "resx",
         "sdlxliff",
+        "mqxliff",
         "xliff2",
     }
     assert set(VISUAL_FORMAT_CAPABILITY_MATRIX.keys()) == set(sidecar_caps.keys())

@@ -211,6 +211,26 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, dict[str, Any]] = {
             "SDLXLIFF imports use the hardened XML boundary (XXE/DTD/entity/depth/size guards) plus duplicate segment-id and unsupported-vendor-structure rejection.",
         ],
     },
+    "mqxliff": {
+        "format": "mqxliff",
+        "support_status": "unsupported",
+        "supported": False,
+        "canonical_extension": ".mqxliff",
+        "pdf_export_filter": None,
+        "adapter_id": None,
+        "fidelity_tier": None,
+        "fidelity_label": "Unsupported for Tier-2 Visual Rendering (Tier-1 Structural Preview Active)",
+        "honest_explanation": (
+            "memoQ MQXLIFF is a bilingual working container (one trans-unit per memoQ "
+            "segment, memoQ state and heavy vendor metadata), not a paginated page-layout "
+            "document. LibreOffice cannot render meaningful pages from it, so no page "
+            "preview is fabricated; use Tier-1 Structural Preview to inspect segments, memoQ "
+            "status/lock state and preserved inline codes."
+        ),
+        "security_notes": [
+            "MQXLIFF imports use the hardened XML boundary (XXE/DTD/entity/depth/size guards) plus memoQ-namespace evidence, duplicate-id and inline-structure rejection.",
+        ],
+    },
     "xliff2": {
         "format": "xliff2",
         "support_status": "unsupported",

@@ -146,9 +146,10 @@ and none is fabricated.
 
 - Vendor dialects (SDLXLIFF, MXLIFF, MQXLIFF, TXLF, Across XLIFF) and XLIFF 2.1/2.2 are
   **not accepted** by *this* filter — fail closed with a re-export hint (Report §16.2
-  defers dialect breadth); core OASIS 1.2 only. SDLXLIFF has its own filter, and OASIS
-  XLIFF **2.0** has its own filter (`docs/xliff2-interchange-workflow.md`); the two never
-  share parsing or export code.
+  defers dialect breadth); core OASIS 1.2 only. SDLXLIFF, memoQ MQXLIFF
+  (`docs/mqxliff-memoq-workflow.md`) and OASIS XLIFF **2.0**
+  (`docs/xliff2-interchange-workflow.md`) each have their own filter; none of them shares
+  parsing or export code with this one.
 - One segment per trans-unit (no SRX re-splitting) — deliberate for interchange
   identity; very long units remain single segments.
 - `alt-trans` alternatives and unknown trans-unit metadata are preserved in the file

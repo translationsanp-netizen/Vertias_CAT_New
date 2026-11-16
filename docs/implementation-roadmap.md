@@ -128,4 +128,56 @@ This roadmap translates the phased engineering model from *The Real-World Engine
 ### Post-v1 Phase 8 — OASIS XLIFF 2.0 specialist workflow (`0021_xliff2_format` — IMPLEMENTED)
 
 Dedicated XLIFF **2.0 core** filter (`backend/app/filters/xliff2/`: `dialect.py`, `inline.py`, `signature.py`, `parser.py`, `exporter.py`). XLIFF 2.0 is a new standard, not an extension of the 1.2 or SDLXLIFF parsers: detection by validated root QName + OASIS 2.0 namespace + `version="2.0"` (the `.xlf`/`.xliff` extension is never trusted, and a 1.2-namespaced document declaring `version="2.0"` stays rejected rather than guessed), `xliff`/`file`/`group`/`unit`/`segment`/`ignorable` structure with nested groups, deterministic `<file>#u:<unit>` + `<unit>/seg:<id>` identity shared by import and export, the full core inline vocabulary (`cp`, `ph`, `pc`, `sc`/`ec`, `mrk`, `sm`/`em`) with id/pairing/nesting/`startRef`/`dataRef` validation, `state`/`subState` mapping (both are `<segment>` attributes, never `<target>` attributes), `target/@order` validated against §4.8.2 (positive integer, 1..N of the unit's `segment`+`ignorable` children, unique after resolving implicit sibling positions — violations are `XLIFF2_INVALID_TARGET_ORDER`), preserved verbatim on export and re-import with the limitation `xliff2.target_order_not_interpreted` reported per file because content is never reordered by it, `translate`/`canResegment`/`xml:space` validation, `<notes>`/`<originalData>`/`<skeleton>`/module-namespace/vendor-namespace preservation (reported as preserved-but-not-interpreted), strict target carry-over (declared language, protected content, approved state, inline structural compatibility), byte-identical zero-change export, skeleton-preserving changed export verified by a re-parsed structural inventory (per-segment source SHA-256, attribute snapshots, foreign-element hashes) with fail-closed `EXPORT_RECONSTRUCTION_FAILED` / `EXPORT_PACKAGE_VALIDATION_FAILED` instead of silent normalization, delivery format `xliff2` via `0021_xliff2_format` (job type stays the generic `export_document`; `ck_jobs_type` untouched), Tier-1-only capability parity across backend and sidecar (15 formats, `supported=False`, no fabricated visual rendering), health/capability and frontend exposure (`XLIFF 2.0 (.xlf)` label), and honest scope: XLIFF **2.0 only** — 2.1/2.2 and interpretation of the optional modules, `subFlows` and `<skeleton>` reconstruction are explicitly deferred (`docs/xliff2-interchange-workflow.md`; Report §16.1–16.2, §30.2 Phase 8).
-3. **Post-v1 XLIFF 1.2 bidirectional interchange (IMPLEMENTED):** OASIS XLIFF 1.2 import completing the existing export (`backend/app/filters/xliff/`): hardened XML detection (root/version/XXE guards), deterministic `file#tu-index:id` segment identity, supported inline-code mapping (`g`, `bpt/ept`, `bx/ex`, `it/et`, `ph`, `x`, `mrk` unwrap) with fail-closed `XLIFF_UNSUPPORTED_INLINE`, protected `translate="no"` inventory, strict target carry-over (`origin='import'`, language/structural/QA gating), skeleton export preserving notes/vendor metadata byte-for-byte with byte-identical zero-change output and validated translated export, RTL coverage, honest Tier-1-only preview (`docs/xliff-interchange-workflow.md`; Report §16.1–16.2). Vendor dialects MXLIFF/MQXLIFF/TXLF and XLIFF **2.1/2.2** remain deferred (Report §16.2 rule 1); SDLXLIFF and OASIS XLIFF 2.0 are implemented by their own dedicated filters (see the Phase 8 entries above).
+### Post-v1 Phase 8 — memoQ MQXLIFF specialist workflow (`0022_mqxliff_format` — IMPLEMENTED)
+
+Dedicated memoQ bilingual filter (`backend/app/filters/mqxliff/`: `dialect.py`, `segments.py`,
+`inline.py`, `signature.py`, `parser.py`, `exporter.py`). MQXLIFF is **not** a renamed XLIFF 1.2
+file, so it is neither a `.mqxliff` entry in the generic XLIFF filter nor an extension of the
+SDLXLIFF parser:
+
+- **Dialect detection by evidence, never by extension.** Root `xliff` + OASIS 1.2 namespace +
+  `version="1.2"` **plus** memoQ namespace *usage* (the literal `MQXliff` URI on attributes and
+  elements such as `mq:id`, `mq:status`, `mq:docinformation`, `mq:tagdefinition`). A `.mqxliff`
+  upload without that usage is refused (`MQXLIFF_DIALECT_UNRECOGNIZED`, with the "plain XLIFF for
+  other tools" re-export hint) instead of being guessed into the generic filter; conversely a
+  genuine memoQ file saved as `.xlf`/`.xliff` is routed to this filter. `.mqxlz` (ZIP package) and
+  Phrase `.mxliff` get their own `MQXLIFF_PACKAGE_UNSUPPORTED` diagnostics.
+- **Segment model.** One CAT node and **one CAT segment per `<trans-unit>`** (memoQ already
+  segmented the document: no `<seg-source>`, no `<mrk mtype="seg">`), identity
+  `<file-key>#tu-<index>:<id>`; `mq:segmentguid` is never used as identity because memoQ does not
+  keep it stable across re-exports. Locked units (`translate="no"` and/or `mq:locked="locked"`) and
+  empty units are preserved and reported, never offered for translation.
+- **State mapping (verified 7-value domain).** `NotStarted` → untranslated (shipped text never
+  imported), `PartiallyEdited` → `translated`, `PreTranslated`/`MachineTranslated` → `draft`,
+  `ManuallyConfirmed` → `confirmed`, `Reviewer1Confirmed`/`Proofread` → `reviewed`; unknown values
+  are preserved, reported and refused on export (`MQXLIFF_UNKNOWN_STATE`). The export mapping is a
+  round-trip fixed point (`draft`↔`PreTranslated`, `translated`↔`PartiallyEdited`,
+  `confirmed`↔`ManuallyConfirmed`, `reviewed`↔`Proofread`); `mq:percent` and memoQ history are
+  never recomputed.
+- **Preservation.** The whole `<header>` (tool block, `mq:export-path`, `mq:docinformation`,
+  CDATA-embedded `mq:details` inside `mq:versioninfos`, `mq:tagdefinition`), per-unit history
+  (`mq:minorversions`/`mq:historical-unit`, `mq:insertedmatch`, `mq:commitinfos`,
+  `mq:startingws`/`mq:endingws`), versioned `mq:warnings*`, `<note>`, `alt-trans`,
+  `<context-group>` (`x-mmq-structural-context`) and unknown memoQ attributes are never rewritten.
+  memoQ inline codes (`g`, `bpt/ept`, `bx/ex`, `it/et`, `ph` with nested `mq:rxt` payload, `x`,
+  non-seg `mrk`) are re-emitted as the elements they were, on their original ids; targets whose
+  ids memoQ renumbered per container are paired structurally (element kind + nesting depth), never
+  by a global id map.
+- **Export.** Byte-identical zero-change export (source bytes returned untouched, BOM included);
+  changed export rewrites only the affected `<target>` content plus `mq:status` (and clears a stale
+  `mq:segmentproofread` flag on rewritten, non-`Proofread` units), then re-parses the deliverable
+  and verifies the unit inventory, per-unit source signatures, protected-unit state, memoQ
+  element/attribute counts and the expected translation signature — any deviation raises
+  `EXPORT_PACKAGE_VALIDATION_FAILED`; tag-losing translations and multi-segment payloads raise
+  `EXPORT_RECONSTRUCTION_FAILED`. Output is deterministic.
+- **Integration.** Delivery format `mqxliff` via `0022_mqxliff_format` (only the
+  `ck_deliveries_format` check constraint changes; the job type stays the generic
+  `export_document`), health/capability lists, Tier-1-only preview with an honest
+  "no page geometry, no fabricated page preview" Tier-2 capability in both the backend matrix and
+  the sidecar, and frontend format mapping (`memoQ (.mqxliff)`).
+- **Honest scope.** MQXLIFF only (XLIFF 1.2 based): `.mqxlz` packages, memoQ `mq:insertedmatch`
+  content interpretation, XLIFF 2.x memoQ exports, comment *authoring* and match-rate recalculation
+  are explicitly out of scope and documented (`docs/mqxliff-memoq-workflow.md`; Report §16.1–16.2,
+  §30.2 Phase 8).
+
+3. **Post-v1 XLIFF 1.2 bidirectional interchange (IMPLEMENTED):** OASIS XLIFF 1.2 import completing the existing export (`backend/app/filters/xliff/`): hardened XML detection (root/version/XXE guards), deterministic `file#tu-index:id` segment identity, supported inline-code mapping (`g`, `bpt/ept`, `bx/ex`, `it/et`, `ph`, `x`, `mrk` unwrap) with fail-closed `XLIFF_UNSUPPORTED_INLINE`, protected `translate="no"` inventory, strict target carry-over (`origin='import'`, language/structural/QA gating), skeleton export preserving notes/vendor metadata byte-for-byte with byte-identical zero-change output and validated translated export, RTL coverage, honest Tier-1-only preview (`docs/xliff-interchange-workflow.md`; Report §16.1–16.2). Vendor dialects MXLIFF/TXLF and XLIFF **2.1/2.2** remain deferred (Report §16.2 rule 1); SDLXLIFF, OASIS XLIFF 2.0 and memoQ MQXLIFF are implemented by their own dedicated filters (see the Phase 8 entries above).

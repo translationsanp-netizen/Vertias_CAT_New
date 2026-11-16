@@ -227,6 +227,23 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, VisualFormatCapability] = {
             "Tier-1 Verified SDLXLIFF Bilingual Preview remains available for Studio segments, per-segment state and preserved inline codes.",
         ),
     ),
+    "mqxliff": VisualFormatCapability(
+        format="mqxliff",
+        support_status="unsupported",
+        supported=False,
+        fidelity_tier=None,
+        libreoffice_component=None,
+        pdf_export_filter=None,
+        adapter_id=None,
+        canonical_extension=".mqxliff",
+        fidelity_label="Unsupported for Tier-2 Visual Rendering (Use Tier-1 Structural MQXLIFF Preview)",
+        honest_explanation=(
+            "memoQ MQXLIFF is a bilingual working container of memoQ segments, segment state and vendor metadata, not a paginated document; LibreOffice has no meaningful page layout to render from it."
+        ),
+        limitations=(
+            "Tier-1 Verified MQXLIFF Bilingual Preview remains available for memoQ segments, per-segment status/lock state and preserved inline codes.",
+        ),
+    ),
     "xliff2": VisualFormatCapability(
         format="xliff2",
         support_status="unsupported",

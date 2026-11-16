@@ -111,6 +111,12 @@ describe("Multi-Format Workspace, Preview, and Export UI", () => {
     expect(formatExportFormatLabel("sdlxliff")).toBe(
       "SDL Trados Studio Bilingual (.sdlxliff)"
     );
+    // memoQ bilingual documents are a distinct vendor dialect with their own extension.
+    expect(SUPPORTED_SOURCE_ACCEPT).toContain(".mqxliff");
+    expect(resolveFormatExtension("mqxliff")).toBe(".mqxliff");
+    expect(resolveFormatExtension(null, "sample.mqxliff")).toBe(".mqxliff");
+    expect(formatExportFormatLabel("mqxliff")).toBe("memoQ Bilingual (.mqxliff)");
+    expect(formatExportFormatLabel("mqxliff")).not.toBe(formatExportFormatLabel("xliff12"));
     // OASIS XLIFF 2.0 shares the .xlf extension with 1.2 but is labelled honestly.
     expect(SUPPORTED_SOURCE_ACCEPT).toContain(".xlf");
     expect(resolveFormatExtension("xliff2")).toBe(".xlf");
