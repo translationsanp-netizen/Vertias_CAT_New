@@ -27,7 +27,6 @@ from lxml import etree
 
 from app.domain.tags import (
     AstPairNode,
-    AstStandaloneNode,
     AstTextNode,
     parse_tagged_text_to_ast,
 )

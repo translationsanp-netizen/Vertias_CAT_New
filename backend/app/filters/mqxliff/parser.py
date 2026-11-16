@@ -57,7 +57,6 @@ from app.filters.mqxliff.dialect import (
     find_child,
     iter_files,
     iter_trans_units,
-    local_children,
     localname,
     mq_attr,
     namespace_of,

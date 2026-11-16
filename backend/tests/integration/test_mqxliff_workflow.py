@@ -25,8 +25,8 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.db.models import ExportDelivery, ProcessingJob
-from app.filters.base import NodeExportInput
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode
+from app.filters.base import NodeExportInput
 from app.filters.detector import detect_and_validate_document
 from app.filters.registry import parse_document_package, reconstruct_document_package
 from app.main import create_app
@@ -537,7 +537,7 @@ def test_mqxliff_placeholders_are_protected_and_carried_over(tmp_path: Path) -> 
         path, _export_nodes(result, target_text="Tradotto: {source}"), settings
     )
     assert summary.validation_report["segments_verified"] == 1
-    assert "{0}".encode() in summary.output_bytes
+    assert b"{0}" in summary.output_bytes
 
 
 def test_mqxliff_target_codes_pair_structurally_when_ids_were_renumbered(
@@ -727,9 +727,9 @@ def test_mqxliff_export_refuses_tag_loss(tmp_path: Path) -> None:
     result = _parse(path, settings)
     node = next(n for n in result.nodes if n.translatable)
     source = node.segments[0].source_text
-    from app.filters.docx.exporter import NodeExportInput
-
     import re
+
+    from app.filters.docx.exporter import NodeExportInput
 
     stripped = re.sub(r"</?[A-Za-z]+\d+\s*/>|</?[A-Za-z]+\d+>", "", node.segments[0].source_text)
     node_input = NodeExportInput(

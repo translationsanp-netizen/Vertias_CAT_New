@@ -728,8 +728,8 @@ def emit_segment_inline(
 __all__ = [
     "DELIMITER_PAIR_CLOSE_TO_OPEN",
     "DELIMITER_PAIR_OPEN_TO_CLOSE",
-    "MqInlineExtractor",
     "SUPPORTED_INLINE",
+    "MqInlineExtractor",
     "emit_segment_inline",
     "extract_inline",
     "remap_target_codes",
