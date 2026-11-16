@@ -4,7 +4,7 @@ Flow (documented architecture):
 
     CAT frontend -> translation orchestration (this module)
                  -> provider registry (deterministic routing)
-                 -> provider adapter (mock | openai-compatible | libretranslate | ...)
+                 -> provider adapter (mock | openai-compatible | libretranslate | argos | ...)
                  -> normalization + structural validation
                  -> CAT suggestion / draft pipeline (origin='mt')
 
@@ -67,6 +67,7 @@ from app.mt.base import (
     MtTranslateRequest,
     MtTranslateResult,
 )
+from app.mt.argos_provider import ArgosRuntime, ArgosTranslateProvider
 from app.mt.mock_provider import MockMtProvider
 from app.mt.openai_compat_provider import OpenAiCompatProvider
 from app.mt.libretranslate_provider import LibreTranslateProvider
@@ -184,8 +185,15 @@ class _MtBreakerBank:
         return not self.allow(provider_id)
 
 
-def build_default_registry(settings: Settings) -> MtProviderRegistry:
-    """Built-in adapters. External providers exist but stay disabled unless configured."""
+def build_default_registry(
+    settings: Settings, *, argos_runtime: ArgosRuntime | None = None
+) -> MtProviderRegistry:
+    """Built-in adapters. Optional providers exist but stay disabled unless usable.
+
+    ``argos_runtime`` is a test seam for the optional offline Argos Translate engine;
+    production code always uses the lazy ``argostranslate`` runtime, which reports
+    itself unavailable when the dependency or the installed models are absent.
+    """
     registry = MtProviderRegistry()
     registry.register(MockMtProvider())
     registry.register(
@@ -207,6 +215,19 @@ def build_default_registry(settings: Settings) -> MtProviderRegistry:
             max_response_bytes=settings.mt_max_response_bytes,
         )
     )
+    # Optional offline engine: registered unconditionally so the catalog reports it
+    # honestly, and self-disabled when the dependency or the models are absent.
+    registry.register(
+        ArgosTranslateProvider(
+            runtime=argos_runtime,
+            packages_dir=settings.mt_argos_packages_dir.strip(),
+            enabled=settings.mt_argos_enabled,
+            pairs=settings.mt_argos_pairs,
+            language_aliases=settings.mt_argos_language_aliases,
+            allow_pivot=settings.mt_argos_allow_pivot,
+            max_text_chars=settings.mt_argos_max_text_chars,
+        )
+    )
     return registry
 
 
@@ -220,10 +241,12 @@ class MtGatewayRuntime:
     breakers: _MtBreakerBank
 
     @classmethod
-    def build(cls, settings: Settings) -> "MtGatewayRuntime":
+    def build(
+        cls, settings: Settings, *, argos_runtime: ArgosRuntime | None = None
+    ) -> "MtGatewayRuntime":
         return cls(
             settings=settings,
-            registry=build_default_registry(settings),
+            registry=build_default_registry(settings, argos_runtime=argos_runtime),
             cache=_MtResponseCache(settings.mt_cache_max_entries, settings.mt_cache_ttl_seconds),
             breakers=_MtBreakerBank(
                 settings.mt_breaker_failure_threshold, settings.mt_breaker_cooldown_seconds

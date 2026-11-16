@@ -501,4 +501,114 @@ describe("Phase 5 — Enterprise MT/LLM Gateway UI", () => {
       );
     });
   });
+
+  it("lists the optional offline Argos provider honestly (disabled vs configured)", async () => {
+    const baseProvider = {
+      supports_batch: false,
+      supports_usage_metadata: false,
+      requires_network: false,
+      health: {
+        provider_id: "argos",
+        status: "unavailable",
+        detail: "argostranslate is not installed (ModuleNotFoundError).",
+        latency_ms: 0,
+        checked_at: null,
+      },
+    };
+
+    const catalogWithArgos = {
+      ...providerCatalog,
+      providers: [
+        ...providerCatalog.providers,
+        {
+          ...baseProvider,
+          provider_id: "argos",
+          display_name: "Argos Translate (offline, local models)",
+          kind: "argos",
+          models: [],
+          supported_pairs: [],
+          enabled: false,
+          configured: false,
+          detail: "argostranslate is not installed (ModuleNotFoundError).",
+        },
+      ],
+    };
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/v1/mt/providers")) {
+        return jsonResponse(catalogWithArgos);
+      }
+      throw new Error(`Unhandled Argos catalog mock URL: ${url}`);
+    }) as typeof fetch;
+
+    const { unmount } = render(
+      <RightDock
+        {...dockBaseProps}
+        activeTab="mt"
+        onChangeTab={vi.fn()}
+        currentRole="pm"
+        onApplyMtSuggestion={vi.fn()}
+        onDocumentMutated={vi.fn(async () => undefined)}
+      />
+    );
+
+    const select = (await screen.findByTestId("mt-provider-select")) as HTMLSelectElement;
+    await waitFor(() => {
+      expect(select.options.length).toBeGreaterThanOrEqual(3);
+    });
+    const disabledOption = Array.from(select.options).find((o) => o.value === "argos");
+    // An unavailable offline provider is visible but not selectable, and never
+    // silently substituted for the configured default.
+    expect(disabledOption).toBeTruthy();
+    expect(disabledOption!.disabled).toBe(true);
+    expect(disabledOption!.textContent).toContain("Argos Translate");
+    expect(disabledOption!.textContent).toContain("(not configured)");
+    expect(select.value).toBe("mock");
+    unmount();
+
+    // Configured (models present): the same entry becomes selectable and selectable
+    // labels stay free of internal directory/model details.
+    const configuredCatalog = {
+      ...catalogWithArgos,
+      providers: catalogWithArgos.providers.map((p) =>
+        p.provider_id === "argos"
+          ? {
+              ...p,
+              models: ["argos:en->fa"],
+              supported_pairs: [{ source: "en", target: "fa" }],
+              enabled: true,
+              configured: true,
+              detail: "1 local Argos translation model(s) discovered (offline).",
+              health: { ...p.health, status: "healthy" },
+            }
+          : p
+      ),
+    };
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/v1/mt/providers")) {
+        return jsonResponse(configuredCatalog);
+      }
+      throw new Error(`Unhandled Argos catalog mock URL: ${url}`);
+    }) as typeof fetch;
+
+    render(
+      <RightDock
+        {...dockBaseProps}
+        activeTab="mt"
+        onChangeTab={vi.fn()}
+        currentRole="pm"
+        onApplyMtSuggestion={vi.fn()}
+        onDocumentMutated={vi.fn(async () => undefined)}
+      />
+    );
+    const select2 = (await screen.findByTestId("mt-provider-select")) as HTMLSelectElement;
+    await waitFor(() => {
+      const option = Array.from(select2.options).find((o) => o.value === "argos");
+      expect(option).toBeTruthy();
+      expect(option!.disabled).toBe(false);
+      expect(option!.textContent).not.toContain("(not configured)");
+    });
+  });
 });

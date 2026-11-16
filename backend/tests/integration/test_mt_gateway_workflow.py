@@ -103,7 +103,12 @@ def test_provider_catalog_and_mock_single_translate(tmp_path: Path) -> None:
         assert catalog["fallback_providers"] == []
         assert catalog["rate_limit_per_minute"] == settings.mt_rate_limit_per_minute
         by_id = {p["provider_id"]: p for p in catalog["providers"]}
-        assert set(by_id) == {"mock", "openai-compatible", "libretranslate"}
+        assert set(by_id) == {
+            "mock",
+            "openai-compatible",
+            "libretranslate",
+            "argos",  # optional offline engine, listed even when not installed
+        }
         mock = by_id["mock"]
         assert mock["enabled"] and mock["configured"] and not mock["requires_network"]
         assert mock["supported_pairs"] == "any"
@@ -113,6 +118,14 @@ def test_provider_catalog_and_mock_single_translate(tmp_path: Path) -> None:
         assert by_id["openai-compatible"]["configured"] is False
         assert by_id["libretranslate"]["configured"] is False
         assert by_id["openai-compatible"]["health"]["status"] == "not_probed"
+        # Argos needs no network, is discovered locally, and claims nothing when the
+        # optional dependency / models are absent (this test environment has neither).
+        assert by_id["argos"]["requires_network"] is False
+        assert by_id["argos"]["enabled"] is False
+        assert by_id["argos"]["configured"] is False
+        assert by_id["argos"]["models"] == []
+        assert by_id["argos"]["supported_pairs"] == []
+        assert by_id["argos"]["health"]["status"] == "unavailable"
 
         health = client.post("/api/v1/mt/providers/mock/health").json()
         assert health["status"] == "healthy"

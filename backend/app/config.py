@@ -343,6 +343,16 @@ class Settings(BaseSettings):
     mt_libretranslate_pairs: str = ""  # optional allowlist; empty = discover via /languages
     mt_libretranslate_timeout_seconds: float = 20.0
 
+    # Optional Argos Translate offline provider. The optional `argostranslate` package is
+    # imported lazily; models are provisioned by an operator (never downloaded here).
+    # An absent dependency or absent models => the provider reports itself disabled.
+    mt_argos_enabled: bool = True  # operator kill switch (the install is the real gate)
+    mt_argos_packages_dir: str = ""  # empty = the engine's own local package directory
+    mt_argos_pairs: str = ""  # optional "src:tgt,..." allowlist of CAT locales
+    mt_argos_language_aliases: str = ""  # optional "locale:engine_code,..." (e.g. "prs:fa")
+    mt_argos_allow_pivot: bool = False  # compose two installed models through one pivot
+    mt_argos_max_text_chars: int = 5_000  # local inference guard (rejects, never truncates)
+
     # Default standalone tenant/user bootstrap
     default_org_id: str = "00000000-0000-4000-8000-000000000001"
     default_org_slug: str = "tmu-standalone"

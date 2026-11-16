@@ -24,7 +24,7 @@ CAT frontend (RightDock "MT" tab / batch controls)
   → MT/LLM gateway runtime (registry + response cache + breaker)
       (backend/app/mt/, built per app in create_app → app.state.mt_gateway)
   → Provider adapter registry (backend/app/mt/registry.py)
-  → Configured provider adapter (mock | openai-compatible | libretranslate)
+  → Configured provider adapter (mock | openai-compatible | libretranslate | argos)
   → Normalized result → validation → CAT suggestion / origin='mt' draft pipeline
 ```
 
@@ -45,6 +45,15 @@ explicit fallback policy is configured (`TMU_CAT_MT_FALLBACK_PROVIDER_IDS`), and
 result reports `fallback_from`. The project's `model_id` applies only when the pinned
 provider is the one actually selected.
 
+**Language-pair gate (extended in the Argos increment, no behaviour change elsewhere).**
+`MtProviderAdapter.supports_pair()` is the call-time pair check the registry applies. Its
+default implementation is exactly `MtProviderCapabilities.supports_pair()` (declared-pair
+membership), so every pre-existing adapter behaves identically. It exists because a local
+engine declares pairs in **its own** language codes (`en`→`fa`) while CAT requests carry
+region-tagged BCP 47 locales (`en-US`→`fa-AF`); the Argos adapter overrides it with the
+documented tag→code equivalence (§2.1). The catalog keeps reporting the concrete declared
+pairs, so the override can never advertise a pair that is not backed by installed models.
+
 ---
 
 ## 2. Provider adapters delivered
@@ -54,7 +63,8 @@ provider is the one actually selected.
 | Deterministic mock | `mock` | **Implemented, always available** | Offline, credential-free, identity transform (returns masked input unchanged). Clearly metadata-marked `provider_id="mock"` — performs **no linguistic translation**; used for development, CI and staging. |
 | Generic OpenAI-compatible | `openai-compatible` | **Implemented, disabled unless configured** | `POST {base}/chat/completions` against any compatible endpoint (OpenAI-compatible gateways, vLLM, Ollama, LiteLLM, …). Temperature 0, fixed system template, optional bearer key, `/models` health probe, token usage parsed when present. |
 | LibreTranslate-compatible | `libretranslate` | **Implemented, disabled unless configured** | `POST {base}/translate` + `GET {base}/languages` discovery. Works with any LibreTranslate-compatible self-hosted/open-source service. Nothing is deployed or purchased by this repository. |
-| Argos Offline / Language Weaver / DeepL / vendor LLMs | — | **Deferred (documented)** | Future connectors follow the adapter guide in §7; no code path pretends they exist. |
+| Argos Translate (offline) | `argos` | **Implemented, optional local engine** | In-process neural MT against models the operator installed. `argostranslate` is an optional extra (`pip install -e 'backend[argos]'`); nothing is downloaded, installed or bundled automatically. Self-disables when the dependency or the models are absent (§2.1). |
+| Language Weaver / DeepL / vendor LLMs | — | **Deferred (documented)** | Future connectors follow the adapter guide in §7; no code path pretends they exist. |
 
 ### Contract capabilities
 
@@ -64,6 +74,70 @@ timeout handling, error classification (`MtErrorKind`), retry eligibility, token
 metadata when reported, health probes, and structured secret-free logging
 (`logger = logging.getLogger("mt.gateway")` logs provider/model/latency/cached/
 correlation only — never content or credentials).
+
+### 2.1 Argos Translate — optional offline adapter (`argos`)
+
+`backend/app/mt/argos_provider.py`. Argos Translate is an offline, in-process neural MT
+engine that translates with models installed locally as `.argosmodel` packages. The
+adapter is additive: it implements the same `MtProviderAdapter` contract and reuses the
+existing registry, routing precedence, project pinning, role authorization, tag/
+placeholder protection, structural validation, usage attribution, cache, breaker, rate
+limiting and fallback policy. No gateway code path was redesigned.
+
+**Dependency (optional, never required for the API image).**
+
+| Step | Command / decision |
+| --- | --- |
+| Install the engine (only where local MT is wanted) | `pip install -e 'backend[argos]'` (extra declared in `backend/pyproject.toml`: `argostranslate>=1.9.6,<2.0.0`). It is **not** a core dependency, so the default API install, CI and the mock provider keep working unchanged. |
+| Provide models (explicit operator action) | Place installed Argos packages in the engine's package directory, or point `TMU_CAT_MT_ARGOS_PACKAGES_DIR` at an existing directory. **This platform never downloads, installs or bundles models**: the adapter only reads `argostranslate.package.get_installed_packages()` (a local directory scan). |
+| Enable | Default is enabled-on-install (`TMU_CAT_MT_ARGOS_ENABLED=true`). It becomes usable only when the dependency **and** at least one translation model are present; otherwise the catalog reports it as `configured=false` and pinning it returns a typed `422 MT_PROVIDER_NOT_CONFIGURED`. |
+| Disable | Set `TMU_CAT_MT_ARGOS_ENABLED=false` (kill switch) or simply do not install the dependency. |
+
+**Discovery & capability reporting (honest by construction).**
+
+- `models` lists one id per installed model: `argos:<from>-><to>` (for example
+  `argos:en->fa`). These ids are the values accepted by the existing project `model_id`
+  policy.
+- `supported_pairs` lists **only** the pairs backed by an installed model, expressed in
+  the engine's own codes. An installed `en->fa` model does not imply `en->ps`, `en->ar`,
+  or any Dari (`prs`) coverage, and nothing is advertised when no model is installed.
+  Pashto (`ps`), Arabic (`ar`) and Persian (`fa`) appear only if their models exist.
+- Locale matching is deterministic: operator alias → full canonical tag (lowercased) →
+  primary subtag, so `en-US`→`fa-AF` matches `en`→`fa` and region-tagged engine models
+  (`pt-BR`) still match. `prs` (Dari) is **not** silently mapped onto `fa`; an operator may
+  declare `TMU_CAT_MT_ARGOS_LANGUAGE_ALIASES="prs:fa"` to opt in explicitly.
+- `supports_batch=false`, `supports_usage_metadata=false`, `requires_network=false`.
+- Optional single-pivot composition is opt-in (`TMU_CAT_MT_ARGOS_ALLOW_PIVOT=true`):
+  two installed models are chained through one hub language (`ar->en->fa`) and the derived
+  pair is reported. It is off by default because composition compounds model error and is
+  not a single installed model.
+- Discovery results are cached for 30 s (`refresh()` clears them) so a catalog render does
+  not stat the model directory for every request.
+
+**Failure classification (distinct, typed, retryable only where retrying helps).**
+
+| Condition | `MtProviderError` | HTTP / code |
+| --- | --- | --- |
+| Dependency missing or import broken | `PROVIDER_ERROR`, `reason=dependency_unavailable` | `502 MT_PROVIDER_ERROR` |
+| Engine installed, no models installed | `PROVIDER_ERROR`, `reason=model_unavailable` | `502 MT_PROVIDER_ERROR` |
+| Route/model cannot be loaded for the pair | `PROVIDER_ERROR`, `reason=model_unavailable` (`source_code`/`target_code`) | `502 MT_PROVIDER_ERROR` |
+| No installed model (or allowlist) covers the pair | `UNSUPPORTED_LANGUAGE`, `reason=unsupported_language_pair` | `422 MT_UNSUPPORTED_LANGUAGE_PAIR` |
+| Payload over `TMU_CAT_MT_ARGOS_MAX_TEXT_CHARS` | `PAYLOAD_TOO_LARGE`, `reason=text_too_large` | `413 MT_TEXT_TOO_LARGE` |
+| Empty / whitespace-only payload | `PROVIDER_ERROR`, `reason=empty_payload` | `502 MT_PROVIDER_ERROR` |
+| Engine raised while translating | `PROVIDER_ERROR`, `reason=translation_failed`, `error_type` only | `502 MT_PROVIDER_ERROR` |
+| Engine returned empty text | `INVALID_RESPONSE`, `reason=empty_translation` | `502 MT_INVALID_PROVIDER_RESPONSE` |
+
+Every failure is non-retryable by design: a missing dependency/model or a deterministic
+in-process engine error does not improve by retrying, so it must not consume the retry
+budget or trip the circuit breaker. Oversized text is **rejected, never truncated**.
+
+**Performance / runtime limitations (documented, not hidden).** Inference is synchronous,
+CPU-bound and in-process; the adapter serializes engine calls per process (one lock around
+`translate`) and there is **no enforced timeout** — `runtime`/`request.timeout_seconds`
+cannot preempt a running model evaluation. Glyph/idiom quality, glossary support and
+`sentencepiece`/`stanza` model files are the engine's responsibility; the project glossary
+is not injected into Argos (it is prompt-based context for LLM adapters only). Model
+warm-up cost is paid on the first request per process.
 
 ---
 
@@ -142,6 +216,16 @@ correlation only — never content or credentials).
   the configured endpoint**. The mock provider and disabled external providers send
   nothing anywhere. This deployment makes no claim that external providers are
   zero-retention — that depends on the provider you configure.
+- **Offline provider boundary:** the `argos` adapter performs inference in-process on the
+  API host, so masked text, glossary content and translations never leave the deployment.
+  It imports only `argostranslate.package` (local discovery) and
+  `argostranslate.translate` (in-process inference) — never `argostranslate.apis` (HTTP),
+  never `update_package_index`/`get_available_packages`, never `install_from_*`. Adding it
+  introduces no new network egress, no new service, no Redis and no credentials.
+- **No content in errors or catalog output:** Argos diagnostics carry language codes,
+  counts and exception *types*; engine exception messages (which may embed source text)
+  and filesystem paths are deliberately excluded, and the catalog exposes only model ids
+  and pair counts.
 - **What this does NOT provide:** no HSM/KMS-managed secrets (env vars only, matching
   the existing Render/Cloudflare deployment model), no distributed cache/breaker/rate
   limiter (single-process semantics; the rate limiter is DB-backed and therefore
@@ -170,6 +254,12 @@ correlation only — never content or credentials).
 | `MT_OPENAI_TIMEOUT_SECONDS` | `20` | Adapter-specific timeout. |
 | `MT_LIBRETRANSLATE_BASE_URL` / `MT_LIBRETRANSLATE_API_KEY` / `MT_LIBRETRANSLATE_PAIRS` | `""` | LibreTranslate-compatible endpoint (empty = disabled). Empty `PAIRS` = discover via `/languages`. |
 | `MT_LIBRETRANSLATE_TIMEOUT_SECONDS` | `20` | Adapter-specific timeout. |
+| `MT_ARGOS_ENABLED` | `true` | Argos kill switch. The real gate is the optional dependency + installed models. |
+| `MT_ARGOS_PACKAGES_DIR` | `""` | Local model directory to scan. Empty = the engine's own package directory. Nothing is downloaded. |
+| `MT_ARGOS_PAIRS` | `""` | Optional `src:tgt,...` allowlist of **CAT locales**; empty = the installed models define the pairs. |
+| `MT_ARGOS_LANGUAGE_ALIASES` | `""` | Optional `locale:engine_code,...` mappings (e.g. `prs:fa`). No implicit aliasing is performed. |
+| `MT_ARGOS_ALLOW_PIVOT` | `false` | Allow two installed models to be composed through one hub language. |
+| `MT_ARGOS_MAX_TEXT_CHARS` | `5000` | Local inference guard; oversized text is rejected (`413`), never truncated. |
 
 **Project-level configuration** (`PUT /api/v1/projects/{id}/mt-config`, PM/admin):
 `{provider_id | null, model_id | null, enabled: bool}` — validated against the live
@@ -189,7 +279,14 @@ registry; `enabled=false` is a project MT kill switch (`409` on requests).
    `enabled`/`configured` from settings, and whether network is required.
 5. Register it in `build_default_registry()` (settings-gated if external).
 6. Add unit tests with an injected fake transport — tests must never perform network
-   I/O (the `post_json`/`get_json` injection points exist for this).
+   I/O (the `post_json`/`get_json` injection points exist for this). Local engines should
+   expose an injectable runtime the same way (`ArgosTranslateProvider(runtime=...)`,
+   `build_default_registry(settings, argos_runtime=...)`) so no model or dependency is
+   needed in CI.
+7. If the provider declares pairs in its own language codes, override
+   `MtProviderAdapter.supports_pair()` with a documented, deterministic equivalence rule
+   (never widen the declared `supported_pairs`), and keep the catalog reporting the
+   concrete pairs that are actually installed.
 
 ---
 
@@ -214,11 +311,13 @@ backend suite + migration chain, and frontend typecheck/tests/production build, 
 every pull request to `main` (alongside the existing Phase 3/Phase 4 Docker workflows).
 
 ```bash
-# Backend — MT gateway suites (52 tests: 23 unit + 12 security + 17 workflow)
+# Backend — MT gateway suites (92 tests: 52 unit + 12 security + 28 workflow)
 cd backend && ./.venv/bin/pytest \
   tests/unit/test_mt_provider_registry.py \
+  tests/unit/test_mt_argos_provider.py \
   tests/security/test_mt_gateway_security.py \
-  tests/integration/test_mt_gateway_workflow.py -v
+  tests/integration/test_mt_gateway_workflow.py \
+  tests/integration/test_mt_argos_workflow.py -v
 
 # Full backend suite (includes embedded PostgreSQL 16.2 migration/security tests)
 cd backend && ./.venv/bin/pytest -q
@@ -244,7 +343,16 @@ preservation, origin=`mt` acceptance and overwrite protection, cross-tenant isol
 authentication, payload/batch limits, cache hit/miss/TTL, retry/timeout/auth
 single-attempt semantics, explicit fallback, rate limit, circuit breaker, concurrent
 gateway access, and frontend provider selection/suggestion display/loading/failure/
-accept/reject/editor regression.
+accept/reject/editor regression. The Argos increment adds offline-only coverage
+(`tests/unit/test_mt_argos_provider.py`, `tests/integration/test_mt_argos_workflow.py`):
+contract + registry registration, dependency-missing vs model-missing vs
+unsupported-pair vs translation-failure classification, installed-model discovery and
+pair reporting, BCP 47 tag→engine-code matching (including the explicit `prs` alias and
+no fabricated Pashto/Arabic coverage), pivot opt-in, empty/oversized payloads, model
+policy, secret/content-free diagnostics, a synthetic `sys.modules` engine proving that
+discovery and translation touch no network and install nothing, plus gateway-level tag
+restoration, fabricated-token rejection, usage attribution, project pinning/authorization,
+batch human-work protection, fallback attribution and frontend catalog rendering.
 
 ---
 
@@ -257,7 +365,12 @@ accept/reject/editor regression.
    requires one) in the existing Render environment; no other infrastructure changes.
 3. **Optional LibreTranslate:** set `TMU_CAT_MT_LIBRETRANSLATE_BASE_URL` to an existing
    compatible service you already operate; this repository deploys nothing new.
-4. Pin providers per project in the CAT editor's **MT** tab (PM/admin).
+4. **Optional Argos offline MT:** `pip install -e 'backend[argos]'` in the runtime image
+   you control, copy the `.argosmodel` packages you already have into the model
+   directory (or set `TMU_CAT_MT_ARGOS_PACKAGES_DIR`), then pin `argos` per project.
+   Nothing is downloaded or deployed by this repository, and the default image keeps
+   working without it. On the free tier the mock provider remains the default.
+5. Pin providers per project in the CAT editor's **MT** tab (PM/admin).
 
 ---
 
@@ -273,7 +386,8 @@ accept/reject/editor regression.
 | Enterprise controls (authz, limits, rate, usage, correlation, audit, health, cache, breaker) | **Implemented** |
 | Frontend MT dock tab + PM config + origin-aware save | **Implemented** |
 | Migration `0016_mt_llm_gateway` (project settings + usage table) | **Implemented, reversible** |
-| Vendor adapters (DeepL, Language Weaver, Argos offline, hosted LLMs) | **Deferred** — adapter guide §7 |
+| Argos Translate offline adapter (`argos`) | **Implemented** (optional install + operator-provisioned models) — §2.1 |
+| Vendor adapters (DeepL, Language Weaver, hosted LLMs) | **Deferred** — adapter guide §7 |
 | Shared/distributed cache, breaker and provider-fleet failover | **Deferred** — single-process semantics documented |
 | Glossary push to LibreTranslate (service-side glossaries) | **Deferred** |
 | ProcessingJob-based asynchronous batch MT | **Deferred** — bounded synchronous execution (segment cap + wall-clock deadline, no locks during provider I/O) covers the current scale; revisit if limits grow |
