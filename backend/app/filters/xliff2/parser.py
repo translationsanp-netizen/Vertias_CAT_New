@@ -54,18 +54,19 @@ from app.filters.xliff2.dialect import (
     STATE_TO_SEGMENT_STATUS,
     TARGET_ORDER_ATTRIBUTE,
     TRANSLATE_VALUES,
-    XLIFF2_NS,
     attribute_snapshot,
     child_element,
     child_elements,
     effective_flag,
     file_key_for,
     foreign_children,
+    is_core_namespace,
     iter_containers,
     iter_files,
     iter_units,
     localname,
     namespace_of,
+    qname,
     register_identifier,
     require_core_ns,
     require_identifier,
@@ -146,7 +147,7 @@ def _validate_structural_child_vocabulary(
         if not isinstance(child.tag, str):
             continue
         ns = namespace_of(child.tag)
-        if ns != XLIFF2_NS:
+        if not is_core_namespace(ns):
             continue  # module/vendor extension: preserved verbatim, reported later
         name = localname(child.tag)
         if name not in known:
@@ -182,7 +183,7 @@ def _validate_groups(
     def walk(parent: etree._Element, depth: int) -> None:
         nonlocal max_depth
         for child in parent:
-            if child.tag != f"{{{XLIFF2_NS}}}group":
+            if child.tag != qname("group"):
                 continue
             if depth + 1 > settings.max_xliff2_group_depth:
                 raise _parse_error(
@@ -1019,7 +1020,7 @@ def _validate_original_data(original_data: etree._Element, context: str) -> set[
     for child in original_data:
         if not isinstance(child.tag, str):
             continue
-        if namespace_of(child.tag) == XLIFF2_NS and localname(child.tag) != "data":
+        if is_core_namespace(namespace_of(child.tag)) and localname(child.tag) != "data":
             raise _parse_error(
                 DiagnosticErrorCode.XLIFF2_UNSUPPORTED_STRUCTURE,
                 (

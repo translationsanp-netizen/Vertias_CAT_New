@@ -312,6 +312,10 @@ class Settings(BaseSettings):
     # standoff containers (<its:locQualityIssues>/<its:provenanceRecords>), which are validated
     # per document and fail closed with XLIFF21_LIMIT_EXCEEDED.
     max_xliff21_its_items: int = 5_000
+    # XLIFF 2.2 Plural/Gender/Select: ceiling on the number of `pgs:case` variants a
+    # single <unit> may declare. Variants are independent segments (never flattened), so
+    # this bounds the per-unit fan-out of one pgs:switch declaration.
+    max_xliff22_pgs_variants: int = 500
     # Post-v1 memoQ MQXLIFF specialist filter: per-file trans-unit ceiling and total segment
     # ceiling (one trans-unit = one segment in memoQ), both fail closed with
     # MQXLIFF_LIMIT_EXCEEDED.

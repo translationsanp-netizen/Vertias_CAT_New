@@ -26,6 +26,7 @@ from app.filters.registry import parse_document_package, reconstruct_document_pa
 from app.filters.xliff2.exporter import _validate_export
 from app.filters.xliff2.signature import document_inventory
 from app.filters.xliff21.dialect import validate_root as validate_xliff21_root
+from app.filters.xliff21.parser import parse_xliff21_document
 from app.filters.xliff21.profile import PROFILE_21
 from app.main import create_app
 from fastapi.testclient import TestClient
@@ -212,8 +213,8 @@ def test_xliff21_rejects_utf16_encoded_payload(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("payload_fn", "expected_code"),
     [
-        # 2.2 is out of scope: an explicit 2.2 *core namespace* is recognised and refused,
-        # never parsed by the 2.0 or the 2.1 profile.
+        # An explicit 2.2 *core namespace* belongs to the XLIFF 2.2 profile: detection routes
+        # it there (asserted below), and the 2.1 profile still refuses it outright.
         (core_namespace_22_xliff21, DiagnosticErrorCode.XLIFF21_CORE_NAMESPACE_UNSUPPORTED),
         # ``@version="2.2"`` under the 2.0/2.1 core namespace is refused by the shared
         # version gate before any profile is chosen.
@@ -228,7 +229,18 @@ def test_xliff21_rejects_version_and_namespace_confusion(
     settings = _settings(tmp_path, f"dialect_{payload_fn.__name__}.db")
     path = _write(tmp_path, "dialect.xlf", payload_fn())
     with pytest.raises(CatDomainError) as exc:
-        detect_and_validate_document(path, "dialect.xlf", settings)
+        if payload_fn is core_namespace_22_xliff21:
+            # A 2.2-namespace document is now a first-class format, so detection no longer
+            # refuses it; the 2.1 profile still must.
+            parse_xliff21_document(
+                path,
+                "dialect.xlf",
+                source_locale="en-US",
+                target_locale="fa-AF",
+                settings=settings,
+            )
+        else:
+            detect_and_validate_document(path, "dialect.xlf", settings)
     assert exc.value.code == expected_code
     assert exc.value.stage in {
         ProcessingStage.INTERCHANGE_PARSE,
@@ -237,10 +249,26 @@ def test_xliff21_rejects_version_and_namespace_confusion(
 
 
 def test_xliff21_2_2_namespace_refusal_is_actionable(tmp_path: Path) -> None:
+    """The 2.2 core namespace is routed to the 2.2 profile and refused by the 2.1 one."""
     settings = _settings(tmp_path, "ns22.db")
     path = _write(tmp_path, "v22.xlf", core_namespace_22_xliff21())
+
+    # Detection hands a 2.2-namespace document to the dedicated 2.2 filter; it is never
+    # silently parsed by the 2.0 or the 2.1 profile.
+    detected = detect_and_validate_document(path, "v22.xlf", settings)
+    assert detected.detected_format == "xliff22"
+    assert detected.filter_id == "xliff22-core-v1"
+
+    # Asked directly, the 2.1 parser still refuses it, actionably.
     with pytest.raises(CatDomainError) as exc:
-        detect_and_validate_document(path, "v22.xlf", settings)
+        parse_xliff21_document(
+            path,
+            "v22.xlf",
+            source_locale="en-US",
+            target_locale="fa-AF",
+            settings=settings,
+        )
+    assert exc.value.code == DiagnosticErrorCode.XLIFF21_CORE_NAMESPACE_UNSUPPORTED
     assert exc.value.diagnostics.get("actual_namespace") == (
         "urn:oasis:names:tc:xliff:document:2.2"
     )
@@ -679,7 +707,7 @@ def test_xliff21_changed_export_has_exactly_one_xml_declaration(tmp_path: Path) 
             change_tracking_missing_applies_to_xliff21,
             "XLIFF21_CHANGE_TRACKING_INVALID",
         ),
-        (core_namespace_22_xliff21, "XLIFF21_CORE_NAMESPACE_UNSUPPORTED"),
+        (wrong_namespace_xliff21, "UNSUPPORTED_FORMAT_V1"),
         (version_22_xliff21, "XLIFF2_VERSION_UNSUPPORTED"),
     ],
 )

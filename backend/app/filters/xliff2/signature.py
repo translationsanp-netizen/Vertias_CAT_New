@@ -25,10 +25,11 @@ from lxml import etree
 
 from app.filters.xliff2.dialect import (
     CORE_ELEMENTS,
-    XLIFF2_NS,
     attribute_snapshot,
     child_element,
     child_elements,
+    core_namespace,
+    is_core_namespace,
     iter_containers,
     iter_files,
     iter_units,
@@ -57,7 +58,21 @@ def _serialize(el: etree._Element | None) -> str:
 
 
 def inline_inventory(el: etree._Element | None) -> list[str]:
-    """Sorted ``element:id`` descriptors of every inline code inside a container."""
+    """Sorted ``element:id`` descriptors of every inline code inside a container.
+
+    The core namespace is taken from the element itself, so the signature of a 2.2 container
+    is built with the 2.2 QNames without the caller having to scope the engine first.
+    """
+    if el is None:
+        return []
+    core = namespace_of(el.tag)
+    if is_core_namespace(core):
+        with core_namespace(core):
+            return _inline_inventory(el)
+    return _inline_inventory(el)
+
+
+def _inline_inventory(el: etree._Element | None) -> list[str]:
     if el is None:
         return []
     found: set[str] = set()
@@ -65,7 +80,7 @@ def inline_inventory(el: etree._Element | None) -> list[str]:
         if inner is el or not isinstance(inner.tag, str):
             continue
         name = localname(inner.tag)
-        if namespace_of(inner.tag) != XLIFF2_NS or name not in {
+        if not is_core_namespace(namespace_of(inner.tag)) or name not in {
             "cp",
             "ph",
             "pc",
@@ -117,14 +132,27 @@ def _foreign_inventory(parent: etree._Element) -> list[str]:
         if not isinstance(child.tag, str):
             continue
         ns = namespace_of(child.tag)
-        if ns == XLIFF2_NS:
+        if is_core_namespace(ns):
             continue
         out.append(f"{ns}|{localname(child.tag)}|{_sha256(_serialize(child))}")
     return sorted(out)
 
 
 def document_inventory(root: etree._Element) -> dict[str, Any]:
-    """Build the deterministic structural inventory of a parsed XLIFF 2.0 document."""
+    """Build the deterministic structural inventory of a parsed XLIFF 2.x document.
+
+    The core namespace is inferred from the root element (2.0 including 2.1, or 2.2), so a
+    2.2 document is inventoried with 2.2 QNames instead of silently yielding an empty
+    inventory — which would make a structural equality check vacuously true.
+    """
+    core = namespace_of(root.tag)
+    if is_core_namespace(core):
+        with core_namespace(core):
+            return _document_inventory(root)
+    return _document_inventory(root)
+
+
+def _document_inventory(root: etree._Element) -> dict[str, Any]:
     namespaces = sorted(
         {
             (prefix or "", uri)
@@ -224,7 +252,7 @@ def document_inventory(root: etree._Element) -> dict[str, Any]:
                 localname(el.tag)
                 for el in root.iter()
                 if isinstance(el.tag, str)
-                and namespace_of(el.tag) == XLIFF2_NS
+                and is_core_namespace(namespace_of(el.tag))
                 and localname(el.tag) in CORE_ELEMENTS
             }
         ),

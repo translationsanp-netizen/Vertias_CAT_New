@@ -1,4 +1,4 @@
-"""Unified Multi-Format CAT Filter Registry (`docx`, `xlsx`, `pptx`, `html`, `xml`, `md`, `json`, `pdf`, `idml`, `xliff`, `xliff2`, `xliff21`, `yaml`, `po`, `pot`, `resx`, `sdlxliff`, `mqxliff`, `mxliff`, `txlf`).
+"""Unified Multi-Format CAT Filter Registry (`docx`, `xlsx`, `pptx`, `html`, `xml`, `md`, `json`, `pdf`, `idml`, `xliff`, `xliff2`, `xliff21`, `xliff22`, `yaml`, `po`, `pot`, `resx`, `sdlxliff`, `mqxliff`, `mxliff`, `txlf`).
 
 Dispatches source document parsing and deterministic native reconstruction across all
 supported CAT formats while enforcing archive/UTF-8/XML security invariants.
@@ -221,6 +221,21 @@ def parse_document_package(
             extraction_options=extraction_options,
             settings=settings,
         )
+    if fmt == "xliff22":
+        # OASIS XLIFF 2.2 (Committee Specification, 13 March 2025) moved the core vocabulary
+        # to its own namespace, so it is a format of its own — never routed through the 2.0
+        # or 2.1 profiles, and never through the 1.2 / SDLXLIFF / vendor filters.
+        from app.filters.xliff22.parser import parse_xliff22_document
+
+        return parse_xliff22_document(
+            file_path,
+            filename,
+            source_locale=source_locale,
+            target_locale=target_locale,
+            segmentation_profile_version=segmentation_profile_version,
+            extraction_options=extraction_options,
+            settings=settings,
+        )
     if fmt in {"po", "pot"}:
         return parse_gettext_document(
             file_path,
@@ -415,6 +430,16 @@ def reconstruct_document_package(
         from app.filters.xliff21.exporter import reconstruct_xliff21_document
 
         return reconstruct_xliff21_document(
+            source_path,
+            export_nodes,
+            filename=filename,
+            target_locale=target_locale,
+            settings=settings,
+        )
+    if fmt == "xliff22":
+        from app.filters.xliff22.exporter import reconstruct_xliff22_document
+
+        return reconstruct_xliff22_document(
             source_path,
             export_nodes,
             filename=filename,

@@ -5,16 +5,16 @@
 #
 # The chain is asserted against the *expected head revision* so a stale step name or a
 # migration that silently stops short can never be reported as verified. The live
-# PostgreSQL 16 equivalent (including the 0020/0021/0022/0023/0024/0025 downgrade guards) is
+# PostgreSQL 16 equivalent (including the 0020/0021/0022/0023/0024/0025/0026 downgrade guards) is
 # `backend/tests/postgres/test_postgresql16_security_and_migrations.py`, which the
-# "PostgreSQL 16 migration chain (0001 -> 0025_xliff21_format)" CI step runs and
+# "PostgreSQL 16 migration chain (0001 -> 0026_xliff22_format)" CI step runs and
 # `scripts/verify_pg16_migrations.py` re-checks from its JUnit report (that checker requires
-# the 0020/0021/0022/0023/0024/0025 migration tests to be present, executed and passing).
-# Head here is 0025_xliff21_format (OASIS XLIFF 2.1 delivery format).
+# the 0020/0021/0022/0023/0024/0025/0026 migration tests to be present, executed and passing).
+# Head here is 0026_xliff22_format (OASIS XLIFF 2.2 delivery format).
 # ==============================================================================
 set -euo pipefail
 
-EXPECTED_HEAD="${EXPECTED_HEAD:-0025_xliff21_format}"
+EXPECTED_HEAD="${EXPECTED_HEAD:-0026_xliff22_format}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_MIG_DIR="$(mktemp -d -t tmu-cat-mig-check-XXXXXX)"

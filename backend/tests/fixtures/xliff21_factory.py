@@ -17,6 +17,10 @@ vendor data). Shapes mirror the OASIS XLIFF 2.1 Standard (13 February 2018):
   the 2.2 core namespace, ``xs:language`` violations, ITS/Change-Tracking structure errors,
   namespace confusion (``…:metadata:2.1``, ``…:changetracking:2.1``).
 
+XLIFF 2.2 has its own dedicated filter package (``app.filters.xliff22``) and its own factory
+(:mod:`tests.fixtures.xliff22_factory`); a 2.2-namespace document is therefore *detected* as
+``xliff22`` and only refused when it is handed to the 2.1 parser directly.
+
 The factory reuses the 2.0 builders (:mod:`tests.fixtures.xliff2_factory`) instead of
 duplicating the document shapes, so a 2.1 fixture is a genuine 2.1 document and not a copy.
 """
@@ -412,7 +416,7 @@ def version_22_xliff21() -> bytes:
 
 
 def core_namespace_22_xliff21() -> bytes:
-    """A genuine 2.2-shaped document (2.2 core namespace): deferred, refused."""
+    """A genuine 2.2-shaped document: routed to the 2.2 profile, refused by the 2.1 one."""
     return build_xliff21(
         file_xml(unit_xml(segment_xml("XLIFF 2.2 core namespace.", sid="s1"))),
         ns=XLIFF22_NS,

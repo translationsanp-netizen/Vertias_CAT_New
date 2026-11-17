@@ -239,7 +239,8 @@ export type NativeDocumentFormat =
   | "mxliff"
   | "txlf"
   | "xliff2"
-  | "xliff21";
+  | "xliff21"
+  | "xliff22";
 
 export type PdfExtractionMode = "auto" | "native" | "ocr" | "hybrid";
 export type PdfExtractionProvenance = "native" | "ocr" | "hybrid" | "unreadable";
@@ -258,7 +259,8 @@ export function resolveFormatExtension(
     cleanFmt === "xliff12" ||
     cleanFmt === "xliff" ||
     cleanFmt === "xliff2" ||
-    cleanFmt === "xliff21"
+    cleanFmt === "xliff21" ||
+    cleanFmt === "xliff22"
   )
     return ".xlf";
   if (cleanFmt === "pdf" || cleanFmt === "pdf_translated_docx") return ".docx";
@@ -350,6 +352,8 @@ export function formatExportFormatLabel(format: string): string {
       return "XLIFF 2.0 (.xlf)";
     case "xliff21":
       return "XLIFF 2.1 (.xlf)";
+    case "xliff22":
+      return "XLIFF 2.2 (.xlf)";
     case "xliff12":
       return "XLIFF 1.2 (.xlf)";
     default:

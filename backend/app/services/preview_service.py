@@ -255,6 +255,17 @@ def build_verified_document_preview(
             "Module and the Change Tracking extension are validated and preserved but shown "
             "as preserved-not-interpreted."
         ),
+        "xliff22": (
+            "Tier 1 — Verified XLIFF 2.2 Bilingual Preview: Renders XLIFF 2.2 "
+            "<file>/<group>/<unit>/<segment>/<ignorable> structure, per-segment sources, "
+            "targets and core inline codes (cp, ph, pc, sc/ec, mrk, sm/em) from the "
+            "SHA-256-verified file, plus the Plural/Gender/Select variants as independent "
+            "segments. XLIFF 2.2 is a bilingual interchange container, not a page-layout "
+            "document: there is no visual page geometry to render. The ITS Module is "
+            "structurally validated and preserved, the other modules are preserved without "
+            "interpretation, and the Change Tracking extension (removed from 2.2) is shown as "
+            "preserved extension data."
+        ),
         "po": (
             "Tier 1 — Verified Gettext Catalog Preview: Renders msgctxt/msgid identity, "
             "translator and extracted comments, source references, fuzzy/obsolete flags, "

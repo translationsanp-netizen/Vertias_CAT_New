@@ -127,7 +127,8 @@ This roadmap translates the phased engineering model from *The Real-World Engine
 
 ### Post-v1 Phase 8 — OASIS XLIFF 2.0 specialist workflow (`0021_xliff2_format` — IMPLEMENTED)
 
-Dedicated XLIFF **2.0 core** filter (`backend/app/filters/xliff2/`: `dialect.py`, `inline.py`, `signature.py`, `parser.py`, `exporter.py`). XLIFF 2.0 is a new standard, not an extension of the 1.2 or SDLXLIFF parsers: detection by validated root QName + OASIS 2.0 namespace + `version="2.0"` (the `.xlf`/`.xliff` extension is never trusted, and a 1.2-namespaced document declaring `version="2.0"` stays rejected rather than guessed), `xliff`/`file`/`group`/`unit`/`segment`/`ignorable` structure with nested groups, deterministic `<file>#u:<unit>` + `<unit>/seg:<id>` identity shared by import and export, the full core inline vocabulary (`cp`, `ph`, `pc`, `sc`/`ec`, `mrk`, `sm`/`em`) with id/pairing/nesting/`startRef`/`dataRef` validation, `state`/`subState` mapping (both are `<segment>` attributes, never `<target>` attributes), `target/@order` validated against §4.8.2 (positive integer, 1..N of the unit's `segment`+`ignorable` children, unique after resolving implicit sibling positions — violations are `XLIFF2_INVALID_TARGET_ORDER`), preserved verbatim on export and re-import with the limitation `xliff2.target_order_not_interpreted` reported per file because content is never reordered by it, `translate`/`canResegment`/`xml:space` validation, `<notes>`/`<originalData>`/`<skeleton>`/module-namespace/vendor-namespace preservation (reported as preserved-but-not-interpreted), strict target carry-over (declared language, protected content, approved state, inline structural compatibility), byte-identical zero-change export, skeleton-preserving changed export verified by a re-parsed structural inventory (per-segment source SHA-256, attribute snapshots, foreign-element hashes) with fail-closed `EXPORT_RECONSTRUCTION_FAILED` / `EXPORT_PACKAGE_VALIDATION_FAILED` instead of silent normalization, delivery format `xliff2` via `0021_xliff2_format` (job type stays the generic `export_document`; `ck_jobs_type` untouched), Tier-1-only capability parity across backend and sidecar (15 formats, `supported=False`, no fabricated visual rendering), health/capability and frontend exposure (`XLIFF 2.0 (.xlf)` label), and honest scope: XLIFF **2.0 only** — 2.1/2.2 and interpretation of the optional modules, `subFlows` and `<skeleton>` reconstruction are explicitly deferred (`docs/xliff2-interchange-workflow.md`; Report §16.1–16.2, §30.2 Phase 8). *Follow-up: XLIFF 2.1 is now implemented as a version-dispatched profile over this engine — see the Phase 9 entry above; the 2.0 filter, its fixtures and its behaviour are unchanged. XLIFF 2.2 remains deferred.*
+Dedicated XLIFF **2.0 core** filter (`backend/app/filters/xliff2/`: `dialect.py`, `inline.py`, `signature.py`, `parser.py`, `exporter.py`). XLIFF 2.0 is a new standard, not an extension of the 1.2 or SDLXLIFF parsers: detection by validated root QName + OASIS 2.0 namespace + `version="2.0"` (the `.xlf`/`.xliff` extension is never trusted, and a 1.2-namespaced document declaring `version="2.0"` stays rejected rather than guessed), `xliff`/`file`/`group`/`unit`/`segment`/`ignorable` structure with nested groups, deterministic `<file>#u:<unit>` + `<unit>/seg:<id>` identity shared by import and export, the full core inline vocabulary (`cp`, `ph`, `pc`, `sc`/`ec`, `mrk`, `sm`/`em`) with id/pairing/nesting/`startRef`/`dataRef` validation, `state`/`subState` mapping (both are `<segment>` attributes, never `<target>` attributes), `target/@order` validated against §4.8.2 (positive integer, 1..N of the unit's `segment`+`ignorable` children, unique after resolving implicit sibling positions — violations are `XLIFF2_INVALID_TARGET_ORDER`), preserved verbatim on export and re-import with the limitation `xliff2.target_order_not_interpreted` reported per file because content is never reordered by it, `translate`/`canResegment`/`xml:space` validation, `<notes>`/`<originalData>`/`<skeleton>`/module-namespace/vendor-namespace preservation (reported as preserved-but-not-interpreted), strict target carry-over (declared language, protected content, approved state, inline structural compatibility), byte-identical zero-change export, skeleton-preserving changed export verified by a re-parsed structural inventory (per-segment source SHA-256, attribute snapshots, foreign-element hashes) with fail-closed `EXPORT_RECONSTRUCTION_FAILED` / `EXPORT_PACKAGE_VALIDATION_FAILED` instead of silent normalization, delivery format `xliff2` via `0021_xliff2_format` (job type stays the generic `export_document`; `ck_jobs_type` untouched), Tier-1-only capability parity across backend and sidecar (15 formats, `supported=False`, no fabricated visual rendering), health/capability and frontend exposure (`XLIFF 2.0 (.xlf)` label), and honest scope: XLIFF **2.0 only** — 2.1/2.2 and interpretation of the optional modules, `subFlows` and `<skeleton>` reconstruction are explicitly deferred (`docs/xliff2-interchange-workflow.md`; Report §16.1–16.2, §30.2 Phase 8). *Follow-up: XLIFF 2.1 is now implemented as a version-dispatched profile over this engine — see the Phase 9 entry above; the 2.0 filter, its fixtures and its behaviour are unchanged. XLIFF 2.2 is now implemented as
+its own Phase 10 profile (see below).*
 ### Post-v1 Phase 8 — memoQ MQXLIFF specialist workflow (`0022_mqxliff_format` — IMPLEMENTED)
 
 Dedicated memoQ bilingual filter (`backend/app/filters/mqxliff/`: `dialect.py`, `segments.py`,
@@ -182,7 +183,7 @@ SDLXLIFF parser:
   are explicitly out of scope and documented (`docs/mqxliff-memoq-workflow.md`; Report §16.1–16.2,
   §30.2 Phase 8).
 
-3. **Post-v1 XLIFF 1.2 bidirectional interchange (IMPLEMENTED):** OASIS XLIFF 1.2 import completing the existing export (`backend/app/filters/xliff/`): hardened XML detection (root/version/XXE guards), deterministic `file#tu-index:id` segment identity, supported inline-code mapping (`g`, `bpt/ept`, `bx/ex`, `it/et`, `ph`, `x`, `mrk` unwrap) with fail-closed `XLIFF_UNSUPPORTED_INLINE`, protected `translate="no"` inventory, strict target carry-over (`origin='import'`, language/structural/QA gating), skeleton export preserving notes/vendor metadata byte-for-byte with byte-identical zero-change output and validated translated export, RTL coverage, honest Tier-1-only preview (`docs/xliff-interchange-workflow.md`; Report §16.1–16.2). Vendor dialects are **not** handled by this filter: SDLXLIFF, OASIS XLIFF 2.0, memoQ MQXLIFF, Phrase/Memsource MXLIFF and Wordfast TXLF are implemented by their own dedicated filters (see the Phase 8 entries below), and XLIFF **2.2** remains deferred (XLIFF 2.1 has its own Phase 9 workflow; Report §16.2 rule 1).
+3. **Post-v1 XLIFF 1.2 bidirectional interchange (IMPLEMENTED):** OASIS XLIFF 1.2 import completing the existing export (`backend/app/filters/xliff/`): hardened XML detection (root/version/XXE guards), deterministic `file#tu-index:id` segment identity, supported inline-code mapping (`g`, `bpt/ept`, `bx/ex`, `it/et`, `ph`, `x`, `mrk` unwrap) with fail-closed `XLIFF_UNSUPPORTED_INLINE`, protected `translate="no"` inventory, strict target carry-over (`origin='import'`, language/structural/QA gating), skeleton export preserving notes/vendor metadata byte-for-byte with byte-identical zero-change output and validated translated export, RTL coverage, honest Tier-1-only preview (`docs/xliff-interchange-workflow.md`; Report §16.1–16.2). Vendor dialects are **not** handled by this filter: SDLXLIFF, OASIS XLIFF 2.0, memoQ MQXLIFF, Phrase/Memsource MXLIFF and Wordfast TXLF are implemented by their own dedicated filters (see the Phase 8 entries below), XLIFF **2.2** has its own Phase 10 workflow with its own core namespace (Report §16.2 rule 1).
 
 ### Post-v1 Phase 8 — Phrase/Memsource MXLIFF specialist workflow (`0023_mxliff_format` — IMPLEMENTED)
 
@@ -272,8 +273,11 @@ exact, allow-listed comparison of `@version` on the validated root QName.
 - **Enforced 2.1-only constraints.** `trgLang` required iff a `<target>` exists (§4.2.2.1);
   `xs:language` lexical space; explicit `xml:lang` must equal the document language
   (§4.2.2.12/13); ITS Module structure and reference resolution (§5.9.11/§5.9.12); document-wide
-  `xml:id` uniqueness; Change Tracking shape (§5.6.4). 2.2 is refused
-  (`XLIFF21_CORE_NAMESPACE_UNSUPPORTED` / `XLIFF2_VERSION_UNSUPPORTED`), never downgraded.
+  `xml:id` uniqueness; Change Tracking shape (§5.6.4). 2.2 content is never accepted here: a
+  `version="2.2"` declaration in the 2.0/2.1 namespace is `XLIFF2_VERSION_UNSUPPORTED`, and a
+  2.2-core-namespace document handed to the 2.1 parser is
+  `XLIFF21_CORE_NAMESPACE_UNSUPPORTED` — while *detection* routes it to the dedicated 2.2
+  profile (Phase 10). Nothing is ever downgraded.
 - **ITS and Change Tracking.** Structurally validated, counted and **preserved verbatim**; data
   categories and revision semantics are explicitly **not interpreted**, and the machine-readable
   `capability_profile` plus a preservation warning say so. The `changetracking:2.1` spelling
@@ -290,9 +294,65 @@ exact, allow-listed comparison of `@version` on the validated root QName.
   `XLIFF21_*` diagnostics, health/capability metadata, Tier-1-only preview with an honest
   "no page geometry, no fabricated page preview" Tier-2 capability in the backend matrix **and**
   the sidecar, and frontend mapping (`XLIFF 2.1 (.xlf)`).
-- **Honest scope.** ITS interpretation, Change Tracking accept/reject, Schematron/NVDL execution,
-  zipped `.xlf` packages and **XLIFF 2.2 (deferred, refused)** are out of scope and documented in
-  `docs/xliff21-interchange-workflow.md`.
+- **Honest scope.** ITS interpretation, Change Tracking accept/reject, Schematron/NVDL execution
+  and zipped `.xlf` packages are out of scope and documented in
+  `docs/xliff21-interchange-workflow.md`. XLIFF 2.2 is implemented separately in Phase 10.
+
+### Post-v1 Phase 10 — OASIS XLIFF 2.2 specialist bilingual workflow (`0026_xliff22_format` — IMPLEMENTED)
+
+A **dedicated XLIFF 2.2 profile** (`backend/app/filters/xliff22/{dialect,profile,parser,exporter}.py`)
+that reuses the shared 2.x engine only where the standard says the assumption still holds. XLIFF
+2.2 is an **OASIS Committee Specification (13 March 2025)**, *not* an OASIS Standard, and it is
+never described as ratified.
+
+- **The decisive change: its own core namespace.** 2.2 moved the core vocabulary to
+  `urn:oasis:names:tc:xliff:document:2.2`, so — unlike 2.1 — dispatch can key on the namespace,
+  with the exact raw `@version="2.2"` confirmed as an independent second gate. Every 2.0 module
+  keeps its `…:2.0` URI; ITS (`http://www.w3.org/2005/11/its`), ITSM (`…:itsm:2.0`) and the new
+  Plural/Gender/Select module (`…:pgs:1.0`) are added. Part 2 §1.1 states that all valid 2.0/2.1
+  files remain valid 2.2 files, which is why the traversal/inline/identity layers are shared —
+  not because the versions are treated as interchangeable.
+- **Shared-engine change, scoped not widened.** The engine's core-namespace predicates became a
+  `ContextVar` (default: the 2.0 namespace) and `document_inventory`/`inline_inventory` now infer
+  the namespace from the element they are handed. The latter fixed a real latent bug: a 2.2
+  document previously inventoried as `{files:0, units:0, containers:0}`, making
+  `structure_inventory_equal` vacuously true. The 2.0 and 2.1 profiles still gate the root
+  namespace inside their own `validate_root` before any traversal, so neither became more
+  permissive.
+- **Enforced 2.2-only constraints.** Root content model `notes? → mda:metadata? → file+` with
+  strict order and cardinality; `version`+`srcLang` required and `trgLang` required **iff** a
+  `<target>` exists; `xs:language` on `srcLang`/`trgLang` and `xml:lang` agreement;
+  `note/@ref` resolved against the **enclosing unit** (side-aware: `t=` prefix → target side only);
+  mixed 2.0/2.2 core namespaces refused as namespace confusion before the content model runs;
+  13 typed `XLIFF22_*` diagnostics.
+- **Plural / Gender / Select (§4.9).** Namespace `urn:oasis:names:tc:xliff:pgs:1.0`, schema
+  `plural_gender_select.xsd`, **no module elements**: `pgs:switch` on `<unit>` and `pgs:case` on
+  `<segment>`, selector keywords `plural|ordinal|gender|select`, per-selector value spaces and the
+  arity rule (`switch` length MUST equal `case` length) are all validated. **Each `case` segment
+  is an independent CAT segment — variants are never flattened**, and `switch`/`case` are never
+  rewritten. Variant-set remodelling is explicitly unsupported and not offered.
+- **Change Tracking removed.** Appendix D item 09 deleted the extension from 2.2 and no schema is
+  published for it, so the content is preserved byte-for-byte and reported
+  (`xliff22.change_tracking_removed`) instead of being validated against a specification that no
+  longer defines it.
+- **Module matrix (honest).** Fully interpreted: core grammar + PGS variant separation.
+  Validated-and-preserved, not interpreted: `note/@ref`, ITS/ITSM. Preserved without
+  interpretation: `metadata`, `matches`, `glossary`, `fs`, `resourcedata`, `sizerestriction`,
+  `validation`, vendor extensions. Explicitly refused/reclassified: an undefined
+  `…:metadata:2.2` root child and the stray `changetracking:2.1` spelling.
+- **Round-trip.** Byte-identical zero-change export (BOM/declaration intact); changed export
+  rewrites only authorised `<target>`/`state` content, is re-validated at the exporter boundary
+  and is proven by re-parsing and comparing the structural inventory; deterministic output; stable
+  re-import identity.
+- **Integration.** Delivery format `xliff22` via `0026_xliff22_format` (only
+  `ck_deliveries_format` changes; the job type stays the generic `export_document`), config knob
+  `max_xliff22_pgs_variants` (default 500; unit/segment/depth ceilings reuse `max_xliff2_*`),
+  health/capability metadata, Tier-1-only structural preview in backend **and** sidecar, and
+  frontend mapping (`XLIFF 2.2 (.xlf)`).
+- **Evidence limitation (recorded).** The normative 2.2 XSDs are not retrievable from this
+  environment (every `…/schemas/*.xsd` request returns HTTP 500), so schema-level rules are
+  reproduced from the normative prose of Parts 1 and 2 plus the schema index. This is stated in
+  `docs/xliff22-interchange-workflow.md` rather than presented as schema-validated.
 
 ### Post-v1 Phase 8 — Wordfast TXLF specialist workflow (`0024_txlf_format` — IMPLEMENTED)
 

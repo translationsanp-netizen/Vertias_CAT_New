@@ -88,6 +88,7 @@ SUPPORTED_DOCUMENT_FORMATS: tuple[str, ...] = (
     "txlf",
     "xliff2",
     "xliff21",
+    "xliff22",
 )
 
 FORMAT_MEDIA_TYPES: dict[str, str] = {
@@ -122,6 +123,9 @@ FORMAT_MEDIA_TYPES: dict[str, str] = {
     # the format key keeps the declared version explicit so a 2.1 deliverable is never
     # recorded as a 2.0 one (or as XLIFF 1.2).
     "xliff21": "application/xliff+xml",
+    # XLIFF 2.2 uses its own core namespace, so the media type is the registered
+    # XLIFF one but the format key keeps the version explicit for deliveries.
+    "xliff22": "application/xliff+xml",
 }
 
 FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
@@ -145,6 +149,7 @@ FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
     "txlf": ".txlf",
     "xliff2": ".xlf",
     "xliff21": ".xlf",
+    "xliff22": ".xlf",
 }
 
 EXTENSION_TO_FORMAT: dict[str, str] = {
@@ -1058,26 +1063,17 @@ def detect_and_validate_document(
                 _xliff21_dialect.validate_root(xliff_root, filename)
             return _detect_xliff2_package(xliff_root, filename, xliff_raw)
         if root_ns == XLIFF22_CORE_NS:
-            raise CatDomainError(
-                DiagnosticErrorCode.XLIFF21_CORE_NAMESPACE_UNSUPPORTED,
-                (
-                    f"Uploaded '{filename}' declares the XLIFF 2.2 core namespace "
-                    f"'{XLIFF22_CORE_NS}'. XLIFF 2.2 support is deferred; only XLIFF 2.0 "
-                    "(version=\"2.0\") and XLIFF 2.1 (version=\"2.1\") are accepted in the "
-                    "shared 2.x core namespace."
-                ),
-                stage=ProcessingStage.INTERCHANGE_PARSE,
-                http_status=400,
-                recovery_hint=(
-                    "Export the document as XLIFF 2.1 or 2.0, or use an XLIFF 2.2-capable "
-                    "tool when the 2.2 workflow becomes available."
-                ),
-                diagnostics={
-                    "filename": filename,
-                    "actual_namespace": root_ns,
-                    "supported_versions": ["2.0", "2.1"],
-                },
-            )
+            # OASIS XLIFF 2.2 (Committee Specification, 13 March 2025) moved the core
+            # vocabulary to its own namespace, so *here* the namespace alone is decisive —
+            # but only together with an exact, raw @version="2.2". The 2.2 validator is the
+            # single source of truth for that gate: it refuses a whitespace-padded "2.2",
+            # a 2.0/2.1 declaration inside the 2.2 namespace, and a missing version with the
+            # raw value preserved in its diagnostics. A 2.0/2.1 *root namespace* never
+            # reaches this branch, so those workflows keep their existing behaviour.
+            from app.filters.xliff22 import dialect as _xliff22_dialect
+
+            _xliff22_dialect.validate_root(xliff_root, filename)
+            return _detect_xliff22_package(xliff_root, filename, xliff_raw)
         # Report §16.2 rule 1: XLIFF is imported by *dialect* detection, not by extension.
         # A memoQ MQXLIFF document saved as `.xlf`/`.xliff` carries memoQ namespace usage and
         # must go to the memoQ filter; a plain XLIFF 1.2 file (including memoQ's own "plain
@@ -1349,6 +1345,57 @@ def _detect_xliff21_package(
             }
         ],
         media_type=FORMAT_MEDIA_TYPES["xliff21"],
+        canonical_extension=".xlf",
+    )
+
+
+def _detect_xliff22_package(
+    root: object, filename: str, raw: bytes
+) -> DetectedDocumentPackage:
+    """Build the detection record for an OASIS XLIFF 2.2 document.
+
+    The root decision (the 2.2 core namespace *and* the exact raw ``@version="2.2"``) has
+    already been taken by :func:`app.filters.xliff22.dialect.validate_root`, which is also the
+    single source of truth for the refusal messages (2.0/2.1 namespace, padded version,
+    invalid language tag, non-``2.0`` ``its:version``).
+    """
+    from app.filters.xliff22 import dialect as _xliff22_dialect
+
+    version = _xliff22_dialect.validate_root(root, filename)  # type: ignore[arg-type]
+    src_lang = str(root.get("srcLang") or "").strip()  # type: ignore[attr-defined]
+    trg_lang = str(root.get("trgLang") or "").strip()  # type: ignore[attr-defined]
+    return DetectedDocumentPackage(
+        detected_format="xliff22",
+        filter_id="xliff22-core-v1",
+        filter_version="1.0.0",
+        entry_names=[filename],
+        part_inventory=[
+            {
+                "part_name": filename,
+                "size_bytes": len(raw),
+                "compress_size": len(raw),
+                "content_type": FORMAT_MEDIA_TYPES["xliff22"],
+                "translatable": True,
+            }
+        ],
+        package_warnings=[
+            {
+                "code": "xliff22.dialect_detected",
+                "message": (
+                    "OASIS XLIFF 2.2 core document detected via the XLIFF 2.2 core namespace "
+                    f"'{_xliff22_dialect.XLIFF22_CORE_NS}' and the declared "
+                    f'version="{version}" (srcLang "{src_lang}", trgLang "'
+                    f'{trg_lang or "(unset)"}"). XLIFF 2.2 is an OASIS Committee '
+                    "Specification (13 March 2025), not an OASIS Standard. The Plural, "
+                    "Gender and Select module is interpreted per variant; the ITS module is "
+                    "structurally validated and preserved; the metadata/matches/glossary/"
+                    "fs/resourcedata/sizerestriction/validation modules are preserved but "
+                    "not interpreted; the Change Tracking extension was removed from 2.2 and "
+                    "is preserved as extension data only."
+                ),
+            }
+        ],
+        media_type=FORMAT_MEDIA_TYPES["xliff22"],
         canonical_extension=".xlf",
     )
 
