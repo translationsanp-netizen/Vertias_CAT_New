@@ -25,6 +25,7 @@ from app.filters.detector import detect_and_validate_document
 from app.filters.registry import parse_document_package, reconstruct_document_package
 from app.filters.xliff2.exporter import _validate_export
 from app.filters.xliff2.signature import document_inventory
+from app.filters.xliff21.dialect import validate_root as validate_xliff21_root
 from app.filters.xliff21.profile import PROFILE_21
 from app.main import create_app
 from fastapi.testclient import TestClient
@@ -57,6 +58,7 @@ from tests.fixtures.xliff2_factory import (
     vendor_inline_xliff2,
 )
 from tests.fixtures.xliff21_factory import (
+    PADDED_VERSION_VALUES,
     as_xliff21,
     basic_xliff21,
     bom_xliff21,
@@ -82,6 +84,7 @@ from tests.fixtures.xliff21_factory import (
     minimal_xliff21,
     missing_src_lang_xliff21,
     missing_version_xliff21,
+    padded_version_xliff21,
     protected_content_xliff21,
     trg_lang_missing_with_target_xliff21,
     version_20_xliff21,
@@ -251,6 +254,95 @@ def test_xliff21_a_2_0_document_is_not_imported_as_2_1(tmp_path: Path) -> None:
     detected = detect_and_validate_document(path, "v20.xlf", settings)
     assert detected.detected_format == "xliff2"
     assert detected.filter_id == "xliff2-core-v1"
+
+
+# ── The exact-version contract: no trimming, no normalisation ───────────────
+
+
+@pytest.mark.parametrize("padded", PADDED_VERSION_VALUES)
+def test_xliff21_rejects_whitespace_padded_version_at_detection(
+    tmp_path: Path, padded: str
+) -> None:
+    """``" 2.1 "`` / ``"2.1 "`` / ``" 2.1"`` are *not* the allow-listed value ``"2.1"``.
+
+    Detection compares the raw ``@version`` attribute, so a padded spelling can never reach the
+    2.1 workflow through a ``strip()``. It must also not be reported as an unsupported *2.0*
+    version, and the diagnostic must preserve the value exactly as the file declared it.
+    """
+    settings = _settings(tmp_path, f"padded_{len(padded)}.db")
+    path = _write(tmp_path, "padded.xlf", padded_version_xliff21(padded))
+    with pytest.raises(CatDomainError) as exc:
+        detect_and_validate_document(path, "padded.xlf", settings)
+    error = exc.value
+    assert error.code == DiagnosticErrorCode.XLIFF21_VERSION_UNSUPPORTED
+    assert error.stage == ProcessingStage.INTERCHANGE_PARSE
+    assert error.http_status == 400
+    # The raw value is preserved verbatim (not the trimmed form)...
+    assert error.diagnostics["declared_version_raw"] == padded
+    assert error.diagnostics["xliff_version"] == padded
+    assert error.diagnostics["reason"] == "version_has_surrounding_whitespace"
+    assert error.diagnostics["whitespace_only_mismatch"] is True
+    assert error.diagnostics["declared_version_trimmed"] == "2.1"
+    assert error.diagnostics["supported_versions"] == ["2.1"]
+    assert error.diagnostics["xliff_profile"] == "2.1"
+    # ...and the message shows it, so the defect is diagnosable.
+    message = str(error.message)
+    assert f"'{padded}'" in message
+    assert "whitespace" in message
+    assert "not supported by the XLIFF 2.1 profile" in message
+
+
+@pytest.mark.parametrize("padded", PADDED_VERSION_VALUES)
+def test_xliff21_profile_validation_rejects_padded_version_directly(
+    tmp_path: Path, padded: str
+) -> None:
+    """The profile validator itself refuses a padded value (defence in depth).
+
+    ``validate_root`` is called by the detector, the parser and the exporter; none of them may
+    rely on an earlier trimming step having happened.
+    """
+    root = etree.fromstring(padded_version_xliff21(padded))
+    with pytest.raises(CatDomainError) as exc:
+        validate_xliff21_root(root, "padded.xlf")
+    error = exc.value
+    assert error.code == DiagnosticErrorCode.XLIFF21_VERSION_UNSUPPORTED
+    assert error.diagnostics["declared_version_raw"] == padded
+    assert error.diagnostics["declared_version_trimmed"] == "2.1"
+    assert error.diagnostics["reason"] == "version_has_surrounding_whitespace"
+
+
+def test_xliff21_exact_version_is_still_accepted(tmp_path: Path) -> None:
+    """The correction must not over-reject: the ordinary ``version="2.1"`` still works."""
+    payload = padded_version_xliff21(" 2.1 ").decode("utf-8")
+    exact = payload.replace('version=" 2.1 "', 'version="2.1"', 1).encode("utf-8")
+    root = etree.fromstring(exact)
+    assert root.get("version") == "2.1"  # no padding at all
+    assert validate_xliff21_root(root, "exact.xlf") == "2.1"
+
+    settings = _settings(tmp_path, "exact.db")
+    path = _write(tmp_path, "exact.xlf", exact)
+    detected = detect_and_validate_document(path, "exact.xlf", settings)
+    assert detected.detected_format == "xliff21"
+    assert detected.filter_id == "xliff21-core-v1"
+    parsed = _parse(tmp_path, exact, settings, name="exact.xlf")
+    assert parsed.stats["xliff21"]["targets_imported"] == 2
+
+
+def test_xliff21_export_refuses_a_padded_version_skeleton(tmp_path: Path) -> None:
+    """The export path re-validates the skeleton root and refuses a padded version too."""
+    settings = _settings(tmp_path, "padded_export.db")
+    path = _write(tmp_path, "padded.xlf", padded_version_xliff21("2.1 "))
+    with pytest.raises(CatDomainError) as exc:
+        reconstruct_document_package(
+            path,
+            [],
+            detected_format="xliff21",
+            filename=path.name,
+            target_locale="fa-AF",
+            settings=settings,
+        )
+    assert exc.value.code == DiagnosticErrorCode.XLIFF21_VERSION_UNSUPPORTED
+    assert exc.value.diagnostics["declared_version_raw"] == "2.1 "
 
 
 # ── Root contract and language declarations ─────────────────────────────────

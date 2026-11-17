@@ -50,6 +50,16 @@ on the **validated root QName** (`{urn:oasis:names:tc:xliff:document:2.0}xliff` 
 `@version == "2.1"`). Never by the file extension, never by a namespace declaration, never by a
 prefix/range test (`"2.1"` is not matched by `"2.10"`, and `"2.2"` never falls through).
 
+**The comparison is against the raw attribute value** — no `strip()`, no case folding, no
+normalisation — in **both** layers that decide it: the detector's dispatch and
+`xliff21.dialect.validate_root` (which the parser and the exporter also run). Whitespace-padded
+spellings such as `" 2.1 "`, `"2.1 "` and `" 2.1"` are therefore **rejected**, not silently
+trimmed into acceptance, with `XLIFF21_VERSION_UNSUPPORTED` (`reason:
+"version_has_surrounding_whitespace"`) and the raw value preserved verbatim in the diagnostics
+(`declared_version_raw`; the trimmed form is recorded separately as `declared_version_trimmed`
+purely so the defect is diagnosable). A padded 2.1 is deliberately **not** reported through the
+2.0 profile either — it is not an unsupported 2.0 version, it is an inexact 2.1 declaration.
+
 ### 1.2 What 2.1 actually changed (and what it did not)
 
 | 2.1 change (Appendix C) | Evidence | Decision here |
@@ -132,6 +142,7 @@ the discrepancy is visible in the import report.
 | 22 | Bounded resource use | 2.1 reuses `max_xliff2_units/segments/group_depth` + the new `max_xliff21_its_items` | `…::test_xliff21_its_item_limit_is_enforced`; shared 2.0 limit tests still green |
 | 23 | Honest capability declarations | `xliff21` in health `documents` + `interchange`; Tier-2 visual rendering `unsupported` in backend **and** sidecar; `canonical_extension=".xlf"` | `…::test_xliff21_health_and_capability_declarations`; `test_phase3_visual_rendering_sidecar.py` parity test |
 | 24 | Delivery format, migration, PG16 safety | `0025_xliff21_format` extends `ck_deliveries_format` only; downgrade guard; job type unchanged (`export_document`) | `test_postgresql16_security_and_migrations.py::test_pg16_migration_0025_xliff21_constraint_and_downgrade_guard`; `…::test_xliff21_api_upload_translate_export_delivery` |
+| 26 | Whitespace-padded `@version` must not be trimmed into acceptance | raw comparison in `detector` dispatch + `xliff21.dialect.validate_root` (parser and exporter both re-validate); raw value preserved in diagnostics; padded 2.1 never reported as a 2.0 problem | `test_xliff21_import_security.py::test_xliff21_rejects_whitespace_padded_version_at_detection` (`" 2.1 "`, `"2.1 "`, `" 2.1"`), `…::test_xliff21_profile_validation_rejects_padded_version_directly`, `…::test_xliff21_export_refuses_a_padded_version_skeleton`, `…::test_xliff21_exact_version_is_still_accepted` |
 | 25 | Frontend format mapping | `NativeDocumentFormat` union, `.xlf` extension, label `XLIFF 2.1 (.xlf)` (never collapsing into 2.0/1.2) | `frontend/src/test/multiformat_workspace_ui.test.tsx` |
 
 ---
@@ -139,14 +150,23 @@ the discrepancy is visible in the import report.
 ## 3. Dispatch rules (`version` wins, namespace confirms)
 
 ```
-root QName {urn:oasis:names:tc:xliff:document:2.0}xliff
+root QName {urn:oasis:names:tc:xliff:document:2.0}xliff     (raw @version, untrimmed)
 ├── @version == "2.0"  → detected_format "xliff2",  filter_id "xliff2-core-v1"  (PROFILE_20)
 ├── @version == "2.1"  → detected_format "xliff21", filter_id "xliff21-core-v1" (PROFILE_21)
+├── @version == " 2.1 " / "2.1 " / " 2.1"
+│                      → XLIFF21_VERSION_UNSUPPORTED, reason
+│                        "version_has_surrounding_whitespace"
+│                        (raw value kept in `declared_version_raw`; never trimmed into 2.1,
+│                         never reported as an unsupported 2.0 version)
 ├── @version == "2.2"  → XLIFF2_VERSION_UNSUPPORTED (supported_versions ["2.0","2.1"])
 └── anything else      → XLIFF2_VERSION_UNSUPPORTED
 root QName {urn:oasis:names:tc:xliff:document:2.2}xliff  → XLIFF21_CORE_NAMESPACE_UNSUPPORTED
 root QName {urn:oasis:names:tc:xliff:document:1.2}xliff  → the XLIFF 1.2 filter (unchanged)
 ```
+
+Only the exact byte sequence `2.1` selects the 2.1 profile. The 2.0 filter's own historical
+handling of its `@version` is deliberately untouched: this correction tightens the 2.1 contract
+and changes no XLIFF 2.0 behaviour.
 
 Routing happens on the **validated root**, after the XML security boundary, and before any
 content is read. `xliff2` and `xliff21` deliberately share the media type
@@ -269,11 +289,11 @@ cd frontend && npx tsc --noEmit && npx vitest run && npx vite build
 | Suite | Result |
 | --- | --- |
 | `backend/tests/integration/test_xliff21_workflow.py` | **25 passed**, 0 failed |
-| `backend/tests/security/test_xliff21_import_security.py` | **65 passed**, 0 failed |
+| `backend/tests/security/test_xliff21_import_security.py` | **73 passed**, 0 failed |
 | `backend/tests/integration/test_xliff2_workflow.py` + `backend/tests/security/test_xliff2_import_security.py` | **83 passed**, 0 failed (2.0 unchanged) |
 | `backend/tests/postgres` (live PostgreSQL 16) | **19 passed**, 0 failed (includes the new `0025` case) |
 | `scripts/verify_migrations.sh` (SQLite forward → base → head) | **PASSED**, head `0025_xliff21_format` |
-| full backend suite (`backend/tests`, incl. PostgreSQL 16) | **1251 passed, 1 skipped**, 0 failed (the single skip is the pre-existing `test_mt_argos_real_engine.py` optional-extra skip) |
+| full backend suite (`backend/tests`, incl. PostgreSQL 16) | **1259 passed, 1 skipped**, 0 failed (the single skip is the pre-existing `test_mt_argos_real_engine.py` optional-extra skip) |
 | frontend `tsc --noEmit` / `vitest run` / `vite build` | clean / **62 passed, 3 skipped** / built |
 | `ruff check` on every new & touched 2.1 module | clean |
 

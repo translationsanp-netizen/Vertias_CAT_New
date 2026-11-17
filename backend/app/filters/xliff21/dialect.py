@@ -225,8 +225,11 @@ def validate_root(root: etree._Element, filename: str) -> str:
     Dispatch contract (documented in ``docs/xliff21-interchange-workflow.md``):
 
     * root QName must be ``{urn:oasis:names:tc:xliff:document:2.0}xliff``;
-    * ``@version`` must be exactly ``"2.1"`` — an exact string comparison, never a prefix,
-      range or "≥ 2.0" test, so ``2.2`` and vendor versions cannot slip through;
+    * ``@version`` must be exactly ``"2.1"`` — an exact comparison against the **raw**
+      attribute value, with no trimming and no normalisation, never a prefix, range or
+      "≥ 2.0" test. ``2.2``, vendor versions and whitespace-padded spellings such as
+      ``" 2.1 "`` / ``"2.1 "`` / ``" 2.1"`` are all refused, and the rejected document's
+      raw value is preserved verbatim in the diagnostics;
     * a *2.2 core namespace* is refused with its own diagnostic (the 2.2 workflow is
       deferred, not silently downgraded to 2.1);
     * ``srcLang`` is required (§4.2.2.1) and ``srcLang``/``trgLang`` must satisfy the
@@ -286,27 +289,51 @@ def validate_root(root: etree._Element, filename: str) -> str:
             },
         )
 
-    version = str(root.get("version") or "").strip()
+    # The exact-version contract is applied to the *raw* attribute value: no ``strip()``, no
+    # case folding, no normalisation. ``" 2.1 "`` is not the allow-listed value ``"2.1"`` and a
+    # document carrying it is refused rather than silently corrected into acceptance.
+    raw_version = root.get("version")
+    version = "" if raw_version is None else str(raw_version)
     if version != XLIFF21_VERSION:
-        reason = "version_2_2_not_supported" if version == "2.2" else "unsupported_version"
+        trimmed = version.strip()
+        if trimmed == "2.2":
+            reason = "version_2_2_not_supported"
+        elif trimmed == XLIFF21_VERSION:
+            reason = "version_has_surrounding_whitespace"
+        else:
+            reason = "unsupported_version"
+        diagnostics: dict[str, Any] = {
+            "filename": filename,
+            # The value exactly as declared in the file (never the trimmed form), so a
+            # whitespace-only defect is diagnosable instead of invisible.
+            "xliff_version": version or "(missing)",
+            "declared_version_raw": version,
+            "supported_versions": [XLIFF21_VERSION],
+            "reason": reason,
+        }
+        detail = ""
+        if reason == "version_has_surrounding_whitespace":
+            diagnostics["declared_version_trimmed"] = trimmed
+            diagnostics["whitespace_only_mismatch"] = True
+            detail = (
+                f" The declared value is '{version}', which differs from "
+                f"'{XLIFF21_VERSION}' only by leading/trailing whitespace; the attribute is "
+                "compared verbatim, so no trimming or normalisation is applied."
+            )
         raise _error(
             DiagnosticErrorCode.XLIFF21_VERSION_UNSUPPORTED,
             (
-                f"XLIFF version '{version or 'unknown'}' in '{filename}' is not supported by "
-                "the XLIFF 2.1 profile; it requires version=\"2.1\" exactly (XLIFF 2.1 and "
-                "2.0 share the core namespace, so the declared version is the only "
-                "discriminator; XLIFF 2.2 is deferred)."
+                f"XLIFF version '{version if version else 'unknown'}' in '{filename}' is not "
+                "supported by the XLIFF 2.1 profile; it requires version=\"2.1\" exactly "
+                "(XLIFF 2.1 and 2.0 share the core namespace, so the declared version is the "
+                "only discriminator; XLIFF 2.2 is deferred)." + detail
             ),
             recovery_hint=(
-                'Re-export the document as XLIFF 2.1 (version="2.1" in the OASIS 2.x core '
-                'namespace) or as XLIFF 2.0 (version="2.0").'
+                'Re-export the document as XLIFF 2.1 (version="2.1", with no leading or '
+                'trailing whitespace inside the attribute, in the OASIS 2.x core namespace) '
+                'or as XLIFF 2.0 (version="2.0").'
             ),
-            diagnostics={
-                "filename": filename,
-                "xliff_version": version or "(missing)",
-                "supported_versions": [XLIFF21_VERSION],
-                "reason": reason,
-            },
+            diagnostics=diagnostics,
         )
 
     src_lang = str(root.get("srcLang") or "").strip()

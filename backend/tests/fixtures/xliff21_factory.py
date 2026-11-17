@@ -384,6 +384,25 @@ def state_variants_xliff21() -> bytes:
 # ── 2.1-only refusals ───────────────────────────────────────────────────────
 
 
+#: Whitespace spellings of a 2.1 version that must never be accepted as ``"2.1"``.
+PADDED_VERSION_VALUES = (" 2.1 ", "2.1 ", " 2.1")
+
+
+def padded_version_xliff21(value: str = " 2.1 ") -> bytes:
+    """A valid 2.1 document whose root ``@version`` carries surrounding whitespace.
+
+    The declared value is *not* ``"2.1"``; the exact-version contract requires the attribute to
+    be compared verbatim, so every one of :data:`PADDED_VERSION_VALUES` must be refused. (Only
+    space padding is used deliberately: XML attribute-value normalisation would rewrite literal
+    tabs/newlines to spaces, which would make the raw-value assertion ambiguous.)
+    """
+    if value.strip() != "2.1" or value == "2.1":
+        raise AssertionError(f"not a whitespace-padded 2.1 value: {value!r}")
+    text = basic_xliff21().decode("utf-8")
+    assert 'version="2.1"' in text
+    return text.replace('version="2.1"', f'version="{value}"', 1).encode("utf-8")
+
+
 def version_22_xliff21() -> bytes:
     """Core 2.0 namespace but ``version="2.2"``: must never be accepted."""
     return build_xliff21(

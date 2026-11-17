@@ -1033,6 +1033,7 @@ def detect_and_validate_document(
         # OASIS XLIFF 2.0 shares the `.xlf`/`.xliff` extensions with 1.2, so the version is
         # decided by the *validated root* (namespace + @version), never by the extension.
         from app.filters.xliff2.dialect import XLIFF2_NS as _XLIFF2_NS
+        from app.filters.xliff21 import dialect as _xliff21_dialect
         from app.filters.xliff21.dialect import (
             XLIFF21_VERSION,
             XLIFF22_CORE_NS,
@@ -1042,9 +1043,19 @@ def detect_and_validate_document(
             # XLIFF 2.0 and 2.1 share this core namespace, so the *declared version* on the
             # validated root is the discriminator. A missing/unknown version is refused by
             # both profiles instead of falling through to the XLIFF 1.2 filter.
-            declared = str(xliff_root.get("version") or "").strip()
+            #
+            # The comparison is exact against the RAW attribute value: no ``strip()`` and no
+            # normalisation, so a whitespace-padded " 2.1 " can never enter the 2.1 workflow.
+            raw_declared = xliff_root.get("version")
+            declared = "" if raw_declared is None else str(raw_declared)
             if declared == XLIFF21_VERSION:
                 return _detect_xliff21_package(xliff_root, filename, xliff_raw)
+            if declared.strip() == XLIFF21_VERSION:
+                # A padded 2.1 is neither a 2.1 document nor an unsupported *2.0* version, so
+                # it must not be reported through the 2.0 profile. Delegate to the 2.1
+                # validator, which raises XLIFF21_VERSION_UNSUPPORTED with the raw value
+                # preserved in its diagnostics (single source of truth for that message).
+                _xliff21_dialect.validate_root(xliff_root, filename)
             return _detect_xliff2_package(xliff_root, filename, xliff_raw)
         if root_ns == XLIFF22_CORE_NS:
             raise CatDomainError(
