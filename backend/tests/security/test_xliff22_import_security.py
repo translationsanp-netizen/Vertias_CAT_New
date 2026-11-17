@@ -32,6 +32,10 @@ from app.filters.registry import parse_document_package, reconstruct_document_pa
 from app.filters.xliff2.parser import parse_xliff2_document
 from app.filters.xliff2.signature import document_inventory
 from app.filters.xliff21.parser import parse_xliff21_document
+from app.filters.xliff22.dialect import (
+    _resolve_fragment,
+    iter_core,
+)
 from app.filters.xliff22.dialect import validate_root as validate_xliff22_root
 from app.filters.xliff22.parser import parse_xliff22_document
 from app.filters.xliff22.profile import PROFILE_22
@@ -61,10 +65,35 @@ from tests.fixtures.xliff22_factory import (
     missing_version_xliff22,
     mixed_core_namespace_xliff22,
     no_file_xliff22,
+    note_ref_absolute_full_path_xliff22,
+    note_ref_absolute_missing_unit_xliff22,
+    note_ref_bare_id_xliff22,
+    note_ref_duplicate_file_prefix_xliff22,
+    note_ref_duplicate_terminal_xliff22,
+    note_ref_duplicate_unit_prefix_xliff22,
+    note_ref_group_selector_outside_group_xliff22,
+    note_ref_malformed_selector_xliff22,
+    note_ref_missing_terminal_xliff22,
+    note_ref_module_prefix_xliff22,
+    note_ref_nested_group_outer_selector_xliff22,
+    note_ref_not_a_fragment_xliff22,
+    note_ref_out_of_order_group_before_file_xliff22,
+    note_ref_out_of_order_unit_before_file_xliff22,
     note_ref_out_of_unit_xliff22,
+    note_ref_relative_inherits_all_xliff22,
+    note_ref_relative_inherits_file_xliff22,
+    note_ref_relative_inherits_unit_xliff22,
+    note_ref_source_inline_xliff22,
+    note_ref_terminal_not_last_xliff22,
     note_ref_to_note_xliff22,
+    note_ref_to_target_inline_xliff22,
+    note_ref_unregistered_prefix_xliff22,
     note_ref_unresolved_xliff22,
     note_ref_without_unit_xliff22,
+    note_ref_wrong_file_xliff22,
+    note_ref_wrong_group_xliff22,
+    note_ref_wrong_unit_xliff22,
+    note_ref_xliff22,
     padded_src_lang_xliff22,
     padded_version_xliff22,
     pgs_arity_mismatch_xliff22,
@@ -678,6 +707,267 @@ def test_xliff22_rejects_a_file_level_note_ref(tmp_path: Path) -> None:
         name="noteref_file.xlf",
     )
     assert exc.diagnostics["reason"] == "no_enclosing_unit"
+
+
+# ── Fragment identification: the *whole* expression (Part 2 §2.1–§2.3) ────────────────
+#
+# §2 Constraint 2: "There MUST NOT be two identical prefixes in the expression."
+# §2 Constraint 3: "the following selectors MUST be declared in this order: file selector,
+#                   group selector and unit selector."
+# §2 Constraint 4: exactly one module/note/segment/ignorable/source-inline/target-inline/data
+#                   selector, and "The one used MUST be the last selector".
+# §2.1: ``f``/``g``/``u`` name real ``<file>``/``<group>``/``<unit>`` ids.
+# §2.3: an expression without a leading ``/`` is relative and inherits the omitted
+#       unit/group/file selectors from the enclosing elements.
+#
+# These cases exist because a resolver that only validates the *last* selector accepts
+# ``#f=wrong/u=u1/s1``, ``#u=u1/f=f1/s1`` and ``#f=f1/f=f1/u=u1/s1`` — all non-conformant.
+
+
+_NOTE_REF = DiagnosticErrorCode.XLIFF22_NOTE_REF_INVALID
+
+
+@pytest.mark.parametrize(
+    ("payload_fn", "reason", "expected"),
+    [
+        # §2.1 — a declared ancestor selector that does not name the real ancestry.
+        (
+            note_ref_wrong_file_xliff22,
+            "file_selector_mismatch",
+            {"declared_file": "f_other", "enclosing_file": "f1"},
+        ),
+        (
+            note_ref_wrong_group_xliff22,
+            "group_selector_mismatch",
+            {"declared_group": "g_other", "enclosing_groups": ["g1"]},
+        ),
+        (
+            note_ref_group_selector_outside_group_xliff22,
+            "group_selector_outside_enclosing_group",
+            {"declared_group": "g1"},
+        ),
+        (
+            note_ref_wrong_unit_xliff22,
+            "unit_selector_mismatch",
+            {"declared_unit": "u_other", "enclosing_unit": "u1"},
+        ),
+    ],
+)
+def test_xliff22_note_ref_rejects_a_wrong_ancestor_selector(
+    tmp_path: Path, payload_fn, reason: str, expected: dict
+) -> None:
+    """A wrong file/group/unit id in an earlier selector never resolves."""
+    exc = _assert_refused(
+        tmp_path, payload_fn(), _NOTE_REF, name=f"ref_{payload_fn.__name__}.xlf"
+    )
+    assert exc.diagnostics["reason"] == reason
+    for key, value in expected.items():
+        assert exc.diagnostics[key] == value
+    # The expression is reported whole, not just the selector that failed.
+    assert exc.diagnostics["selectors"]
+    assert exc.diagnostics["scope"] == "enclosing <unit>"
+
+
+@pytest.mark.parametrize(
+    ("payload_fn", "reason", "expected"),
+    [
+        (
+            note_ref_duplicate_file_prefix_xliff22,
+            "duplicate_prefix",
+            {"duplicate_prefix": "f", "selector_prefixes": ["f", "f", "u"]},
+        ),
+        (
+            note_ref_duplicate_unit_prefix_xliff22,
+            "duplicate_prefix",
+            {"duplicate_prefix": "u", "selector_prefixes": ["u", "u"]},
+        ),
+        (
+            note_ref_out_of_order_unit_before_file_xliff22,
+            "selectors_out_of_order",
+            {"ancestor_selectors": ["u", "f"], "required_order": ["f", "g", "u"]},
+        ),
+        (
+            note_ref_out_of_order_group_before_file_xliff22,
+            "selectors_out_of_order",
+            {"ancestor_selectors": ["g", "f", "u"]},
+        ),
+    ],
+)
+def test_xliff22_note_ref_rejects_duplicate_or_misordered_ancestor_selectors(
+    tmp_path: Path, payload_fn, reason: str, expected: dict
+) -> None:
+    """§2: no duplicate prefixes, and f → g → u in exactly that order."""
+    exc = _assert_refused(
+        tmp_path, payload_fn(), _NOTE_REF, name=f"ref_{payload_fn.__name__}.xlf"
+    )
+    assert exc.diagnostics["reason"] == reason
+    for key, value in expected.items():
+        assert exc.diagnostics[key] == value
+
+
+@pytest.mark.parametrize(
+    ("payload_fn", "reason", "expected"),
+    [
+        (
+            note_ref_duplicate_terminal_xliff22,
+            "multiple_terminal_selectors",
+            {"terminal_selectors": ["", ""]},
+        ),
+        (
+            note_ref_terminal_not_last_xliff22,
+            "terminal_selector_not_last",
+            {"terminal_selector": "", "terminal_id": "s1", "position": 0, "selector_count": 2},
+        ),
+        (
+            note_ref_missing_terminal_xliff22,
+            "missing_terminal_selector",
+            {"ancestor_selectors": ["f", "u"]},
+        ),
+        (
+            note_ref_absolute_missing_unit_xliff22,
+            "absolute_reference_missing_ancestor_selector",
+            {"absolute": True, "missing_selectors": ["u"]},
+        ),
+        (
+            note_ref_module_prefix_xliff22,
+            "references_module_element",
+            {"selector_prefix": "mda"},
+        ),
+        (
+            note_ref_unregistered_prefix_xliff22,
+            "unregistered_selector_prefix",
+            {"selector_prefix": "zz"},
+        ),
+    ],
+)
+def test_xliff22_note_ref_rejects_invalid_terminal_selectors(
+    tmp_path: Path, payload_fn, reason: str, expected: dict
+) -> None:
+    """Exactly one terminal selector, it must be last, and it must be a note-ref target."""
+    exc = _assert_refused(
+        tmp_path, payload_fn(), _NOTE_REF, name=f"ref_{payload_fn.__name__}.xlf"
+    )
+    assert exc.diagnostics["reason"] == reason
+    for key, value in expected.items():
+        assert exc.diagnostics[key] == value
+
+
+@pytest.mark.parametrize(
+    ("payload_fn", "reason"),
+    [
+        (note_ref_malformed_selector_xliff22, "empty_selector"),
+        (note_ref_not_a_fragment_xliff22, "not_a_fragment_identifier"),
+    ],
+)
+def test_xliff22_note_ref_rejects_a_malformed_expression(
+    tmp_path: Path, payload_fn, reason: str
+) -> None:
+    """A malformed or non-fragment expression is refused lexically, never half-parsed."""
+    exc = _assert_refused(
+        tmp_path, payload_fn(), _NOTE_REF, name=f"ref_{payload_fn.__name__}.xlf"
+    )
+    assert exc.diagnostics["reason"] == reason
+    assert exc.diagnostics["declared_ref"]
+
+
+@pytest.mark.parametrize(
+    ("payload_fn", "name"),
+    [
+        # §2.3 relative forms: every omitted selector is inherited from the enclosing element.
+        (note_ref_relative_inherits_unit_xliff22, "rel_unit.xlf"),
+        (note_ref_relative_inherits_file_xliff22, "rel_file.xlf"),
+        (note_ref_relative_inherits_all_xliff22, "rel_all.xlf"),
+        (note_ref_bare_id_xliff22, "rel_bare.xlf"),
+        # §2/§2.1 absolute form with every ancestor selector declared, in order.
+        (note_ref_absolute_full_path_xliff22, "abs_full.xlf"),
+        # An outer ancestor group is a truthful ancestor selector.
+        (note_ref_nested_group_outer_selector_xliff22, "nested_group.xlf"),
+        # §2.1 source- and target-inline selectors.
+        (note_ref_source_inline_xliff22, "src_inline.xlf"),
+        (note_ref_to_target_inline_xliff22, "tgt_inline.xlf"),
+    ],
+)
+def test_xliff22_note_ref_accepts_truthful_expressions(
+    tmp_path: Path, payload_fn, name: str
+) -> None:
+    """Full-expression validation must not reject conformant references."""
+    settings = _settings(tmp_path, f"{name}.db")
+    parsed = _parse(tmp_path, payload_fn(), settings, name=name)
+    assert parsed.stats["xliff22"]["note_refs"] == 1
+
+
+@pytest.mark.parametrize(
+    ("ref", "side", "local", "reason"),
+    [
+        # §2.1: a bare id addresses a <segment>, an <ignorable> or an inline element in
+        # <source>; ``t=`` addresses the matching inline element in <target>.
+        ("#t=1", "target", "ph", "target-inline"),
+        ("#m1", "source", "mrk", "source-inline"),
+    ],
+)
+def test_xliff22_note_ref_t_inline_selectors_are_side_aware(
+    ref: str, side: str, local: str, reason: str
+) -> None:
+    """The resolver returns the element on the *requested* side, never the first id match."""
+    payload = (
+        note_ref_to_target_inline_xliff22()
+        if side == "target"
+        else note_ref_source_inline_xliff22()
+    )
+    root = etree.fromstring(payload)
+    unit = next(iter_core(root, "unit"))
+    assert unit is not None
+    resolved, resolved_reason, detail = _resolve_fragment(root, unit, ref)
+    assert resolved is not None, resolved_reason
+    assert resolved_reason == reason
+    assert etree.QName(resolved).localname == local
+    in_target = any(
+        etree.QName(ancestor).localname == "target"
+        for ancestor in resolved.iterancestors()
+    )
+    assert in_target is (side == "target")
+    assert detail["absolute"] is False
+    assert detail["selectors"] == [ref.lstrip("#")]
+
+
+def test_xliff22_note_ref_ambiguity_is_refused_not_guessed() -> None:
+    """Defence in depth: an id collision inside one unit must not resolve to an arbitrary node.
+
+    Part 1 §3.3.1.21 makes these ids unique within the unit, and the importer rejects a
+    duplicate id before it reaches the resolver — but the resolver is also used at the export
+    boundary, so it refuses an ambiguous match instead of silently choosing the first one.
+    """
+    payload = (
+        f'<unit xmlns="{XLIFF22_NS}" id="u1"><segment id="clash">'
+        "<source><mrk id=\"clash\">term</mrk></source></segment></unit>"
+    ).encode()
+    root = etree.fromstring(payload)
+    resolved, reason, detail = _resolve_fragment(root, root, "#clash")
+    assert resolved is None
+    assert reason == "ambiguous_reference"
+    assert detail["terminal_id"] == "clash"
+    assert detail["matched_elements"] == ["segment", "mrk"]
+
+
+def test_xliff22_export_refuses_a_skeleton_with_a_wrong_ancestor_selector(
+    tmp_path: Path,
+) -> None:
+    """The exporter re-validates the whole expression, not just the final selector."""
+    settings = _settings(tmp_path, "ref_export.db")
+    parsed = _parse(tmp_path, note_ref_xliff22(), settings, name="ref_export.xlf")
+    path = tmp_path / "ref_export.xlf"
+    tampered = (
+        note_ref_xliff22()
+        .decode()
+        .replace('ref="#f=f1/u=u1/s2"', 'ref="#f=f_other/u=u1/s2"')
+        .encode()
+    )
+    path.write_bytes(tampered)
+    with pytest.raises(CatDomainError) as exc:
+        _export(path, parsed, settings)
+    _assert_typed(exc.value, _NOTE_REF)
+    assert exc.value.diagnostics["reason"] == "file_selector_mismatch"
+    assert exc.value.diagnostics["declared_file"] == "f_other"
 
 
 # ── ITS Module / Change Tracking ──────────────────────────────────────────────────────

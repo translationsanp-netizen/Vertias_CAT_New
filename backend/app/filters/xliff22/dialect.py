@@ -909,29 +909,217 @@ def validate_pgs(
 # ─────────────────────────────────────────────────────────────────────────────────────────
 
 
-def _resolve_fragment(
-    root: etree._Element, unit: etree._Element, ref: str
-) -> tuple[etree._Element | None, str]:
-    """Resolve a relative fragment identifier to the element it names.
+#: Part 2 §2.1 ancestor selectors, with the order §2 requires them to appear in ("When used,
+#: the following selectors MUST be declared in this order: file selector, group selector and
+#: unit selector").
+ANCESTOR_SELECTOR_ORDER = {"f": 0, "g": 1, "u": 2}
 
-    Supports the Part 2 §2.1 core selectors (``f=``, ``g=``, ``u=``, ``n=``, ``d=``, ``t=``,
-    a bare id, and module ``prefix=id``) and the §2.3 relative-reference rule (a fragment that
-    does not start with ``/`` is resolved from the element it appears in). Returns
-    ``(element, reason)``; the element is ``None`` when the reference does not resolve.
+#: Registered fragment-identification prefixes of the Part 2 modules (§4.1 ``mtc``, §4.2 ``gls``,
+#: §4.3 ``fs``, §4.4 ``mda``, §4.5 ``res``, §4.6 ``slr``, §4.7 ``val``, §4.8 ``its``,
+#: §4.9 ``pgs``), i.e. the prefixes §2.2 allows in a selector.
+MODULE_FRAGMENT_PREFIXES = ("mtc", "gls", "fs", "mda", "res", "slr", "val", "its", "pgs")
+
+#: Part 2 §2 grammar defines both ``<prefix>`` and ``<id>`` as NMTOKENs; this is a conservative
+#: approximation of the XML ``NameChar`` production (letters, digits, ``_ . : -``).
+_FRAGMENT_NMTOKEN_RE = re.compile(r"^[\w.:\-]+$")
+
+
+def _parse_fragment_expression(
+    ref: str,
+) -> tuple[bool, list[tuple[str | None, str]], str | None, dict[str, Any]]:
+    """Split a fragment identifier into its selectors (Part 2 §2 grammar).
+
+    Returns ``(absolute, selectors, error_reason, detail)`` where each selector is
+    ``(prefix, id)`` with ``prefix`` ``None`` for the bare form. ``error_reason`` is set when the
+    *lexical* form is already invalid, so a malformed expression is never partially interpreted.
     """
-    body = ref.removeprefix("#")
+    detail: dict[str, Any] = {}
+    if not ref.startswith("#"):
+        # §3.3.1.27 scopes note/@ref to an element of the *same* unit, so a non-fragment IRI
+        # (an external resource, a bare path) cannot be a conformant note reference.
+        return False, [], "not_a_fragment_identifier", detail
+
+    body = ref[1:]
     absolute = body.startswith("/")
     if absolute:
-        body = body.lstrip("/")
+        body = body[1:]
     if not body:
-        return None, "empty_fragment"
-    tokens = [token for token in body.split("/") if token != ""]
-    if not tokens:
-        return None, "empty_fragment"
+        return absolute, [], "empty_fragment", detail
 
+    tokens = body.split("/")
+    if any(token == "" for token in tokens):
+        return absolute, [], "empty_selector", {"selectors": body}
+
+    selectors: list[tuple[str | None, str]] = []
+    for token in tokens:
+        prefix, sep, value = token.partition("=")
+        if not sep:
+            if not _FRAGMENT_NMTOKEN_RE.match(token):
+                return absolute, [], "malformed_selector", {"selector": token}
+            selectors.append((None, token))
+            continue
+        if (
+            not prefix
+            or not _FRAGMENT_NMTOKEN_RE.match(prefix)
+            or not value
+            or not _FRAGMENT_NMTOKEN_RE.match(value)
+        ):
+            return absolute, [], "malformed_selector", {"selector": token}
+        selectors.append((prefix, value))
+    return absolute, selectors, None, detail
+
+
+def _selector_structure_error(
+    selectors: list[tuple[str | None, str]],
+) -> tuple[str | None, dict[str, Any]]:
+    """Enforce the *whole-expression* constraints of Part 2 §2 (not just the last selector)."""
+    # "There MUST NOT be two identical prefixes in the expression."
+    prefixes = [prefix for prefix, _ in selectors if prefix is not None]
+    duplicates = sorted({prefix for prefix in prefixes if prefixes.count(prefix) > 1})
+    if duplicates:
+        return "duplicate_prefix", {
+            "duplicate_prefix": duplicates[0],
+            "selector_prefixes": prefixes,
+        }
+
+    # Module/extension, note, segment/ignorable/source-inline, target-inline and data selectors
+    # are terminal: "Only one of them MAY be used" and "The one used MUST be the last selector".
+    terminal_positions = [
+        index
+        for index, (prefix, _) in enumerate(selectors)
+        if prefix is None or prefix not in ANCESTOR_SELECTOR_ORDER
+    ]
+    if len(terminal_positions) > 1:
+        return "multiple_terminal_selectors", {
+            "terminal_selectors": [selectors[index][0] or "" for index in terminal_positions]
+        }
+    if terminal_positions and terminal_positions[0] != len(selectors) - 1:
+        terminal = selectors[terminal_positions[0]]
+        return "terminal_selector_not_last", {
+            "terminal_selector": terminal[0] or "",
+            "terminal_id": terminal[1],
+            "position": terminal_positions[0],
+            "selector_count": len(selectors),
+        }
+
+    # "file selector, group selector and unit selector" — in that order, each at most once.
+    ancestor_order = [
+        ANCESTOR_SELECTOR_ORDER[prefix]
+        for prefix, _ in selectors
+        if prefix in ANCESTOR_SELECTOR_ORDER
+    ]
+    if ancestor_order != sorted(ancestor_order):
+        return "selectors_out_of_order", {
+            "ancestor_selectors": [
+                prefix for prefix, _ in selectors if prefix in ANCESTOR_SELECTOR_ORDER
+            ],
+            "required_order": ["f", "g", "u"],
+        }
+
+    if not terminal_positions:
+        # ``#f=f1/u=u1`` names an ancestor, never a segment/source/target: §3.3.1.27 requires a
+        # segment, source or target, so the expression is incomplete.
+        return "missing_terminal_selector", {
+            "ancestor_selectors": [
+                prefix for prefix, _ in selectors if prefix in ANCESTOR_SELECTOR_ORDER
+            ],
+        }
+    return None, {}
+
+
+def _resolve_fragment(
+    root: etree._Element, unit: etree._Element, ref: str
+) -> tuple[etree._Element | None, str, dict[str, Any]]:
+    """Resolve a fragment identifier to the element it names.
+
+    Implements **the whole expression**, not just its last selector:
+
+    * Part 2 §2 grammar — ``#``, optional ``/``, selectors separated by ``/``, each selector a
+      bare ``<id>`` or ``<prefix>=<id>`` with NMTOKEN prefix and id;
+    * §2 "Constraints" — no two identical prefixes; the file, group and unit selectors declared
+      in that order; exactly one terminal selector (module/extension, note, data, segment,
+      ignorable, source-inline, target-inline) and it MUST be last;
+    * §2.1 — ``f``/``g``/``u`` name a ``file``/``group``/``unit`` id, so a *declared* ancestor
+      selector has to agree with the real ancestry of the enclosing unit; a wrong file, group or
+      unit id does not resolve;
+    * §2.3 — a reference that does not start with ``/`` is relative, so any omitted ``f``/``g``/
+      ``u`` selector is inherited from the enclosing file/group/unit (that inheritance is exactly
+      why the terminal id is looked up *inside* the enclosing unit). An **absolute** reference
+      inherits nothing, so it must name the enclosing file and unit explicitly.
+
+    Returns ``(element, reason, detail)``; ``element`` is ``None`` when the reference does not
+    resolve, with ``reason`` and ``detail`` describing precisely which part failed.
+    """
+    detail: dict[str, Any] = {}
+    absolute, selectors, reason, parse_detail = _parse_fragment_expression(ref)
+    if reason is not None:
+        return None, reason, {**detail, **parse_detail}
+    detail["absolute"] = absolute
+    detail["selectors"] = [f"{prefix}={value}" if prefix else value for prefix, value in selectors]
+
+    reason, structure_detail = _selector_structure_error(selectors)
+    if reason is not None:
+        return None, reason, {**detail, **structure_detail}
+
+    declared = {prefix: value for prefix, value in selectors if prefix is not None}
+
+    # ── §2.1 + §2.3: every declared ancestor selector must agree with the real ancestry ──────
     file_el = _nearest_core_ancestor(unit, "file")
-    final = tokens[-1]
-    prefix, sep, value = final.partition("=")
+    group_ancestors: list[etree._Element] = []
+    cursor = unit.getparent()
+    while cursor is not None:
+        if namespace_of(cursor.tag) == XLIFF22_CORE_NS and localname(cursor.tag) == "group":
+            group_ancestors.append(cursor)
+        cursor = cursor.getparent()
+
+    if "f" in declared:
+        expected_file_id = str(file_el.get("id") or "") if file_el is not None else None
+        if expected_file_id is None:
+            return None, "file_selector_outside_enclosing_file", {
+                **detail,
+                "declared_file": declared["f"],
+            }
+        if declared["f"] != expected_file_id:
+            return None, "file_selector_mismatch", {
+                **detail,
+                "declared_file": declared["f"],
+                "enclosing_file": expected_file_id,
+            }
+
+    if "g" in declared:
+        group_ids = [str(group.get("id") or "") for group in group_ancestors]
+        if not group_ids:
+            return None, "group_selector_outside_enclosing_group", {
+                **detail,
+                "declared_group": declared["g"],
+            }
+        if declared["g"] not in group_ids:
+            return None, "group_selector_mismatch", {
+                **detail,
+                "declared_group": declared["g"],
+                "enclosing_groups": group_ids,
+            }
+
+    if "u" in declared:
+        expected_unit_id = str(unit.get("id") or "")
+        if declared["u"] != expected_unit_id:
+            return None, "unit_selector_mismatch", {
+                **detail,
+                "declared_unit": declared["u"],
+                "enclosing_unit": expected_unit_id,
+            }
+
+    if absolute:
+        # §2.3: only relative references inherit omitted selectors.
+        missing = [prefix for prefix in ("f", "u") if prefix not in declared]
+        if missing:
+            return None, "absolute_reference_missing_ancestor_selector", {
+                **detail,
+                "missing_selectors": missing,
+            }
+
+    # ── The terminal selector decides which element inside the unit is addressed ─────────────
+    prefix, value = selectors[-1]
 
     def _lookup(
         local: str, ident: str, *, want_target: bool | None = None
@@ -948,45 +1136,54 @@ def _resolve_fragment(
                 return candidate
         return None
 
-    if not sep:
-        # No prefix: an id for a <segment>, an <ignorable> or an inline element in <source>
-        # (Part 2 §2.1). Unique within the enclosing <unit>.
+    if prefix is None:
+        # §2.1: an id for a <segment>, an <ignorable> or a source inline element, unique within
+        # the enclosing <unit> (the matching target inline element is addressed with ``t=``).
+        matches: list[etree._Element] = []
         for local in ("segment", "ignorable"):
-            found = _lookup(local, final)
+            found = _lookup(local, value)
             if found is not None:
-                return found, "segment"
+                matches.append(found)
         for inline in INLINE_LOCALS:
-            found = _lookup(inline, final, want_target=False)
+            found = _lookup(inline, value, want_target=False)
             if found is not None:
-                return found, "source-inline"
-        return None, "unresolved"
+                matches.append(found)
+        if not matches:
+            return None, "unresolved", {**detail, "terminal_id": value}
+        if len(matches) > 1:
+            # Defensive: part 1 §3.3.1.21 makes these ids unique within the unit. If a document
+            # nevertheless carries a collision, refuse instead of silently picking one.
+            return None, "ambiguous_reference", {
+                **detail,
+                "terminal_id": value,
+                "matched_elements": [localname(match.tag) for match in matches],
+            }
+        found = matches[0]
+        local = localname(found.tag)
+        # Report which kind of core element the id addressed: ``segment``, ``ignorable`` or
+        # ``source-inline`` (the target side is only reachable through the ``t=`` selector).
+        resolved_kind = local if local in ("segment", "ignorable") else "source-inline"
+        return found, resolved_kind, detail
 
     if prefix == "t":
-        # ``t=`` addresses an id of an inline element in the <target> (Part 2 §2.1).
+        # §2.1: an id for an inline element in the <target> of the enclosing <unit>.
         for inline in INLINE_LOCALS:
             found = _lookup(inline, value, want_target=True)
             if found is not None:
-                return found, "target-inline"
-        return None, "unresolved_target_inline"
+                return found, "target-inline", detail
+        return None, "unresolved_target_inline", {**detail, "terminal_id": value}
 
-    # Ancestor selectors must agree with the note's own position before the last token decides.
-    if prefix in ("f", "g", "u") and not absolute:
-        expected = {"f": file_el, "g": _nearest_core_ancestor(unit, "group"), "u": unit}[prefix]
-        if prefix == "u" and str(unit.get("id") or "") != value:
-            return None, "unit_selector_outside_enclosing_unit"
-        if prefix == "f" and (expected is None or str(expected.get("id") or "") != value):
-            return None, "file_selector_outside_enclosing_file"
-        if prefix == "g" and (expected is None or str(expected.get("id") or "") != value):
-            return None, "group_selector_outside_enclosing_group"
-        if len(tokens) == 1:
-            # A bare ancestor selector names no segment/source/target.
-            return None, "ancestor_selector_only"
-
-    if prefix in ("n", "d") and len(tokens) == 1:
-        return None, "references_note_or_data"
-    if prefix.startswith("xlf:"):
-        return None, "references_builtin_code"
-    return None, "unresolved"
+    if prefix in ("n", "d"):
+        # §2.1 note/data selectors are terminal, but a note/@ref may only point at a <segment>,
+        # <source> or <target> (Part 1 §3.3.1.27).
+        return None, "references_note_or_data", {**detail, "selector_prefix": prefix}
+    if prefix == "xlf":
+        return None, "references_builtin_code", {**detail, "selector_prefix": prefix}
+    if prefix in MODULE_FRAGMENT_PREFIXES:
+        # §2.2 allows module selectors in a fragment, but §3.3.1.27 does not allow a note to
+        # reference module content.
+        return None, "references_module_element", {**detail, "selector_prefix": prefix}
+    return None, "unregistered_selector_prefix", {**detail, "selector_prefix": prefix}
 
 
 def _in_target(el: etree._Element, unit: etree._Element) -> bool:
@@ -1034,7 +1231,7 @@ def validate_note_refs(
             )
         note_id = str(note.get("id") or "")
         unit_id = str(unit.get("id") or "")
-        target, reason = _resolve_fragment(root, unit, value)
+        target, reason, resolution = _resolve_fragment(root, unit, value)
         if target is None:
             raise _error(
                 DiagnosticErrorCode.XLIFF22_NOTE_REF_INVALID,
@@ -1056,6 +1253,9 @@ def validate_note_refs(
                     "declared_ref": value,
                     "reason": reason,
                     "scope": "enclosing <unit>",
+                    # Which expression part failed: the selectors as declared, the offending
+                    # prefix/id, the expected ancestry. Never a filesystem path.
+                    **{key: item for key, item in resolution.items() if key != "declared_ref"},
                 },
             )
     stats["note_refs"] = refs

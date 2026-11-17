@@ -322,7 +322,11 @@ never described as ratified.
 - **Enforced 2.2-only constraints.** Root content model `notes? → mda:metadata? → file+` with
   strict order and cardinality; `version`+`srcLang` required and `trgLang` required **iff** a
   `<target>` exists; `xs:language` on `srcLang`/`trgLang` and `xml:lang` agreement;
-  `note/@ref` resolved against the **enclosing unit** (side-aware: `t=` prefix → target side only);
+  `note/@ref` resolved against the **enclosing unit** (side-aware: `t=` prefix → target side only)
+  with the **whole fragment expression** validated (Part 2 §2.1–§2.3: grammar, no duplicate
+  prefixes, `f`→`g`→`u` order, exactly one terminal selector and last, declared ancestor
+  selectors matched against the real ancestry, relative references inheriting omitted selectors,
+  absolute references required to name the unit);
   mixed 2.0/2.2 core namespaces refused as namespace confusion before the content model runs;
   13 typed `XLIFF22_*` diagnostics.
 - **Plural / Gender / Select (§4.9).** Namespace `urn:oasis:names:tc:xliff:pgs:1.0`, schema

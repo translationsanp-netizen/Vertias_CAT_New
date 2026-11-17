@@ -58,7 +58,12 @@ from tests.fixtures.xliff22_factory import (
     many_units_xliff22,
     metadata_20_module_xliff22,
     minimal_xliff22,
+    note_ref_absolute_full_path_xliff22,
     note_ref_bare_id_xliff22,
+    note_ref_nested_group_outer_selector_xliff22,
+    note_ref_relative_inherits_file_xliff22,
+    note_ref_relative_inherits_unit_xliff22,
+    note_ref_source_inline_xliff22,
     note_ref_to_target_inline_xliff22,
     note_ref_xliff22,
     pgs_combined_xliff22,
@@ -352,13 +357,23 @@ def test_xliff22_metadata_module_keeps_its_2_0_namespace(tmp_path: Path) -> None
 
 
 def test_xliff22_note_ref_forms_resolve_within_the_unit(tmp_path: Path) -> None:
+    # Part 2 §2.3 relative forms inherit their omitted f/g/u selectors from the enclosing
+    # file/group/unit, and the §2.1 side-aware inline selectors address source vs target.
     for payload, name in (
-        (note_ref_xliff22(), "absolute.xlf"),
+        (note_ref_xliff22(), "full_path.xlf"),
         (note_ref_bare_id_xliff22(), "relative.xlf"),
-        (note_ref_to_target_inline_xliff22(), "target.xlf"),
+        (note_ref_relative_inherits_unit_xliff22(), "inherit_unit.xlf"),
+        (note_ref_relative_inherits_file_xliff22(), "inherit_file.xlf"),
+        (note_ref_absolute_full_path_xliff22(), "absolute_full.xlf"),
+        (note_ref_nested_group_outer_selector_xliff22(), "nested_group.xlf"),
+        (note_ref_source_inline_xliff22(), "source_inline.xlf"),
+        (note_ref_to_target_inline_xliff22(), "target_inline.xlf"),
     ):
-        parsed, _path, _ = _parse(tmp_path, payload, name=name)
+        parsed, path, settings = _parse(tmp_path, payload, name=name)
         assert parsed.stats["xliff22"]["note_refs"] == 1, name
+        # A conformant reference must survive a no-op export untouched.
+        summary = _export(parsed, path, settings)
+        assert summary.output_bytes == payload, name
 
 
 def test_xliff22_protected_content_is_never_overwritten(tmp_path: Path) -> None:

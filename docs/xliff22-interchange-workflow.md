@@ -132,6 +132,56 @@ and refuses each mismatch with its own typed diagnostic (§3).
 
 ---
 
+### 1.6 Fragment identification: the whole expression is validated (Part 2 §2.1–§2.3)
+
+`<note>/@ref` is a fragment identifier, and Part 2 §2 constrains the **entire expression**, not
+just the selector that finally names an element. A resolver that only looks at the last selector
+accepts `#f=wrong/u=u1/s1`, `#u=u1/f=f1/s1`, `#f=f1/f=f1/u=u1/s1` and `#s1/s2` — all
+non-conformant. The 2.2 resolver therefore parses the expression into selectors, validates the
+expression **as a whole**, and only then resolves the terminal selector inside the enclosing unit.
+
+Grammar and constraints implemented (all from §2, §2.1, §2.3):
+
+| Rule (normative text) | What is enforced |
+| --- | --- |
+| `#` `[/]` `selector {"/" selector}`; `selector ::= [prefix "="] id`; both are NMTOKENs | lexical parse; empty selectors and non-NMTOKEN prefixes/ids are refused |
+| "There MUST NOT be two identical prefixes in the expression." | duplicate `f`, `g`, `u`, module or terminal prefixes refused |
+| "the following selectors MUST be declared in this order: file selector, group selector and unit selector" | `f` before `g` before `u`; any other order refused |
+| "Only one of them MAY be used" (module/extension, `note`, `segment`/`ignorable`/source-inline, target-inline, `data`) | a second terminal selector is refused |
+| "The one used MUST be the last selector" | an ancestor selector after a terminal one, or a terminal that is not last, is refused |
+| §2.1 — `f`/`g`/`u` name real `<file>`/`<group>`/`<unit>` ids | a declared ancestor selector must equal the enclosing file id, be an ancestor group id of the unit, or equal the unit id; otherwise the reference does not resolve |
+| §2.2 — module selectors use registered prefixes | `n`/`d`/module prefixes are recognised, then refused as note-ref targets (§3.3.1.27 only allows a `segment`, `source` or `target`); an unregistered prefix is refused separately |
+| §2.3 — "Any unit, group or file selector missing to resolve the relative reference is obtained from the immediate enclosing unit, group or file elements." | a reference without a leading `/` inherits the omitted `f`/`g`/`u` from the enclosing ancestry; an **absolute** reference inherits nothing, so it must name the enclosing file and unit |
+| §2.1 — `t` addresses the target side, a bare id the source side | side-aware lookup: a source and a target inline element may share one id, so the side is chosen by the selector, never "first match" |
+
+Every refusal keeps the existing typed diagnostic (`XLIFF22_NOTE_REF_INVALID`) and adds a precise
+`reason` plus the offending expression part (`selectors`, `declared_file`/`enclosing_file`,
+`declared_group`/`enclosing_groups`, `declared_unit`/`enclosing_unit`, `duplicate_prefix`,
+`ancestor_selectors`, `selector_prefix`, `terminal_id`, `terminal_selector`, `missing_selectors`):
+
+| `reason` | Meaning |
+| --- | --- |
+| `not_a_fragment_identifier` | the value is not a `#` fragment at all (an external IRI cannot name an element of the unit) |
+| `empty_fragment`, `empty_selector`, `malformed_selector` | lexical grammar violations |
+| `duplicate_prefix` | the same prefix appears twice |
+| `selectors_out_of_order` | `f`/`g`/`u` not in file→group→unit order |
+| `multiple_terminal_selectors`, `terminal_selector_not_last` | the "exactly one, and last" terminal rule |
+| `missing_terminal_selector` | the expression names no `segment`/`source`/`target` at all |
+| `file_selector_mismatch`, `group_selector_mismatch`, `unit_selector_mismatch` | a declared ancestor selector contradicts the real ancestry |
+| `group_selector_outside_enclosing_group`, `file_selector_outside_enclosing_file` | the selector names an ancestor kind the note's unit does not have |
+| `absolute_reference_missing_ancestor_selector` | an absolute expression omitted `f`/`u`, which §2.3 does not inherit |
+| `unresolved`, `unresolved_target_inline` | the terminal id does not exist in the unit (on the requested side) |
+| `ambiguous_reference` | defence in depth: an id collides between element kinds, so the resolver refuses instead of guessing |
+| `references_note_or_data`, `references_module_element`, `references_builtin_code`, `unregistered_selector_prefix` | a terminal that §3.3.1.27 does not permit for `note/@ref` |
+
+Success is reported as `segment`, `ignorable`, `source-inline` or `target-inline`, so a caller can
+tell which kind of element an annotation actually addresses. The same resolver runs at the export
+boundary, so a tampered skeleton whose earlier selector was rewritten is refused there too.
+
+**Deliberate scope boundary:** the merged XLIFF **2.1** profile keeps its own `note/@ref` handling
+unchanged. This correction is made to the 2.2 resolver only, so no 2.0/2.1 behaviour and no merged
+contract moved.
+
 ## 2. Requirement → implementation → test (evidence table)
 
 Every applicable 2.2 requirement this milestone implements, with the code that enforces it and
@@ -153,7 +203,8 @@ the test that proves it. Test names are unqualified; integration tests live in
 | 10 | `version` and `srcLang` are REQUIRED; `srcLang`/`trgLang` must be `xs:language` | `validate_root` + `validate_language_tag` (no rewriting, no second normalisation system — `app.domain.identifiers.canonicalize_bcp47` only) | `test_xliff22_rejects_a_missing_src_lang`, `test_xliff22_rejects_an_invalid_src_lang`, `test_xliff22_rejects_a_padded_src_lang` |
 | 11 | `trgLang` REQUIRED **iff** any `<target>` exists (Part 1 §3.2.2.1) | import refusal + export guard (`requires_target_language_for_export`) that fires **before** a single target byte is written; zero-change byte copy still allowed | `test_xliff22_rejects_targets_without_trg_lang`, `test_xliff22_export_refuses_a_skeleton_that_lost_its_trg_lang` |
 | 12 | `xml:lang` on `source`/`target` must agree with the declared language | comparison after canonicalisation, attribute never rewritten | `test_xliff22_rejects_a_source_xml_lang_mismatch`, `test_xliff22_rejects_a_target_xml_lang_mismatch` |
-| 13 | `note/@ref` must target a `segment`/`source`/`target` **in the enclosing unit** | `validate_note_refs` with side-aware lookup (`t=` → target side only, bare → source side only) and unit scoping | `test_xliff22_note_ref_forms_resolve_within_the_unit`, `test_xliff22_rejects_a_note_ref_pointing_outside_the_unit`, `test_xliff22_rejects_a_file_level_note_ref`, `test_xliff22_rejects_an_unresolved_note_ref`, `test_xliff22_rejects_a_note_ref_to_a_note`, `test_xliff22_export_refuses_a_tampered_note_ref` |
+| 13 | `note/@ref` must target a `segment`/`source`/`target` **in the enclosing unit** (§3.3.1.27) | `validate_note_refs` with side-aware lookup (`t=` → target side only, bare → source side only) and unit scoping | `test_xliff22_note_ref_forms_resolve_within_the_unit`, `test_xliff22_rejects_a_note_ref_pointing_outside_the_unit`, `test_xliff22_rejects_a_file_level_note_ref`, `test_xliff22_rejects_an_unresolved_note_ref`, `test_xliff22_rejects_a_note_ref_to_a_note`, `test_xliff22_export_refuses_a_tampered_note_ref` |
+| 13a | The **whole fragment expression** must be validated — grammar, no duplicate prefixes, `f`→`g`→`u` order, one terminal selector, last; declared ancestor selectors must match the real ancestry; relative references inherit omitted selectors (§2.1–§2.3) | `_parse_fragment_expression` → `_selector_structure_error` → `_resolve_fragment` (`dialect.py`) | `test_xliff22_note_ref_rejects_a_wrong_ancestor_selector` (4), `…rejects_duplicate_or_misordered_ancestor_selectors` (4), `…rejects_invalid_terminal_selectors` (6), `…rejects_a_malformed_expression` (2), `…accepts_truthful_expressions` (8), `…t_inline_selectors_are_side_aware` (2), `…ambiguity_is_refused_not_guessed`, `test_xliff22_export_refuses_a_skeleton_with_a_wrong_ancestor_selector` |
 | 14 | Plural/Gender/Select: `switch`/`case` grammar, keywords, value spaces, arity | `parse_switch` + `validate_pgs`; a PGS module **element** is refused (the module defines none) | `test_xliff22_pgs_selector_kinds_are_accepted` (plural/ordinal/gender/select/combined), `test_xliff22_rejects_an_unknown_selector_keyword`, `test_xliff22_rejects_a_switch_item_without_a_colon`, `test_xliff22_rejects_an_empty_switch`, `test_xliff22_rejects_a_case_without_a_switch`, `test_xliff22_rejects_a_case_arity_mismatch`, `test_xliff22_rejects_a_case_value_incompatible_with_its_selector`, `test_xliff22_rejects_the_icu_equals_spelling`, `test_xliff22_rejects_a_pgs_module_element`, `test_xliff22_rejects_a_pgs_attribute_on_the_wrong_element`, `test_xliff22_export_refuses_tampered_pgs_arity` |
 | 15 | Variants must never be flattened into one string | every `case` segment is an **independent CAT segment** with its own source/target; the `switch`/`case` attributes are never rewritten | `test_xliff22_pgs_variants_are_independent_segments_never_flattened`, `test_xliff22_pgs_selector_kinds_are_accepted` (asserts verbatim `switch` after a changed export) |
 | 16 | ITS Module (§4.8) structure, attributes, references | `validate_its`: container placement (`ITS_ELEMENT_PARENTS`), `its:version`, `xml:id` uniqueness + ≥1 record child, document-wide standoff refs, data-category attribute counting, ITSM-namespace element counting, legacy `itsm:2.1` accounting | `test_xliff22_its_is_validated_and_preserved_but_not_interpreted`, `test_xliff22_its_legacy_namespace_is_reported_not_rewritten`, `test_xliff22_rejects_a_misplaced_its_element`, `test_xliff22_rejects_an_its_version_other_than_2_0`, `test_xliff22_rejects_an_unresolved_its_standoff_reference` |
@@ -348,18 +399,19 @@ PYTHONPATH=backend:sidecar:ocr_worker backend/.venv/bin/python -m pytest \
 # → 35 passed, 1 warning
 
 # XLIFF 2.2 adversarial / security / export-boundary tampering
+# (includes the 28 fragment-identification cases of §1.6)
 PYTHONPATH=backend:sidecar:ocr_worker backend/.venv/bin/python -m pytest \
   backend/tests/security/test_xliff22_import_security.py -o addopts="" -q
-# → 72 passed, 1 warning
+# → 100 passed, 1 warning
 
 # The four XLIFF 2.x suites together (2.2 + 2.1 workflow/security)
-# → 205 passed, 1 warning
+# → 233 passed, 1 warning
 
 # Whole backend suite, one tree (the PostgreSQL-16 directory included; the single skip is the
 # pre-existing optional-extra Argos engine test, reported as a skip — never as a pass)
 PYTHONPATH=backend:sidecar:ocr_worker backend/.venv/bin/python -m pytest \
   backend/tests -o addopts="" -q
-# → 1367 passed, 1 skipped
+# → 1395 passed, 1 skipped
 
 # PostgreSQL 16 directory + migration verifier
 PYTHONPATH=backend:sidecar:ocr_worker backend/.venv/bin/python -m pytest \

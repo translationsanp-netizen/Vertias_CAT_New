@@ -442,6 +442,189 @@ def note_ref_to_target_inline_xliff22() -> bytes:
     )
 
 
+def group_xml(body: str, *, gid: str = "g1", notes: str = "") -> str:
+    """One ``<group>`` wrapper (Part 1 §3.2.2.4: ``notes?`` then ``unit|group*``)."""
+    return f'<group id="{gid}">{notes}{body}</group>'
+
+
+# ── fragment identification (Part 2 §2.1–§2.3): note/@ref expressions ────────────────────
+#
+# Every fixture below exercises the *whole* reference expression, not just its last selector.
+# The refusals are grouped by the clause they violate:
+#   §2     grammar, no duplicate prefixes, f→g→u order, exactly one terminal selector and last;
+#   §2.1   ``f``/``g``/``u`` name real file/group/unit ids of the enclosing ancestry;
+#   §2.3   a reference without a leading ``/`` is relative and inherits omitted selectors.
+
+
+def _grouped_note_ref(ref: str, *, gid: str = "g1", uid: str = "u1") -> bytes:
+    """A note (with ``ref``) inside a unit that sits inside a group inside the file."""
+    return build_xliff22(
+        file_xliff(
+            group_xml(
+                unit_xml(
+                    notes_xml("grouped annotation", nid="un1", ref=ref)
+                    + segment_xml("First", sid="s1")
+                    + segment_xml("Second", sid="s2"),
+                    uid=uid,
+                ),
+                gid=gid,
+            )
+        ),
+        trg_lang=None,
+    )
+
+
+def _unit_note_ref(ref: str, *, uid: str = "u1") -> bytes:
+    """A note (with ``ref``) inside a unit that sits directly inside the file."""
+    return build_xliff22(
+        file_xliff(
+            unit_xml(
+                notes_xml("flat annotation", nid="un1", ref=ref)
+                + segment_xml("First", sid="s1")
+                + segment_xml("Second", sid="s2"),
+                uid=uid,
+            )
+        ),
+        trg_lang=None,
+    )
+
+
+# valid expressions ───────────────────────────────────────────────────────────────────────
+
+
+def note_ref_relative_inherits_unit_xliff22() -> bytes:
+    """``#u=u1/s2`` — file and group omitted, so both are inherited (§2.3)."""
+    return _grouped_note_ref("#u=u1/s2")
+
+
+def note_ref_relative_inherits_file_xliff22() -> bytes:
+    """``#f=f1/s2`` — group and unit omitted, inherited from the enclosing group/unit."""
+    return _grouped_note_ref("#f=f1/s2")
+
+
+def note_ref_relative_inherits_all_xliff22() -> bytes:
+    """``#s2`` inside a group — file, group and unit all inherited."""
+    return _grouped_note_ref("#s2")
+
+
+def note_ref_absolute_full_path_xliff22() -> bytes:
+    """``#/f=f1/g=g1/u=u1/s2`` — absolute, every ancestor selector declared in order."""
+    return _grouped_note_ref("#/f=f1/g=g1/u=u1/s2")
+
+
+def note_ref_nested_group_outer_selector_xliff22() -> bytes:
+    """``g`` naming an outer ancestor group of the unit is a valid ancestor selector."""
+    body = file_xliff(
+        group_xml(
+            group_xml(
+                unit_xml(
+                    notes_xml("nested", nid="un1", ref="#f=f1/g=g1/u=u1/s1")
+                    + segment_xml("Nested", sid="s1"),
+                    uid="u1",
+                ),
+                gid="g2",
+            ),
+            gid="g1",
+        )
+    )
+    return build_xliff22(body, trg_lang=None)
+
+
+def note_ref_source_inline_xliff22() -> bytes:
+    """``#m1`` — a bare id addressing an inline element in ``<source>`` (§2.1)."""
+    return build_xliff22(
+        file_xliff(
+            unit_xml(
+                notes_xml("source span", nid="un1", ref="#m1")
+                + segment_xml('A <mrk id="m1" type="term">term</mrk> here', sid="s1"),
+                uid="u1",
+            )
+        ),
+        trg_lang=None,
+    )
+
+
+# refusals: §2.1 ancestor selectors that disagree with the real ancestry ──────────────────
+
+
+def note_ref_wrong_file_xliff22() -> bytes:
+    return _unit_note_ref("#f=f_other/u=u1/s1")
+
+
+def note_ref_wrong_group_xliff22() -> bytes:
+    return _grouped_note_ref("#f=f1/g=g_other/u=u1/s1")
+
+
+def note_ref_group_selector_outside_group_xliff22() -> bytes:
+    """The unit is not inside any group, so ``g=`` cannot name its enclosing group."""
+    return _unit_note_ref("#f=f1/g=g1/u=u1/s1")
+
+
+def note_ref_wrong_unit_xliff22() -> bytes:
+    return _unit_note_ref("#f=f1/u=u_other/s1")
+
+
+# refusals: §2 duplicate prefixes and f→g→u ordering ─────────────────────────────────────
+
+
+def note_ref_duplicate_file_prefix_xliff22() -> bytes:
+    return _grouped_note_ref("#f=f1/f=f1/u=u1/s2")
+
+
+def note_ref_duplicate_unit_prefix_xliff22() -> bytes:
+    return _grouped_note_ref("#u=u1/u=u1/s2")
+
+
+def note_ref_out_of_order_unit_before_file_xliff22() -> bytes:
+    return _grouped_note_ref("#u=u1/f=f1/s2")
+
+
+def note_ref_out_of_order_group_before_file_xliff22() -> bytes:
+    return _grouped_note_ref("#g=g1/f=f1/u=u1/s2")
+
+
+# refusals: §2 terminal-selector rules and §2.2 module prefixes ──────────────────────────
+
+
+def note_ref_duplicate_terminal_xliff22() -> bytes:
+    """Two terminal selectors (both bare ids)."""
+    return _unit_note_ref("#s1/s2")
+
+
+def note_ref_terminal_not_last_xliff22() -> bytes:
+    """A bare segment id followed by an ancestor selector."""
+    return _unit_note_ref("#s1/u=u1")
+
+
+def note_ref_missing_terminal_xliff22() -> bytes:
+    """``#f=f1/u=u1`` names the unit itself, never a segment/source/target."""
+    return _unit_note_ref("#f=f1/u=u1")
+
+
+def note_ref_absolute_missing_unit_xliff22() -> bytes:
+    """An absolute reference inherits nothing (§2.3), so it must name the unit."""
+    return _unit_note_ref("#/f=f1/s1")
+
+
+def note_ref_module_prefix_xliff22() -> bytes:
+    """A registered module selector (``mda=``) is not a note reference target."""
+    return _unit_note_ref("#mda=meta1")
+
+
+def note_ref_unregistered_prefix_xliff22() -> bytes:
+    return _unit_note_ref("#zz=x1")
+
+
+def note_ref_malformed_selector_xliff22() -> bytes:
+    """An empty selector between two separators."""
+    return _unit_note_ref("#f=f1//u=u1/s1")
+
+
+def note_ref_not_a_fragment_xliff22() -> bytes:
+    """A non-fragment IRI cannot name an element of the enclosing unit."""
+    return _unit_note_ref("https://example.test/notes/1")
+
+
 def file_xliff(body: str, **kwargs: object) -> str:
     """Alias kept for readability in the fixtures above (delegates to ``file_xml``)."""
     return file_xml(body, **kwargs)
@@ -994,6 +1177,7 @@ __all__ = [
     "file_xliff",
     "file_xml",
     "full_core_xliff22",
+    "group_xml",
     "ignorable_xml",
     "invalid_src_lang_xliff22",
     "its_legacy_namespace_xliff22",
@@ -1010,12 +1194,34 @@ __all__ = [
     "missing_version_xliff22",
     "mixed_core_namespace_xliff22",
     "no_file_xliff22",
+    "note_ref_absolute_full_path_xliff22",
+    "note_ref_absolute_missing_unit_xliff22",
     "note_ref_bare_id_xliff22",
+    "note_ref_duplicate_file_prefix_xliff22",
+    "note_ref_duplicate_terminal_xliff22",
+    "note_ref_duplicate_unit_prefix_xliff22",
+    "note_ref_group_selector_outside_group_xliff22",
+    "note_ref_malformed_selector_xliff22",
+    "note_ref_missing_terminal_xliff22",
+    "note_ref_module_prefix_xliff22",
+    "note_ref_nested_group_outer_selector_xliff22",
+    "note_ref_not_a_fragment_xliff22",
+    "note_ref_out_of_order_group_before_file_xliff22",
+    "note_ref_out_of_order_unit_before_file_xliff22",
     "note_ref_out_of_unit_xliff22",
+    "note_ref_relative_inherits_all_xliff22",
+    "note_ref_relative_inherits_file_xliff22",
+    "note_ref_relative_inherits_unit_xliff22",
+    "note_ref_source_inline_xliff22",
+    "note_ref_terminal_not_last_xliff22",
     "note_ref_to_note_xliff22",
     "note_ref_to_target_inline_xliff22",
+    "note_ref_unregistered_prefix_xliff22",
     "note_ref_unresolved_xliff22",
     "note_ref_without_unit_xliff22",
+    "note_ref_wrong_file_xliff22",
+    "note_ref_wrong_group_xliff22",
+    "note_ref_wrong_unit_xliff22",
     "note_ref_xliff22",
     "notes_xml",
     "padded_src_lang_xliff22",
