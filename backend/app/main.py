@@ -359,6 +359,7 @@ def create_app(
                     "mqxliff",
                     "mxliff",
                     "xliff2",
+                    "xliff21",
                 ],
                 "pdf_extraction": ["pdf (native/ocr/hybrid -> pdf_translated_docx)"],
                 "interchange": [
@@ -370,6 +371,7 @@ def create_app(
                     "mqxliff (memoQ bilingual)",
                     "mxliff (Phrase/Memsource bilingual)",
                     "xliff2 (OASIS XLIFF 2.0 core, 2014)",
+                    "xliff21 (OASIS XLIFF 2.1, 2018; core + ITS/Change-Tracking preservation)",
                 ],
             },
             "limits": {

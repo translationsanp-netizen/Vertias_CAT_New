@@ -58,7 +58,6 @@ from app.filters.xliff2.dialect import (
     attribute_snapshot,
     child_element,
     child_elements,
-    classify_namespace,
     effective_flag,
     file_key_for,
     foreign_children,
@@ -66,7 +65,6 @@ from app.filters.xliff2.dialect import (
     iter_files,
     iter_units,
     localname,
-    module_name_for,
     namespace_of,
     register_identifier,
     require_core_ns,
@@ -76,11 +74,11 @@ from app.filters.xliff2.dialect import (
     sub_state_is_approved,
     unit_key_for,
     validate_flag_attribute,
-    validate_root,
     validate_state,
     validate_xml_space,
 )
 from app.filters.xliff2.inline import InlineExtractor
+from app.filters.xliff2.profile import PROFILE_20, Xliff2xProfile
 from app.security.archive_guard import (
     safe_xml_fromstring,
     validate_utf8_text_document_safety,
@@ -110,12 +108,19 @@ def _parse_error(
 
 
 def read_xliff2_root(
-    file_path: Path, filename: str, settings: Settings
+    file_path: Path,
+    filename: str,
+    settings: Settings,
+    *,
+    profile: Xliff2xProfile = PROFILE_20,
 ) -> tuple[bytes, etree._Element]:
-    """Read + harden + parse an XLIFF 2.0 document, returning ``(original_bytes, root)``.
+    """Read + harden + parse an XLIFF 2.x document, returning ``(original_bytes, root)``.
 
     The returned bytes are the *original* file content (BOM included) so a zero-change export
     can hand back a byte-identical deliverable; parsing uses the BOM-stripped payload.
+
+    ``profile`` selects the exact-version root validator (2.0 by default, so every existing
+    caller keeps the 2.0 behaviour byte for byte).
     """
     _text, _bom, original = validate_utf8_text_document_safety(
         file_path, filename, settings, check_html_dtd=False
@@ -129,7 +134,7 @@ def read_xliff2_root(
         max_bytes=settings.max_single_xml_bytes,
         max_depth=settings.max_xml_depth,
     )
-    validate_root(root, filename)
+    profile.validate_root(root, filename)
     return original, root
 
 
@@ -243,11 +248,20 @@ def parse_xliff2_document(
     segmentation_profile_version: str = PROFILE_VERSION_DEFAULT,
     extraction_options: dict[str, Any] | None = None,
     settings: Settings,
+    profile: Xliff2xProfile = PROFILE_20,
 ) -> ParsedDocxResult:
-    """Parse an OASIS XLIFF 2.0 document into canonical CAT nodes/segments."""
+    """Parse an OASIS XLIFF 2.x document into canonical CAT nodes/segments.
+
+    ``profile`` defaults to the XLIFF 2.0 profile, which is exactly the merged behaviour. The
+    XLIFF 2.1 entry point (:func:`app.filters.xliff21.parser.parse_xliff21_document`) passes
+    ``PROFILE_21`` instead: same traversal, same inline engine, same identities, plus the
+    2.1-only document constraints and ITS/Change Tracking handling.
+    """
     _ = extraction_options
     detected = detect_and_validate_document(file_path, filename, settings)
-    _original_bytes, root = read_xliff2_root(file_path, filename, settings)
+    _original_bytes, root = read_xliff2_root(
+        file_path, filename, settings, profile=profile
+    )
 
     warnings: list[dict[str, Any]] = []
     nodes: list[ExtractedNodeData] = []
@@ -255,6 +269,9 @@ def parse_xliff2_document(
     global_seg_ordinal = 0
     stats: dict[str, Any] = {
         "xliff_version": str(root.get("version") or ""),
+        "xliff_profile": profile.version,
+        "format": profile.format_id,
+        "document_label": profile.label,
         "files": 0,
         "groups": 0,
         "units": 0,
@@ -280,6 +297,7 @@ def parse_xliff2_document(
         "vendor_namespaces": [],
         "filter_id": detected.filter_id,
     }
+    profile.init_stats(stats)
 
     project_src = canonicalize_bcp47(source_locale)
     project_tgt = canonicalize_bcp47(target_locale) if target_locale else None
@@ -311,7 +329,20 @@ def parse_xliff2_document(
             }
         )
 
-    _collect_foreign_namespaces(root, stats)
+    _collect_foreign_namespaces(root, stats, profile)
+
+    # Version-specific document constraints (2.0: none; 2.1: ITS Module, trgLang-iff-targets,
+    # xml:lang agreement, language-tag lexical space, Change Tracking structure).
+    if profile.validate_document is not None:
+        profile.validate_document(
+            root,
+            filename=filename,
+            settings=settings,
+            stats=stats,
+            warnings=warnings,
+            project_src=project_src,
+            project_tgt=project_tgt,
+        )
     seen_file_ids: dict[str, str] = {}
     files = iter_files(root)
     if not files:
@@ -354,7 +385,7 @@ def parse_xliff2_document(
                     ),
                 }
             )
-        _collect_foreign_namespaces(file_el, stats)
+        _collect_foreign_namespaces(file_el, stats, profile)
         notes = child_element(file_el, "notes")
         if notes is not None:
             _validate_note_ids(notes, file_context)
@@ -402,7 +433,7 @@ def parse_xliff2_document(
             _validate_structural_child_vocabulary(
                 unit_el, _KNOWN_UNIT_CHILDREN, context=unit_context, element="unit"
             )
-            _collect_foreign_namespaces(unit_el, stats)
+            _collect_foreign_namespaces(unit_el, stats, profile)
 
             unit_notes = child_element(unit_el, "notes")
             if unit_notes is not None:
@@ -749,8 +780,19 @@ def parse_xliff2_document(
             }
         )
 
+    warnings.extend(profile.extra_warnings(stats, filename=filename))
+    if profile.version != PROFILE_20.version:
+        # The shared engine's warning codes are namespaced ``xliff2.*``; a 2.1 report must
+        # name the workflow that produced it, so every code is mapped through the profile
+        # (2.0 keeps its codes untouched, since ``PROFILE_20`` maps identically).
+        for warning in warnings:
+            warning["code"] = profile.relabel_warning_code(str(warning.get("code") or ""))
+
     result = finalize_parsed_document(detected=detected, nodes=nodes, warnings=warnings)
-    result.stats["xliff2"] = stats
+    # One statistics block per profile, under the profile's own format key: a 2.0 import is
+    # reported as ``stats["xliff2"]`` and a 2.1 import as ``stats["xliff21"]`` (never both, so
+    # a 2.1 report can never be mistaken for a 2.0 one).
+    result.stats[profile.format_id] = stats
     return result
 
 
@@ -1015,14 +1057,23 @@ def _validate_data_references(
             )
 
 
-def _collect_foreign_namespaces(el: etree._Element, stats: dict[str, Any]) -> None:
-    """Record module/vendor namespaces found on preserved extension children."""
+def _collect_foreign_namespaces(
+    el: etree._Element,
+    stats: dict[str, Any],
+    profile: Xliff2xProfile = PROFILE_20,
+) -> None:
+    """Record module/ITS/extension/vendor namespaces found on preserved children.
+
+    The bucket comes from the running profile: the 2.0 profile keeps the historical
+    ``unsupported_modules``/``vendor_namespaces`` split, while the 2.1 profile separates the
+    ITS Module and the (informative, non-XLIFF-defined) Change Tracking extension so a 2.1
+    report never claims that validated ITS structures were merely "unsupported".
+    """
     for child in foreign_children(el):
         ns = namespace_of(child.tag)
-        kind = classify_namespace(ns)
-        bucket = "unsupported_modules" if kind == "module" else "vendor_namespaces"
-        label = module_name_for(ns) or ns or "(none)"
-        if label not in stats[bucket]:
+        bucket, label = profile.classify_foreign(ns)
+        label = label or "(none)"
+        if label not in stats.setdefault(bucket, []):
             stats[bucket].append(label)
 
 

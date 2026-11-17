@@ -306,6 +306,12 @@ class Settings(BaseSettings):
     max_xliff2_units: int = 100_000
     max_xliff2_segments: int = 200_000
     max_xliff2_group_depth: int = 32
+    # Post-v1 OASIS XLIFF 2.1 specialist filter. XLIFF 2.1 reuses the 2.0 core grammar, so the
+    # unit/segment/group ceilings are the shared ``max_xliff2_*`` knobs above (one limit
+    # system, not two). 2.1 adds exactly one new structure worth bounding: the ITS Module's
+    # standoff containers (<its:locQualityIssues>/<its:provenanceRecords>), which are validated
+    # per document and fail closed with XLIFF21_LIMIT_EXCEEDED.
+    max_xliff21_its_items: int = 5_000
     # Post-v1 memoQ MQXLIFF specialist filter: per-file trans-unit ceiling and total segment
     # ceiling (one trans-unit = one segment in memoQ), both fail closed with
     # MQXLIFF_LIMIT_EXCEEDED.

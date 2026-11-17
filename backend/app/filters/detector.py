@@ -87,6 +87,7 @@ SUPPORTED_DOCUMENT_FORMATS: tuple[str, ...] = (
     "mxliff",
     "txlf",
     "xliff2",
+    "xliff21",
 )
 
 FORMAT_MEDIA_TYPES: dict[str, str] = {
@@ -117,6 +118,10 @@ FORMAT_MEDIA_TYPES: dict[str, str] = {
     # XLIFF 2.0 shares the registered XLIFF media type; the format key keeps the version
     # explicit so exports/deliveries are never mislabelled as XLIFF 1.2.
     "xliff2": "application/xliff+xml",
+    # XLIFF 2.1 shares the registered XLIFF media type *and* the XLIFF 2.0 core namespace;
+    # the format key keeps the declared version explicit so a 2.1 deliverable is never
+    # recorded as a 2.0 one (or as XLIFF 1.2).
+    "xliff21": "application/xliff+xml",
 }
 
 FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
@@ -139,6 +144,7 @@ FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
     "mxliff": ".mxliff",
     "txlf": ".txlf",
     "xliff2": ".xlf",
+    "xliff21": ".xlf",
 }
 
 EXTENSION_TO_FORMAT: dict[str, str] = {
@@ -1027,9 +1033,51 @@ def detect_and_validate_document(
         # OASIS XLIFF 2.0 shares the `.xlf`/`.xliff` extensions with 1.2, so the version is
         # decided by the *validated root* (namespace + @version), never by the extension.
         from app.filters.xliff2.dialect import XLIFF2_NS as _XLIFF2_NS
+        from app.filters.xliff21 import dialect as _xliff21_dialect
+        from app.filters.xliff21.dialect import (
+            XLIFF21_VERSION,
+            XLIFF22_CORE_NS,
+        )
 
         if root_ns == _XLIFF2_NS:
+            # XLIFF 2.0 and 2.1 share this core namespace, so the *declared version* on the
+            # validated root is the discriminator. A missing/unknown version is refused by
+            # both profiles instead of falling through to the XLIFF 1.2 filter.
+            #
+            # The comparison is exact against the RAW attribute value: no ``strip()`` and no
+            # normalisation, so a whitespace-padded " 2.1 " can never enter the 2.1 workflow.
+            raw_declared = xliff_root.get("version")
+            declared = "" if raw_declared is None else str(raw_declared)
+            if declared == XLIFF21_VERSION:
+                return _detect_xliff21_package(xliff_root, filename, xliff_raw)
+            if declared.strip() == XLIFF21_VERSION:
+                # A padded 2.1 is neither a 2.1 document nor an unsupported *2.0* version, so
+                # it must not be reported through the 2.0 profile. Delegate to the 2.1
+                # validator, which raises XLIFF21_VERSION_UNSUPPORTED with the raw value
+                # preserved in its diagnostics (single source of truth for that message).
+                _xliff21_dialect.validate_root(xliff_root, filename)
             return _detect_xliff2_package(xliff_root, filename, xliff_raw)
+        if root_ns == XLIFF22_CORE_NS:
+            raise CatDomainError(
+                DiagnosticErrorCode.XLIFF21_CORE_NAMESPACE_UNSUPPORTED,
+                (
+                    f"Uploaded '{filename}' declares the XLIFF 2.2 core namespace "
+                    f"'{XLIFF22_CORE_NS}'. XLIFF 2.2 support is deferred; only XLIFF 2.0 "
+                    "(version=\"2.0\") and XLIFF 2.1 (version=\"2.1\") are accepted in the "
+                    "shared 2.x core namespace."
+                ),
+                stage=ProcessingStage.INTERCHANGE_PARSE,
+                http_status=400,
+                recovery_hint=(
+                    "Export the document as XLIFF 2.1 or 2.0, or use an XLIFF 2.2-capable "
+                    "tool when the 2.2 workflow becomes available."
+                ),
+                diagnostics={
+                    "filename": filename,
+                    "actual_namespace": root_ns,
+                    "supported_versions": ["2.0", "2.1"],
+                },
+            )
         # Report §16.2 rule 1: XLIFF is imported by *dialect* detection, not by extension.
         # A memoQ MQXLIFF document saved as `.xlf`/`.xliff` carries memoQ namespace usage and
         # must go to the memoQ filter; a plain XLIFF 1.2 file (including memoQ's own "plain
@@ -1258,6 +1306,53 @@ def detect_and_validate_document(
     )
 
 
+def _detect_xliff21_package(
+    root: object, filename: str, raw: bytes
+) -> DetectedDocumentPackage:
+    """Build the detection record for an OASIS XLIFF 2.1 document.
+
+    The root decision (shared 2.x core namespace + ``@version="2.1"`` exactly) is taken by
+    :func:`app.filters.xliff21.dialect.validate_root`, which also rejects a 2.2 core
+    namespace, a 2.2 version, an invalid ``xs:language`` tag and a non-``2.0`` ``its:version``.
+    """
+    from app.filters.xliff21 import dialect as _xliff21_dialect
+
+    version = _xliff21_dialect.validate_root(root, filename)  # type: ignore[arg-type]
+    src_lang = str(root.get("srcLang") or "").strip()  # type: ignore[attr-defined]
+    trg_lang = str(root.get("trgLang") or "").strip()  # type: ignore[attr-defined]
+    return DetectedDocumentPackage(
+        detected_format="xliff21",
+        filter_id="xliff21-core-v1",
+        filter_version="1.0.0",
+        entry_names=[filename],
+        part_inventory=[
+            {
+                "part_name": filename,
+                "size_bytes": len(raw),
+                "compress_size": len(raw),
+                "content_type": FORMAT_MEDIA_TYPES["xliff21"],
+                "translatable": True,
+            }
+        ],
+        package_warnings=[
+            {
+                "code": "xliff21.dialect_detected",
+                "message": (
+                    "OASIS XLIFF 2.1 core document detected via the shared XLIFF 2.x "
+                    f"core namespace '{_xliff21_dialect.XLIFF21_CORE_NS}' and the declared "
+                    f'version="{version}" (srcLang "{src_lang}", trgLang "'
+                    f'{trg_lang or "(unset)"}"). XLIFF 2.1 reuses the 2.0 core namespace '
+                    "and core schema, so the declared version — not the namespace — "
+                    "selected this profile. The ITS Module and Change Tracking extension "
+                    "are validated and preserved but not interpreted."
+                ),
+            }
+        ],
+        media_type=FORMAT_MEDIA_TYPES["xliff21"],
+        canonical_extension=".xlf",
+    )
+
+
 def _detect_xliff2_package(
     root: object, filename: str, raw: bytes
 ) -> DetectedDocumentPackage:
@@ -1271,6 +1366,7 @@ def _detect_xliff2_package(
     from app.filters.xliff2 import dialect as _xliff2_dialect
 
     version = _xliff2_dialect.validate_root(root, filename)  # type: ignore[arg-type]
+    _ = version  # exact-2.0 gate; a 2.1 document is dispatched to its own profile
     src_lang = str(root.get("srcLang") or "").strip()  # type: ignore[attr-defined]
     trg_lang = str(root.get("trgLang") or "").strip()  # type: ignore[attr-defined]
     return DetectedDocumentPackage(

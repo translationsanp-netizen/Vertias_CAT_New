@@ -1,4 +1,4 @@
-"""Unified Multi-Format CAT Filter Registry (`docx`, `xlsx`, `pptx`, `html`, `xml`, `md`, `json`, `pdf`, `idml`, `xliff`, `xliff2`, `yaml`, `po`, `pot`, `resx`, `sdlxliff`, `mqxliff`, `mxliff`, `txlf`).
+"""Unified Multi-Format CAT Filter Registry (`docx`, `xlsx`, `pptx`, `html`, `xml`, `md`, `json`, `pdf`, `idml`, `xliff`, `xliff2`, `xliff21`, `yaml`, `po`, `pot`, `resx`, `sdlxliff`, `mqxliff`, `mxliff`, `txlf`).
 
 Dispatches source document parsing and deterministic native reconstruction across all
 supported CAT formats while enforcing archive/UTF-8/XML security invariants.
@@ -206,6 +206,21 @@ def parse_document_package(
             extraction_options=extraction_options,
             settings=settings,
         )
+    if fmt == "xliff21":
+        # OASIS XLIFF 2.1: same core namespace and core schema as 2.0, dispatched here by the
+        # *declared version* only. It runs the shared 2.x engine through the 2.1 profile, so it
+        # never routes through the 2.0, 1.2, SDLXLIFF or vendor filters.
+        from app.filters.xliff21.parser import parse_xliff21_document
+
+        return parse_xliff21_document(
+            file_path,
+            filename,
+            source_locale=source_locale,
+            target_locale=target_locale,
+            segmentation_profile_version=segmentation_profile_version,
+            extraction_options=extraction_options,
+            settings=settings,
+        )
     if fmt in {"po", "pot"}:
         return parse_gettext_document(
             file_path,
@@ -390,6 +405,16 @@ def reconstruct_document_package(
         from app.filters.xliff2.exporter import reconstruct_xliff2_document
 
         return reconstruct_xliff2_document(
+            source_path,
+            export_nodes,
+            filename=filename,
+            target_locale=target_locale,
+            settings=settings,
+        )
+    if fmt == "xliff21":
+        from app.filters.xliff21.exporter import reconstruct_xliff21_document
+
+        return reconstruct_xliff21_document(
             source_path,
             export_nodes,
             filename=filename,

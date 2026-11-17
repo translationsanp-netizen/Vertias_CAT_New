@@ -49,6 +49,7 @@ from tests.fixtures.xliff2_factory import (
     target_order_conflicts_implicit_xliff2,
     target_order_invalid_value_xliff2,
     target_order_out_of_range_xliff2,
+    unsupported_version_22_xliff2,
     target_order_xliff2,
     two_targets_xliff2,
     unclosed_inline_xliff2,
@@ -149,7 +150,7 @@ def test_xliff2_rejects_utf16_encoded_payload(tmp_path: Path) -> None:
     ("payload_fn", "expected_code"),
     [
         (wrong_namespace_xliff2, DiagnosticErrorCode.UNSUPPORTED_FORMAT_V1),
-        (wrong_version_xliff2, DiagnosticErrorCode.XLIFF2_VERSION_UNSUPPORTED),
+        (unsupported_version_22_xliff2, DiagnosticErrorCode.XLIFF2_VERSION_UNSUPPORTED),
         (missing_src_lang_xliff2, DiagnosticErrorCode.XLIFF2_MALFORMED),
     ],
 )
@@ -168,15 +169,50 @@ def test_xliff2_rejects_namespace_and_version_confusion(
     }
 
 
-def test_xliff2_namespace_error_is_actionable(tmp_path: Path) -> None:
+def test_xliff2_unsupported_version_error_is_actionable(tmp_path: Path) -> None:
+    """A version outside {2.0, 2.1} is refused with an actionable, version-aware message.
+
+    XLIFF 2.1 became a supported workflow in its own right (it shares the 2.0 core
+    namespace), so the ``@version`` this test drives the 2.0 refusal with is ``2.2`` — the
+    version that is still explicitly deferred.
+    """
+    settings = _settings(tmp_path)
+    path = _write(tmp_path, "v22.xlf", unsupported_version_22_xliff2())
+    with pytest.raises(CatDomainError) as exc:
+        detect_and_validate_document(path, "v22.xlf", settings)
+    assert exc.value.http_status == 400
+    assert exc.value.diagnostics.get("xliff_version") == "2.2"
+    assert exc.value.diagnostics.get("supported_versions") == ["2.0", "2.1"]
+    assert "2.0" in exc.value.recovery_hint
+
+
+def test_xliff2_profile_still_refuses_a_2_1_document(tmp_path: Path) -> None:
+    """The 2.0 *profile* must never parse 2.1 content, even though detection now routes it.
+
+    This preserves the original guarantee (``XLIFF2_VERSION_UNSUPPORTED`` for a non-2.0
+    ``@version``) at the layer that owns it: the 2.0 parser re-validates the root itself and
+    is not allowed to trust the detector.
+    """
+    from app.filters.xliff2.parser import parse_xliff2_document
+
     settings = _settings(tmp_path)
     path = _write(tmp_path, "v21.xlf", wrong_version_xliff2())
+    # Detection dispatches the 2.1 document to its own profile...
+    assert (
+        detect_and_validate_document(path, "v21.xlf", settings).detected_format
+        == "xliff21"
+    )
+    # ...and the 2.0 parser, asked directly, still refuses it.
     with pytest.raises(CatDomainError) as exc:
-        detect_and_validate_document(path, "v21.xlf", settings)
-    assert exc.value.http_status == 400
+        parse_xliff2_document(
+            path,
+            "v21.xlf",
+            source_locale="en-US",
+            target_locale="fa-AF",
+            settings=settings,
+        )
+    assert exc.value.code == DiagnosticErrorCode.XLIFF2_VERSION_UNSUPPORTED
     assert exc.value.diagnostics.get("xliff_version") == "2.1"
-    assert exc.value.diagnostics.get("supported_versions") == ["2.0"]
-    assert "2.0" in exc.value.recovery_hint
 
 
 # ── Identifier integrity ────────────────────────────────────────────────────
