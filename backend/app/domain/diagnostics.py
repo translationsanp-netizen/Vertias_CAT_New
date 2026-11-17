@@ -182,6 +182,20 @@ class DiagnosticErrorCode(StrEnum):
     # Export-side language integrity: the deliverable's declared <file target-language="…">
     # must equal the authoritative project/version target locale (no-op and changed exports).
     MXLIFF_TARGET_LANGUAGE_MISMATCH = "MXLIFF_TARGET_LANGUAGE_MISMATCH"
+    # Post-v1 Wordfast TXLF bilingual specialist workflow. TXLF is OASIS XLIFF 1.2 plus the
+    # gs4tr extension namespace, so it has its own taxonomy instead of borrowing the generic
+    # XLIFF codes (which would hide Wordfast-specific refusals).
+    TXLF_DIALECT_UNRECOGNIZED = "TXLF_DIALECT_UNRECOGNIZED"
+    TXLF_UNSUPPORTED_VERSION = "TXLF_UNSUPPORTED_VERSION"
+    TXLF_MALFORMED = "TXLF_MALFORMED"
+    TXLF_UNSUPPORTED_STRUCTURE = "TXLF_UNSUPPORTED_STRUCTURE"
+    TXLF_UNSUPPORTED_INLINE = "TXLF_UNSUPPORTED_INLINE"
+    TXLF_UNBALANCED_INLINE = "TXLF_UNBALANCED_INLINE"
+    TXLF_DUPLICATE_UNIT_ID = "TXLF_DUPLICATE_UNIT_ID"
+    TXLF_MISSING_UNIT_ID = "TXLF_MISSING_UNIT_ID"
+    TXLF_LIMIT_EXCEEDED = "TXLF_LIMIT_EXCEEDED"
+    TXLF_STATE_NOT_REPRESENTABLE = "TXLF_STATE_NOT_REPRESENTABLE"
+    TXLF_TARGET_LANGUAGE_MISMATCH = "TXLF_TARGET_LANGUAGE_MISMATCH"
     # Phase 5 — MT/LLM gateway
     MT_PROVIDER_NOT_CONFIGURED = "MT_PROVIDER_NOT_CONFIGURED"
     MT_PROVIDER_UNAVAILABLE = "MT_PROVIDER_UNAVAILABLE"

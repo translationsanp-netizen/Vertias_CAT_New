@@ -467,6 +467,7 @@ Smartcat shows the commercial importance of API-led project/document/TM operatio
 - **Formats:** Official Wordfast pages list support for Word, Excel, PowerPoint, RTF, TXT, PDF (with platform caveats in some materials), HTML/XML, FrameMaker, InDesign-related formats, Visio, ASP/JSP/JSON/Java resources, TTX, XLIFF, TXLF, SDLXLIFF, SDLPPX in some current product materials, and MQXLIFF. Confidence: **Medium–High**; format lists vary by version and must be checked against the exact edition.
 - **TM interchange:** Wordfast documentation states that TMs can read/write TMX 1.4b and that Wordfast has its own TM text format heritage. Product specifications have claimed large TM capacities and fast retrieval; those are vendor claims, not independently verified benchmarks. Confidence: **High** for TMX support; **Low** for treating marketing performance numbers as engineering evidence.
 - **XLIFF variants:** Wordfast help/wiki documents translating XLIFF files with extensions including XLF, SDLXLIFF, and MQXLIFF, and XLIFF 2.0 filters. Confidence: **High** for documented behaviour.
+- **TXLF (native pivot format):** Wordfast states that its native format is TXLF, "an XML-based pivot format": source files are converted to TXLF, "Edit Source" keeps the original source inside the file, and Clean Up converts a bilingual TXLF back to the target format. Confidence: **High** for the workflow description. TXLF is XLIFF 1.2 **plus the gs4tr extension namespace** `http://www.gs4tr.org/schema/xliff-ext` (inherited from GlobalSight), verified from genuine vendor-generated documents and from an independent implementation's documentation. Confidence: **High** for the namespace and for the element/attribute inventory observed in genuine files; **no public Wordfast TXLF schema exists**, so per-attribute semantics outside that inventory are **unsupported**, not inferred. TXLF carriage of segments, states, notes and inline codes is therefore modelled per attribute against observed evidence only (`docs/txlf-wordfast-workflow.md` §0).
 
 ### What remains unknown
 
@@ -474,6 +475,7 @@ Smartcat shows the commercial importance of API-led project/document/TM operatio
 - Native filter libraries.
 - Fuzzy scoring formula.
 - Editor internals.
+- TXLF per-attribute semantics beyond the observed gs4tr inventory (no public schema); the meaning of `gs4tr:md5checksum`/`gs4tr:system-attributes` and the algorithms behind the file counters are unverified and are preserved rather than recomputed.
 
 ### Engineering lesson
 

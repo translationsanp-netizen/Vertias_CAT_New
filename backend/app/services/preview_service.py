@@ -229,6 +229,15 @@ def build_verified_document_preview(
             "preserved-but-not-editable; an mxliff has no page geometry, so no page preview is "
             "fabricated."
         ),
+        "txlf": (
+            "Tier 1 — Verified Wordfast TXLF Bilingual Preview: Renders Wordfast "
+            "trans-units (one segment per unit, or per segmentation mark), per-segment "
+            "source/target text, XLIFF state plus gs4tr lock/match state and preserved inline "
+            "codes (g, bpt/ept, bx/ex, ph, x) from the SHA-256-verified bilingual file. "
+            "Preserved-but-not-editable: the <skl> original-document skeleton, phase/tool "
+            "metadata, notes, alt-trans, context and gs4tr file counters; a txlf has no page "
+            "geometry, so no page preview is fabricated."
+        ),
         "xliff2": (
             "Tier 1 — Verified XLIFF 2.0 Bilingual Preview: Renders XLIFF 2.0 "
             "<file>/<group>/<unit>/<segment>/<ignorable> structure, per-segment sources, "

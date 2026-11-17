@@ -265,6 +265,27 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, VisualFormatCapability] = {
             "per-segment confirmation/lock state and preserved inline marks.",
         ),
     ),
+    "txlf": VisualFormatCapability(
+        format="txlf",
+        support_status="unsupported",
+        supported=False,
+        fidelity_tier=None,
+        libreoffice_component=None,
+        pdf_export_filter=None,
+        adapter_id=None,
+        canonical_extension=".txlf",
+        fidelity_label="Unsupported for Tier-2 Visual Rendering (Use Tier-1 Structural TXLF Preview)",
+        honest_explanation=(
+            "Wordfast TXLF is a bilingual working container of Wordfast trans-units, XLIFF "
+            "state and gs4tr lock/match metadata; its <skl><internal-file> skeleton is escaped "
+            "original-document markup, not page geometry, so LibreOffice has no meaningful page "
+            "layout to render from it."
+        ),
+        limitations=(
+            "Tier-1 Verified TXLF Bilingual Preview remains available for Wordfast segments, "
+            "XLIFF state, gs4tr lock/match state and preserved inline codes.",
+        ),
+    ),
     "xliff2": VisualFormatCapability(
         format="xliff2",
         support_status="unsupported",

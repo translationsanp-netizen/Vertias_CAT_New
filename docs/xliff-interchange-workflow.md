@@ -148,7 +148,8 @@ and none is fabricated.
   **not accepted** by *this* filter — fail closed with a re-export hint (Report §16.2
   defers dialect breadth); core OASIS 1.2 only. SDLXLIFF, memoQ MQXLIFF
   (`docs/mqxliff-memoq-workflow.md`), Phrase/Memsource MXLIFF
-  (`docs/mxliff-phrase-workflow.md`) and OASIS XLIFF **2.0**
+  (`docs/mxliff-phrase-workflow.md`), Wordfast TXLF
+  (`docs/txlf-wordfast-workflow.md`) and OASIS XLIFF **2.0**
   (`docs/xliff2-interchange-workflow.md`) each have their own filter; none of them shares
   parsing or export code with this one.
 - One segment per trans-unit (no SRX re-splitting) — deliberate for interchange

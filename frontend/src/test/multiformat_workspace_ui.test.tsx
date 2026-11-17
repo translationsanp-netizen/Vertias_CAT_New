@@ -128,6 +128,13 @@ describe("Multi-Format Workspace, Preview, and Export UI", () => {
       formatExportFormatLabel("mqxliff")
     );
     expect(formatExportFormatLabel("mxliff")).not.toBe(formatExportFormatLabel("xliff12"));
+    // Wordfast TXLF is its own vendor dialect (XLIFF 1.2 + gs4tr extension), not an alias.
+    expect(SUPPORTED_SOURCE_ACCEPT).toContain(".txlf");
+    expect(resolveFormatExtension("txlf")).toBe(".txlf");
+    expect(resolveFormatExtension(null, "sample.txlf")).toBe(".txlf");
+    expect(formatExportFormatLabel("txlf")).toBe("Wordfast TXLF (.txlf)");
+    expect(formatExportFormatLabel("txlf")).not.toBe(formatExportFormatLabel("xliff12"));
+    expect(formatExportFormatLabel("txlf")).not.toBe(formatExportFormatLabel("mxliff"));
     // OASIS XLIFF 2.0 shares the .xlf extension with 1.2 but is labelled honestly.
     expect(SUPPORTED_SOURCE_ACCEPT).toContain(".xlf");
     expect(resolveFormatExtension("xliff2")).toBe(".xlf");
