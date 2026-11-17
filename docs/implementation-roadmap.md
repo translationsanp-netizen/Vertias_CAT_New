@@ -229,6 +229,11 @@ of the memoQ filter:
   `m:created-*`/`m:modified-*` and unknown `m:*` items (the namespace is versioned, `m:version`
   increments) are never rewritten. Phrase is not a VeritasCAT user, so no Phrase metadata is
   fabricated on export.
+- **Export language integrity.** Every `<file target-language="…">` is validated against the
+  authoritative project/source-file-version target locale (canonical BCP 47) *before* anything is
+  modified — missing, invalid, differing or mixed-language declarations are refused with
+  `MXLIFF_TARGET_LANGUAGE_MISMATCH`, declarations are re-verified unchanged afterwards, and the
+  byte-identical no-op path runs the same gate (`docs/mxliff-phrase-workflow.md` §6.1).
 - **Export.** Byte-identical zero-change export (source bytes returned untouched, BOM preserved);
   changed export rewrites only the affected `<target>` content plus `m:confirmed` (and only the
   required `m:*` fields), then re-parses the deliverable and verifies the unit inventory,

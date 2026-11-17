@@ -322,6 +322,28 @@ def inline_marks_mxliff() -> str:
     return document(files=file_element(units=units))
 
 
+def noncanonical_mark_ids_mxliff() -> str:
+    """Vendor mark ids that do not start at 1 — platform codes are allocated independently.
+
+    Documents the distinction the filter relies on: the platform tag code (`x1`, `g1`, `g2`) is a
+    positional counter, while the Phrase vendor id (5, 6, 7) lives in `native_ref` and is what the
+    deliverable must keep.
+    """
+    units = unit(
+        uid="SYNTH:0",
+        source="{5} ciao {6>mondo<6} e {7>pagina<7}.",
+        target="{5} ciao {6>mondo<6}.",
+        confirmed="1",
+        source_marks={
+            "5": "&lt;w:tab/&gt;",
+            "6": "&lt;w:b/&gt;",
+            "7": "&lt;w:i/&gt;",
+        },
+        target_marks={"5": "&lt;w:tab/&gt;", "6": "&lt;w:b/&gt;"},
+    )
+    return document(files=file_element(units=units))
+
+
 def nested_marks_mxliff() -> str:
     units = unit(
         uid="SYNTH_TASK_1:0",
@@ -751,6 +773,37 @@ def target_language_mismatch_mxliff() -> str:
         files=file_element(
             target_lang="fr-fr",
             units=unit(uid="SYNTH:0", source="One.", target="Un.", confirmed="1"),
+        )
+    )
+
+
+def mixed_language_files_mxliff(*, second_target: str = "fr-fr") -> str:
+    """Two `<file>` elements in one package that declare different target languages.
+
+    A bilingual package may legitimately contain several files, but VeritasCAT models exactly one
+    target locale per source-file version; a package whose files disagree about their language
+    cannot be exported faithfully and must be refused.
+    """
+    files = file_element(
+        original="doc_a.docx",
+        task_id="SYNTH_A",
+        target_lang="it-it",
+        units=unit(uid="SYNTH_A:0", source="Alpha.", target="Alfa.", confirmed="1"),
+    ) + file_element(
+        original="doc_b.docx",
+        task_id="SYNTH_B",
+        target_lang=second_target,
+        units=unit(uid="SYNTH_B:0", source="Beta.", target="Beta fr.", confirmed="1"),
+    )
+    return document(files=files)
+
+
+def invalid_target_language_mxliff(value: str = "it IT!!") -> str:
+    """A `target-language` that is not a BCP 47 tag at all."""
+    return document(
+        files=file_element(
+            target_lang=value,
+            units=unit(uid="SYNTH:0", source="One.", target="Uno.", confirmed="1"),
         )
     )
 

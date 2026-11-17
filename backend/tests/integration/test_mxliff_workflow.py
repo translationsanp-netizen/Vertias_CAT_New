@@ -58,6 +58,7 @@ from tests.fixtures.mxliff_factory import (
     nested_marks_mxliff,
     nested_trans_unit_mxliff,
     no_units_mxliff,
+    noncanonical_mark_ids_mxliff,
     not_xliff_root_mxliff,
     placeholder_mismatch_target_mxliff,
     placeholder_mxliff,
@@ -555,6 +556,62 @@ def test_mxliff_inline_marks_tokenise_and_round_trip(tmp_path: Path) -> None:
     assert meta is not None
     assert [m.get("id") for m in meta.findall(f"{{{MX_NS}}}mark")] == ["1", "2", "3"]
     assert b"w:bookmarkStart" in out
+
+
+def test_mxliff_platform_codes_are_positional_and_vendor_ids_live_in_native_ref(
+    tmp_path: Path,
+) -> None:
+    """Pins the documented inline contract (docs/mxliff-phrase-workflow.md §4).
+
+    Platform tag codes are sequential per-family counters in source order — **not** the Phrase
+    vendor ids — while `native_ref.mx_id` keeps the vendor id so the export re-emits the original
+    `{5}` / `{6>…<6}` / `{7>…<7}` spelling.
+    """
+    settings = _settings(tmp_path)
+    path = _write(tmp_path, noncanonical_mark_ids_mxliff(), "ids.mxliff")
+    result = _parse(path, settings)
+    node = next(n for n in result.nodes if n.translatable)
+    segment = node.segments[0]
+
+    # Vendor ids 5/6/7 become platform codes x1/g1/g2 (positional, per family).
+    assert segment.source_text == "<x1/> ciao <g1>mondo</g1> e <g2>pagina</g2>."
+    registry = node.locator_json["tag_registry"]
+    assert list(registry) == ["x1", "g1", "g2"]
+    assert [spec["native_ref"]["mx_id"] for spec in registry.values()] == ["5", "6", "7"]
+    assert [spec["native_ref"]["kind"] for spec in registry.values()] == [
+        "mx_standalone",
+        "mx_pair",
+        "mx_pair",
+    ]
+    # The old (incorrect) documentation claimed the code was `x<vendor id>` / `g<vendor id>`.
+    assert "x5" not in registry and "g5" not in registry and "g6" not in registry
+
+    nodes = [
+        NodeExportInput(
+            node_id=str(node.order_index),
+            part_name=node.part_name,
+            structural_path=node.structural_path,
+            locator_json=node.locator_json,
+            segments=[
+                (
+                    0,
+                    1,
+                    segment.source_text,
+                    "<x1/> ciao <g1>mondo nuovo</g1> e <g2>pagina nuova</g2>.",
+                )
+            ],
+            statuses=["translated"],
+        )
+    ]
+    summary = _reconstruct(path, nodes, settings)
+    assert summary.validation_report["segments_verified"] == 1
+    root = etree.fromstring(summary.output_bytes)
+    unit = root.find(f"{{{XLIFF_NS}}}file/{{{XLIFF_NS}}}body/{{{XLIFF_NS}}}group/"
+                     f"{{{XLIFF_NS}}}trans-unit")
+    target_text = "".join(unit.find(f"{{{XLIFF_NS}}}target").itertext())
+    # Re-emission uses the vendor ids from native_ref, not the platform counter.
+    assert target_text == "{5} ciao {6>mondo nuovo<6} e {7>pagina nuova<7}."
+    assert "{1}" not in target_text and "{2>" not in target_text
 
 
 def test_mxliff_nested_marks_are_preserved(tmp_path: Path) -> None:

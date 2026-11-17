@@ -21,6 +21,12 @@ Guarantees (each one is asserted by tests, see ``tests/integration/test_mxliff_w
 3. **Deterministic**: the same document exported twice yields identical bytes.
 4. **Fail closed**: an unknown vendor state, an unrepresentable platform status, an unknown inline
    mark or a tag-losing translation aborts the export instead of guessing.
+5. **Language integrity is enforced before anything is touched, on both paths.** Every
+   ``<file target-language="…">`` must equal the authoritative project/version target locale
+   (canonical BCP 47), a missing or invalid declaration is refused, a mixed-language package is
+   refused, and the declarations are re-verified unchanged after reconstruction
+   (``filters/mxliff/language.py``, ``MXLIFF_TARGET_LANGUAGE_MISMATCH``). The zero-change path runs
+   the same gate, so it cannot bypass validation.
 """
 
 from __future__ import annotations
@@ -49,6 +55,11 @@ from app.filters.mxliff.dialect import (
     validate_dialect_root,
 )
 from app.filters.mxliff.inline import MxInlineError, render_segment_text
+from app.filters.mxliff.language import (
+    declared_file_languages,
+    validate_export_target_languages,
+    verify_languages_unchanged,
+)
 from app.filters.mxliff.segments import (
     read_unit_state,
     status_to_confirmed,
@@ -175,9 +186,17 @@ def reconstruct_mxliff_document(
     target_locale: str,
     settings: Settings,
 ) -> DocumentExportSummary:
-    _ = target_locale
     raw = source_path.read_bytes()
     root, had_bom = _parse_source(raw, filename, settings)
+
+    # ── language integrity (before any modification, and for the no-op path too) ──
+    # The authoritative export locale is the project/source-file-version target locale supplied by
+    # the export service — never the filename and never the document's own declaration.
+    language_report = validate_export_target_languages(
+        root, filename=filename, target_locale=target_locale
+    )
+    languages_before = declared_file_languages(root)
+
     inventory_before = _unit_inventory(root, settings=settings)
     mx_before = mx_inventory(root)
 
@@ -326,6 +345,8 @@ def reconstruct_mxliff_document(
                 "preserved_metadata_verified": True,
                 "reparse_ok": True,
                 "deterministic_reserialization": True,
+                "target_language_validated": True,
+                "languages": language_report["languages"],
             },
         )
 
@@ -449,6 +470,12 @@ def reconstruct_mxliff_document(
 
     # ── post-export verification (re-parse the deliverable) ───────────────
     out_root, _ = _parse_source(out_bytes, filename, settings)
+    verify_languages_unchanged(
+        languages_before,
+        declared_file_languages(out_root),
+        filename=filename,
+        target_locale=target_locale,
+    )
     inventory_after = _unit_inventory(out_root, settings=settings)
 
     if list(inventory_after) != list(inventory_before):
@@ -598,6 +625,8 @@ def reconstruct_mxliff_document(
             "mx_attributes_preserved": mx_after["attributes"],
             "reparse_ok": True,
             "deterministic_reserialization": True,
+            "target_language_validated": True,
+            "languages": language_report["languages"],
         },
     )
 

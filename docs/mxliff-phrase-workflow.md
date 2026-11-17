@@ -158,23 +158,54 @@ statistics on re-import; we refuse to fabricate provenance).
 
 ## 4. Inline model (`filters/mxliff/inline.py`)
 
-The segment text is tokenised into the platform's canonical tagged representation:
+The segment text is tokenised into the platform's canonical tagged representation. Three distinct
+identifiers are involved and are **not** interchangeable:
+
+1. the **vendor identifier** — Phrase's own mark id, the `n` in `{n}` / `{n>…<n}` (numeric), or
+   `i` in `{i>…<i}` (letter, intrinsic formatting). This is the id `m:tunit-metadata` /
+   `m:tunit-target-metadata` and Phrase QA refer to;
+2. the **platform tag code** — the `<xN/>` / `<gN>` / `<phN>` code stored in `Segment` text and in
+   the editor. It is *not* the vendor id: codes are allocated as sequential per-family counters in
+   **first-appearance order of the source segment** (`x1, x2, …` for standalone marks, `g1, g2, …`
+   for paired marks — numeric and letter ids share the `g` counter — `ph1, ph2, …` for
+   placeholders). `{5}` therefore becomes `<x1/>`, not `<x5/>`;
+3. the **`native_ref`** recorded in the tag registry for each code, which keeps the vendor identity
+   (and, for placeholders, the exact protected text) so export can re-emit the original spelling.
 
 | MXLIFF token | platform tag | registry `native_ref` |
 |---|---|---|
-| `{n}` | `<xN/>` | `kind="mx_standalone"`, `mx_id="n"` |
-| `{n>text<n}` | `<gN>text</gN>` | `kind="mx_pair"`, `mx_id="n"` |
-| `{i>text<i}` (letter id) | `<gN>text</gN>` | `kind="mx_pair"`, `mx_id="i"`, `intrinsic=True` |
-| `{var}`, `{{var}}`, `%s`, ICU, literal `<g1>` lookalikes | `<phN/>` | `kind="placeholder"` |
+| `{n}` | `<xK/>` (K = next `x` counter) | `{"kind": "mx_standalone", "mx_id": "n", "intrinsic": false}` |
+| `{n>text<n}` | `<gK>text</gK>` (K = next `g` counter) | `{"kind": "mx_pair", "mx_id": "n", "intrinsic": false}` |
+| `{i>text<i}` (letter id) | `<gK>text</gK>` | `{"kind": "mx_pair", "mx_id": "i", "intrinsic": true}` |
+| `{var}`, `{{var}}`, `%s`, ICU, literal `<g1>` lookalikes | `<phK/>` | `{"kind": "placeholder", "raw": "<original text>"}` |
 
-* Tag codes derive deterministically from the vendor id (`x<id>`, `g<id>`), so a carried-over
-  target and a fresh import agree without a per-pass id map.
+Example (source `{1}{2>grassetto<2} e {i>Page <i}{3} con {{user}}.`):
+
+```
+tagged:  <x1/><g1>grassetto</g1> e <g2>Page </g2><x2/> con <ph1/>.
+         x1 ← vendor id 1     g1 ← vendor id 2
+         g2 ← vendor id i     x2 ← vendor id 3     ph1 ← "{{user}}"
+```
+
+How the identifiers are used, and why the indirection matters:
+
+* **Reconstruction is by `native_ref`, not by code arithmetic.** `render_segment_text` walks the
+  tagged AST and looks each code up in the registry, emitting `{mx_id}` / `{mx_id>…<mx_id}` /
+  `{i>…<i}` (or the protected raw text for a placeholder). A re-indexed platform code therefore
+  cannot change the vendor spelling in the deliverable.
+* **A carried-over target is expressed on the source's codes.** Tokenising a `<target>` passes the
+  source registry as `reuse_registry`, so the same vendor id receives the same platform code
+  regardless of target word order; a vendor id that the source does not declare fails closed
+  (`MXLIFF_UNSUPPORTED_INLINE`, reason `unknown_mark_id`) instead of inventing a tag.
+* **Order-insensitive compatibility.** Source/target comparison uses the *vendor* multiset
+  (`token_ids`, `placeholder_raws`), never the platform code numbers, so a legitimate tag
+  reordering still matches while a dropped/added/duplicated mark does not (see §5).
 * Pairing is validated with a stack: an unpaired opener, a stray closer, a crossed pair or a
   standalone use of an open id fails closed with `MXLIFF_UNSUPPORTED_INLINE` (E6 documents that the
   notation can produce sequences that do not nest; those are refused, never flattened).
-* Nested pairs are supported and preserved. Text ordering, attributes and ids are preserved.
+* Nested pairs are supported and preserved. Text ordering, attributes and vendor ids are preserved.
 * Mark *content* (`m:tunit-metadata`/`m:tunit-target-metadata`) is never regenerated; because the
-  token-id set of a translation must equal the source's, the existing metadata stays valid.
+  vendor-id set of a translation must equal the source's, the existing metadata stays valid.
 
 ## 5. Segment signatures (`filters/mxliff/signature.py`)
 
@@ -219,6 +250,33 @@ Guarantees, each asserted by the tests:
 6. `strip_cdata=False` is used when parsing (the header preview skeleton and `m:mark` contents are
    CDATA-defined XHTML payloads; re-escaping them would corrupt them).
 
+### 6.1 Export-side target-language integrity (`filters/mxliff/language.py`)
+
+Import declines to carry over shipped targets when the declared language does not match the
+project (§5). Export enforces the mirror rule, because writing translations into a document that
+declares a different language would hand Phrase a bilingual file labelled with the wrong language:
+
+| Check (runs **before** any modification, on both the no-op and the rewritten path) | Result on failure |
+|---|---|
+| The authoritative export locale (project / source-file-version `target_locale`, passed by `export_document_native`) exists | `MXLIFF_TARGET_LANGUAGE_MISMATCH`, reason `export_target_locale_missing` |
+| …is a usable BCP 47 tag | reason `export_target_locale_invalid` |
+| The document contains at least one `<file>` | reason `no_file_elements` |
+| Every `<file>` declares a `target-language` | reason `target_language_missing` |
+| Every declared value is a syntactically valid BCP 47 tag | reason `target_language_invalid` |
+| All `<file>` elements declare the *same* language (no mixed-language package) | reason `mixed_target_languages` |
+| That language equals the authoritative export locale (canonical BCP 47 via `app.domain.identifiers.canonicalize_bcp47`) | reason `target_language_mismatch` |
+
+* The authoritative locale is the **project/source-file-version** target locale; the filename and the
+  document's own declaration are never trusted as the source of truth.
+* Comparison uses the platform's single canonicalisation utility, so `it-it` (Phrase's spelling),
+  `it-IT` and `IT_it` are the same language, while `fa-AF`/`prs` remain distinct from `ps-AF`.
+* Language declarations are **never rewritten** to make validation pass; after reconstruction the
+  `source-language` / `target-language` attributes are re-read and compared with the input
+  (`EXPORT_PACKAGE_VALIDATION_FAILED`, reason `language_declaration_changed`).
+* The gate is recorded in `validation_report` (`target_language_validated: true` plus the per-file
+  `languages` inventory) so a delivery can be audited after the fact.
+* Both the byte-identical path and the rewrite path run the gate: a no-op export cannot bypass it.
+
 ## 7. Security model
 
 * Hardened XML boundary shared with every XML format: no DTD/DOCTYPE, no entity expansion, no
@@ -226,6 +284,9 @@ Guarantees, each asserted by the tests:
   cap (`max_single_xml_bytes`).
 * Per-file ceilings: `max_mxliff_trans_units` (100 000), `max_mxliff_segments` (200 000) →
   `MXLIFF_LIMIT_EXCEEDED`.
+* Export language integrity (§6.1): a missing/invalid/differing `target-language`, or a
+  mixed-language package, aborts the export with `MXLIFF_TARGET_LANGUAGE_MISMATCH` before the
+  document is modified; language declarations are re-verified unchanged afterwards.
 * Structural rejection: duplicate / missing unit ids, multiple `<source>` or `<target>`,
   `<seg-source>`, `<mrk mtype="seg">`, nested `<trans-unit>`, foreign-namespace elements inside a
   unit, memoQ constructs inside a unit, unsupported inline markup.
@@ -254,6 +315,7 @@ customer, project or vendor data).
 ```bash
 # focused
 backend/.venv/bin/python -m pytest -q backend/tests/integration/test_mxliff_workflow.py
+backend/.venv/bin/python -m pytest -q backend/tests/integration/test_mxliff_export_language_integrity.py
 backend/.venv/bin/python -m pytest -q backend/tests/security/test_mxliff_import_security.py
 # regression of the neighbouring dialects
 backend/.venv/bin/python -m pytest -q backend/tests/integration/test_mqxliff_workflow.py \
@@ -270,12 +332,14 @@ cd frontend && npm run typecheck && npm test && npm run build
 
 | Suite | Result |
 |---|---|
-| `backend/tests/integration/test_mxliff_workflow.py` | 68 passed, 0 failed, 0 skipped |
+| `backend/tests/integration/test_mxliff_workflow.py` | 69 passed, 0 failed, 0 skipped |
+| `backend/tests/integration/test_mxliff_export_language_integrity.py` | 19 passed, 0 failed, 0 skipped |
 | `backend/tests/security/test_mxliff_import_security.py` | 38 passed, 0 failed, 0 skipped |
 | `backend/tests/integration/test_mqxliff_workflow.py` (memoQ regression) | 54 passed, 0 failed, 0 skipped |
 | `backend/tests/security/test_mqxliff_import_security.py` (memoQ regression) | 36 passed, 0 failed, 0 skipped |
-| six exact format-inventory suites (e2e multiformat, IDML, Phase 3 sidecar, Phase 4 PDF/OCR, XLIFF interchange, YAML) | 55 passed, 0 failed, 0 skipped |
-| full backend suite (`backend/tests`) | **968 passed, 1 skipped** (the skip is the pre-existing optional Argos real-engine suite: `install backend[argos]`), 0 failed |
+| exact format-inventory suites (e2e multiformat, IDML, Phase 3 sidecar, Phase 4 PDF/OCR, YAML) | 45 passed, 0 failed, 0 skipped |
+| SDLXLIFF / XLIFF 1.2 / XLIFF 2.0 suites (incl. the XLIFF interchange format inventory) | 78 passed, 0 failed, 0 skipped |
+| full backend suite (`backend/tests`) | **988 passed, 1 skipped** (the skip is the pre-existing optional Argos real-engine suite: `install backend[argos]`), 0 failed |
 | PostgreSQL 16 suite (`backend/tests/postgres`) | **17 passed**, 0 failed, 0 skipped |
 | `scripts/verify_migrations.sh` | PASSED — base → `0023_mxliff_format` → base → `0023_mxliff_format` (head asserted) |
 | frontend | `npm run typecheck` clean, `npm test` **62 passed / 3 skipped** (pre-existing skips), `npm run build` OK |

@@ -179,6 +179,9 @@ class DiagnosticErrorCode(StrEnum):
     MXLIFF_UNKNOWN_STATE = "MXLIFF_UNKNOWN_STATE"
     MXLIFF_STATE_NOT_REPRESENTABLE = "MXLIFF_STATE_NOT_REPRESENTABLE"
     MXLIFF_LIMIT_EXCEEDED = "MXLIFF_LIMIT_EXCEEDED"
+    # Export-side language integrity: the deliverable's declared <file target-language="…">
+    # must equal the authoritative project/version target locale (no-op and changed exports).
+    MXLIFF_TARGET_LANGUAGE_MISMATCH = "MXLIFF_TARGET_LANGUAGE_MISMATCH"
     # Phase 5 — MT/LLM gateway
     MT_PROVIDER_NOT_CONFIGURED = "MT_PROVIDER_NOT_CONFIGURED"
     MT_PROVIDER_UNAVAILABLE = "MT_PROVIDER_UNAVAILABLE"
