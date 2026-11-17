@@ -256,35 +256,72 @@ Import declines to carry over shipped targets when the declared language does no
 project (§5). Export enforces the mirror rule, because writing translations into a document that
 declares a different language would hand Phrase a bilingual file labelled with the wrong language:
 
-| Check (runs **before** any modification, on both the no-op and the rewritten path) | Result on failure |
+| Check (runs **before** any modification, on both the no-op and the rewritten path) | Reason on failure |
 |---|---|
-| The authoritative export locale (project / source-file-version `target_locale`, passed by `export_document_native`) exists | `MXLIFF_TARGET_LANGUAGE_MISMATCH`, reason `export_target_locale_missing` |
-| …is a usable BCP 47 tag | reason `export_target_locale_invalid` |
-| The document contains at least one `<file>` | reason `no_file_elements` |
-| Every `<file>` declares a `target-language` | reason `target_language_missing` |
-| Every declared value is a well-formed BCP 47 tag (full RFC 5646 grammar, below) | reason `target_language_invalid` |
-| All `<file>` elements declare the *same* language (no mixed-language package) | reason `mixed_target_languages` |
-| That language equals the authoritative export locale (canonical BCP 47 via `app.domain.identifiers.canonicalize_bcp47`) | reason `target_language_mismatch` |
+| The authoritative export locale (project / source-file-version `target_locale`, passed by `export_document_native`) exists | `export_target_locale_missing` |
+| …has no raw structural defect and is a usable BCP 47 tag | `export_target_locale_malformed` / `_unsupported` / `_unusable` |
+| The document contains at least one `<file>` | `no_file_elements` |
+| Every `<file>` declares a `target-language` | `target_language_missing` |
+| Every declared value has no raw structural defect and is a usable BCP 47 tag | `target_language_malformed` / `_unsupported` / `_unusable` |
+| All `<file>` elements declare the *same* language (no mixed-language package) | `mixed_target_languages` |
+| That language equals the authoritative export locale (canonical BCP 47 via `app.domain.identifiers.canonicalize_bcp47`) | `target_language_mismatch` |
+
+Top-level code is always `MXLIFF_TARGET_LANGUAGE_MISMATCH` (HTTP 422). The diagnostics carry
+`bcp47_class`, `bcp47_violation` (the specific production or policy rule) and, for the file path,
+`rejected_target_languages` with one entry per offending `<file>`.
 
 * The authoritative locale is the **project/source-file-version** target locale; the filename and the
   document's own declaration are never trusted as the source of truth.
 * Comparison uses the platform's single canonicalisation utility, so `it-it` (Phrase's spelling),
   `it-IT` and `IT_it` are the same language, while `fa-AF`/`prs` remain distinct from `ps-AF`.
-* **Grammar is validated, not just normalised.** `canonicalize_bcp47` fixes case and `_`/`-`
-  separators; it does not decide well-formedness. The canonical form is therefore checked against
-  the RFC 5646 §2.1 productions — `language` (2–8 alpha) `["-" script]` (4 alpha) `["-" region]`
+* **Raw structure is checked before normalisation.** `canonicalize_bcp47` fixes case and `_`/`-`
+  separators **and drops empty subtags**, so `it-`, `-it` and `it--IT` canonicalise to `it` / `it-IT`.
+  A check made only on the canonical form therefore accepted malformed declarations (a real defect
+  in an earlier revision). The *original* value is validated first —
+  `leading_separator`, `trailing_separator`, `consecutive_separators`, `surrounding_whitespace`,
+  `internal_whitespace`, `invalid_character` — and only then normalised. The canonicalizer is
+  unchanged and remains the single normaliser; padding is **not** silently trimmed, for file
+  declarations or for the project locale.
+* **Syntax is validated, not just normalised.** After normalisation the tag is walked against the
+  RFC 5646 §2.1 productions — `language` (2–8 alpha) `["-" script]` (4 alpha) `["-" region]`
   (2 alpha / 3 digits) `*("-" variant)` (5–8 alphanum, or digit + 3 alphanum, unique)
   `*("-" extension)` (non-`x` singleton + 1+ subtags of 2–8 alphanum, unique singletons)
-  `["-" privateuse]` (`x` + 1+ subtags of 1–8 alphanum). Sequences that a permissive
-  "dash-separated chunks" pattern would accept are refused: `it-a` (empty extension), `it-12`
-  (two-digit subtag), `en-US-x` (empty private use), `de-DE-1901-1901` (duplicate variant),
-  `i-klingon` (single-letter language).
-* **Two deliberate refusals.** (a) `extlang` (`it-abc`, `zh-cmn-Hans`) is refused rather than
-  guessed: VeritasCAT ships no BCP 47 subtag registry, so a three-letter subtag in extlang position
-  cannot be verified as registered, and accepting it would also accept arbitrary junk. (b) `und`
-  (the undetermined language) is syntactically legal but cannot establish a target language, so it
-  is refused as unusable (`bcp47_violation: unusable_und`). Every refusal reports the violated
-  production in `bcp47_violation`.
+  `["-" privateuse]` (`x` + 1+ subtags of 1–8 alphanum), plus the `privateuse` and `grandfathered`
+  productions. Malformed sequences a permissive "dash-separated chunks" pattern would accept are
+  refused: `it-a` (empty extension), `it-12` (two-digit subtag), `en-US-x` (empty private use),
+  `de-DE-1901-1901` (duplicate variant), `en-a-foo-a-bar` (duplicate singleton),
+  `it-123456789` (nine-character subtag).
+
+### 6.1.1 Three refusal classes (terminology)
+
+RFC 5646 defines three productions — `langtag`, `privateuse`, `grandfathered` — and **not every
+well-formed tag identifies a target language this filter can use**. Refusals are therefore reported
+in three distinct classes (`bcp47_class`), and the diagnostic reason suffix matches the class. A
+policy refusal is never described as malformed syntax:
+
+| `bcp47_class` | Meaning | Examples | Reason suffix |
+|---|---|---|---|
+| `invalid_syntax` | Not well-formed BCP 47 | `it-`, `-it`, `it--IT`, `it-a`, `it-12`, `en-US-x`, `de-DE-1901-1901`, `x` | `_malformed` |
+| `unsupported_form` | **Well-formed** BCP 47 this filter refuses by policy | `i-klingon`, `en-GB-oed`, `zh-min-nan`, `sgn-BE-FR` (registered **grandfathered**); `zh-cmn-Hans`, `it-abc` (**extlang**) | `_unsupported` |
+| `unusable_target` | **Well-formed** BCP 47 that cannot identify one target language | `und`, `und-US`, `mul`, `zxx`, `x-private` (**private-use-only**) | `_unusable` |
+
+Why the two non-syntax refusals exist:
+
+* **grandfathered** tags are registered BCP 47 (RFC 5646 §2.2.8). They are refused rather than
+  mapped to their modern equivalents (`i-klingon` → `tlh`): the mapping is a registration detail, and
+  silently substituting a different tag in a deliverable is exactly the kind of inference this
+  filter avoids. Phrase writes modern tags.
+* **extlang** forms (`zh-cmn-Hans`, and any 3-letter subtag in extlang position, registered or not)
+  cannot be distinguished from unregistered junk without a subtag registry, which this platform does
+  not bundle. Fail closed instead of guessing; `it-abc` and `zh-cmn-Hans` are therefore reported as
+  `unverifiable_extlang` — an unsupported form, **not** a syntax error.
+* **private-use-only** (`x-private`) is valid `privateuse` syntax but declares no language.
+  `und` / `mul` / `zxx` are legal ISO 639-2 codes that likewise do not identify one language.
+
+`check_bcp47_tag()` answers the **syntax** question (all three classes above except
+`invalid_syntax` return `True`); `classify_bcp47_tag()` and `is_usable_target_language_tag()` answer
+the **usability** question. No claim of complete RFC 5646 *support* is made — the filter validates
+syntax and refuses the forms above by policy.
 * Language declarations are **never rewritten** to make validation pass; after reconstruction the
   `source-language` / `target-language` attributes are re-read and compared with the input
   (`EXPORT_PACKAGE_VALIDATION_FAILED`, reason `language_declaration_changed`).
@@ -348,13 +385,13 @@ cd frontend && npm run typecheck && npm test && npm run build
 | Suite | Result |
 |---|---|
 | `backend/tests/integration/test_mxliff_workflow.py` | 69 passed, 0 failed, 0 skipped |
-| `backend/tests/integration/test_mxliff_export_language_integrity.py` | 54 passed, 0 failed, 0 skipped |
+| `backend/tests/integration/test_mxliff_export_language_integrity.py` | 88 passed, 0 failed, 0 skipped |
 | `backend/tests/security/test_mxliff_import_security.py` | 38 passed, 0 failed, 0 skipped |
 | `backend/tests/integration/test_mqxliff_workflow.py` (memoQ regression) | 54 passed, 0 failed, 0 skipped |
 | `backend/tests/security/test_mqxliff_import_security.py` (memoQ regression) | 36 passed, 0 failed, 0 skipped |
 | exact format-inventory suites (e2e multiformat, IDML, Phase 3 sidecar, Phase 4 PDF/OCR, YAML) | 45 passed, 0 failed, 0 skipped |
 | SDLXLIFF / XLIFF 1.2 / XLIFF 2.0 suites (incl. the XLIFF interchange format inventory) | 78 passed, 0 failed, 0 skipped |
-| full backend suite (`backend/tests`) | **988 passed, 1 skipped** (the skip is the pre-existing optional Argos real-engine suite: `install backend[argos]`), 0 failed |
+| full backend suite (`backend/tests`) | **1057 passed, 1 skipped** (the skip is the pre-existing optional Argos real-engine suite: `install backend[argos]`), 0 failed |
 | PostgreSQL 16 suite (`backend/tests/postgres`) | **17 passed**, 0 failed, 0 skipped |
 | `scripts/verify_migrations.sh` | PASSED — base → `0023_mxliff_format` → base → `0023_mxliff_format` (head asserted) |
 | frontend | `npm run typecheck` clean, `npm test` **62 passed / 3 skipped** (pre-existing skips), `npm run build` OK |
@@ -371,9 +408,10 @@ cd frontend && npm run typecheck && npm test && npm run build
 * **States beyond the verified model are refused, not guessed**: unrepresentable `reviewed` on a
   `m:level="1"` file, unknown `m:confirmed` values, unknown `m:locked` values.
 * **Language tags are syntax-validated, not registry-validated.** Well-formedness follows RFC 5646
-  §2.1; subtag *registration* is not checked (no subtag registry is bundled), and `extlang`/
-  `und` are refused rather than interpreted (§6.1). A declaration can therefore be rejected for
-  being unverifiable, but never silently rewritten.
+  §2.1; subtag *registration* is not checked (no subtag registry is bundled). Grandfathered tags,
+  extlang forms, private-use-only tags and `und`/`mul`/`zxx` are **well-formed but out of scope** and
+  are refused with the matching class rather than interpreted (§6.1.1). A declaration can therefore
+  be rejected for being unsupported or unusable — never silently rewritten or "corrected".
 * **Provenance is preserved, not recomputed**: `m:score`, `m:gross-score`, `m:trans-origin`,
   `m:latest-trans-props` and `alt-trans` keep their original values on rewritten units. Phrase
   recalculates match statistics when the deliverable is imported back; we do not fabricate QPS.

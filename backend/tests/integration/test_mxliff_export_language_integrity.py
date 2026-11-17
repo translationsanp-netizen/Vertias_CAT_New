@@ -24,7 +24,15 @@ from app.config import Settings
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode
 from app.domain.identifiers import canonicalize_bcp47
 from app.filters.base import NodeExportInput
-from app.filters.mxliff.language import check_bcp47_tag, is_valid_bcp47_tag
+from app.filters.mxliff.language import (
+    BCP47_INVALID_SYNTAX,
+    BCP47_UNSUPPORTED_FORM,
+    BCP47_UNUSABLE_TARGET,
+    BCP47_VALID,
+    check_bcp47_tag,
+    classify_bcp47_tag,
+    is_usable_target_language_tag,
+)
 from app.filters.registry import (
     parse_document_package,
     reconstruct_document_package,
@@ -37,8 +45,6 @@ from tests.fixtures.mxliff_factory import (
     XLIFF_NS,
     basic_mxliff,
     invalid_target_language_mxliff,
-    it_a_target_language_mxliff,
-    it_abc_target_language_mxliff,
     missing_target_language_mxliff,
     mixed_language_files_mxliff,
     multifile_mxliff,
@@ -172,11 +178,17 @@ def test_language_comparison_is_canonical_bcp47(tmp_path: Path, settings: Settin
     """`IT_it`, `it-IT` and Phrase's lower-cased `it-it` are the same language."""
     assert canonicalize_bcp47("IT_it") == canonicalize_bcp47("it-IT") == canonicalize_bcp47("it-it")
     path = _write(tmp_path, basic_mxliff())
-    for locale in ("it-IT", "IT_it", "it-it", " it-IT "):
+    for locale in ("it-IT", "IT_it", "it-it"):
         summary = _reconstruct(
             path, _nodes(_parse(path, settings)), settings, target_locale=locale
         )
         assert summary.validation_report["target_language_validated"] is True
+
+    # Case and separator *style* are normalised; padding is not silently trimmed — an untrimmed
+    # locale is a data defect and is refused as malformed (see §3c).
+    with pytest.raises(CatDomainError) as excinfo:
+        _reconstruct(path, [], settings, target_locale=" it-IT ")
+    assert _language_error(excinfo)["reason"] == "export_target_locale_malformed"
 
 
 # ── 2. mismatched locales fail closed (both paths) ───────────────────────
@@ -242,8 +254,11 @@ def test_invalid_target_language_fails_closed(tmp_path: Path, settings: Settings
     with pytest.raises(CatDomainError) as excinfo:
         _reconstruct(path, [], settings)
     diagnostics = _language_error(excinfo)
-    assert diagnostics["reason"] == "target_language_invalid"
-    assert diagnostics["invalid_target_languages"][0]["target_language"] == "it IT!!"
+    assert diagnostics["reason"] == "target_language_malformed"
+    assert diagnostics["bcp47_class"] == BCP47_INVALID_SYNTAX
+    rejected = diagnostics["rejected_target_languages"][0]
+    assert rejected["target_language"] == "it IT!!"
+    assert rejected["bcp47_violation"] == "internal_whitespace"
 
 
 def test_missing_export_target_locale_fails_closed(tmp_path: Path, settings: Settings) -> None:
@@ -259,105 +274,218 @@ def test_invalid_export_target_locale_fails_closed(tmp_path: Path, settings: Set
     with pytest.raises(CatDomainError) as excinfo:
         _reconstruct(path, [], settings, target_locale="not a locale!")
     diagnostics = _language_error(excinfo)
-    assert diagnostics["reason"] == "export_target_locale_invalid"
+    assert diagnostics["reason"] == "export_target_locale_malformed"
+    assert diagnostics["bcp47_class"] == BCP47_INVALID_SYNTAX
 
 
-# ── 3b. strict BCP 47 grammar (not just a permissive pattern) ────────────
+# ── 3b. BCP 47 syntax classes: malformed vs unsupported vs unusable ───────
+#
+# The taxonomy is deliberately three-way (docs/mxliff-phrase-workflow.md §6.1):
+#   invalid_syntax   — not well-formed BCP 47 (bad separators, bad subtag shape, duplicates)
+#   unsupported_form — well-formed BCP 47 this filter refuses by policy (grandfathered, extlang)
+#   unusable_target  — well-formed BCP 47 that cannot identify a target language (und/mul/zxx,
+#                      private-use-only)
+# Calling the last two "malformed" would be factually wrong, so they are classified and reported
+# separately.
 
-# Tags that a naive `language[-chunk]*` pattern accepts but that are *not* well-formed BCP 47.
-MALFORMED_BUT_REGEX_ACCEPTED = [
-    ("it-a", "singleton with no extension content"),
-    ("it-abc", "unexpected three-letter subtag after a two-letter language (extlang)"),
+# Raw values a permissive `language[-chunk]*` pattern accepts and that are *not* well-formed BCP 47.
+MALFORMED_SYNTAX = [
+    ("it-", "trailing separator (the canonicalizer would drop the empty subtag)"),
+    ("-it", "leading separator"),
+    ("it--IT", "consecutive separators"),
+    ("it__IT", "consecutive underscore separators"),
+    ("it_-IT", "mixed consecutive separators"),
+    (" it-IT", "leading whitespace"),
+    ("it-IT ", "trailing whitespace"),
+    ("it IT", "internal whitespace (not a separator)"),
+    ("it-a", "extension singleton with no extension content"),
     ("it-12", "two-digit subtag (a region is 2 alpha or 3 digits)"),
-    ("it-", "trailing empty subtag"),
-    ("-it", "leading empty subtag"),
-    ("it--IT", "empty subtag between separators"),
+    ("it-123456789", "nine-character subtag (variants are 5-8)"),
     ("en-US-a", "extension singleton without extension subtags"),
     ("en-US-x", "private-use marker without private-use subtags"),
     ("de-DE-1901-1901", "duplicate variant subtag"),
     ("en-a-foo-a-bar", "duplicate extension singleton"),
-    ("it-123456789", "nine-character subtag (variants are 5-8)"),
-    ("zh-cmn-Hans", "unverifiable extlang subtag"),
-    ("i-klingon", "single-letter language subtag"),
-    ("x-private", "private use without a language subtag"),
+    ("i-klingon-oed", "grandfathered tag with an extra subtag"),
+    ("x", "private-use marker alone"),
+]
+
+# Well-formed BCP 47 that this filter refuses by policy — NOT malformed.
+UNSUPPORTED_FORMS = [
+    ("i-klingon", "registered irregular grandfathered tag"),
+    ("en-GB-oed", "registered irregular grandfathered tag"),
+    ("zh-min-nan", "registered regular grandfathered tag"),
+    ("sgn-BE-FR", "registered irregular grandfathered tag (sign language)"),
+    ("zh-cmn-Hans", "registered extlang form; extlang registration cannot be verified here"),
+    ("it-abc", "extlang-shaped subtag; unverifiable without a subtag registry"),
+]
+
+# Well-formed BCP 47 that cannot identify one target language.
+UNUSABLE_TARGETS = [
+    ("und", "undetermined language code"),
+    ("und-US", "undetermined language with a region"),
+    ("mul", "multiple-languages code"),
+    ("zxx", "no-linguistic-content code"),
+    ("x-private", "private-use-only tag"),
+]
+
+USABLE_TAGS = [
+    "it-IT", "it-it", "IT_it", "en-US", "es-419", "zh-Hans-CN", "sr-Latn-RS", "de-CH-1901",
+    "ca-valencia", "fa-AF", "prs", "fil-PH", "yue", "nb-NO", "it-1234", "en-US-x-private",
+    "de-DE-u-co-phonebk", "sl-rozaj-biske",
 ]
 
 
-@pytest.mark.parametrize(
-    "tag", ["it-IT", "it-it", "IT_it", "en-US", "es-419", "zh-Hans-CN", "sr-Latn-RS",
-            "de-CH-1901", "ca-valencia", "fa-AF", "prs", "en-US-x-private", "fil-PH", "yue"],
-)
-def test_well_formed_bcp47_tags_are_accepted(tag: str) -> None:
-    assert is_valid_bcp47_tag(canonicalize_bcp47(tag)) is True
+@pytest.mark.parametrize("tag", USABLE_TAGS)
+def test_usable_tags_are_accepted(tag: str) -> None:
+    assert check_bcp47_tag(tag)[0] is True
+    assert classify_bcp47_tag(tag)[0] == BCP47_VALID
+    assert is_usable_target_language_tag(tag) is True
 
 
-@pytest.mark.parametrize(
-    ("tag", "why"), MALFORMED_BUT_REGEX_ACCEPTED, ids=[item[0] for item in MALFORMED_BUT_REGEX_ACCEPTED]
-)
-def test_malformed_but_regex_accepted_tags_are_rejected(tag: str, why: str) -> None:
-    """A permissive pattern (`^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$`) lets these through; the
-    grammar walker must not."""
-    ok, reason, detail = check_bcp47_tag(tag)
-    assert ok is False, f"{tag!r} ({why}) must not be accepted"
-    assert reason
+@pytest.mark.parametrize(("tag", "why"), MALFORMED_SYNTAX, ids=[i[0] for i in MALFORMED_SYNTAX])
+def test_malformed_syntax_is_classified_as_invalid_syntax(tag: str, why: str) -> None:
+    cls, violation, detail = classify_bcp47_tag(tag)
+    assert cls == BCP47_INVALID_SYNTAX, f"{tag!r} ({why}) must be malformed syntax"
+    assert check_bcp47_tag(tag)[0] is False
+    assert violation
     assert isinstance(detail, dict)
 
 
-# `und` is *syntactically* a legal BCP 47 tag (the undetermined language), so it is rejected one
-# layer up — as a declaration that cannot establish a target language — rather than as malformed.
-def test_undetermined_language_is_refused_as_unusable(
-    tmp_path: Path, settings: Settings
+@pytest.mark.parametrize(("tag", "why"), UNSUPPORTED_FORMS, ids=[i[0] for i in UNSUPPORTED_FORMS])
+def test_valid_but_unsupported_forms_are_classified_not_called_malformed(
+    tag: str, why: str
 ) -> None:
-    assert check_bcp47_tag("und")[0] is True  # grammar-valid …
-    path = _write(tmp_path, invalid_target_language_mxliff("und"), "und.mxliff")
+    """Grandfathered tags and extlang forms are *valid* BCP 47 — refused by policy, not malformed."""
+    cls, violation, _detail = classify_bcp47_tag(tag)
+    assert cls == BCP47_UNSUPPORTED_FORM, f"{tag!r} ({why})"
+    assert violation in {"grandfathered_tag", "unverifiable_extlang"}
+    # Syntax-wise these ARE well-formed; only usability is refused.
+    assert check_bcp47_tag(tag)[0] is True
+    assert is_usable_target_language_tag(tag) is False
+
+
+@pytest.mark.parametrize(("tag", "why"), UNUSABLE_TARGETS, ids=[i[0] for i in UNUSABLE_TARGETS])
+def test_valid_but_unusable_targets_are_classified_separately(tag: str, why: str) -> None:
+    cls, violation, _detail = classify_bcp47_tag(tag)
+    assert cls == BCP47_UNUSABLE_TARGET, f"{tag!r} ({why})"
+    assert violation in {"non_identifying_language", "private_use_only"}
+    assert check_bcp47_tag(tag)[0] is True
+    assert is_usable_target_language_tag(tag) is False
+
+
+# ── 3c. the export gate itself: separator defects that the *canonicalizer* hides ──
+#
+# Regression for the review finding: `canonicalize_bcp47` drops empty subtags, so `it-`, `-it` and
+# `it--IT` become `it`/`it-IT` and previously PASSED the export gate. These tests go through
+# `validate_export_target_languages` (via the real registry entry point), not just the tag helper.
+
+SEPARATOR_DEFECTS = ["it-", "-it", "it--IT", "it__IT", "it_-IT"]
+
+
+@pytest.mark.parametrize("value", SEPARATOR_DEFECTS)
+def test_export_gate_rejects_separator_defect_in_file_declaration(
+    tmp_path: Path, settings: Settings, value: str
+) -> None:
+    path = _write(tmp_path, invalid_target_language_mxliff(value), "sep.mxliff")
     with pytest.raises(CatDomainError) as excinfo:
         _reconstruct(path, [], settings)
     diagnostics = _language_error(excinfo)
-    assert diagnostics["reason"] == "target_language_invalid"
-    assert diagnostics["invalid_target_languages"][0]["bcp47_violation"] == "unusable_und"
+    assert diagnostics["reason"] == "target_language_malformed"
+    assert diagnostics["bcp47_class"] == BCP47_INVALID_SYNTAX
+    assert diagnostics["bcp47_violation"] in {
+        "trailing_separator",
+        "leading_separator",
+        "consecutive_separators",
+    }
+    entry = diagnostics["rejected_target_languages"][0]
+    assert entry["target_language"] == value
+    assert entry["bcp47_class"] == BCP47_INVALID_SYNTAX
+
+
+@pytest.mark.parametrize("value", SEPARATOR_DEFECTS)
+def test_export_gate_rejects_separator_defect_in_authoritative_locale(
+    tmp_path: Path, settings: Settings, value: str
+) -> None:
+    path = _write(tmp_path, basic_mxliff())
+    with pytest.raises(CatDomainError) as excinfo:
+        _reconstruct(path, [], settings, target_locale=value)
+    diagnostics = _language_error(excinfo)
+    assert diagnostics["reason"] == "export_target_locale_malformed"
+    assert diagnostics["bcp47_class"] == BCP47_INVALID_SYNTAX
+    assert diagnostics["bcp47_violation"] in {
+        "trailing_separator",
+        "leading_separator",
+        "consecutive_separators",
+    }
+
+
+@pytest.mark.parametrize("value", SEPARATOR_DEFECTS)
+def test_separator_defect_is_rejected_on_the_no_op_path_too(
+    tmp_path: Path, settings: Settings, value: str
+) -> None:
+    """Even with nothing to translate (byte-identical path), the gate must refuse."""
+    payload = (
+        basic_mxliff()
+        .replace('target-language="it-it"', f'target-language="{value}"')
+    )
+    path = _write(tmp_path, payload, "sep_noop.mxliff")
+    before = path.read_bytes()
+    with pytest.raises(CatDomainError) as excinfo:
+        _reconstruct(path, [], settings)
+    assert _language_error(excinfo)["reason"] == "target_language_malformed"
+    assert path.read_bytes() == before
 
 
 @pytest.mark.parametrize(
-    ("name", "payload"),
+    ("value", "expected_reason", "expected_class", "expected_violation"),
     [
-        ("singleton.mxliff", it_a_target_language_mxliff()),
-        ("extlang.mxliff", it_abc_target_language_mxliff()),
+        ("i-klingon", "target_language_unsupported", BCP47_UNSUPPORTED_FORM, "grandfathered_tag"),
+        (
+            "zh-cmn-Hans",
+            "target_language_unsupported",
+            BCP47_UNSUPPORTED_FORM,
+            "unverifiable_extlang",
+        ),
+        ("x-private", "target_language_unusable", BCP47_UNUSABLE_TARGET, "private_use_only"),
+        ("und", "target_language_unusable", BCP47_UNUSABLE_TARGET, "non_identifying_language"),
     ],
-    ids=["it-a", "it-abc"],
 )
-def test_exports_refuse_malformed_but_regex_accepted_file_declarations(
-    tmp_path: Path, settings: Settings, name: str, payload: str
+def test_export_gate_reason_matches_the_class(
+    tmp_path: Path,
+    settings: Settings,
+    value: str,
+    expected_reason: str,
+    expected_class: str,
+    expected_violation: str,
 ) -> None:
-    """Regression for the reviewer finding: `it-a` / `it-abc` must be refused, not exported."""
-    path = _write(tmp_path, payload, name)
+    """A valid-but-refused tag must never be reported as malformed syntax."""
+    path = _write(tmp_path, invalid_target_language_mxliff(value), "cls.mxliff")
     with pytest.raises(CatDomainError) as excinfo:
         _reconstruct(path, [], settings)
     diagnostics = _language_error(excinfo)
-    assert diagnostics["reason"] == "target_language_invalid"
-    entry = diagnostics["invalid_target_languages"][0]
-    assert entry["target_language"] in {"it-a", "it-abc"}
-    assert entry["bcp47_violation"] in {
-        "empty_extension",
-        "unexpected_subtag",
-        "unverifiable_extlang",
-    }
-    assert "BCP 47" in excinfo.value.message
+    assert diagnostics["reason"] == expected_reason
+    assert diagnostics["bcp47_class"] == expected_class
+    assert diagnostics["bcp47_violation"] == expected_violation
+    assert "malformed BCP 47 syntax" not in excinfo.value.message
 
 
-@pytest.mark.parametrize("tag", ["it-a", "it-abc", "und"])
-def test_exports_refuse_malformed_authoritative_project_locale(
-    tmp_path: Path, settings: Settings, tag: str
+@pytest.mark.parametrize(
+    ("tag", "expected_reason", "expected_class"),
+    [
+        ("it-", "export_target_locale_malformed", BCP47_INVALID_SYNTAX),
+        ("i-klingon", "export_target_locale_unsupported", BCP47_UNSUPPORTED_FORM),
+        ("und", "export_target_locale_unusable", BCP47_UNUSABLE_TARGET),
+    ],
+)
+def test_export_gate_classifies_the_authoritative_locale(
+    tmp_path: Path, settings: Settings, tag: str, expected_reason: str, expected_class: str
 ) -> None:
     path = _write(tmp_path, basic_mxliff())
     with pytest.raises(CatDomainError) as excinfo:
         _reconstruct(path, [], settings, target_locale=tag)
     diagnostics = _language_error(excinfo)
-    assert diagnostics["reason"] == "export_target_locale_invalid"
-    assert diagnostics["bcp47_violation"] in {
-        "empty_extension",
-        "unexpected_subtag",
-        "unusable_und",
-    }
+    assert diagnostics["reason"] == expected_reason
+    assert diagnostics["bcp47_class"] == expected_class
 
 
 def test_script_and_region_declarations_export_successfully(
