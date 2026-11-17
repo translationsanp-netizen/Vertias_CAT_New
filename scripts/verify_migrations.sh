@@ -5,9 +5,12 @@
 #
 # The chain is asserted against the *expected head revision* so a stale step name or a
 # migration that silently stops short can never be reported as verified. The live
-# PostgreSQL 16 equivalent (including the 0020/0021/0022/0023 downgrade guards) is
+# PostgreSQL 16 equivalent (including the 0020/0021/0022/0023/0024 downgrade guards) is
 # `backend/tests/postgres/test_postgresql16_security_and_migrations.py`, which the
-# "PostgreSQL 16 migration chain (0001 -> 0024_txlf_format)" CI step runs.
+# "PostgreSQL 16 migration chain (0001 -> 0024_txlf_format)" CI step runs and
+# `scripts/verify_pg16_migrations.py` re-checks from its JUnit report (that checker requires
+# the 0020/0021/0022/0023/0024 migration tests to be present, executed and passing).
+# Head here is 0024_txlf_format (Wordfast TXLF delivery format).
 # ==============================================================================
 set -euo pipefail
 

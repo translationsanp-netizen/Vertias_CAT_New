@@ -1,10 +1,10 @@
 """Live PostgreSQL 16 Security, Authorization, Transaction, and Migration Suite (P0-A §6).
 
-Executes real SQL queries, Alembic migrations (`0001..0008`), PostgreSQL CHECK / FK
-constraints, `SELECT ... FOR UPDATE` row-locking / rollback semantics, RBAC enforcement,
-correlated `EXISTS` assignment-isolation subqueries, cross-tenant FK / notification
-scoping, and `review-action` watermark invalidation + delivery immutability against a
-live PostgreSQL 16 server (`postgresql+psycopg`).
+Executes real SQL queries, Alembic migrations (`0001..0024`, head `0024_txlf_format`),
+PostgreSQL CHECK / FK constraints, `SELECT ... FOR UPDATE` row-locking / rollback semantics,
+RBAC enforcement, correlated `EXISTS` assignment-isolation subqueries, cross-tenant FK /
+notification scoping, and `review-action` watermark invalidation + delivery immutability
+against a live PostgreSQL 16 server (`postgresql+psycopg`).
 
 Connection resolution:
 1. If `TMU_CAT_TEST_POSTGRES_URL` is set (e.g., GitHub Actions `postgres:16-alpine`
@@ -164,11 +164,12 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     pg16_admin_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify Alembic 0001..0008 upgrade -> downgrade base -> upgrade head and native PG16 constraints."""
+    """Verify Alembic 0001..0024 (head `0024_txlf_format`) upgrade -> downgrade base ->
+    upgrade head and native PG16 constraints."""
     pg_url = _create_isolated_pg_database(pg16_admin_url, "p0a_mig")
     cfg = _alembic_cfg(pg_url, monkeypatch)
 
-    # 1. Forward upgrade base -> head (0008)
+    # 1. Forward upgrade base -> head (0024_txlf_format)
     command.upgrade(cfg, "head")
 
     engine = create_engine(pg_url, future=True)

@@ -66,13 +66,12 @@ jobs:
           fi
 
       # Live PostgreSQL 16 chain, explicit about the head revision: the full suite above
-      # includes tests/postgres, and this step makes the 0020 evidence a named, reported
-      # result instead of being buried in the aggregate run. It covers the 0019 -> 0020
-      # 0020 -> 0021 -> 0022 upgrades, the `sdlxliff`/`xliff2`/`mqxliff` delivery constraints, and all
-      # downgrade guards.
-      - name: PostgreSQL 16 migration chain (0001 -> 0023_mxliff_format)
-        env:
-          EXPECTED_HEAD: "0023_mxliff_format"
+      # includes tests/postgres, and this step makes the 0020 -> 0024 migration evidence a named,
+      # reported result instead of being buried in the aggregate run. It covers the
+      # 0020 -> 0021 -> 0022 -> 0023 -> 0024 upgrades, the
+      # `sdlxliff`/`xliff2`/`mqxliff`/`mxliff`/`txlf` delivery constraints, and all downgrade
+      # guards (0024 = `0024_txlf_format`, the current head).
+      - name: PostgreSQL 16 migration chain (0001 -> 0024_txlf_format)
         run: |
           cd backend
           ./.venv/bin/pytest -v tests/postgres/test_postgresql16_security_and_migrations.py \
@@ -80,7 +79,9 @@ jobs:
           cd ..
           python3 scripts/verify_pg16_migrations.py /tmp/pg16-migrations.xml
 
-      - name: Verify reversible migration chain (0023_mxliff_format head)
+      - name: Verify reversible migration chain (0024_txlf_format head)
+        env:
+          EXPECTED_HEAD: "0024_txlf_format"
         run: ./scripts/verify_migrations.sh
 
   frontend-mt-gateway:
