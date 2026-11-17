@@ -238,7 +238,8 @@ export type NativeDocumentFormat =
   | "mqxliff"
   | "mxliff"
   | "txlf"
-  | "xliff2";
+  | "xliff2"
+  | "xliff21";
 
 export type PdfExtractionMode = "auto" | "native" | "ocr" | "hybrid";
 export type PdfExtractionProvenance = "native" | "ocr" | "hybrid" | "unreadable";
@@ -253,7 +254,13 @@ export function resolveFormatExtension(
   const cleanFmt = (format || "").trim().toLowerCase();
   const lowerName = (filename || "").trim().toLowerCase();
 
-  if (cleanFmt === "xliff12" || cleanFmt === "xliff" || cleanFmt === "xliff2") return ".xlf";
+  if (
+    cleanFmt === "xliff12" ||
+    cleanFmt === "xliff" ||
+    cleanFmt === "xliff2" ||
+    cleanFmt === "xliff21"
+  )
+    return ".xlf";
   if (cleanFmt === "pdf" || cleanFmt === "pdf_translated_docx") return ".docx";
   if (cleanFmt === "xlsx") return ".xlsx";
   if (cleanFmt === "pptx") return ".pptx";
@@ -341,6 +348,8 @@ export function formatExportFormatLabel(format: string): string {
       return "Wordfast TXLF (.txlf)";
     case "xliff2":
       return "XLIFF 2.0 (.xlf)";
+    case "xliff21":
+      return "XLIFF 2.1 (.xlf)";
     case "xliff12":
       return "XLIFF 1.2 (.xlf)";
     default:

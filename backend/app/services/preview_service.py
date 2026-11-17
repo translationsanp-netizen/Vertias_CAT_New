@@ -246,6 +246,15 @@ def build_verified_document_preview(
             "page-layout document: there is no visual page geometry to render, and optional "
             "XLIFF 2.0 modules are shown as preserved-but-not-interpreted."
         ),
+        "xliff21": (
+            "Tier 1 — Verified XLIFF 2.1 Bilingual Preview: Renders XLIFF 2.1 "
+            "<file>/<group>/<unit>/<segment>/<ignorable> structure, per-segment sources, "
+            "targets and core inline codes (cp, ph, pc, sc/ec, mrk, sm/em) from the "
+            "SHA-256-verified file. XLIFF 2.1 is a bilingual interchange container, not a "
+            "page-layout document: there is no visual page geometry to render. The ITS "
+            "Module and the Change Tracking extension are validated and preserved but shown "
+            "as preserved-not-interpreted."
+        ),
         "po": (
             "Tier 1 — Verified Gettext Catalog Preview: Renders msgctxt/msgid identity, "
             "translator and extracted comments, source references, fuzzy/obsolete flags, "

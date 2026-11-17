@@ -292,6 +292,26 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, dict[str, Any]] = {
             "XLIFF 2.0 imports use the hardened XML boundary (XXE/DTD/entity/depth/size guards) plus duplicate-id, invalid-reference and inline-structure rejection.",
         ],
     },
+    "xliff21": {
+        "format": "xliff21",
+        "support_status": "unsupported",
+        "supported": False,
+        "canonical_extension": ".xlf",
+        "pdf_export_filter": None,
+        "adapter_id": None,
+        "fidelity_tier": None,
+        "fidelity_label": "Unsupported for Tier-2 Visual Rendering (Tier-1 Structural Preview Active)",
+        "honest_explanation": (
+            "XLIFF 2.1 is a bilingual interchange container (units, segments, ignorables, "
+            "inline codes, optional ITS/Change Tracking structures), not a paginated "
+            "page-layout document. LibreOffice cannot render meaningful pages from it, so no "
+            "page preview is fabricated; use Tier-1 Structural Preview to inspect units, "
+            "segments, state/subState and preserved inline codes."
+        ),
+        "security_notes": [
+            "XLIFF 2.1 imports use the hardened XML boundary (XXE/DTD/entity/depth/size guards) plus exact-version dispatch, ITS/Change Tracking structure validation, duplicate-id, invalid-reference and inline-structure rejection.",
+        ],
+    },
     "po": {
         "format": "po",
         "support_status": "unsupported",

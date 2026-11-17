@@ -1,6 +1,6 @@
 # PostgreSQL 16 Verification and CI Guide (P0-A §6)
 
-This document describes how VeritasCAT (`TMU CAT Platform`) verifies relational schema migrations (`0001`–`0008`), native PostgreSQL constraints, transaction/locking behavior, P0-A RBAC authorization queries, project/document assignment isolation, cross-tenant FK validation, and delivery immutability against **PostgreSQL 16**, while keeping the fast SQLite regression suite intact.
+This document describes how VeritasCAT (`TMU CAT Platform`) verifies relational schema migrations (`0001`–`0025`, head `0025_xliff21_format`), native PostgreSQL constraints, transaction/locking behavior, P0-A RBAC authorization queries, project/document assignment isolation, cross-tenant FK validation, and delivery immutability against **PostgreSQL 16**, while keeping the fast SQLite regression suite intact.
 
 ---
 
@@ -9,7 +9,7 @@ This document describes how VeritasCAT (`TMU CAT Platform`) verifies relational 
 | Suite | Location | Engine | What It Exercises |
 | --- | --- | --- | --- |
 | Default Unit / Integration / Security / Fidelity / E2E Suite | `backend/tests/{unit,security,integration,fidelity,concurrency,performance,e2e}` | SQLite (`sqlite3` with `PRAGMA foreign_keys=ON`) | All 79 unit, DOCX round-trip fidelity, SRX/BCP-47, QA, concurrency, P0-A RBAC/isolation/governance, and full lifecycle tests |
-| Live PostgreSQL 16 Suite | `backend/tests/postgres/test_postgresql16_security_and_migrations.py` | **PostgreSQL 16** (`postgresql+psycopg` via `psycopg 3.x`) | Real PostgreSQL 16 DDL (`0001..0024`, head `0024_txlf_format`: `upgrade head` -> `downgrade base` -> `upgrade head`), native `CHECK` (`ck_users_role` including `platform_admin`) & `FOREIGN KEY` constraints, correlated `EXISTS` assignment-isolation subqueries, `SELECT ... FOR UPDATE` row locking & rollback recovery, cross-tenant FK & notification isolation, and `review-action` approval watermark invalidation + delivery immutability |
+| Live PostgreSQL 16 Suite | `backend/tests/postgres/test_postgresql16_security_and_migrations.py` | **PostgreSQL 16** (`postgresql+psycopg` via `psycopg 3.x`) | Real PostgreSQL 16 DDL (`0001..0025`, head `0025_xliff21_format`: `upgrade head` -> `downgrade base` -> `upgrade head`), the per-revision constraint/downgrade-guard cases for `0020`–`0025` (SDLXLIFF, XLIFF 2.0, memoQ MQXLIFF, Phrase MXLIFF, Wordfast TXLF, OASIS XLIFF 2.1), native `CHECK` (`ck_users_role` including `platform_admin`) & `FOREIGN KEY` constraints, correlated `EXISTS` assignment-isolation subqueries, `SELECT ... FOR UPDATE` row locking & rollback recovery, cross-tenant FK & notification isolation, and `review-action` approval watermark invalidation + delivery immutability |
 
 ---
 

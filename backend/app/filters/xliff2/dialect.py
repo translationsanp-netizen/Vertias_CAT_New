@@ -256,21 +256,25 @@ def validate_root(root: etree._Element, filename: str) -> str:
 
     version = str(root.get("version") or "").strip()
     if version != XLIFF2_VERSION:
+        # The 2.0 profile accepts "2.0" *exactly*. XLIFF 2.1 is supported by its own
+        # version-dispatched profile (same core namespace, different declared version), so the
+        # message names both supported versions without ever treating 2.1 as 2.0 content.
         raise _error(
             DiagnosticErrorCode.XLIFF2_VERSION_UNSUPPORTED,
             (
-                f"XLIFF version '{version or 'unknown'}' in '{filename}' is not supported; "
-                "this filter implements OASIS XLIFF 2.0 only (XLIFF 2.1/2.2 and other "
-                "versions are rejected rather than partially interpreted)."
+                f"XLIFF version '{version or 'unknown'}' in '{filename}' is not supported by "
+                'the XLIFF 2.0 profile, which requires version="2.0" exactly. XLIFF 2.1 '
+                "(version=\"2.1\") has its own profile; XLIFF 2.2 and other versions are "
+                "rejected rather than partially interpreted."
             ),
             recovery_hint=(
-                'Re-export the document as XLIFF 2.0 (version="2.0" in the OASIS 2.0 '
-                "namespace) or as XLIFF 1.2."
+                'Re-export the document as XLIFF 2.0 (version="2.0"), as XLIFF 2.1 '
+                '(version="2.1") or as XLIFF 1.2.'
             ),
             diagnostics={
                 "filename": filename,
                 "xliff_version": version,
-                "supported_versions": [XLIFF2_VERSION],
+                "supported_versions": [XLIFF2_VERSION, "2.1"],
             },
         )
 

@@ -44,7 +44,7 @@ jobs:
           cd backend && ./.venv/bin/pytest -q \
             tests/integration/test_phase3_visual_rendering_sidecar.py
 
-      - name: Verify reversible migration chain (0024_txlf_format head)
+      - name: Verify reversible migration chain (0025_xliff21_format head)
         env:
-          EXPECTED_HEAD: "0024_txlf_format"
+          EXPECTED_HEAD: "0025_xliff21_format"
         run: ./scripts/verify_migrations.sh

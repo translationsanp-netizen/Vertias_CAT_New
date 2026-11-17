@@ -561,8 +561,16 @@ def wrong_namespace_xliff2() -> bytes:
 
 
 def wrong_version_xliff2() -> bytes:
+    """A 2.1 document reaching the 2.0 fixture module (dispatch/refusal tests)."""
     return build_xliff2(
         file_xml(unit_xml(segment_xml("Wrong version text.", sid="s1"))), version="2.1"
+    )
+
+
+def unsupported_version_22_xliff2() -> bytes:
+    """``version="2.2"`` in the 2.0 core namespace: out of scope for both 2.x profiles."""
+    return build_xliff2(
+        file_xml(unit_xml(segment_xml("Version 2.2 text.", sid="s1"))), version="2.2"
     )
 
 

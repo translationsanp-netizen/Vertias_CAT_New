@@ -388,6 +388,7 @@ def test_idml_multiformat_regressions_still_pass(tmp_path: Path) -> None:
     assert set(SUPPORTED_DOCUMENT_FORMATS) == {
         "docx", "xlsx", "pptx", "html", "xml", "md", "json", "pdf", "idml", "xliff",
         "yaml", "po", "pot", "resx", "sdlxliff", "mqxliff", "mxliff", "txlf", "xliff2",
+        "xliff21",
     }
     assert EXTENSION_TO_FORMAT[".idml"] == "idml"
     for ext in (".docx", ".xlsx", ".pptx", ".html", ".xml", ".md", ".json", ".pdf"):

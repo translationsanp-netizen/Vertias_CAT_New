@@ -57,10 +57,10 @@ from app.filters.xliff2.dialect import (
     namespace_of,
     qname,
     unit_key_for,
-    validate_root,
     validate_unit_target_orders,
 )
 from app.filters.xliff2.inline import InlineExtractor, write_inline
+from app.filters.xliff2.profile import PROFILE_20, Xliff2xProfile
 from app.filters.xliff2.signature import diff_structures, document_inventory
 from app.security.archive_guard import safe_xml_fromstring
 
@@ -87,7 +87,11 @@ def _reconstruct_error(message: str, **diagnostics: Any) -> CatDomainError:
 
 
 def _read_source(
-    source_path: Path, filename: str, settings: Settings
+    source_path: Path,
+    filename: str,
+    settings: Settings,
+    *,
+    profile: Xliff2xProfile = PROFILE_20,
 ) -> tuple[bytes, etree._Element]:
     """Return the raw source bytes (BOM included) and the parsed, validated root."""
     raw = source_path.read_bytes()
@@ -100,7 +104,7 @@ def _read_source(
         max_bytes=settings.max_single_xml_bytes,
         max_depth=settings.max_xml_depth,
     )
-    validate_root(root, filename)
+    profile.validate_root(root, filename)
     return raw, root
 
 
@@ -166,11 +170,28 @@ def reconstruct_xliff2_document(
     filename: str,
     target_locale: str,
     settings: Settings,
+    profile: Xliff2xProfile = PROFILE_20,
 ) -> DocumentExportSummary:
-    """Rewrite only changed ``<target>`` elements of the uploaded XLIFF 2.0 document."""
-    _ = target_locale
-    raw, root = _read_source(source_path, filename, settings)
+    """Rewrite only changed ``<target>`` elements of the uploaded XLIFF 2.x document.
 
+    ``profile`` selects the exact-version root validator and the format identity; the 2.0
+    profile is the default, so the merged 2.0 export behaviour is untouched.
+    """
+    _ = target_locale
+    raw, root = _read_source(source_path, filename, settings, profile=profile)
+    if profile.validate_document is not None:
+        # Re-validate the 2.1-only document constraints on the skeleton we are about to
+        # rewrite (ITS structure, trgLang-iff-targets, xml:lang agreement). A skeleton that
+        # is no longer a valid 2.1 document is refused instead of being rewritten.
+        profile.validate_document(
+            root,
+            filename=filename,
+            settings=settings,
+            stats={},
+            warnings=[],
+            project_src="",
+            project_tgt=None,
+        )
     nodes_by_key: dict[str, NodeExportInput] = {}
     for node in export_nodes:
         locator = node.locator_json or {}
@@ -259,11 +280,30 @@ def reconstruct_xliff2_document(
                 rewritten[key] = target_tagged
                 expected_targets[key] = (target_tagged, registry)
 
+    # §4.2.2.1: ``trgLang`` is REQUIRED as soon as a ``<target>`` exists. A zero-change
+    # export of a target-less document is a byte copy of what the customer sent and is
+    # therefore allowed; *creating* (or rewriting) a target is not.
+    if (
+        rewritten
+        and profile.requires_target_language_for_export
+        and not str(root.get("trgLang") or "").strip()
+    ):
+        raise _reconstruct_error(
+            (
+                f"{profile.label} document '{filename}' declares no trgLang. §4.2.2.1 "
+                "requires trgLang as soon as a <target> exists, so writing translations "
+                "would produce a non-conformant deliverable; the export was refused."
+            ),
+            filename=filename,
+            missing_attribute="trgLang",
+            written_targets=len(rewritten),
+        )
+
     if not rewritten:
         return DocumentExportSummary(
             output_bytes=raw,
-            export_format="xliff2",
-            media_type=FORMAT_MEDIA_TYPES["xliff2"],
+            export_format=profile.format_id,
+            media_type=FORMAT_MEDIA_TYPES[profile.format_id],
             canonical_extension=".xlf",
             modified_parts=[],
             reconstructed_nodes=0,
@@ -272,6 +312,7 @@ def reconstruct_xliff2_document(
                 "no_op_byte_identical": True,
                 "xliff_version": str(root.get("version") or ""),
                 "xliff_namespace": XLIFF2_NS,
+                "xliff_profile": profile.version,
                 "files": len(files),
                 "units_total": units_total,
                 "protected_units_untouched": protected_units,
@@ -290,12 +331,13 @@ def reconstruct_xliff2_document(
         expected_inventory=document_inventory(root),
         expected_targets=expected_targets,
         rewritten_count=len(rewritten),
+        profile=profile,
     )
 
     return DocumentExportSummary(
         output_bytes=out_bytes,
-        export_format="xliff2",
-        media_type=FORMAT_MEDIA_TYPES["xliff2"],
+        export_format=profile.format_id,
+        media_type=FORMAT_MEDIA_TYPES[profile.format_id],
         canonical_extension=".xlf",
         modified_parts=[filename],
         reconstructed_nodes=len(rewritten),
@@ -305,6 +347,7 @@ def reconstruct_xliff2_document(
             "changed_export_byte_identical": False,  # never claimed: skeleton-preserving, not byte-copy
             "xliff_version": str(root.get("version") or ""),
             "xliff_namespace": XLIFF2_NS,
+            "xliff_profile": profile.version,
             "files": len(files),
             "units_total": units_total,
             "protected_units_untouched": protected_units,
@@ -377,6 +420,7 @@ def _validate_export(
     expected_inventory: dict[str, Any],
     expected_targets: dict[str, tuple[str, dict[str, Any]]],
     rewritten_count: int,
+    profile: Xliff2xProfile = PROFILE_20,
 ) -> None:
     """Re-parse the output and prove the skeleton and the new targets are exactly right."""
     out_root = safe_xml_fromstring(
@@ -385,14 +429,25 @@ def _validate_export(
         max_bytes=settings.max_single_xml_bytes,
         max_depth=settings.max_xml_depth,
     )
-    validate_root(out_root, filename)
+    profile.validate_root(out_root, filename)
+    if profile.validate_document is not None:
+        # Fail closed if the rewrite broke a 2.1-only document constraint.
+        profile.validate_document(
+            out_root,
+            filename=filename,
+            settings=settings,
+            stats={},
+            warnings=[],
+            project_src="",
+            project_tgt=None,
+        )
     actual_inventory = document_inventory(out_root)
     differences = diff_structures(expected_inventory, actual_inventory)
     if differences:
         raise CatDomainError(
             DiagnosticErrorCode.EXPORT_PACKAGE_VALIDATION_FAILED,
             (
-                "Exported XLIFF 2.0 document no longer matches the source skeleton "
+                f"Exported {profile.label} document no longer matches the source skeleton "
                 f"({len(differences)} structural difference(s))."
             ),
             stage=ProcessingStage.PACKAGE_VALIDATE,
@@ -412,7 +467,7 @@ def _validate_export(
         if unit_el is None:
             raise CatDomainError(
                 DiagnosticErrorCode.EXPORT_PACKAGE_VALIDATION_FAILED,
-                f"Exported XLIFF 2.0 document lost unit '{unit_key}'.",
+                f"Exported {profile.label} document lost unit '{unit_key}'.",
                 stage=ProcessingStage.PACKAGE_VALIDATE,
                 diagnostics={"unit_key": unit_key},
             )
@@ -421,7 +476,7 @@ def _validate_export(
         if segment_el is None:
             raise CatDomainError(
                 DiagnosticErrorCode.EXPORT_PACKAGE_VALIDATION_FAILED,
-                f"Exported XLIFF 2.0 document lost segment #{ordinal_text} of '{unit_key}'.",
+                f"Exported {profile.label} document lost segment #{ordinal_text} of '{unit_key}'.",
                 stage=ProcessingStage.PACKAGE_VALIDATE,
                 diagnostics={"unit_key": unit_key, "ordinal_in_node": ordinal_text},
             )
@@ -429,7 +484,7 @@ def _validate_export(
         if target_el is None:
             raise CatDomainError(
                 DiagnosticErrorCode.EXPORT_PACKAGE_VALIDATION_FAILED,
-                f"Exported XLIFF 2.0 segment #{ordinal_text} of '{unit_key}' has no <target>.",
+                f"Exported {profile.label} segment #{ordinal_text} of '{unit_key}' has no <target>.",
                 stage=ProcessingStage.PACKAGE_VALIDATE,
                 diagnostics={"unit_key": unit_key, "ordinal_in_node": ordinal_text},
             )
@@ -444,8 +499,8 @@ def _validate_export(
             raise CatDomainError(
                 DiagnosticErrorCode.EXPORT_PACKAGE_VALIDATION_FAILED,
                 (
-                    f"Exported XLIFF 2.0 segment #{ordinal_text} of '{unit_key}' is not readable "
-                    f"XLIFF 2.0 inline content ({exc.code})."
+                    f"Exported {profile.label} segment #{ordinal_text} of '{unit_key}' is not readable "
+                    f"{profile.label} inline content ({exc.code})."
                 ),
                 stage=ProcessingStage.PACKAGE_VALIDATE,
                 diagnostics={"unit_key": unit_key, "ordinal_in_node": ordinal_text},
@@ -454,7 +509,7 @@ def _validate_export(
             raise CatDomainError(
                 DiagnosticErrorCode.EXPORT_PACKAGE_VALIDATION_FAILED,
                 (
-                    f"Exported XLIFF 2.0 target of segment #{ordinal_text} of '{unit_key}' does "
+                    f"Exported {profile.label} target of segment #{ordinal_text} of '{unit_key}' does "
                     "not match the expected translation."
                 ),
                 stage=ProcessingStage.PACKAGE_VALIDATE,
@@ -465,7 +520,7 @@ def _validate_export(
     if verified != rewritten_count:  # pragma: no cover — defensive
         raise CatDomainError(
             DiagnosticErrorCode.EXPORT_PACKAGE_VALIDATION_FAILED,
-            "Exported XLIFF 2.0 document did not expose every rewritten target.",
+            f"Exported {profile.label} document did not expose every rewritten target.",
             stage=ProcessingStage.PACKAGE_VALIDATE,
             diagnostics={"rewritten": rewritten_count, "verified": verified},
         )
