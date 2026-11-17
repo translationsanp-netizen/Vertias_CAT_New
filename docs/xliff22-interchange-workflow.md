@@ -386,6 +386,14 @@ cd frontend && npx tsc --noEmit && npx vitest run && npx vite build
 # → tsc: exit 0; vitest: 62 passed | 3 skipped (14 files passed | 1 skipped); vite: built
 ```
 
+Continuous integration on the shipped commit (`2abf1bf`): *Backend MT Gateway Suites & Full Suite
+(incl. PostgreSQL 16.2)* **pass** (7m21s), *Frontend Typecheck, Tests & Production Build*
+**pass** (1m15s), *IDML Filter Security, Round-Trip & Migration Chain* **pass** (56s), the two
+isolated Docker runtime checks **pass**, Cloudflare Pages preview build **pass**. The Vercel commit
+status reports `fail` pointing at Vercel's own project-collaboration troubleshooting page — an
+integration/permission issue on the Vercel side, not a build result for this commit; no Vercel
+configuration was changed by this work.
+
 Non-regression is covered by the unchanged suites: XLIFF 1.2, SDLXLIFF, XLIFF 2.0, XLIFF 2.1,
 TXLF, MXLIFF, MQXLIFF, IDML, YAML and the multi-format end-to-end lifecycle all still pass with
 their assertions intact. The only 2.1 test edits were the three that asserted "a 2.2 document is
