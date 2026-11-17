@@ -311,6 +311,12 @@ class Settings(BaseSettings):
     # MQXLIFF_LIMIT_EXCEEDED.
     max_mqxliff_trans_units: int = 100_000
     max_mqxliff_segments: int = 200_000
+    # Post-v1 Phrase/Memsource MXLIFF specialist filter: per-file trans-unit ceiling, total
+    # segment ceiling and <group> nesting ceiling (Phrase nests groups for paragraphs/tables);
+    # all fail closed with MXLIFF_LIMIT_EXCEEDED.
+    max_mxliff_trans_units: int = 100_000
+    max_mxliff_segments: int = 200_000
+    max_mxliff_group_depth: int = 32
 
     # Phase 5 Enterprise MT/LLM Gateway (Report §23.1–23.2)
     # The mock provider is always available (offline, credential-free). External

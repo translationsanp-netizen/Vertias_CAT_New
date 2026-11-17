@@ -9,7 +9,7 @@ goal of **Report §16** (*"Build … XLIFF/TMX interoperability first"*, §16.1�
 **Why this release (candidate ranking):** XLIFF import ranked first across every
 criterion — strongest report evidence (§16 core standard, §11.5 format table, §2599
 realistic list, §16.2 explicit import rules), highest professional CAT relevance
-(SDLXLIFF/MXLIFF/MQXLIFF/TXLF all derive from XLIFF 1.2), high enterprise exchange
+(SDLXLIFF/MXLIFF/MQXLIFF/TXLF all derive from XLIFF 1.2 but each has its own dialect filter), high enterprise exchange
 demand, direct reuse of the existing export/tag/segment/QA/MT architecture, and
 excellent testability via self round-trip. Alternatives ranked below it: YAML i18n
 (§11.5/§2599, moderate demand, low complexity — next candidate), SRT/VTT subtitles
@@ -147,7 +147,8 @@ and none is fabricated.
 - Vendor dialects (SDLXLIFF, MXLIFF, MQXLIFF, TXLF, Across XLIFF) and XLIFF 2.1/2.2 are
   **not accepted** by *this* filter — fail closed with a re-export hint (Report §16.2
   defers dialect breadth); core OASIS 1.2 only. SDLXLIFF, memoQ MQXLIFF
-  (`docs/mqxliff-memoq-workflow.md`) and OASIS XLIFF **2.0**
+  (`docs/mqxliff-memoq-workflow.md`), Phrase/Memsource MXLIFF
+  (`docs/mxliff-phrase-workflow.md`) and OASIS XLIFF **2.0**
   (`docs/xliff2-interchange-workflow.md`) each have their own filter; none of them shares
   parsing or export code with this one.
 - One segment per trans-unit (no SRX re-splitting) — deliberate for interchange

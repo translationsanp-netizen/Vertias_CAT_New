@@ -219,6 +219,16 @@ def build_verified_document_preview(
             "preserved-but-not-editable; an mqxliff has no page geometry, so no page preview "
             "is fabricated."
         ),
+        "mxliff": (
+            "Tier 1 — Verified Phrase/Memsource MXLIFF Bilingual Preview: Renders Phrase "
+            "trans-units (one segment per unit), per-segment source/target text, confirmation "
+            "and lock state (m:confirmed relative to the file's m:level, m:locked), group "
+            "context and preserved inline marks ({1}, {2>…<2}) from the SHA-256-verified "
+            "bilingual file. Phrase metadata such as TM/MT matches (alt-trans), comments, "
+            "annotations and the embedded in-context preview skeleton is shown as "
+            "preserved-but-not-editable; an mxliff has no page geometry, so no page preview is "
+            "fabricated."
+        ),
         "xliff2": (
             "Tier 1 — Verified XLIFF 2.0 Bilingual Preview: Renders XLIFF 2.0 "
             "<file>/<group>/<unit>/<segment>/<ignorable> structure, per-segment sources, "

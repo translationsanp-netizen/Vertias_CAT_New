@@ -231,6 +231,27 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, dict[str, Any]] = {
             "MQXLIFF imports use the hardened XML boundary (XXE/DTD/entity/depth/size guards) plus memoQ-namespace evidence, duplicate-id and inline-structure rejection.",
         ],
     },
+    "mxliff": {
+        "format": "mxliff",
+        "support_status": "unsupported",
+        "supported": False,
+        "canonical_extension": ".mxliff",
+        "pdf_export_filter": None,
+        "adapter_id": None,
+        "fidelity_tier": None,
+        "fidelity_label": "Unsupported for Tier-2 Visual Rendering (Tier-1 Structural Preview Active)",
+        "honest_explanation": (
+            "Phrase/Memsource MXLIFF is a bilingual working container (Phrase trans-units, "
+            "confirmation/lock state, TM/MT matches and text-token inline marks), not a "
+            "paginated page-layout document. Its embedded in-context preview skeleton is CDATA "
+            "XHTML authored by Phrase, not renderable page geometry, so LibreOffice cannot render "
+            "meaningful pages and no page preview is fabricated; use Tier-1 Structural Preview "
+            "to inspect segments, Phrase confirmation state and preserved inline marks."
+        ),
+        "security_notes": [
+            "MXLIFF imports use the hardened XML boundary (XXE/DTD/entity/depth/size guards) plus Phrase-namespace evidence, duplicate-id and inline-mark-structure rejection.",
+        ],
+    },
     "xliff2": {
         "format": "xliff2",
         "support_status": "unsupported",

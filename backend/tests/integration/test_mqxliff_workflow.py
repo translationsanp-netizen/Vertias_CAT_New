@@ -284,7 +284,7 @@ def test_mqxliff_generic_xliff_is_not_false_positived(tmp_path: Path) -> None:
     assert detected.filter_id == "xliff-interchange-v1"
 
 
-def test_mqxliff_vendor_containers_are_rejected_with_precise_diagnostics(
+def test_mqxliff_vendor_containers_and_dialect_confusion_are_typed(
     tmp_path: Path,
 ) -> None:
     settings = _settings(tmp_path)
@@ -296,12 +296,15 @@ def test_mqxliff_vendor_containers_are_rejected_with_precise_diagnostics(
     assert excinfo.value.diagnostics["vendor_dialect"] == "mqxliff_package"
     assert "skeleton.xml" in excinfo.value.message
 
+    # Phrase/Memsource MXLIFF is a *supported* format, so a memoQ document renamed `.mxliff`
+    # is no longer an "unsupported vendor container": it is a dialect confusion that names
+    # both dialects and tells the user which extension to use.
     mxliff = _write(tmp_path, basic_mqxliff(), "phrase.mxliff")
     with pytest.raises(CatDomainError) as excinfo2:
         detect_and_validate_document(mxliff, "phrase.mxliff", settings)
-    assert excinfo2.value.code is DiagnosticErrorCode.MQXLIFF_PACKAGE_UNSUPPORTED
-    assert excinfo2.value.diagnostics["vendor_dialect"] == "phrase_mxliff"
-    assert "Phrase" in excinfo2.value.message
+    assert excinfo2.value.code is DiagnosticErrorCode.MXLIFF_DIALECT_UNRECOGNIZED
+    assert excinfo2.value.diagnostics["reason"] == "memoq_dialect_detected"
+    assert ".mqxliff" in (excinfo2.value.recovery_hint or "")
 
 
 # ── Structure, identity and ordering ─────────────────────────────────────

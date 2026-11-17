@@ -40,7 +40,7 @@ Report §16.2 rule 1 ("import XLIFF by dialect detection, not only extension") a
 | Exporting comments as standard `<note>` is an **option** in memoQ's XLIFF filter ("Export comment as XLIFF 1 note", off by default); memoQ keeps pre-existing notes | **Verified** | memoQ XLIFF filter documentation |
 | memoQ MQXLIFF comments have a second, memoQ-specific representation alongside `<note>` | **Assumed** (audit note) → both are preserved but neither is interpreted |
 | "Plain XLIFF for other tools" from memoQ still produces a `.mqxliff` file with **no memoQ namespace usage** | **Verified** (documented memoQ export option; consistent with the audit's "renamed to .xlf it opens but all rows show fuzzy" report) | memoQ export documentation |
-| MXLIFF (Phrase/Memsource) is a **different dialect** (`m:` namespace, `m:status`, `m:locked="true"`) and must not be conflated with MQXLIFF | **Verified** | Phrase MXLFF documentation |
+| MXLIFF (Phrase/Memsource) is a **different dialect** (`m:` namespace, `m:confirmed` read with `m:level`, `m:locked="true"`, inline marks as `{n}` text tokens) and must not be conflated with MQXLIFF | **Verified** | Phrase MXLIFF documentation + seven genuine public files (see `docs/mxliff-phrase-workflow.md` §0) |
 | memoQ recomputes segment statistics / re-reads `mq:percent` on import of an mqxliff | **Unverified** → percent values are preserved untouched and never recomputed |
 
 Anything not in the "Verified" rows is either preserved but not interpreted, or rejected
@@ -71,8 +71,11 @@ Anything not in the "Verified" rows is either preserved but not interpreted, or 
   * `.xlf`/`.xliff` without evidence → unchanged generic XLIFF 1.2 behaviour (no regression);
   * `.mqxlz` → `MQXLIFF_PACKAGE_UNSUPPORTED` (ZIP package with `skeleton.xml`, not an
     interchange document);
-  * `.mxliff` → `MQXLIFF_DIALECT_UNRECOGNIZED` with an explicit "this is Phrase/Memsource
-    MXLIFF, a different dialect" diagnostic.
+  * a **Phrase/Memsource** document renamed `.mqxliff` (Phrase `m:` namespace usage) →
+    `MXLIFF_DIALECT_UNRECOGNIZED` with a "rename to `.mxliff`" hint, because Phrase MXLIFF is a
+    *supported* dialect served by its own filter (`docs/mxliff-phrase-workflow.md`) and has a
+    different state and inline model — never parsed here. (`.mxliff` itself is routed to the
+    Phrase filter by extension and dialect, never to this one.)
 
 ### 1.2 Structural model (modelled, editable)
 
@@ -122,7 +125,8 @@ that their counts did not decrease (§4.3).
 ### 1.5 Explicitly unsupported (fail closed, never approximated)
 
 * `.mqxlz` packages (ZIP + skeleton) — not an interchange document.
-* Phrase/Memsource `.mxliff` — different dialect.
+* Phrase/Memsource `.mxliff` — a different dialect with its own filter
+  (`docs/mxliff-phrase-workflow.md`); never parsed here.
 * memoQ "live preview" documents where the preview content is interleaved as extra
   `<file>` parts: supported as ordinary files (they are ordinary `<file>` elements) but the
   preview payload is preserved, not rendered (Tier-1 preview only, §6).
@@ -331,7 +335,7 @@ shared hardened XML reader:
 
 | Surface | Integration |
 |---|---|
-| Format detection | `app/filters/detector.py`: `mqxliff` in `SUPPORTED_DOCUMENT_FORMATS`, `FORMAT_MEDIA_TYPES` (`application/x-mqxliff+xml; charset=utf-8`), `FORMAT_CANONICAL_EXTENSIONS` (`.mqxliff`), `EXTENSION_TO_FORMAT`; MQ evidence routing for `.xlf`/`.xliff`; `.mqxlz`/`.mxliff` typed rejections |
+| Format detection | `app/filters/detector.py`: `mqxliff` in `SUPPORTED_DOCUMENT_FORMATS`, `FORMAT_MEDIA_TYPES` (`application/x-mqxliff+xml; charset=utf-8`), `FORMAT_CANONICAL_EXTENSIONS` (`.mqxliff`), `EXTENSION_TO_FORMAT`; MQ evidence routing for `.xlf`/`.xliff`; `.mqxlz` package rejection and Phrase-renamed-`.mqxliff` dialect confusion |
 | Parse/reconstruct dispatch | `app/filters/registry.py` (`mqxliff` branches next to `xliff`/`sdlxliff`/`xliff2`) |
 | Pipeline | reuses the existing `export_document` job type and the existing `export_document` delivery path; no new job taxonomy, no new service |
 | Delivery record | `export_deliveries.export_format = 'mqxliff'` (Alembic `0022_mqxliff_format`, extends only the format check constraint) |

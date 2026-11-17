@@ -117,6 +117,17 @@ describe("Multi-Format Workspace, Preview, and Export UI", () => {
     expect(resolveFormatExtension(null, "sample.mqxliff")).toBe(".mqxliff");
     expect(formatExportFormatLabel("mqxliff")).toBe("memoQ Bilingual (.mqxliff)");
     expect(formatExportFormatLabel("mqxliff")).not.toBe(formatExportFormatLabel("xliff12"));
+    // Phrase/Memsource MXLIFF is its own vendor dialect, not a memoQ or generic XLIFF alias.
+    expect(SUPPORTED_SOURCE_ACCEPT).toContain(".mxliff");
+    expect(resolveFormatExtension("mxliff")).toBe(".mxliff");
+    expect(resolveFormatExtension(null, "sample.mxliff")).toBe(".mxliff");
+    expect(formatExportFormatLabel("mxliff")).toBe(
+      "Phrase/Memsource Bilingual (.mxliff)"
+    );
+    expect(formatExportFormatLabel("mxliff")).not.toBe(
+      formatExportFormatLabel("mqxliff")
+    );
+    expect(formatExportFormatLabel("mxliff")).not.toBe(formatExportFormatLabel("xliff12"));
     // OASIS XLIFF 2.0 shares the .xlf extension with 1.2 but is labelled honestly.
     expect(SUPPORTED_SOURCE_ACCEPT).toContain(".xlf");
     expect(resolveFormatExtension("xliff2")).toBe(".xlf");
