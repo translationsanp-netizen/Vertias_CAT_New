@@ -31,6 +31,7 @@ from app.filters.mxliff.language import (
     BCP47_VALID,
     check_bcp47_tag,
     classify_bcp47_tag,
+    declared_file_languages,
     is_usable_target_language_tag,
 )
 from app.filters.registry import (
@@ -505,6 +506,132 @@ def test_script_and_region_declarations_export_successfully(
     summary = _reconstruct(single_path, [], settings, target_locale="zh-Hans-CN")
     assert summary.validation_report["target_language_validated"] is True
     assert summary.validation_report["languages"][0]["target_language"] == "zh-hans-cn"
+
+
+# ── 3d. the raw declaration must survive to the gate ──────────────────────
+#
+# Regression for the review finding: `declared_file_languages()` used to `.strip()` the
+# `target-language` attribute *before* the gate saw it, so `" it-IT"` / `"it-IT "` reached
+# `_raw_structure_problem` already repaired and the surrounding-whitespace refusal never fired.
+# These tests go through `reconstruct_document_package` (the real export entry point used by
+# `export_document_native`), not through the tag helpers.
+
+UNTRIMMED_DECLARATIONS = [
+    (" it-IT", "surrounding_whitespace"),
+    ("it-IT ", "surrounding_whitespace"),
+    ("it IT", "internal_whitespace"),
+]
+
+
+@pytest.mark.parametrize(("value", "expected_violation"), UNTRIMMED_DECLARATIONS)
+def test_export_gate_rejects_untrimmed_file_declaration(
+    tmp_path: Path, settings: Settings, value: str, expected_violation: str
+) -> None:
+    """` it-IT` / `it-IT ` / `it IT` are refused as malformed, not silently trimmed."""
+    path = _write(tmp_path, invalid_target_language_mxliff(value), "raw.mxliff")
+    with pytest.raises(CatDomainError) as excinfo:
+        _reconstruct(path, [], settings)
+
+    diagnostics = _language_error(excinfo)  # asserts MXLIFF_TARGET_LANGUAGE_MISMATCH + HTTP 422
+    assert diagnostics["reason"] == "target_language_malformed"
+    assert diagnostics["bcp47_class"] == BCP47_INVALID_SYNTAX
+    assert diagnostics["bcp47_violation"] == expected_violation
+
+    # The raw declaration is what is reported, never a repaired version of it.
+    rejected = diagnostics["rejected_target_languages"][0]
+    assert rejected["target_language"] == value
+    assert rejected["bcp47_violation"] == expected_violation
+    assert diagnostics["files"][0]["target_language"] == value
+
+
+@pytest.mark.parametrize(("value", "expected_violation"), UNTRIMMED_DECLARATIONS)
+def test_export_gate_rejects_authoritative_locale_with_same_untrimmed_value(
+    tmp_path: Path, settings: Settings, value: str, expected_violation: str
+) -> None:
+    """The project locale is held to the same raw-structure standard as the declaration."""
+    path = _write(tmp_path, basic_mxliff())
+    with pytest.raises(CatDomainError) as excinfo:
+        _reconstruct(path, [], settings, target_locale=value)
+
+    diagnostics = _language_error(excinfo)
+    assert diagnostics["reason"] == "export_target_locale_malformed"
+    assert diagnostics["bcp47_class"] == BCP47_INVALID_SYNTAX
+    assert diagnostics["bcp47_violation"] == expected_violation
+    assert diagnostics["export_target_locale"] == value
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_violation", "canonical_is_usable"),
+    [
+        # `canonicalize_bcp47` trims the ends, so these two become genuinely usable tags. A gate
+        # that validated only the canonical form accepted them — the defect these tests lock down.
+        (" it-IT", "surrounding_whitespace", True),
+        ("it-IT ", "surrounding_whitespace", True),
+        # An interior space survives canonicalisation (`it it`), so it is refused either way; the
+        # raw check is what names the defect precisely.
+        ("it IT", "internal_whitespace", False),
+    ],
+)
+def test_raw_check_is_what_refuses_a_padded_declaration(
+    value: str, expected_violation: str, canonical_is_usable: bool
+) -> None:
+    """Documents *why* validation must run on the raw value.
+
+    For the two padding cases the canonicalizer silently repairs the defect into a usable tag, so
+    only the pre-normalisation raw check can refuse them. For the interior-space case the canonical
+    form stays defective; either way the reported violation is the raw one.
+    """
+    assert is_usable_target_language_tag(canonicalize_bcp47(value)) is canonical_is_usable
+    assert is_usable_target_language_tag(value) is False
+    cls, violation, _detail = classify_bcp47_tag(value)
+    assert cls == BCP47_INVALID_SYNTAX
+    assert violation == expected_violation
+
+
+@pytest.mark.parametrize("value", [" it-IT", "it-IT ", "it IT"])
+def test_untrimmed_declaration_is_refused_on_the_no_op_path_too(
+    tmp_path: Path, settings: Settings, value: str
+) -> None:
+    """A document with nothing to write still cannot bypass the gate with a padded declaration."""
+    payload = basic_mxliff().replace(
+        'target-language="it-it"', f'target-language="{value}"'
+    )
+    path = _write(tmp_path, payload, "raw_noop.mxliff")
+    before = path.read_bytes()
+    with pytest.raises(CatDomainError) as excinfo:
+        _reconstruct(path, [], settings)
+    assert _language_error(excinfo)["reason"] == "target_language_malformed"
+    assert path.read_bytes() == before
+
+
+def test_declared_file_languages_returns_the_exact_raw_value(tmp_path: Path) -> None:
+    """Helper-level contract behind the fix (not export-path coverage on its own).
+
+    `declared_file_languages()` is what the gate and the post-export verification both read, so it
+    must hand over the attribute byte-for-byte.
+    """
+    root = etree.fromstring(
+        basic_mxliff().replace('target-language="it-it"', 'target-language=" it-IT "').encode()
+    )
+    assert declared_file_languages(root)[0]["target_language"] == " it-IT "
+
+
+# ── 3e. valid locales keep working through the export path ────────────────
+
+
+@pytest.mark.parametrize("declared", ["it-IT", "it-it", "IT_it"])
+def test_matching_valid_locale_exports_for_every_spelling(
+    tmp_path: Path, settings: Settings, declared: str
+) -> None:
+    """Case/underscore conventions are normalised *by comparison*, never rewritten in the file."""
+    payload = basic_mxliff().replace('target-language="it-it"', f'target-language="{declared}"')
+    path = _write(tmp_path, payload, f"valid_{declared.replace('-', '_')}.mxliff")
+    summary = _reconstruct(path, [], settings, target_locale="it-IT")
+    assert summary.validation_report["target_language_validated"] is True
+    # Declarations are preserved exactly as written — canonicalisation is not a rewrite.
+    assert summary.validation_report["languages"][0]["target_language"] == declared
+    exported = etree.fromstring(summary.output_bytes)
+    assert [f.get("target-language") for f in exported.iter(f"{{{XLIFF_NS}}}file")] == [declared]
 
 
 # ── 4. multi-file packages ───────────────────────────────────────────────

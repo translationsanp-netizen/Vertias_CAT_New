@@ -282,6 +282,16 @@ Top-level code is always `MXLIFF_TARGET_LANGUAGE_MISMATCH` (HTTP 422). The diagn
   `internal_whitespace`, `invalid_character` — and only then normalised. The canonicalizer is
   unchanged and remains the single normaliser; padding is **not** silently trimmed, for file
   declarations or for the project locale.
+* **The raw declaration reaches the gate unmodified.** `declared_file_languages()` returns the
+  `target-language` attribute **byte-for-byte**; it does not `.strip()`, case-fold or otherwise
+  repair it. An earlier revision trimmed it there, which defeated the raw check entirely: `" it-IT"`
+  and `"it-IT "` arrived already repaired (the canonicalizer trims the ends too) and exported
+  successfully. The same function feeds the post-export `verify_languages_unchanged()` comparison,
+  so keeping the value raw is also what makes "declarations are never rewritten" checkable
+  byte-for-byte. `source-language` is informational only (it is not part of the gate) and stays
+  trimmed for readable diagnostics. No other code path trims the declaration before validation: the
+  parser canonicalises a *copy* for its mismatch warning and never writes it back, and the exporter
+  serialises the attributes verbatim.
 * **Syntax is validated, not just normalised.** After normalisation the tag is walked against the
   RFC 5646 §2.1 productions — `language` (2–8 alpha) `["-" script]` (4 alpha) `["-" region]`
   (2 alpha / 3 digits) `*("-" variant)` (5–8 alphanum, or digit + 3 alphanum, unique)
@@ -385,13 +395,13 @@ cd frontend && npm run typecheck && npm test && npm run build
 | Suite | Result |
 |---|---|
 | `backend/tests/integration/test_mxliff_workflow.py` | 69 passed, 0 failed, 0 skipped |
-| `backend/tests/integration/test_mxliff_export_language_integrity.py` | 88 passed, 0 failed, 0 skipped |
+| `backend/tests/integration/test_mxliff_export_language_integrity.py` | 104 passed, 0 failed, 0 skipped |
 | `backend/tests/security/test_mxliff_import_security.py` | 38 passed, 0 failed, 0 skipped |
 | `backend/tests/integration/test_mqxliff_workflow.py` (memoQ regression) | 54 passed, 0 failed, 0 skipped |
 | `backend/tests/security/test_mqxliff_import_security.py` (memoQ regression) | 36 passed, 0 failed, 0 skipped |
 | exact format-inventory suites (e2e multiformat, IDML, Phase 3 sidecar, Phase 4 PDF/OCR, YAML) | 45 passed, 0 failed, 0 skipped |
 | SDLXLIFF / XLIFF 1.2 / XLIFF 2.0 suites (incl. the XLIFF interchange format inventory) | 78 passed, 0 failed, 0 skipped |
-| full backend suite (`backend/tests`) | **1057 passed, 1 skipped** (the skip is the pre-existing optional Argos real-engine suite: `install backend[argos]`), 0 failed |
+| full backend suite (`backend/tests`) | **1073 passed, 1 skipped** (the skip is the pre-existing optional Argos real-engine suite: `install backend[argos]`), 0 failed |
 | PostgreSQL 16 suite (`backend/tests/postgres`) | **17 passed**, 0 failed, 0 skipped |
 | `scripts/verify_migrations.sh` | PASSED — base → `0023_mxliff_format` → base → `0023_mxliff_format` (head asserted) |
 | frontend | `npm run typecheck` clean, `npm test` **62 passed / 3 skipped** (pre-existing skips), `npm run build` OK |

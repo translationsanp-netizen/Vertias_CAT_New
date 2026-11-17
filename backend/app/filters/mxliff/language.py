@@ -382,24 +382,29 @@ def _language_error(
 
 
 def declared_file_languages(root: etree._Element) -> list[dict[str, Any]]:
-    """``[{part, target_language, source_language}]`` in document order (values may be ``None``)."""
+    """``[{part, target_language, source_language}]`` in document order (values may be ``None``).
+
+    ``target_language`` is the **exact original attribute value** — not trimmed, not normalised,
+    not repaired. ``_raw_structure_problem`` is designed to reject malformed originals
+    (``" it-IT"``, ``"it-IT "``, ``"it IT"``) *before* the canonicalizer can hide the defect, so
+    any trimming here would re-open that bypass. Reconstruction writes the attribute back
+    verbatim, and ``verify_languages_unchanged`` compares these exact values, so keeping them raw
+    is also what makes "declarations are never rewritten" checkable byte-for-byte.
+
+    ``source_language`` is informational only (it is not part of the export gate), so it stays
+    trimmed for readable diagnostics.
+    """
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for f_index, file_el in enumerate(iter_files(root)):
         part = file_key(file_el, f_index, seen)
+        raw_target = file_el.get("target-language")
+        raw_source = file_el.get("source-language")
         out.append(
             {
                 "part": part,
-                "target_language": (
-                    str(file_el.get("target-language")).strip()
-                    if file_el.get("target-language") is not None
-                    else None
-                ),
-                "source_language": (
-                    str(file_el.get("source-language")).strip()
-                    if file_el.get("source-language") is not None
-                    else None
-                ),
+                "target_language": str(raw_target) if raw_target is not None else None,
+                "source_language": str(raw_source).strip() if raw_source is not None else None,
             }
         )
     return out
