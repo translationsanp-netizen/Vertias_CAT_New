@@ -24,6 +24,7 @@ from app.config import Settings
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode
 from app.domain.identifiers import canonicalize_bcp47
 from app.filters.base import NodeExportInput
+from app.filters.mxliff.language import check_bcp47_tag, is_valid_bcp47_tag
 from app.filters.registry import (
     parse_document_package,
     reconstruct_document_package,
@@ -36,6 +37,8 @@ from tests.fixtures.mxliff_factory import (
     XLIFF_NS,
     basic_mxliff,
     invalid_target_language_mxliff,
+    it_a_target_language_mxliff,
+    it_abc_target_language_mxliff,
     missing_target_language_mxliff,
     mixed_language_files_mxliff,
     multifile_mxliff,
@@ -257,6 +260,123 @@ def test_invalid_export_target_locale_fails_closed(tmp_path: Path, settings: Set
         _reconstruct(path, [], settings, target_locale="not a locale!")
     diagnostics = _language_error(excinfo)
     assert diagnostics["reason"] == "export_target_locale_invalid"
+
+
+# ── 3b. strict BCP 47 grammar (not just a permissive pattern) ────────────
+
+# Tags that a naive `language[-chunk]*` pattern accepts but that are *not* well-formed BCP 47.
+MALFORMED_BUT_REGEX_ACCEPTED = [
+    ("it-a", "singleton with no extension content"),
+    ("it-abc", "unexpected three-letter subtag after a two-letter language (extlang)"),
+    ("it-12", "two-digit subtag (a region is 2 alpha or 3 digits)"),
+    ("it-", "trailing empty subtag"),
+    ("-it", "leading empty subtag"),
+    ("it--IT", "empty subtag between separators"),
+    ("en-US-a", "extension singleton without extension subtags"),
+    ("en-US-x", "private-use marker without private-use subtags"),
+    ("de-DE-1901-1901", "duplicate variant subtag"),
+    ("en-a-foo-a-bar", "duplicate extension singleton"),
+    ("it-123456789", "nine-character subtag (variants are 5-8)"),
+    ("zh-cmn-Hans", "unverifiable extlang subtag"),
+    ("i-klingon", "single-letter language subtag"),
+    ("x-private", "private use without a language subtag"),
+]
+
+
+@pytest.mark.parametrize(
+    "tag", ["it-IT", "it-it", "IT_it", "en-US", "es-419", "zh-Hans-CN", "sr-Latn-RS",
+            "de-CH-1901", "ca-valencia", "fa-AF", "prs", "en-US-x-private", "fil-PH", "yue"],
+)
+def test_well_formed_bcp47_tags_are_accepted(tag: str) -> None:
+    assert is_valid_bcp47_tag(canonicalize_bcp47(tag)) is True
+
+
+@pytest.mark.parametrize(
+    ("tag", "why"), MALFORMED_BUT_REGEX_ACCEPTED, ids=[item[0] for item in MALFORMED_BUT_REGEX_ACCEPTED]
+)
+def test_malformed_but_regex_accepted_tags_are_rejected(tag: str, why: str) -> None:
+    """A permissive pattern (`^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$`) lets these through; the
+    grammar walker must not."""
+    ok, reason, detail = check_bcp47_tag(tag)
+    assert ok is False, f"{tag!r} ({why}) must not be accepted"
+    assert reason
+    assert isinstance(detail, dict)
+
+
+# `und` is *syntactically* a legal BCP 47 tag (the undetermined language), so it is rejected one
+# layer up — as a declaration that cannot establish a target language — rather than as malformed.
+def test_undetermined_language_is_refused_as_unusable(
+    tmp_path: Path, settings: Settings
+) -> None:
+    assert check_bcp47_tag("und")[0] is True  # grammar-valid …
+    path = _write(tmp_path, invalid_target_language_mxliff("und"), "und.mxliff")
+    with pytest.raises(CatDomainError) as excinfo:
+        _reconstruct(path, [], settings)
+    diagnostics = _language_error(excinfo)
+    assert diagnostics["reason"] == "target_language_invalid"
+    assert diagnostics["invalid_target_languages"][0]["bcp47_violation"] == "unusable_und"
+
+
+@pytest.mark.parametrize(
+    ("name", "payload"),
+    [
+        ("singleton.mxliff", it_a_target_language_mxliff()),
+        ("extlang.mxliff", it_abc_target_language_mxliff()),
+    ],
+    ids=["it-a", "it-abc"],
+)
+def test_exports_refuse_malformed_but_regex_accepted_file_declarations(
+    tmp_path: Path, settings: Settings, name: str, payload: str
+) -> None:
+    """Regression for the reviewer finding: `it-a` / `it-abc` must be refused, not exported."""
+    path = _write(tmp_path, payload, name)
+    with pytest.raises(CatDomainError) as excinfo:
+        _reconstruct(path, [], settings)
+    diagnostics = _language_error(excinfo)
+    assert diagnostics["reason"] == "target_language_invalid"
+    entry = diagnostics["invalid_target_languages"][0]
+    assert entry["target_language"] in {"it-a", "it-abc"}
+    assert entry["bcp47_violation"] in {
+        "empty_extension",
+        "unexpected_subtag",
+        "unverifiable_extlang",
+    }
+    assert "BCP 47" in excinfo.value.message
+
+
+@pytest.mark.parametrize("tag", ["it-a", "it-abc", "und"])
+def test_exports_refuse_malformed_authoritative_project_locale(
+    tmp_path: Path, settings: Settings, tag: str
+) -> None:
+    path = _write(tmp_path, basic_mxliff())
+    with pytest.raises(CatDomainError) as excinfo:
+        _reconstruct(path, [], settings, target_locale=tag)
+    diagnostics = _language_error(excinfo)
+    assert diagnostics["reason"] == "export_target_locale_invalid"
+    assert diagnostics["bcp47_violation"] in {
+        "empty_extension",
+        "unexpected_subtag",
+        "unusable_und",
+    }
+
+
+def test_script_and_region_declarations_export_successfully(
+    tmp_path: Path, settings: Settings
+) -> None:
+    """Bona fide subtag-rich tags keep working (script + region + variant)."""
+    payload = mixed_language_files_mxliff(second_target="zh-hans-cn")
+    path = _write(tmp_path, payload)
+    # Files disagree (it-it vs zh-hans-cn) ⇒ still refused, but as a *mixed* package.
+    with pytest.raises(CatDomainError) as excinfo:
+        _reconstruct(path, [], settings)
+    assert _language_error(excinfo)["reason"] == "mixed_target_languages"
+
+    # A single-file document with a script+region tag is accepted for the matching locale.
+    single = basic_mxliff().replace('target-language="it-it"', 'target-language="zh-hans-cn"')
+    single_path = _write(tmp_path, single, "single.mxliff")
+    summary = _reconstruct(single_path, [], settings, target_locale="zh-Hans-CN")
+    assert summary.validation_report["target_language_validated"] is True
+    assert summary.validation_report["languages"][0]["target_language"] == "zh-hans-cn"
 
 
 # ── 4. multi-file packages ───────────────────────────────────────────────

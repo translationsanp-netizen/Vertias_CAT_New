@@ -38,14 +38,147 @@ from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, Processi
 from app.domain.identifiers import canonicalize_bcp47
 from app.filters.mxliff.dialect import file_key, iter_files
 
-# A BCP 47 tag as it may legitimately appear in an XLIFF 1.2 `target-language` attribute:
-# language[-script][-region][-variants…], optionally with `-x-` private-use subtags. Phrase writes
-# lower-cased language/region tags (`it-it`, `ja-jp`) plus the occasional script (`zh-hans`).
-_LANGUAGE_TAG_RE = re.compile(r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$")
+# ── BCP 47 (RFC 5646 §2.1) syntax validation ──────────────────────────────────────────────────
+#
+# `canonicalize_bcp47` *normalises* a tag (case, separators); it does not check grammar. A
+# permissive "language then dash-separated chunks" pattern accepts sequences that are not BCP 47 at
+# all (`it-a` — a singleton with no extension content; `it-abc` — an extlang; `it-12` — a two-digit
+# subtag), so the grammar below is implemented explicitly.
+#
+# Enforced productions:
+#   langtag  = language ["-" script] ["-" region] *("-" variant) *("-" extension) ["-" privateuse]
+#   language = 2*3ALPHA / 4ALPHA / 5*8ALPHA
+#   script   = 4ALPHA        region = 2ALPHA / 3DIGIT
+#   variant  = 5*8alphanum / (DIGIT 3alphanum)
+#   extension= singleton 1*("-" (2*8alphanum))        singleton = alphanum except x/X
+#   privateuse = "x" 1*("-" (1*8alphanum))
+#
+# One production is deliberately *refused* rather than guessed: `extlang` (`zh-cmn`, `it-abc`).
+# VeritasCAT ships no BCP 47 subtag registry, so a three-letter subtag in extlang position cannot be
+# verified as a registered extlang, and a permissive reading would accept arbitrary junk such as
+# `it-abc`. Phrase writes `language[-SCRIPT][-REGION]`; the fail-closed policy of this filter
+# applies: unsupported ⇒ typed refusal, never silent acceptance.
+_ALNUM_RE = re.compile(r"^[A-Za-z0-9]+$")
 
 
-def _valid_tag(value: str) -> bool:
-    return bool(_LANGUAGE_TAG_RE.match(value.replace("_", "-").strip()))
+def _alpha(subtag: str, low: int, high: int) -> bool:
+    return subtag.isascii() and subtag.isalpha() and low <= len(subtag) <= high
+
+
+def _digits(subtag: str, length: int) -> bool:
+    return subtag.isascii() and subtag.isdigit() and len(subtag) == length
+
+
+def _alnum(subtag: str, low: int, high: int) -> bool:
+    return bool(_ALNUM_RE.match(subtag)) and low <= len(subtag) <= high
+
+
+def check_bcp47_tag(tag: str) -> tuple[bool, str, dict[str, Any]]:
+    """Validate a canonical BCP 47 tag.
+
+    Returns ``(True, "", {})`` or ``(False, reason, details)`` where ``reason`` names the violated
+    production so the diagnostic can be precise.
+    """
+    if not tag:
+        return False, "empty_tag", {}
+    subtags = tag.split("-")
+    if any(subtag == "" for subtag in subtags):
+        return False, "empty_subtag", {"subtag_index": subtags.index("")}
+
+    language = subtags[0]
+    if not _alpha(language, 2, 8):
+        return False, "invalid_language_subtag", {"subtag": language}
+
+    index = 1
+    if len(language) == 3 and index < len(subtags) and _alpha(subtags[index], 3, 3):
+        # See the module note: extlang cannot be verified without a subtag registry.
+        return (
+            False,
+            "unverifiable_extlang",
+            {
+                "subtag": subtags[index],
+                "note": (
+                    "three-letter extlang subtags cannot be verified against a BCP 47 subtag "
+                    "registry, which this platform does not ship"
+                ),
+            },
+        )
+
+    # script (4ALPHA)
+    if index < len(subtags) and _alpha(subtags[index], 4, 4):
+        index += 1
+    # region (2ALPHA / 3DIGIT)
+    if index < len(subtags) and (_alpha(subtags[index], 2, 2) or _digits(subtags[index], 3)):
+        index += 1
+
+    # variants (5*8alphanum / DIGIT 3alphanum), unique
+    seen_variants: set[str] = set()
+    while index < len(subtags):
+        subtag = subtags[index]
+        is_variant = (_alnum(subtag, 5, 8)) or (
+            len(subtag) == 4 and subtag[0].isdigit() and _alnum(subtag, 4, 4)
+        )
+        if not is_variant:
+            break
+        if subtag.lower() in seen_variants:
+            return False, "duplicate_variant", {"subtag": subtag}
+        seen_variants.add(subtag.lower())
+        index += 1
+
+    # extensions (singleton 1*("-" (2*8alphanum))), unique singletons
+    seen_singletons: set[str] = set()
+    while index < len(subtags):
+        singleton = subtags[index]
+        if not (len(singleton) == 1 and singleton.isascii() and singleton.isalnum()):
+            break
+        if singleton.lower() == "x":
+            break  # privateuse, handled below
+        if singleton.lower() in seen_singletons:
+            return False, "duplicate_singleton", {"subtag": singleton}
+        seen_singletons.add(singleton.lower())
+        index += 1
+        used = 0
+        while index < len(subtags) and _alnum(subtags[index], 2, 8):
+            index += 1
+            used += 1
+        if used == 0:
+            return False, "empty_extension", {"singleton": singleton}
+
+    # privateuse ("x" 1*("-" (1*8alphanum)))
+    if index < len(subtags) and subtags[index].lower() == "x":
+        index += 1
+        used = 0
+        while index < len(subtags) and _alnum(subtags[index], 1, 8):
+            index += 1
+            used += 1
+        if used == 0:
+            return False, "empty_private_use", {}
+
+    if index != len(subtags):
+        return False, "unexpected_subtag", {"subtag": subtags[index]}
+
+    return True, "", {}
+
+
+def is_valid_bcp47_tag(tag: str) -> bool:
+    """``True`` for a well-formed, usable BCP 47 language tag (see :func:`check_bcp47_tag`)."""
+    return check_bcp47_tag(tag)[0]
+
+
+def _tag_problem(value: str) -> tuple[str, dict[str, Any]] | None:
+    """Grammar check applied to the *canonical* form of a declaration.
+
+    Canonicalisation (the platform's single implementation) resolves case and ``_``/``-``
+    separators; grammar validity is then decided here. ``und`` is syntactically legal but cannot
+    establish a target language, so it is refused as unusable rather than as malformed.
+    """
+    canonical = canonicalize_bcp47(value)
+    if canonical == "und":
+        return "unusable_und", {"canonical": canonical}
+    ok, reason, detail = check_bcp47_tag(canonical)
+    if ok:
+        return None
+    return reason, {"canonical": canonical, **detail}
 
 
 def _language_error(
@@ -125,23 +258,27 @@ def validate_export_target_languages(
         )
 
     authoritative = canonicalize_bcp47(str(target_locale))
-    if not _valid_tag(str(target_locale)) or authoritative == "und":
+    target_problem = _tag_problem(str(target_locale))
+    if target_problem is not None:
+        reason, detail = target_problem
         raise _language_error(
             code=DiagnosticErrorCode.MXLIFF_TARGET_LANGUAGE_MISMATCH,
             message=(
                 f"Cannot export this Phrase/Memsource MXLIFF document: the project/source-file "
-                f"version target locale '{target_locale}' is not a usable BCP 47 language tag, "
-                "so the deliverable's language cannot be established."
+                f"version target locale '{target_locale}' is not a usable BCP 47 language tag "
+                f"({reason}), so the deliverable's language cannot be established."
             ),
             filename=filename,
             target_locale=target_locale,
             recovery_hint=(
-                "Set a canonical BCP 47 target locale on the project (for example 'it-IT'), then "
-                "export again."
+                "Set a canonical BCP 47 target locale on the project (for example 'it-IT', "
+                "'zh-Hans-CN' or 'es-419'), then export again."
             ),
             diagnostics={
                 "reason": "export_target_locale_invalid",
+                "bcp47_violation": reason,
                 "canonical_export_target_locale": authoritative,
+                **detail,
                 "files": [],
             },
         )
@@ -169,8 +306,17 @@ def validate_export_target_languages(
         if not declared:
             missing.append(str(entry["part"]))
             continue
-        if not _valid_tag(declared):
-            invalid.append({"part": str(entry["part"]), "target_language": declared})
+        problem = _tag_problem(declared)
+        if problem is not None:
+            reason, detail = problem
+            invalid.append(
+                {
+                    "part": str(entry["part"]),
+                    "target_language": declared,
+                    "bcp47_violation": reason,
+                    **{k: str(v) for k, v in detail.items()},
+                }
+            )
             continue
         canonical = canonicalize_bcp47(declared)
         distinct_canonical.add(canonical)
@@ -207,12 +353,14 @@ def validate_export_target_languages(
         )
 
     if invalid:
+        first = invalid[0]
         raise _language_error(
             code=DiagnosticErrorCode.MXLIFF_TARGET_LANGUAGE_MISMATCH,
             message=(
                 f"Cannot export '{filename}': {len(invalid)} <file> element(s) declare a "
-                "target-language that is not a valid BCP 47 tag, so the deliverable's language "
-                "cannot be established."
+                f"target-language that is not a valid BCP 47 tag "
+                f"(e.g. '{first['target_language']}': {first['bcp47_violation']}), so the "
+                "deliverable's language cannot be established."
             ),
             filename=filename,
             target_locale=target_locale,
@@ -328,7 +476,9 @@ def verify_languages_unchanged(
 
 
 __all__ = [
+    "check_bcp47_tag",
     "declared_file_languages",
+    "is_valid_bcp47_tag",
     "validate_export_target_languages",
     "verify_languages_unchanged",
 ]

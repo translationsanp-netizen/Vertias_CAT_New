@@ -262,7 +262,7 @@ declares a different language would hand Phrase a bilingual file labelled with t
 | …is a usable BCP 47 tag | reason `export_target_locale_invalid` |
 | The document contains at least one `<file>` | reason `no_file_elements` |
 | Every `<file>` declares a `target-language` | reason `target_language_missing` |
-| Every declared value is a syntactically valid BCP 47 tag | reason `target_language_invalid` |
+| Every declared value is a well-formed BCP 47 tag (full RFC 5646 grammar, below) | reason `target_language_invalid` |
 | All `<file>` elements declare the *same* language (no mixed-language package) | reason `mixed_target_languages` |
 | That language equals the authoritative export locale (canonical BCP 47 via `app.domain.identifiers.canonicalize_bcp47`) | reason `target_language_mismatch` |
 
@@ -270,6 +270,21 @@ declares a different language would hand Phrase a bilingual file labelled with t
   document's own declaration are never trusted as the source of truth.
 * Comparison uses the platform's single canonicalisation utility, so `it-it` (Phrase's spelling),
   `it-IT` and `IT_it` are the same language, while `fa-AF`/`prs` remain distinct from `ps-AF`.
+* **Grammar is validated, not just normalised.** `canonicalize_bcp47` fixes case and `_`/`-`
+  separators; it does not decide well-formedness. The canonical form is therefore checked against
+  the RFC 5646 §2.1 productions — `language` (2–8 alpha) `["-" script]` (4 alpha) `["-" region]`
+  (2 alpha / 3 digits) `*("-" variant)` (5–8 alphanum, or digit + 3 alphanum, unique)
+  `*("-" extension)` (non-`x` singleton + 1+ subtags of 2–8 alphanum, unique singletons)
+  `["-" privateuse]` (`x` + 1+ subtags of 1–8 alphanum). Sequences that a permissive
+  "dash-separated chunks" pattern would accept are refused: `it-a` (empty extension), `it-12`
+  (two-digit subtag), `en-US-x` (empty private use), `de-DE-1901-1901` (duplicate variant),
+  `i-klingon` (single-letter language).
+* **Two deliberate refusals.** (a) `extlang` (`it-abc`, `zh-cmn-Hans`) is refused rather than
+  guessed: VeritasCAT ships no BCP 47 subtag registry, so a three-letter subtag in extlang position
+  cannot be verified as registered, and accepting it would also accept arbitrary junk. (b) `und`
+  (the undetermined language) is syntactically legal but cannot establish a target language, so it
+  is refused as unusable (`bcp47_violation: unusable_und`). Every refusal reports the violated
+  production in `bcp47_violation`.
 * Language declarations are **never rewritten** to make validation pass; after reconstruction the
   `source-language` / `target-language` attributes are re-read and compared with the input
   (`EXPORT_PACKAGE_VALIDATION_FAILED`, reason `language_declaration_changed`).
@@ -333,7 +348,7 @@ cd frontend && npm run typecheck && npm test && npm run build
 | Suite | Result |
 |---|---|
 | `backend/tests/integration/test_mxliff_workflow.py` | 69 passed, 0 failed, 0 skipped |
-| `backend/tests/integration/test_mxliff_export_language_integrity.py` | 19 passed, 0 failed, 0 skipped |
+| `backend/tests/integration/test_mxliff_export_language_integrity.py` | 54 passed, 0 failed, 0 skipped |
 | `backend/tests/security/test_mxliff_import_security.py` | 38 passed, 0 failed, 0 skipped |
 | `backend/tests/integration/test_mqxliff_workflow.py` (memoQ regression) | 54 passed, 0 failed, 0 skipped |
 | `backend/tests/security/test_mqxliff_import_security.py` (memoQ regression) | 36 passed, 0 failed, 0 skipped |
@@ -355,6 +370,10 @@ cd frontend && npm run typecheck && npm test && npm run build
   documentation, public real-world files, or synthetic fixtures derived from them.
 * **States beyond the verified model are refused, not guessed**: unrepresentable `reviewed` on a
   `m:level="1"` file, unknown `m:confirmed` values, unknown `m:locked` values.
+* **Language tags are syntax-validated, not registry-validated.** Well-formedness follows RFC 5646
+  §2.1; subtag *registration* is not checked (no subtag registry is bundled), and `extlang`/
+  `und` are refused rather than interpreted (§6.1). A declaration can therefore be rejected for
+  being unverifiable, but never silently rewritten.
 * **Provenance is preserved, not recomputed**: `m:score`, `m:gross-score`, `m:trans-origin`,
   `m:latest-trans-props` and `alt-trans` keep their original values on rewritten units. Phrase
   recalculates match statistics when the deliverable is imported back; we do not fabricate QPS.

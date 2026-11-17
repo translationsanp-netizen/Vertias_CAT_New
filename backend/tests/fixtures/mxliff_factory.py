@@ -808,6 +808,19 @@ def invalid_target_language_mxliff(value: str = "it IT!!") -> str:
     )
 
 
+def it_a_target_language_mxliff() -> str:
+    """`target-language="it-a"`: a singleton subtag with no extension content (not BCP 47).
+
+    A permissive "language then dash-separated chunks" pattern accepts this; the grammar must not.
+    """
+    return invalid_target_language_mxliff("it-a")
+
+
+def it_abc_target_language_mxliff() -> str:
+    """`target-language="it-abc"`: a three-letter subtag in extlang position — unverifiable."""
+    return invalid_target_language_mxliff("it-abc")
+
+
 def over_limit_units_mxliff(count: int = 3) -> str:
     units = "".join(
         unit(uid=f"SYNTH:{i}", source=f"Unit {i}.", target=f"Unita {i}.", confirmed="1")
