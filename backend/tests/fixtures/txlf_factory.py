@@ -280,8 +280,17 @@ def mixed_language_files_txlf(*, second_target: str = "fr-FR") -> str:
     return first.replace("</xliff>", second_file)
 
 
+def state_variant_txlf(state: str) -> str:
+    """``basic_txlf`` with the first translatable unit's target ``state`` set to ``state``.
+
+    Only unit ``1-1-1`` changes (its target text stays the same), so the whole OASIS XLIFF 1.2
+    ``state`` domain can be exercised against one otherwise-identical document.
+    """
+    return basic_txlf().replace('state="translated"', f'state="{state}"', 1)
+
+
 def unknown_state_txlf() -> str:
-    return basic_txlf().replace('state="translated"', 'state="translated-by-robot"', 1)
+    return state_variant_txlf("translated-by-robot")
 
 
 def duplicate_unit_id_txlf() -> str:

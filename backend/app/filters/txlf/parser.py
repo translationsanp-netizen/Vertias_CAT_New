@@ -71,7 +71,7 @@ from app.filters.txlf.dialect import (
     validate_dialect_root,
 )
 from app.filters.txlf.inline import TxlfInlineExtractor, extract_inline
-from app.filters.txlf.segments import read_unit_state, unit_metadata
+from app.filters.txlf.segments import ADAPTATION_STATES, read_unit_state, unit_metadata
 from app.filters.txlf.signature import (
     container_signature,
     profiles_match,
@@ -344,6 +344,7 @@ def parse_txlf_document(
         "targets_rejected": 0,
         "targets_language_skipped": 0,
         "targets_state_skipped": 0,
+        "adaptation_state_targets": 0,
         "unknown_state_units": 0,
         "locked_units": 0,
         "translate_no_units": 0,
@@ -613,6 +614,8 @@ def parse_txlf_document(
                             initial_target = mapped
                             initial_status = state.status
                             stats_extra["targets_imported"] += 1
+                            if state.state_raw in ADAPTATION_STATES:
+                                stats_extra["adaptation_state_targets"] += 1
                         else:
                             stats_extra["targets_rejected"] += 1
                             warnings.append(
@@ -731,6 +734,20 @@ def parse_txlf_document(
                 }
             )
 
+    if stats_extra["adaptation_state_targets"]:
+        warnings.append(
+            {
+                "code": "txlf.adaptation_state_imported",
+                "part_name": filename,
+                "message": (
+                    f"{stats_extra['adaptation_state_targets']} target(s) were imported from an "
+                    "XLIFF `needs-adaptation`/`needs-*-l10n` state: the text is a real "
+                    "translation, but the document still marks adaptation/review work as "
+                    "outstanding. The original state attribute is preserved untouched in the "
+                    "file."
+                ),
+            }
+        )
     if stats_extra["unknown_state_units"]:
         warnings.append(
             {

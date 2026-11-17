@@ -29,6 +29,9 @@ processed as if it were a Wordfast job.
 | S7 | RWS Community `…/56286` (GlobalSight TXLF) | locked segments carry `gs4tr:locked="true"` |
 | S8 | `github.com/idimitriadis0/TheCafeTranFiles` (CafeTran support notes) | WFP6 TXLF supported; TXLF notes map to platform notes; **WFP6 segment status is not round-tripped faithfully by third-party tools** — recorded as an interoperability caveat, not as a promise of this filter |
 | S9 | Genuine vendor-generated samples inspected during this work (public repositories): `AlissaSabre/disfr` *The Man in the Moon_txt.txlf* and `bb-io/OpenAI` *Markdown entry #1…html.txlf* | element/attribute inventory, nesting shape, `gs4tr:seginfo` payload, `gs4tr:ws` padding element |
+| S10 | OASIS XLIFF 1.2 OASIS Standard, 1 Feb 2008 (`docs.oasis-open.org/xliff/v1.2/os/xliff-core.html`), §3.3.1 `state` and the `<target>` element definition | the complete 10-value `state` domain and its meanings (`translated` included); `state` = "the status of a particular translation in a `<target>` or `<bin-target>`"; `needs-*` values are work items on an existing translation |
+| S11 | LILT "XLIFF Status Handling" (`support.lilt.com/kb/xliff-status-handling`) | independent importer: `needs-adaptation` / `needs-review-adaptation` → target populated from the "available translation" |
+| S12 | Lokalise XLIFF docs (`docs.lokalise.com/…/1400816-xliff-xlf-xliff`) | independent importer: `needs-adaptation`, `needs-l10n`, `needs-review-adaptation` → unverified (present) translation |
 
 Fixtures in `backend/tests/fixtures/txlf_factory.py` are **synthetic** reproductions of those
 shapes and are labelled as such. No live Wordfast installation, no Wordfast account, no vendor API
@@ -54,9 +57,10 @@ and no live Wordfast round trip is involved anywhere in this repository.
 5. **Segmentation is pre-computed by Wordfast.** One `<trans-unit>` normally equals one segment;
    documents produced by converters that keep sentence segmentation add `<seg-source>` with
    `<mrk mtype="seg" mid="n">` marks, and the shipped target mirrors those marks (S1, S9).
-6. **State.** OASIS `state` / `state-qualifier` on `<target>` (verified values:
-   `needs-translation`, `translated`, `final`, `signed-off`, with qualifiers `x-no-match`,
-   `exact-match`, `fuzzy-match`, `mt-suggestion`) plus gs4tr `gs4tr:editStatus`
+6. **State.** OASIS `state` / `state-qualifier` on `<target>` (values observed in genuine TXLF
+   samples: `needs-translation`, `translated`, `final`, `signed-off`, with qualifiers `x-no-match`,
+   `exact-match`, `fuzzy-match`, `mt-suggestion`; the remaining documented states are handled by
+   their OASIS XLIFF 1.2 §3.3.1 meaning — see §3) plus gs4tr `gs4tr:editStatus`
    (`leveraged`/`modified`), `gs4tr:score`/`gs4tr:repscore` and the escaped audit payload
    `gs4tr:seginfo` (`username`, `timestamp`, `tool-name`, `tool-version`, `set`) (S6, S9).
 7. **Protection.** Locked units carry `gs4tr:locked="true"`; non-translatable units carry the
@@ -168,17 +172,48 @@ xliff@version=1.2 (+xmlns:gs4tr)            → package root (validated, preserv
 
 ## 3. State model (`filters/txlf/segments.py`)
 
-`SPEC_STATES` is the complete OASIS XLIFF 1.2 `state` domain (8 values). Wordfast additionally
-emits `state="translated"`, which is the only extra value in `KNOWN_STATES`; it is accepted because
-it is observed in genuine files, and it is *not* claimed to be spec-legal.
+`SPEC_STATES` is the complete OASIS XLIFF 1.2 §3.3.1 `state` domain — **10 values**, `translated`
+included (the specification table lists it as "Indicates that the item has been translated"). The
+specification defines `state` as *"the status of a particular translation in a `<target>` or
+`<bin-target>` element"*, so every value except `new` and `needs-translation` describes an
+**existing** translation. `KNOWN_STATES == SPEC_STATES`: no vendor-specific state is assumed to
+carry translatable content.
 
-Import (target carry-over) happens only when **all** hold:
+| OASIS `state` | OASIS meaning (§3.3.1) | Imported? | Platform status |
+|---|---|---|---|
+| `translated` | the item has been translated | **yes** | `translated` |
+| `needs-review-translation` | only the text needs to be reviewed | **yes** | `translated` |
+| `needs-adaptation` | only non-textual information needs adaptation | **yes** | `translated` (reported as `txlf.adaptation_state_imported`) |
+| `needs-l10n` | text and non-textual information need adaptation | **yes** | `translated` (reported as `txlf.adaptation_state_imported`) |
+| `needs-review-adaptation` | only non-textual information needs review | **yes** | `translated` (reported as `txlf.adaptation_state_imported`) |
+| `needs-review-l10n` | text and non-textual information need review | **yes** | `translated` (reported as `txlf.adaptation_state_imported`) |
+| `final` | the terminating state | **yes** | `reviewed` |
+| `signed-off` | changes are reviewed and approved | **yes** | `reviewed` |
+| `needs-translation` | the item needs to be translated | no | — (`txlf.target_state_not_imported`) |
+| `new` | the item is new | no | — (`txlf.target_state_not_imported`) |
+| any other value (e.g. `translated-by-robot`) | not defined by XLIFF 1.2 | no | — (`txlf.unknown_state_preserved`) |
 
-- the unit is not locked and not `translate="no"`;
-- the `<file>` `target-language` matches the project target locale;
-- `state` ∈ `IMPORTABLE_STATES` (`translated`, `final`, `signed-off`, `needs-review-*`,
-  `needs-adaptation`, `needs-review-adaptation` … i.e. "a translation exists");
-- the target passes structural/placeholder validation against its own source.
+`IMPORTABLE_STATES` and `NON_IMPORTABLE_STATES` therefore partition `KNOWN_STATES` exactly, and the
+import decision reads `UnitState.importable` (which consults `IMPORTABLE_STATES` only). A test
+asserts the partition over the whole domain, so a state can never silently fall between the two
+constants.
+
+**Why the adaptation states are imported.** The specification describes them as work items *on an
+existing translation* ("only **non-textual** information needs adaptation" is explicitly not a
+statement that the text is missing), so the shipped `<target>` is a real translation whose
+non-textual aspects (formatting, images, layout) may still need work. Refusing it would delete
+translator work on import. The text is imported as the **unverified** platform status `translated`
+— never `confirmed` — so the outstanding work stays visible. Independent XLIFF importers read the
+same values the same way: LILT populates its target from `needs-adaptation` and
+`needs-review-adaptation` ("available translation"), and Lokalise maps `needs-adaptation`,
+`needs-l10n` and `needs-review-adaptation` to an unverified translation. Because the platform
+status cannot express "needs adaptation", every such import is also reported
+(`txlf.adaptation_state_imported`, count in `stats["txlf"]["adaptation_state_targets"]`) so the
+outstanding work is never silently presented as finished. This is OASIS-spec and
+cross-importer evidence, not TXLF-specific evidence: the genuine TXLF samples inspected for this
+milestone ship `state="needs-translation"`, `translated`, `final` and `signed-off` only, so no
+Wordfast-specific behaviour is claimed for the adaptation states — they are handled exactly as the
+XLIFF 1.2 attribute they are.
 
 `state="needs-translation"`/`new` means "no translation yet": the shipped text is preserved in the
 file and **not** imported as a translation (`txlf.target_state_not_imported`). An unknown `state`
@@ -318,15 +353,17 @@ cd frontend && npm run typecheck && npm test && npm run build
 
 | Suite | Result |
 |---|---|
-| `test_txlf_workflow.py` | **52 passed**, 0 failed, 0 skipped |
+| `test_txlf_workflow.py` | **63 passed**, 0 failed, 0 skipped |
 | `test_txlf_import_security.py` | **23 passed**, 0 failed, 0 skipped |
-| whole back end (`backend/tests`) | **1146 passed**, 1 skipped (pre-existing: real Argos engine needs the optional `[argos]` dependency), 0 failed |
+| whole back end (`backend/tests`) | **1160 collected → 1159 passed**, 1 skipped (pre-existing: real Argos engine needs the optional `[argos]` dependency), 0 failed |
 | PostgreSQL 16 suite (`backend/tests/postgres`) | **18 passed**, 0 failed (includes the new `0024` constraint/downgrade-guard test) |
 | migration chain (`scripts/verify_migrations.sh`) | **PASSED**, head `0024_txlf_format` |
+| neighbouring dialect regressions (XLIFF 1.2, SDLXLIFF, MQXLIFF, MXLIFF ×2, XLIFF 2.0) | **305 passed**, 0 failed, 0 skipped |
 | front end typecheck / tests / build | typecheck clean; **62 passed, 3 skipped** (pre-existing skips); build succeeded |
 | ruff on the new package/tests/migration | clean |
 
-Counts are exact; nothing that was skipped is reported as passed.
+Counts are the collected totals of the run recorded for this revision (pytest JUnit XML,
+`-p no:randomly`); nothing that was skipped is reported as passed.
 
 ## 9. Limitations (honest scope)
 

@@ -19,8 +19,10 @@ from app.filters.base import NodeExportInput
 from app.filters.registry import parse_document_package, reconstruct_document_package
 from app.filters.txlf.dialect import TXLF_NS, txlf_evidence
 from app.filters.txlf.segments import (
+    ADAPTATION_STATES,
     IMPORTABLE_STATES,
     KNOWN_STATES,
+    NON_IMPORTABLE_STATES,
     PLATFORM_STATUS_TO_TXLF_STATE,
     SPEC_STATES,
 )
@@ -46,6 +48,7 @@ from tests.fixtures.txlf_factory import (
     mixed_language_files_txlf,
     plain_xliff_txlf,
     seg_source_txlf,
+    state_variant_txlf,
     unknown_state_txlf,
     xliff2_named_txlf,
 )
@@ -253,19 +256,37 @@ def test_duplicate_unit_id_is_refused(tmp_path: Path) -> None:
 
 
 def test_state_vocabulary_is_explicit() -> None:
-    # The OASIS XLIFF 1.2 state domain plus the one non-spec value TXLF documents use.
+    # The OASIS XLIFF 1.2 §3.3.1 state domain: all ten documented values, `translated` included.
     assert SPEC_STATES == {
-        "new",
-        "needs-translation",
-        "needs-review-translation",
-        "needs-review-l10n",
-        "needs-adaptation",
-        "needs-review-adaptation",
         "final",
+        "needs-adaptation",
+        "needs-l10n",
+        "needs-review-adaptation",
+        "needs-review-l10n",
+        "needs-review-translation",
+        "needs-translation",
+        "new",
         "signed-off",
+        "translated",
     }
-    assert KNOWN_STATES - SPEC_STATES == {"translated"}
+    assert len(SPEC_STATES) == 10
+    # No vendor-specific state is assumed to carry translatable content.
+    assert KNOWN_STATES == SPEC_STATES
     assert IMPORTABLE_STATES <= KNOWN_STATES
+    # Importable and non-importable states partition the known domain exactly: no state is
+    # silently dropped, and no unknown value can become importable.
+    assert IMPORTABLE_STATES | NON_IMPORTABLE_STATES == KNOWN_STATES
+    assert IMPORTABLE_STATES & NON_IMPORTABLE_STATES == set()
+    # Only `new` / `needs-translation` assert "there is no translation to carry over".
+    assert NON_IMPORTABLE_STATES == {"new", "needs-translation"}
+    # States the spec describes as outstanding work *on an existing translation* are importable.
+    assert {
+        "needs-adaptation",
+        "needs-l10n",
+        "needs-review-adaptation",
+        "needs-review-l10n",
+        "needs-review-translation",
+    } <= IMPORTABLE_STATES
     assert PLATFORM_STATUS_TO_TXLF_STATE == {
         "draft": "needs-translation",
         "translated": "translated",
@@ -282,6 +303,76 @@ def test_imported_targets_carry_their_state(tmp_path: Path) -> None:
     assert by_key["guide.html::1-1-1"].segments[0].initial_status == "translated"
     assert by_key["guide.html::1-1-2"].segments[0].initial_status == "reviewed"
     assert result.stats["txlf"]["targets_imported"] == 2
+
+
+IMPORTED_STATUS_BY_STATE = {
+    # The target text exists; `final`/`signed-off` are the reviewed/approved states.
+    "final": "reviewed",
+    "needs-adaptation": "translated",
+    "needs-l10n": "translated",
+    "needs-review-adaptation": "translated",
+    "needs-review-l10n": "translated",
+    "needs-review-translation": "translated",
+    "signed-off": "reviewed",
+    "translated": "translated",
+}
+
+
+@pytest.mark.parametrize(
+    ("state", "expected_status"),
+    sorted(IMPORTED_STATUS_BY_STATE.items()),
+    ids=sorted(IMPORTED_STATUS_BY_STATE),
+)
+def test_every_translation_bearing_state_is_imported(
+    tmp_path: Path, state: str, expected_status: str
+) -> None:
+    """Target content shipped under any documented "translation exists" state is imported."""
+    settings = _settings(tmp_path)
+    path = _write(tmp_path, state_variant_txlf(state))
+    result = _parse(path, settings)
+    segment = result.nodes[0].segments[0]
+    # The text is carried over verbatim (not blanked, not replaced with the source).
+    assert segment.initial_target == "Apri il menu delle impostazioni."
+    assert segment.initial_origin == "import"
+    # Outstanding adaptation/review work is never promoted to a confirmed platform status.
+    assert segment.initial_status == expected_status
+    assert result.stats["txlf"]["targets_imported"] == 2
+    assert result.stats["txlf"]["targets_state_skipped"] == 0
+    codes = {w["code"] for w in result.warnings}
+    assert "txlf.target_state_not_imported" not in codes
+    # Outstanding adaptation work is reported rather than silently presented as finished.
+    if state in ADAPTATION_STATES:
+        assert "txlf.adaptation_state_imported" in codes
+        assert result.stats["txlf"]["adaptation_state_targets"] == 1
+    else:
+        assert "txlf.adaptation_state_imported" not in codes
+        assert result.stats["txlf"]["adaptation_state_targets"] == 0
+
+
+@pytest.mark.parametrize("state", sorted(NON_IMPORTABLE_STATES))
+def test_states_without_a_translation_are_not_imported(tmp_path: Path, state: str) -> None:
+    settings = _settings(tmp_path)
+    path = _write(tmp_path, state_variant_txlf(state))
+    result = _parse(path, settings)
+    segment = result.nodes[0].segments[0]
+    assert segment.initial_target == ""
+    assert segment.initial_status == ""
+    assert result.stats["txlf"]["targets_state_skipped"] == 1
+    assert "txlf.target_state_not_imported" in {w["code"] for w in result.warnings}
+    # These are known OASIS states, so they are not reported as unknown values.
+    assert result.stats["txlf"]["unknown_state_units"] == 0
+    assert "txlf.unknown_state_preserved" not in {w["code"] for w in result.warnings}
+
+
+def test_adaptation_states_survive_a_no_op_export(tmp_path: Path) -> None:
+    """Importing an adaptation-state target never rewrites the document on a no-op export."""
+    settings = _settings(tmp_path)
+    for state in ("needs-adaptation", "needs-l10n", "needs-review-adaptation"):
+        path = _write(tmp_path, state_variant_txlf(state), f"{state}.txlf")
+        assert _parse(path, settings).stats["txlf"]["targets_imported"] == 2
+        summary = _export(path, [], settings)
+        assert summary.output_bytes == path.read_bytes()
+        assert f'state="{state}"'.encode() in summary.output_bytes
 
 
 def test_unknown_state_is_not_imported_and_preserved(tmp_path: Path) -> None:

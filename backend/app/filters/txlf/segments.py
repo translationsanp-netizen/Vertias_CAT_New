@@ -36,38 +36,73 @@ from app.filters.txlf.dialect import (
 )
 from app.interchange.xliff import XLIFF_NS
 
-# OASIS XLIFF 1.2 §3.1.1 `state` values (the whole documented domain).
+# OASIS XLIFF 1.2 §3.3.1 `state` values — the whole documented domain, 10 values, `translated`
+# included (the spec table lists it as "Indicates that the item has been translated"). The spec
+# defines `state` as "the status of a particular translation in a <target> or <bin-target>", so
+# every value except `new` and `needs-translation` describes an *existing* translation.
 SPEC_STATES = {
-    "new",
-    "needs-translation",
-    "needs-review-translation",
-    "needs-review-l10n",
-    "needs-adaptation",
-    "needs-review-adaptation",
     "final",
+    "needs-adaptation",
+    "needs-l10n",
+    "needs-review-adaptation",
+    "needs-review-l10n",
+    "needs-review-translation",
+    "needs-translation",
+    "new",
     "signed-off",
+    "translated",
 }
 
-# `translated` is **not** an OASIS XLIFF 1.2 state. It is written by SDL-family tools and by
-# TXLF documents in the public corpus, so it is accepted as "a translation exists" instead of
-# being treated as unknown — but it is documented as a non-spec value (see the workflow doc §4.2).
-NON_SPEC_STATES = {"translated"}
-
-KNOWN_STATES = SPEC_STATES | NON_SPEC_STATES
+# Every accepted state is a documented OASIS value: no vendor-specific state is assumed to carry
+# translatable content. Any other value is treated as *unknown* (content not imported, value
+# preserved byte-for-byte and reported) instead of being guessed at.
+KNOWN_STATES = set(SPEC_STATES)
 
 # States whose shipped <target> content is a real translation this platform may import.
+#
+# OASIS XLIFF 1.2 §3.3.1 defines the remaining states as work items *on an existing
+# translation*, never as "there is no translation yet":
+#   needs-adaptation        "only non-textual information needs adaptation"
+#   needs-l10n              "both text and non-textual information needs adaptation"
+#   needs-review-adaptation "only non-textual information needs review"
+#   needs-review-l10n       "both text and non-textual information needs review"
+#   needs-review-translation"only the text of the item needs to be reviewed"
+# so all of them carry translatable target content and are importable. They are imported with
+# the unverified platform status `translated` (never `confirmed`), which keeps the outstanding
+# adaptation/review work visible in the platform instead of hiding the text. Independent XLIFF
+# importers treat the same values as "a translation is available" (LILT populates the target
+# from `needs-adaptation`/`needs-review-adaptation`; Lokalise maps `needs-adaptation`,
+# `needs-l10n` and `needs-review-adaptation` to an unverified translation).
 IMPORTABLE_STATES = {
-    "translated",
-    "needs-review-translation",
+    "needs-adaptation",
+    "needs-l10n",
+    "needs-review-adaptation",
     "needs-review-l10n",
+    "needs-review-translation",
     "final",
     "signed-off",
+    "translated",
 }
+
+# Imported states whose translation still carries outstanding adaptation/review work. The text is
+# imported (it is a real translation) but the platform status cannot express "needs adaptation",
+# so the import reports the count instead of silently presenting the work as finished.
+ADAPTATION_STATES = {
+    "needs-adaptation",
+    "needs-l10n",
+    "needs-review-adaptation",
+    "needs-review-l10n",
+}
+
+# States that assert there is no translation to carry over: `new` ("the item is new") and
+# `needs-translation` ("the item needs to be translated"). Together with IMPORTABLE_STATES these
+# partition KNOWN_STATES exactly (enforced by tests/integration/test_txlf_workflow.py).
+NON_IMPORTABLE_STATES = {"new", "needs-translation"}
 
 # States that assert the translation was reviewed/approved.
 CONFIRMED_STATES = {"final", "signed-off"}
 
-# OASIS XLIFF 1.2 §3.1.2 `state-qualifier` values (match provenance of the target text).
+# OASIS XLIFF 1.2 §3.3.1 `state-qualifier` values (match provenance of the target text).
 MATCH_QUALIFIERS = {
     "exact-match",
     "fuzzy-match",
