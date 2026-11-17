@@ -7,11 +7,11 @@
 # migration that silently stops short can never be reported as verified. The live
 # PostgreSQL 16 equivalent (including the 0020/0021/0022/0023 downgrade guards) is
 # `backend/tests/postgres/test_postgresql16_security_and_migrations.py`, which the
-# "PostgreSQL 16 migration chain (0001 -> 0023_mxliff_format)" CI step runs.
+# "PostgreSQL 16 migration chain (0001 -> 0024_txlf_format)" CI step runs.
 # ==============================================================================
 set -euo pipefail
 
-EXPECTED_HEAD="${EXPECTED_HEAD:-0023_mxliff_format}"
+EXPECTED_HEAD="${EXPECTED_HEAD:-0024_txlf_format}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_MIG_DIR="$(mktemp -d -t tmu-cat-mig-check-XXXXXX)"

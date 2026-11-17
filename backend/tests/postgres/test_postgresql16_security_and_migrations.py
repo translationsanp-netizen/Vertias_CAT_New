@@ -179,7 +179,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0023_mxliff_format"
+            assert rev == "0024_txlf_format"
 
             tables = set(inspect(conn).get_table_names())
             assert len(tables - {"alembic_version"}) == 46
@@ -271,7 +271,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0023_mxliff_format"
+            assert rev2 == "0024_txlf_format"
             assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 46
     finally:
         engine3.dispose()
@@ -4420,5 +4420,199 @@ def test_pg16_migration_0023_mxliff_constraint_and_downgrade_guard(
                 == "0023_mxliff_format"
             )
             assert "'mxliff'" in _constraint_def(conn)
+    finally:
+        engine.dispose()
+
+
+def test_pg16_migration_0024_txlf_constraint_and_downgrade_guard(
+    pg16_admin_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """0024 on live PG16: step-wise upgrade, the `txlf` constraint, and the downgrade guard.
+
+    Proves on a real PostgreSQL 16 server (not SQLite, not a mock):
+    1. `0023_mxliff_format` does **not** accept `export_format='txlf'`;
+    2. stepping to `0024_txlf_format` adds exactly that value and every earlier format
+       (`mxliff` included) survives the constraint rewrite;
+    3. a `txlf` delivery row is accepted at 0024 while an unknown format is still rejected, and
+       `processing_jobs.ck_jobs_type` was not touched (the TXLF filter reuses the generic
+       `export_document` job type);
+    4. downgrading `0024 -> 0023` while such a row exists fails closed and mutates nothing;
+    5. after the row is gone the downgrade succeeds and `txlf` is rejected again while `mxliff`
+       (introduced by 0023) is still accepted;
+    6. re-upgrading restores the constraint (chain remains reversible).
+    """
+    pg_url = _create_isolated_pg_database(pg16_admin_url, "mig0024")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    settings = Settings(
+        database_url=pg_url,
+        storage_root=tmp_path / "storage_0024",
+        storage_backend="local",
+    )
+
+    def _constraint_def(conn: object, name: str = "ck_deliveries_format") -> str:
+        return str(
+            conn.execute(  # type: ignore[attr-defined]
+                text(
+                    "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                    "WHERE conname = :name"
+                ),
+                {"name": name},
+            ).scalar_one()
+        )
+
+    # 1. Stop at the revision immediately before the Wordfast migration.
+    command.upgrade(cfg, "0023_mxliff_format")
+    engine = create_engine(pg_url, future=True)
+    try:
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0023_mxliff_format"
+            )
+            constraint_def = _constraint_def(conn)
+            jobs_def = _constraint_def(conn, "ck_jobs_type")
+        assert "'txlf'" not in constraint_def, constraint_def
+        assert "'mxliff'" in constraint_def and "'xliff12'" in constraint_def
+
+        # `txlf` is genuinely rejected by the 0023 CHECK constraint on PG16.
+        with Session(engine) as session:
+            seeded = _seed_sdlxliff_delivery_graph(session, settings)
+        with pytest.raises(IntegrityError):
+            with Session(engine) as session:
+                session.execute(
+                    text(
+                        "UPDATE export_deliveries SET export_format = 'txlf' "
+                        "WHERE id = :id"
+                    ),
+                    {"id": seeded["delivery_id"]},
+                )
+                session.commit()
+
+        # 2. Step to 0024 explicitly (not just `head`).
+        command.upgrade(cfg, "0024_txlf_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0024_txlf_format"
+            )
+            upgraded_def = _constraint_def(conn)
+            upgraded_jobs_def = _constraint_def(conn, "ck_jobs_type")
+        assert "'txlf'" in upgraded_def, upgraded_def
+        for fmt in (
+            "docx",
+            "xlsx",
+            "pptx",
+            "html",
+            "xml",
+            "md",
+            "json",
+            "idml",
+            "yaml",
+            "po",
+            "pot",
+            "resx",
+            "pdf_translated_docx",
+            "xliff12",
+            "sdlxliff",
+            "xliff2",
+            "mqxliff",
+            "mxliff",
+        ):
+            assert f"'{fmt}'" in upgraded_def, (fmt, upgraded_def)
+        # The Wordfast workflow reuses the existing export job type: no job-schema change.
+        assert upgraded_jobs_def == jobs_def
+
+        # 3. The constraint now accepts a real Wordfast TXLF delivery record...
+        with Session(engine) as session:
+            session.execute(
+                text(
+                    "UPDATE export_deliveries SET export_format = 'txlf' WHERE id = :id"
+                ),
+                {"id": seeded["delivery_id"]},
+            )
+            session.commit()
+            stored = session.execute(
+                text("SELECT export_format FROM export_deliveries WHERE id = :id"),
+                {"id": seeded["delivery_id"]},
+            ).scalar_one()
+        assert stored == "txlf"
+        # ...while an unknown format is still refused (the constraint is not loosened).
+        with pytest.raises(IntegrityError):
+            with Session(engine) as session:
+                session.execute(
+                    text(
+                        "UPDATE export_deliveries SET export_format = 'txlf2' "
+                        "WHERE id = :id"
+                    ),
+                    {"id": seeded["delivery_id"]},
+                )
+                session.commit()
+
+        # 4. Downgrade must fail closed while a Wordfast delivery is recorded.
+        with pytest.raises(RuntimeError, match="Refusing to downgrade migration 0024"):
+            command.downgrade(cfg, "0023_mxliff_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0024_txlf_format"
+            )
+            assert "'txlf'" in _constraint_def(conn)
+            assert (
+                conn.execute(
+                    text("SELECT export_format FROM export_deliveries WHERE id = :id"),
+                    {"id": seeded["delivery_id"]},
+                ).scalar_one()
+                == "txlf"
+            )
+
+        # 5. Once no Wordfast delivery remains, the downgrade is clean and re-narrows.
+        with Session(engine) as session:
+            session.execute(
+                text(
+                    "UPDATE export_deliveries SET export_format = 'mxliff' WHERE id = :id"
+                ),
+                {"id": seeded["delivery_id"]},
+            )
+            session.commit()
+        command.downgrade(cfg, "0023_mxliff_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0023_mxliff_format"
+            )
+            narrowed_def = _constraint_def(conn)
+        assert "'txlf'" not in narrowed_def, narrowed_def
+        assert "'mxliff'" in narrowed_def and "'xliff12'" in narrowed_def
+        with pytest.raises(IntegrityError):
+            with Session(engine) as session:
+                session.execute(
+                    text(
+                        "UPDATE export_deliveries SET export_format = 'txlf' "
+                        "WHERE id = :id"
+                    ),
+                    {"id": seeded["delivery_id"]},
+                )
+                session.commit()
+
+        # 6. Re-upgrade restores the Wordfast support.
+        command.upgrade(cfg, "0024_txlf_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "0024_txlf_format"
+            )
+            assert "'txlf'" in _constraint_def(conn)
     finally:
         engine.dispose()

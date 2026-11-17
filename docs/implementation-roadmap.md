@@ -182,7 +182,7 @@ SDLXLIFF parser:
   are explicitly out of scope and documented (`docs/mqxliff-memoq-workflow.md`; Report §16.1–16.2,
   §30.2 Phase 8).
 
-3. **Post-v1 XLIFF 1.2 bidirectional interchange (IMPLEMENTED):** OASIS XLIFF 1.2 import completing the existing export (`backend/app/filters/xliff/`): hardened XML detection (root/version/XXE guards), deterministic `file#tu-index:id` segment identity, supported inline-code mapping (`g`, `bpt/ept`, `bx/ex`, `it/et`, `ph`, `x`, `mrk` unwrap) with fail-closed `XLIFF_UNSUPPORTED_INLINE`, protected `translate="no"` inventory, strict target carry-over (`origin='import'`, language/structural/QA gating), skeleton export preserving notes/vendor metadata byte-for-byte with byte-identical zero-change output and validated translated export, RTL coverage, honest Tier-1-only preview (`docs/xliff-interchange-workflow.md`; Report §16.1–16.2). Vendor dialects TXLF (Wordfast) and XLIFF **2.1/2.2** remain deferred (Report §16.2 rule 1); SDLXLIFF, OASIS XLIFF 2.0, memoQ MQXLIFF and Phrase/Memsource MXLIFF are implemented by their own dedicated filters (see the Phase 8 entries below).
+3. **Post-v1 XLIFF 1.2 bidirectional interchange (IMPLEMENTED):** OASIS XLIFF 1.2 import completing the existing export (`backend/app/filters/xliff/`): hardened XML detection (root/version/XXE guards), deterministic `file#tu-index:id` segment identity, supported inline-code mapping (`g`, `bpt/ept`, `bx/ex`, `it/et`, `ph`, `x`, `mrk` unwrap) with fail-closed `XLIFF_UNSUPPORTED_INLINE`, protected `translate="no"` inventory, strict target carry-over (`origin='import'`, language/structural/QA gating), skeleton export preserving notes/vendor metadata byte-for-byte with byte-identical zero-change output and validated translated export, RTL coverage, honest Tier-1-only preview (`docs/xliff-interchange-workflow.md`; Report §16.1–16.2). Vendor dialects are **not** handled by this filter: SDLXLIFF, OASIS XLIFF 2.0, memoQ MQXLIFF, Phrase/Memsource MXLIFF and Wordfast TXLF are implemented by their own dedicated filters (see the Phase 8 entries below), and XLIFF **2.1/2.2** remains deferred (Report §16.2 rule 1).
 
 ### Post-v1 Phase 8 — Phrase/Memsource MXLIFF specialist workflow (`0023_mxliff_format` — IMPLEMENTED)
 
@@ -254,3 +254,50 @@ of the memoQ filter:
   semantics, `m:repetition-exception` semantics, comment/annotation *authoring*, match-rate
   recalculation and any Phrase API integration are explicitly out of scope and documented
   (`docs/mxliff-phrase-workflow.md`; Report §16.1–16.2, §30.2 Phase 8).
+
+### Post-v1 Phase 8 — Wordfast TXLF specialist workflow (`0024_txlf_format` — IMPLEMENTED)
+
+Dedicated Wordfast bilingual filter (`backend/app/filters/txlf/`: `dialect.py`, `segments.py`,
+`inline.py`, `signature.py`, `parser.py`, `exporter.py`, `language.py`). TXLF is XLIFF 1.2 *plus*
+the **gs4tr extension namespace** (`http://www.gs4tr.org/schema/xliff-ext`, inherited from
+GlobalSight); the extension carries file counters, `gs4tr:uuid`, `gs4tr:locked`, `gs4tr:editStatus`,
+`gs4tr:score`/`gs4tr:repscore`, the escaped `gs4tr:seginfo` audit payload and the `gs4tr:ws`
+whitespace padding element, and `<header><skl><internal-file>` holds the original document. It is
+therefore neither a `.txlf` entry in the generic XLIFF filter, an extension of the SDLXLIFF/memoQ/
+Phrase parsers, nor an alias of any of them.
+
+- **Dialect detection (evidence, never the extension).** `txlf-wordfast-v1` requires actual gs4tr
+  **usage**; a bare namespace declaration is not evidence, a plain XLIFF renamed `.txlf` is refused
+  as `TXLF_DIALECT_UNRECOGNIZED` with a "use the generic XLIFF filter" hint, memoQ/XLIFF 2.0 files
+  renamed `.txlf` are named as the dialect they are, and a genuine TXLF renamed `.xlf` is still
+  detected as `txlf`.
+- **Import.** One node per `<trans-unit>` with deterministic identity `file key::unit id` (never
+  `gs4tr:uuid`), one segment per unit or one per `<mrk mtype="seg" mid>` mark, OASIS inline codes
+  (`g`, `bpt/ept`, `bx/ex`, `it`, `et`, `ph`, `x`, non-seg `mrk`) mapped to platform tagged text
+  with fail-closed `TXLF_UNSUPPORTED_INLINE`/`TXLF_UNBALANCED_INLINE`, protected inventory for
+  `gs4tr:locked="true"` and `translate="no"`, and strict target carry-over gated on lock state,
+  file/client target language, the XLIFF `state` domain and structural/placeholder validation.
+  Unknown states are preserved and never guessed (`txlf.unknown_state_preserved`).
+- **State.** OASIS `state`/`state-qualifier` plus gs4tr `editStatus`/scores/`seginfo` are modelled
+  read-only; export writes only `draft→needs-translation`, `translated→translated`,
+  `confirmed→final`, `reviewed→signed-off`, and refuses anything else with
+  `TXLF_STATE_NOT_REPRESENTABLE`.
+- **Export.** Byte-identical zero-change export (source bytes returned untouched, BOM preserved);
+  changed export rewrites only the affected `<target>` content (or the matching target mark), the
+  `state` attribute and the removal of stale match attributes on that target, then re-parses the
+  deliverable and verifies unit inventory, per-unit source signatures, inline structure, protected
+  units, language declarations and metadata — deviations raise `EXPORT_PACKAGE_VALIDATION_FAILED`,
+  tag-losing translations and writes into protected units raise `EXPORT_RECONSTRUCTION_FAILED`.
+  Output is deterministic. The target-language gate runs before anything is modified, including on
+  the no-op path.
+- **Integration.** Delivery format `txlf` via `0024_txlf_format` (only the `ck_deliveries_format`
+  check constraint changes; the job type stays the generic `export_document`), config limits
+  (`max_txlf_trans_units`, `max_txlf_segments`, `max_txlf_group_depth`), 11 typed `TXLF_*`
+  diagnostics, Tier-1-only preview with an honest "no page geometry, no fabricated page preview"
+  Tier-2 capability in both the backend matrix and the sidecar, and frontend format mapping
+  (`Wordfast TXLF (.txlf)`).
+- **Honest scope.** Single plain-XML `.txlf` only: `.glp`/zipped Wordfast packages, Wordfast-side
+  import behaviour, recomputation of `gs4tr:wordcount`/`gs4tr:total-segment-count`/
+  `gs4tr:translated-segment-count`/`gs4tr:md5checksum` (the algorithms are unverified), WFP6
+  confirmation round-trip fidelity, and TXLF split/merge inside VeritasCAT are explicitly out of
+  scope and documented (`docs/txlf-wordfast-workflow.md`; Report §16.1–16.2, §30.2 Phase 8).

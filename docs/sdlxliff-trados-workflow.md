@@ -323,9 +323,9 @@ Review-hardening fixtures added for the three fail-closed rules:
 
 ## 8. Deferred
 
-- MXLIFF (Phrase/Memsource), TXLF (Transifex), XLIFF 2.x dialects (memoQ MQXLIFF is
-  implemented by the dedicated `mqxliff` filter, `docs/mqxliff-memoq-workflow.md`; Phrase
-  MXLIFF by `docs/mxliff-phrase-workflow.md`).
+- MXLIFF (Phrase/Memsource), XLIFF 2.x dialects (memoQ MQXLIFF is implemented by the
+  dedicated `mqxliff` filter, `docs/mqxliff-memoq-workflow.md`; Phrase MXLIFF by
+  `docs/mxliff-phrase-workflow.md`; Wordfast TXLF by `docs/txlf-wordfast-workflow.md`).
 - Automatic comment editing/creation (`cmt-defs`), and Studio "confirmation statistics"
   reporting beyond the per-segment state mapping.
 - Studio package (*.sdlppx*/*.sdlrpx*) handling and `.sdltm` memory import.

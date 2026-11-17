@@ -85,6 +85,7 @@ SUPPORTED_DOCUMENT_FORMATS: tuple[str, ...] = (
     "sdlxliff",
     "mqxliff",
     "mxliff",
+    "txlf",
     "xliff2",
 )
 
@@ -110,6 +111,9 @@ FORMAT_MEDIA_TYPES: dict[str, str] = {
     # Phrase/Memsource bilingual documents are XLIFF 1.2 with the Phrase `m:` namespace; the
     # format key keeps them explicitly separate from plain XLIFF 1.2 and from memoQ MQXLIFF.
     "mxliff": "application/x-mxliff+xml; charset=utf-8",
+    # Wordfast TXLF is OASIS XLIFF 1.2 with the gs4tr extension namespace; the format key keeps
+    # it separate from plain XLIFF 1.2 and from the other vendor dialects.
+    "txlf": "application/x-txlf+xml; charset=utf-8",
     # XLIFF 2.0 shares the registered XLIFF media type; the format key keeps the version
     # explicit so exports/deliveries are never mislabelled as XLIFF 1.2.
     "xliff2": "application/xliff+xml",
@@ -133,6 +137,7 @@ FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
     "sdlxliff": ".sdlxliff",
     "mqxliff": ".mqxliff",
     "mxliff": ".mxliff",
+    "txlf": ".txlf",
     "xliff2": ".xlf",
 }
 
@@ -158,6 +163,7 @@ EXTENSION_TO_FORMAT: dict[str, str] = {
     ".sdlxliff": "sdlxliff",
     ".mqxliff": "mqxliff",
     ".mxliff": "mxliff",
+    ".txlf": "txlf",
 }
 
 # Vendor bilingual extensions that VeritasCAT recognises but deliberately does not import.
@@ -473,6 +479,43 @@ def _detect_mqxliff_package(
     )
 
 
+def _detect_txlf_package(
+    root: etree._Element,
+    filename: str,
+    raw: bytes,
+    evidence: list[str],
+) -> DetectedDocumentPackage:
+    """Wordfast TXLF detection result (evidence: concrete gs4tr usage sites)."""
+    from app.filters.txlf.dialect import TXLF_NS
+
+    return DetectedDocumentPackage(
+        detected_format="txlf",
+        filter_id="txlf-wordfast-v1",
+        filter_version="1.0.0",
+        entry_names=[filename],
+        part_inventory=[
+            {
+                "part_name": filename,
+                "size_bytes": len(raw),
+                "compress_size": len(raw),
+                "content_type": FORMAT_MEDIA_TYPES["txlf"],
+                "translatable": True,
+            }
+        ],
+        package_warnings=[
+            {
+                "code": "txlf.dialect_detected",
+                "message": (
+                    f"Wordfast TXLF (OASIS XLIFF 1.2 + gs4tr extension namespace "
+                    f"'{TXLF_NS}') detected from usage evidence: {', '.join(evidence[:6])}."
+                ),
+            }
+        ],
+        media_type=FORMAT_MEDIA_TYPES["txlf"],
+        canonical_extension=".txlf",
+    )
+
+
 def _detect_mxliff_package(
     root: Any,
     filename: str,
@@ -583,7 +626,7 @@ def detect_and_validate_document(
             stage=ProcessingStage.FORMAT_DETECT,
             recovery_hint=(
                 "Supported formats: .docx, .xlsx, .pptx, .html, .xml, .md, .json, .pdf, "
-                ".idml, .xlf, .xliff, .sdlxliff, .mqxliff, .mxliff, .yml, .yaml, .po, "
+                ".idml, .xlf, .xliff, .sdlxliff, .mqxliff, .mxliff, .txlf, .yml, .yaml, .po, "
                 ".pot, and .resx."
             ),
             diagnostics={
@@ -818,6 +861,48 @@ def detect_and_validate_document(
             mq_root, filename, mq_raw, _mqxliff_dialect.mq_evidence(mq_root)
         )
 
+    if fmt == "txlf":
+        # Wordfast TXLF is its own dialect (XLIFF 1.2 + gs4tr extension). Never routed through
+        # the generic XLIFF, SDLXLIFF, memoQ or Phrase filters.
+        from app.filters.txlf import dialect as _txlf_dialect
+
+        with file_path.open("rb") as probe:
+            head = probe.read(4)
+        if head.startswith((b"PK\x03\x04", b"PK\x05\x06", OLE2_MAGIC)):
+            raise CatDomainError(
+                DiagnosticErrorCode.TXLF_MALFORMED,
+                (
+                    f"Uploaded '{filename}' is a binary/ZIP container, but a Wordfast TXLF "
+                    "document is a single plain-XML file."
+                ),
+                stage=ProcessingStage.FORMAT_DETECT,
+                http_status=400,
+                recovery_hint=(
+                    "Upload the '.txlf' file Wordfast Pro writes (a single XML file), not a "
+                    "zipped project package."
+                ),
+                diagnostics={
+                    "filename": filename,
+                    "extension": ext,
+                    "detected_signature": "zip" if head.startswith(b"PK") else "ole2",
+                },
+            )
+        _txlf_text, _txlf_bom, txlf_raw = validate_utf8_text_document_safety(
+            file_path, filename, settings, check_html_dtd=False
+        )
+        if txlf_raw.startswith(b"\xef\xbb\xbf"):
+            txlf_raw = txlf_raw[3:]
+        txlf_root = safe_xml_fromstring(
+            txlf_raw,
+            filename,
+            max_bytes=settings.max_single_xml_bytes,
+            max_depth=settings.max_xml_depth,
+            # Wordfast keeps the original skeleton as CDATA in <skl><internal-file>.
+            strip_cdata=False,
+        )
+        evidence = _txlf_dialect.validate_dialect_root(txlf_root, filename)
+        return _detect_txlf_package(txlf_root, filename, txlf_raw, evidence)
+
     if fmt == "mxliff":
         # Phrase/Memsource bilingual format: its own dialect (m:confirmed/m:level state, inline
         # marks as text tokens). Never routed through the memoQ, SDL or generic XLIFF filters.
@@ -967,6 +1052,16 @@ def detect_and_validate_document(
                 _mxliff_dialect.validate_dialect_root(xliff_root, filename)
                 return _detect_mxliff_package(
                     xliff_root, filename, xliff_raw, mx_evidence
+                )
+            # And the same rule for Wordfast TXLF: a genuine TXLF saved as .xlf/.xliff carries
+            # gs4tr usage and must reach the TXLF filter, never the generic XLIFF 1.2 path.
+            from app.filters.txlf import dialect as _txlf_dialect
+
+            txlf_evidence = _txlf_dialect.txlf_evidence(xliff_root)
+            if txlf_evidence:
+                _txlf_dialect.validate_dialect_root(xliff_root, filename)
+                return _detect_txlf_package(
+                    xliff_root, filename, xliff_raw, txlf_evidence
                 )
         if root_ns != _XLIFF_NS:
             raise CatDomainError(

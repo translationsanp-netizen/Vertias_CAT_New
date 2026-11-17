@@ -252,6 +252,27 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, dict[str, Any]] = {
             "MXLIFF imports use the hardened XML boundary (XXE/DTD/entity/depth/size guards) plus Phrase-namespace evidence, duplicate-id and inline-mark-structure rejection.",
         ],
     },
+    "txlf": {
+        "format": "txlf",
+        "support_status": "unsupported",
+        "supported": False,
+        "canonical_extension": ".txlf",
+        "pdf_export_filter": None,
+        "adapter_id": None,
+        "fidelity_tier": None,
+        "fidelity_label": "Unsupported for Tier-2 Visual Rendering (Tier-1 Structural Preview Active)",
+        "honest_explanation": (
+            "Wordfast TXLF is a bilingual working container (Wordfast trans-units, XLIFF state, "
+            "gs4tr lock/match metadata and inline codes), not a paginated page-layout document. "
+            "Its <skl><internal-file> skeleton is escaped original-document markup rather than "
+            "renderable page geometry, so LibreOffice cannot render meaningful pages and no page "
+            "preview is fabricated; use Tier-1 Structural Preview to inspect segments, Wordfast "
+            "state/lock and preserved inline codes."
+        ),
+        "security_notes": [
+            "TXLF imports use the hardened XML boundary (XXE/DTD/entity/depth/size guards) plus gs4tr-usage evidence, duplicate-id and inline-structure rejection.",
+        ],
+    },
     "xliff2": {
         "format": "xliff2",
         "support_status": "unsupported",

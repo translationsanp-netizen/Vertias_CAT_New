@@ -317,6 +317,12 @@ class Settings(BaseSettings):
     max_mxliff_trans_units: int = 100_000
     max_mxliff_segments: int = 200_000
     max_mxliff_group_depth: int = 32
+    # Post-v1 Wordfast TXLF specialist filter: per-file trans-unit ceiling, total segment
+    # ceiling and <group> nesting ceiling (TXLF nests groups for pages/paragraphs); all fail
+    # closed with TXLF_LIMIT_EXCEEDED.
+    max_txlf_trans_units: int = 100_000
+    max_txlf_segments: int = 200_000
+    max_txlf_group_depth: int = 32
 
     # Phase 5 Enterprise MT/LLM Gateway (Report §23.1–23.2)
     # The mock provider is always available (offline, credential-free). External
