@@ -386,7 +386,7 @@ cd frontend && npx tsc --noEmit && npx vitest run && npx vite build
 # → tsc: exit 0; vitest: 62 passed | 3 skipped (14 files passed | 1 skipped); vite: built
 ```
 
-Continuous integration on the shipped commit (`2abf1bf`): *Backend MT Gateway Suites & Full Suite
+Continuous integration on the milestone commit: *Backend MT Gateway Suites & Full Suite
 (incl. PostgreSQL 16.2)* **pass** (7m21s), *Frontend Typecheck, Tests & Production Build*
 **pass** (1m15s), *IDML Filter Security, Round-Trip & Migration Chain* **pass** (56s), the two
 isolated Docker runtime checks **pass**, Cloudflare Pages preview build **pass**. The Vercel commit
