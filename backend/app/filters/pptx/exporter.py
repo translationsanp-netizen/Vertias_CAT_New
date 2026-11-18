@@ -37,6 +37,7 @@ from app.filters.office_evidence import (
     assert_source_unchanged,
     capture_source_fingerprint,
     collect_placeholder_texts,
+    merge_placeholder_counts,
 )
 from app.filters.opc_validator import validate_reconstructed_opc_package
 from app.filters.pptx.parser import A
@@ -198,7 +199,7 @@ def reconstruct_pptx_package(
             # Zero-change export: nothing is re-inserted, so the check trivially holds. Recorded
             # as a verified zero rather than left out, so the delivery does not report
             # "not recorded" merely because the file needed no changes.
-            placeholder_texts_by_part={},
+            placeholders_by_part={},
             text_element_tags=(A + "t",),
             settings=settings,
         )
@@ -218,8 +219,9 @@ def reconstruct_pptx_package(
     parsed_parts: dict[str, etree._Element] = {}
     modified_parts: set[str] = set()
     expected_snippets: dict[str, list[str]] = {}
-    # Placeholder texts re-inserted per part, so the validator can prove they survived.
-    placeholder_texts_by_part: dict[str, set[str]] = {}
+    # {part: {placeholder text: expected occurrences}} re-inserted, so the validator can prove
+    # every occurrence survived (counts, not membership).
+    placeholders_by_part: dict[str, dict[str, int]] = {}
     reconstructed_count = 0
     target_is_rtl = is_rtl_locale(target_locale)
 
@@ -239,8 +241,9 @@ def reconstruct_pptx_package(
             )
 
         part_root = parsed_parts[nd.part_name]
-        placeholder_texts_by_part.setdefault(nd.part_name, set()).update(
-            collect_placeholder_texts((nd.locator_json or {}).get("tag_registry") or {})
+        merge_placeholder_counts(
+            placeholders_by_part.setdefault(nd.part_name, {}),
+            collect_placeholder_texts((nd.locator_json or {}).get("tag_registry") or {}),
         )
         ap_el = _resolve_by_index_path(part_root, list((nd.locator_json or {}).get("index_path") or []))
         plain_out = _reconstruct_ap_element(
@@ -285,7 +288,7 @@ def reconstruct_pptx_package(
         expected_snippets_by_part=expected_snippets,
         text_element_tags=(A + "t",),
         settings=settings,
-        placeholder_texts_by_part=placeholder_texts_by_part,
+        placeholders_by_part=placeholders_by_part,
     )
 
     assert_source_unchanged(source_fingerprint, archive_path, format_label=".pptx")

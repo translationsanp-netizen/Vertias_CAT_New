@@ -28,13 +28,14 @@ from __future__ import annotations
 import hashlib
 import io
 import zipfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from lxml import etree
-
+from app.config import Settings
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
+from app.security.archive_guard import safe_xml_fromstring
 
 #: Streaming chunk size. Office packages are small enough to read whole, but a 200 MB scan of
 #: embedded media is exactly the case where a chunked hash keeps memory flat.
@@ -109,8 +110,8 @@ def assert_source_unchanged(
         )
 
 
-def collect_placeholder_texts(tag_registry_raw: dict[str, Any] | None) -> set[str]:
-    """Return the literal placeholder text a paragraph blueprint protects as a slot.
+def collect_placeholder_texts(tag_registry_raw: dict[str, Any] | None) -> dict[str, int]:
+    """Return ``{placeholder text: number of occurrences}`` for one node's tag registry.
 
     Two registry dialects exist. The DOCX parser tags a placeholder as
     ``native_ref.slot_kind == "placeholder"``; the shared filter helper used by XLSX and PPTX tags
@@ -118,8 +119,12 @@ def collect_placeholder_texts(tag_registry_raw: dict[str, Any] | None) -> set[st
     both can be verified by searching the reconstructed part. Structural slots (``<imgN/>``,
     whose protected text is internal markup) are deliberately excluded: they cannot be checked
     this way, and reporting them as failures would be false evidence.
+
+    The value is a **count, not a set membership flag**: a paragraph may legitimately carry the
+    same placeholder twice (``"{amount} of {amount}"``), and each occurrence gets its own tag
+    code. Counting is what makes "two were expected, one survived" detectable.
     """
-    texts: set[str] = set()
+    counts: dict[str, int] = {}
     for meta in (tag_registry_raw or {}).values():
         if not isinstance(meta, dict):
             continue
@@ -131,36 +136,63 @@ def collect_placeholder_texts(tag_registry_raw: dict[str, Any] | None) -> set[st
             continue
         text = str(meta.get("protected_text") or native_ref.get("protected_text") or native_ref.get("raw") or "")
         if text:
-            texts.add(text)
-    return texts
+            counts[text] = counts.get(text, 0) + 1
+    return counts
+
+
+def merge_placeholder_counts(target: dict[str, int], incoming: Mapping[str, int]) -> None:
+    """Accumulate one node's placeholder occurrences into its package part's totals."""
+    for text, count in incoming.items():
+        target[text] = target.get(text, 0) + count
 
 
 def verify_placeholder_integrity(
     package_bytes: bytes,
-    texts_by_part: dict[str, set[str]],
+    placeholders_by_part: Mapping[str, Mapping[str, int]],
+    *,
+    settings: Settings,
 ) -> tuple[bool, int]:
-    """Verify every protected placeholder still appears in the part that carried it.
+    """Verify each protected placeholder still occurs the expected number of times in its part.
 
-    Returns ``(intact, checked_count)``. The count is the number of distinct placeholder texts
-    looked for, which may legitimately be zero for a document without placeholders: the caller
-    records the count alongside the boolean, so "nothing to check" is distinguishable from
-    "the check never ran" (which is recorded by the keys being absent entirely).
+    ``placeholders_by_part`` maps an archive part name to ``{placeholder text: expected
+    occurrences}``. Verification fails when the delivered part contains **fewer** occurrences than
+    were expected, so a document that carried a placeholder twice and now carries it once is
+    reported as a defect rather than passing silently.
+
+    More occurrences than expected are tolerated on purpose: the counts are collected from the
+    nodes being reconstructed, while the delivered part may also still contain untouched
+    paragraphs that carry the same literal placeholder. Only *loss* is evidence of a dropped slot.
+
+    Parts are parsed through the shared hardened XML path (``safe_xml_fromstring``) with the
+    configured size/depth limits, so this check cannot become a weaker second parser: a malicious
+    or oversized part raises the same typed ``CatDomainError`` the rest of package validation
+    raises instead of being read permissively.
+
+    Returns ``(intact, checked_count)`` where ``checked_count`` is the number of expected
+    occurrences examined. Zero is a legitimate result for a file without placeholders, and the
+    caller records it alongside the boolean so "nothing to check" stays distinguishable from
+    "the check never ran" (the keys are then absent entirely).
     """
     checked = 0
     try:
         with zipfile.ZipFile(io.BytesIO(package_bytes), "r") as zf:
             names = {n for n in zf.namelist() if not n.endswith("/")}
-            for part, texts in texts_by_part.items():
-                if not texts:
+            for part, expected_counts in placeholders_by_part.items():
+                if not expected_counts:
                     continue
                 if part not in names:
-                    return False, len(texts)
-                root = etree.fromstring(zf.read(part))
+                    return False, checked
+                root = safe_xml_fromstring(
+                    zf.read(part),
+                    part,
+                    max_bytes=settings.max_single_xml_bytes,
+                    max_depth=settings.max_xml_depth,
+                )
                 part_text = "".join(root.itertext())
-                for text in texts:
-                    checked += 1
-                    if text not in part_text:
+                for text, expected in expected_counts.items():
+                    checked += expected
+                    if part_text.count(text) < expected:
                         return False, checked
-    except (zipfile.BadZipFile, etree.XMLSyntaxError, KeyError):
+    except (zipfile.BadZipFile, KeyError):
         return False, checked
     return True, checked

@@ -21,6 +21,7 @@ from __future__ import annotations
 import io
 import posixpath
 import zipfile
+from collections.abc import Mapping
 from typing import Any
 
 from lxml import etree
@@ -51,14 +52,15 @@ def validate_reconstructed_docx(
     allowed_modified_parts: set[str],
     expected_snippets_by_part: dict[str, list[str]],
     settings: Settings,
-    placeholder_texts_by_part: dict[str, set[str]] | None = None,
+    placeholders_by_part: Mapping[str, Mapping[str, int]] | None = None,
 ) -> dict[str, Any]:
     """Validate a reconstructed .docx package.
 
-    ``placeholder_texts_by_part`` is supplied by the exporter for every export it performs; it
-    maps a story part to the placeholder texts its paragraphs protect. Passing the mapping (even
-    when every entry is empty) is what makes the placeholder-integrity check genuinely executed,
-    so its outcome can be recorded instead of reported as unavailable.
+    ``placeholders_by_part`` is supplied by the exporter for every export it performs; it maps a
+    story part to ``{placeholder text: expected occurrences}`` for the slots its paragraphs
+    protect. Passing the mapping (even when every entry is empty) is what makes the
+    placeholder-integrity check genuinely executed, so its outcome can be recorded instead of
+    reported as unavailable.
     """
     errors: list[str] = []
     checked_xml_parts = 0
@@ -202,10 +204,12 @@ def validate_reconstructed_docx(
     # Every non-modified entry was compared byte-for-byte against the source. A mismatch above
     # appends an error and raises, so reaching here means all of them matched.
     report["untouched_bytes_verified"] = True
-    if placeholder_texts_by_part is not None:
+    if placeholders_by_part is not None:
         # Every protected placeholder the exported paragraphs carry must still be present in the
         # delivered part. A missing placeholder is a delivery defect, not a warning.
-        intact, checked_placeholders = verify_placeholder_integrity(docx_bytes, placeholder_texts_by_part)
+        intact, checked_placeholders = verify_placeholder_integrity(
+            docx_bytes, placeholders_by_part, settings=settings
+        )
         if not intact:
             raise CatDomainError(
                 DiagnosticErrorCode.EXPORT_PACKAGE_VALIDATION_FAILED,

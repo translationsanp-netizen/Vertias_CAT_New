@@ -10,6 +10,12 @@ and their provenance, the semantics that make them trustworthy, the resulting pr
 Office format, executed test evidence, the remaining limitations, and compatibility and security
 considerations.
 
+> **Review correction (second revision).** Review found that the first revision represented the
+> expected placeholders as a `set[str]`, which silently accepted a document that carried the same
+> protected placeholder twice and delivered it once, and that the check parsed parts with a plain
+> `etree.fromstring()`. Both are fixed: placeholders are now counted per occurrence, and the check
+> reuses the shared hardened XML path with the configured limits. See §3.1, §4, §5.1 and §7.4.
+
 ---
 
 ## 1. Why this phase exists
@@ -85,8 +91,9 @@ Shared helpers, deliberately format-agnostic:
 | --- | --- |
 | `SourceFingerprint` / `capture_source_fingerprint(path)` | SHA-256 + byte size of the pinned source artifact, taken before reconstruction starts |
 | `assert_source_unchanged(fingerprint, path, format_label=…)` | Re-hashes the source **after** reconstruction; raises `ARTIFACT_HASH_MISMATCH` if bytes moved, `ARTIFACT_MISSING` if it disappeared |
-| `collect_placeholder_texts(registry)` | Reads both placeholder registry dialects (DOCX `slot_kind`, shared-filter `kind`) and returns only the *textual* placeholders that reconstruction re-inserts; structural slots (`<imgN/>`) are excluded because they cannot be verified this way |
-| `verify_placeholder_integrity(package_bytes, texts_by_part)` | Confirms each protected placeholder text is present in the delivered part; returns `(intact, checked_count)` |
+| `collect_placeholder_texts(registry)` | Reads both placeholder registry dialects (DOCX `slot_kind`, shared-filter `kind`) and returns `{placeholder text: occurrences}` for the *textual* placeholders that reconstruction re-inserts; structural slots (`<imgN/>`) are excluded because they cannot be verified this way |
+| `merge_placeholder_counts(target, incoming)` | Accumulates one node's occurrence counts into its package part's totals (two paragraphs that each carry `{amount}` expect two occurrences) |
+| `verify_placeholder_integrity(package_bytes, placeholders_by_part, *, settings)` | Confirms each part still contains **at least the expected number of occurrences** of every protected placeholder; returns `(intact, checked_count)`. Parses through `safe_xml_fromstring` with the caller's configured `max_single_xml_bytes` / `max_xml_depth` |
 
 The digest never leaves the process — only the boolean outcome is persisted, because a source hash
 is internal provenance (Phase 14 does not surface `source_pdf_sha256` for the same reason).
@@ -104,20 +111,21 @@ Both now persist, in addition to the pre-existing fields:
 | `reparse_ok` | bool | Layer 3: at least one XML part was parsed, and all parsed. **Absent** when no XML part exists (nothing to re-open) |
 | `untouched_bytes_verified` | bool | Layer 6: every non-modified entry compared byte-for-byte and matched |
 | `verified_targets` | int | Layer 7: count of expected translated snippets found (was computed, previously discarded) |
-| `placeholders_intact` | bool | Phase 15 placeholder check: every protected placeholder present in the delivered part |
-| `verified_placeholders` | int | Number of distinct placeholder texts verified |
+| `placeholders_intact` | bool | Phase 15 placeholder check: every protected placeholder occurs in the delivered part at least as many times as the reconstruction expected |
+| `verified_placeholders` | int | Number of expected placeholder **occurrences** verified (a document with one placeholder used twice reports `2`) |
 | `source_sha256_unchanged` | bool | Source artifact re-hashed after reconstruction and unchanged |
 
 `opc_validator.validate_reconstructed_opc_package` and
 `docx.validate_reconstructed_docx` each gained one **optional** parameter
-(`placeholder_texts_by_part`), so every existing caller keeps byte-identical behaviour and the
-placeholder check only runs where the exporter genuinely supplies the slots it re-inserted.
+(`placeholders_by_part: Mapping[str, Mapping[str, int]]`), so every existing caller keeps
+byte-identical behaviour and the placeholder check only runs where the exporter genuinely supplies
+the slots it re-inserted.
 
 ### 3.3 `backend/app/filters/{docx,xlsx,pptx}/exporter.py`
 
 Each exporter now (a) fingerprints the source before reading it, (b) re-asserts it after
 reconstruction, on both the zero-change and translated paths, and (c) collects the placeholder
-texts it is about to re-insert, per part, and hands them to its validator.
+occurrence counts it is about to re-insert, per part, and hands them to its validator.
 
 The zero-change path records the same keys with verified zeros (`verified_targets: 0`,
 `verified_placeholders: 0`) — the package *is* the source, so the checks genuinely hold, and the
@@ -144,15 +152,21 @@ never make a zero read as failure — counters are consumed only by `count` rule
    wording *"Verified with zero affected items"*. An absent key still projects as `unavailable`.
    `reparse_ok` is intentionally omitted when no XML part exists, so a package with nothing to
    parse cannot collect a vacuous pass.
-3. **A failure fails closed, twice.** A failed package check raises before the report exists; a
+3. **Placeholders are counted, not merely present.** The report's `verified_placeholders` counts
+   expected *occurrences*. A document that carried `{amount}` twice and delivers it once fails the
+   export; delivering it twice where twice was expected passes. (The first revision used set
+   membership, under which the "two expected, one delivered" case passed — reproduced and fixed in
+   §7.4.) More occurrences than expected is tolerated, because untouched paragraphs in the same
+   part may legitimately still carry the same literal placeholder.
+4. **A failure fails closed, twice.** A failed package check raises before the report exists; a
    lost placeholder raises inside the validator; a source that moved raises `ARTIFACT_HASH_MISMATCH`
    after reconstruction. A `False` that somehow reaches the report still projects as `failed`
    (`all_flags`), so the delivery can never be green over a recorded failure.
-4. **No fabricated evidence.** Checks that are *not* performed remain unrecorded and are documented
+5. **No fabricated evidence.** Checks that are *not* performed remain unrecorded and are documented
    as limitations (§6) instead of being inferred.
-5. **Nothing confidential is stored.** The report contains booleans, bounded counters and archive
+6. **Nothing confidential is stored.** The report contains booleans, bounded counters and archive
    part names only — no source or target text, no filesystem paths, no digests, no stack traces.
-6. **The Phase 14 projection is untouched.** Phase 15 changed report *values*, not the evidence
+7. **The Phase 14 projection is untouched.** Phase 15 changed report *values*, not the evidence
    pipeline, manifest contract or API shape.
 
 ## 5. Resulting client-facing evidence
@@ -200,6 +214,37 @@ status: warning  {'total': 18, 'passed': 8, 'failed': 0, 'warning': 1, 'skipped'
 The `warning` headline is unchanged Phase 14 behaviour: advisory QA findings are reported, not
 suppressed.
 
+### 5.1 Review corrections carried by this revision
+
+| Finding | Correction | Where |
+| --- | --- | --- |
+| Placeholder expectations were a `set[str]`, so duplicates collapsed and "two expected, one delivered" passed | Expectations are now `{placeholder text: occurrence count}` per package part (`collect_placeholder_texts` returns counts, `merge_placeholder_counts` accumulates across nodes). Verification fails when the delivered part holds fewer occurrences than expected and passes for valid repeats | `office_evidence.py`, both validators, all three exporters |
+| `verify_placeholder_integrity()` parsed parts with `etree.fromstring()` | It now calls the shared hardened path `safe_xml_fromstring(..., max_bytes=settings.max_single_xml_bytes, max_depth=settings.max_xml_depth)`, so DOCTYPE/ENTITY payloads, oversized parts and excessive nesting raise the same typed errors as the rest of package validation. No second, weaker parser exists | `office_evidence.py` |
+| Deployment transparency | Recorded below (§5.2) | this document |
+
+Reporting shape is unchanged by these corrections: still `placeholders_intact: bool` +
+`verified_placeholders: int`, same two allowlisted keys, same evidence schema `1.1`. Only the
+*semantics of the integer* are corrected — it now counts expected occurrences rather than distinct
+texts — which is a strictly stronger claim about the same field, not a contract change.
+
+### 5.2 Preview environments (deployment transparency)
+
+GitHub automatically creates PR preview deployments for this repository. For PR #55 they are
+generated by GitHub integrations, **not** by anyone working on this change, and they are **not**
+the approved staging environment and **not** production:
+
+| Check | What it is | Environment |
+| --- | --- | --- |
+| `Vercel` (PR check) | Vercel's automatic preview build for this pull request | Preview only — an ephemeral per-PR URL, no production alias promoted |
+| `Vercel Preview Comments` | Vercel's bot that comments the preview URL on the PR | Preview metadata only |
+| `Cloudflare Pages` (PR check) | Cloudflare Pages' automatic preview build (`tmu-cat-staging-frontend`, preview branch build) | Preview only — a preview URL, not the staging deployment |
+
+* No manual deployment was performed at any point in this phase.
+* No Vercel project configuration, domain, alias, environment variable or build setting was changed.
+* No staging or production infrastructure was touched, and nothing was promoted from a preview.
+* `main` is unchanged by this PR; the Phase 15 work lives only on the PR branch until review
+  completes, and the PR is left **open and unmerged**.
+
 ## 6. Remaining limitations (stated, not hidden)
 
 | Check | Why it is still `unavailable` |
@@ -208,21 +253,26 @@ suppressed.
 | `deterministic_output` | No Office exporter re-runs reconstruction and compares the two outputs; recording it without doing so would be fabrication |
 | `quality_gate` | Depends on the export-time QA-gate row written by `document_service`; on the raw exporter path there is no gate to report (the real delivery path reports it, including advisory warnings) |
 | Placeholder verification depth | Only *textual* placeholders are verified; structural slots (`<imgN/>`, `<w:br/>`, field markup) are proven by layers 2/3/6 (inventory, re-parse, byte identity) rather than by a text scan |
+| Placeholder comparison is textual | Occurrences are counted by substring over the part's concatenated text, so a placeholder literal that collides with ordinary prose in the *same* part can mask a loss. Under-counting therefore stays possible; over-counting is not a false failure but it can hide a drop. Keeping the expected counts adjacent to `expected_snippets_by_part` is the mitigation for now |
+| Placeholder counts cover reconstructed nodes only | Counts come from the nodes the export reconstructs; untouched paragraphs are not added to the expectation, which is why a surplus is tolerated rather than reported |
 | Source hash provenance | The check proves the source did not change *during* the export. It does not re-compare against the `Artifact` row, because `ArtifactStore.pinned_verified_path` already fails closed if that comparison is wrong |
 | Manifest consumers | Unchanged from Phase 14: a client validating against a strict `additionalProperties: false` 1.0 schema must already accept schema `1.1` |
 | Pre-existing artifacts | Deliveries exported before this phase keep their old `validation_json` and correctly report the new checks as `unavailable`; nothing is backfilled |
 
 ## 7. Test evidence (executed)
 
-All commands run in this sandbox with `pypdf==7.1.0`, Python 3.11:
+All commands run in this sandbox with `pypdf==7.1.0`, Python 3.11, `PYTHONPATH=backend:sidecar:ocr_worker`.
+These are the **second-revision** results, i.e. after the review corrections in §5.1.
 
 | Command | Result |
 | --- | --- |
-| `pytest backend/tests/unit/test_office_export_evidence.py -o addopts="" -q` | **24 passed** |
+| `pytest backend/tests/unit/test_office_export_evidence.py -o addopts="" -q` | **36 passed** |
 | `pytest backend/tests/fidelity -o addopts="" -q` | **12 passed** |
 | `pytest backend/tests/unit/test_delivery_evidence_projection.py -o addopts="" -q` | **45 passed** |
 | `pytest backend/tests/integration/test_phase14_delivery_evidence_and_handover.py -o addopts="" -q` | **14 passed** |
-| `pytest backend/tests -o addopts="" -q` (full backend suite) | **1736 passed, 1 skipped** (baseline on `main`: 1712 passed, 1 skipped; +24 new cases) |
+| `pytest backend/tests -o addopts="" -q` (full backend suite) | **1748 passed, 1 skipped** (baseline on `main`: 1712 passed, 1 skipped; +36 new cases) |
+| `pytest backend/tests/integration/test_migrations_and_constraints.py -o addopts="" -q` | **7 passed**; `ScriptDirectory.get_current_head()` = `0028_apple_localization_format` |
+| `npm run typecheck` / `npm run test` / `npm run build` (frontend) | clean / **72 passed, 3 skipped** / clean |
 | `ruff check` on every changed file | clean for the changed hunks; the four pre-existing findings in `docx/exporter.py` and the two in `xlsx`/`pptx` exporters (`I001` import order, `C414`, `S110`, `BLE001`, unused `S_NS`) are unchanged from `main` and were left untouched to avoid unrelated refactoring |
 
 `backend/tests/unit/test_office_export_evidence.py` covers the ten properties this phase was
@@ -252,6 +302,25 @@ required to pin:
     `test_noop_export_records_verified_zeroes` / `test_translated_export_records_counted_evidence`
     pairs.
 
+### 7.4 Review-correction regressions (multiplicity and hardened parsing)
+
+The first revision's `set[str]` representation was reproduced against the fixed code to confirm the
+defect was real, not theoretical: replaying the pre-review set-membership check over a DOCX export
+that dropped one of two identical placeholders returned `placeholders_intact: True` with
+`verified_placeholders: 1` — a silent pass. With occurrence counting the same input raises
+`EXPORT_PACKAGE_VALIDATION_FAILED`.
+
+| Property | Test |
+| --- | --- |
+| Duplicate placeholder counted twice in the primitive | `test_collect_placeholder_texts_reads_both_registry_dialects_as_counts` (`{"{amount}": 2, "{{year}}": 1}`) |
+| Counts accumulate across nodes | `test_merge_placeholder_counts_accumulates_across_nodes` |
+| Two expected / one delivered fails (primitive) | `test_placeholder_integrity_counts_occurrences_not_membership` |
+| Surplus occurrences are not a false failure | `test_placeholder_integrity_tolerates_untouched_copies` |
+| **DOCX/XLSX/PPTX:** duplicate placeholders verified twice on a real export | `test_duplicate_placeholders_are_counted_and_verified` (parametrised; also recounts `{amount}` twice in the delivered bytes) |
+| **DOCX/XLSX/PPTX:** valid repeated occurrences keep the delivery green | `test_valid_repeated_placeholders_keep_the_export_green` |
+| **DOCX/XLSX/PPTX:** dropping one of two identical placeholders aborts the export | `test_dropping_one_of_two_identical_placeholders_fails_the_export` (asserts `EXPORT_PACKAGE_VALIDATION_FAILED` and that the message names the placeholder layer, so the failure cannot come from an incidental check) |
+| **Hardened XML path reused** | `test_placeholder_integrity_uses_the_hardened_xml_path` — DOCTYPE/ENTITY payload → `XML_ENTITY_OR_DTD_DISALLOWED`, over-deep part → `XML_DEPTH_EXCEEDED`, oversized part → `XML_PART_TOO_LARGE`, all raised by the shared `safe_xml_fromstring` instead of being swallowed or downgraded to a plain `False` |
+
 One Phase 14 integration test was updated rather than left to fail:
 `test_unrecorded_checks_are_never_reported_as_passed` asserted that DOCX reports
 `source_unchanged` / `translation_applied` as `unavailable`. That assertion encoded the very gap
@@ -276,15 +345,22 @@ unrecorded check is never upgraded.
   translated), matching the `ARTIFACT_HASH_MISMATCH` failure mode the PDF exporter already had.
   A source that changes mid-export aborts the delivery instead of producing a file the evidence
   would otherwise describe as verified.
-* Placeholder integrity is fail-closed: a dropped or altered placeholder raises
-  `EXPORT_PACKAGE_VALIDATION_FAILED`.
+* Placeholder integrity is fail-closed **per occurrence**: a dropped or altered placeholder raises
+  `EXPORT_PACKAGE_VALIDATION_FAILED`, including the case where one of several identical
+  placeholders disappears.
+* Placeholder verification parses package parts through the same hardened path as the rest of
+  package validation (`safe_xml_fromstring` with `max_single_xml_bytes` / `max_xml_depth`), so it
+  inherits the XXE/DOCTYPE/entity, size and nesting guards rather than introducing a permissive
+  second parser. A hostile part fails the export with the same typed error codes as everywhere
+  else; it does not get read leniently.
 * The report remains sanitized by construction and is re-verified in test: booleans, bounded
   counters and archive part names only — no document text, no target text, no internal paths, no
   digests, no exception detail. `validation_json` is still never returned raw; clients read only
   Phase 14's projection.
 * Nothing was weakened: the archive guard, hardened XML parsing, relationship/content-type
   coverage, byte-identity comparison, export QA gate and source-integrity checks are all still
-  executed, and the existing error codes are unchanged.
+  executed, and the existing error codes are unchanged. The only new parsing in this phase is the
+  placeholder scan, and it reuses that same hardened path (§5.1).
 * Tenant isolation, read-only client access and authorization are untouched (no route changed).
 
 ## 10. Deliberately out of scope

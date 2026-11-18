@@ -38,6 +38,7 @@ from app.filters.office_evidence import (
     assert_source_unchanged,
     capture_source_fingerprint,
     collect_placeholder_texts,
+    merge_placeholder_counts,
 )
 from app.security.archive_guard import safe_xml_fromstring
 
@@ -409,7 +410,9 @@ def reconstruct_docx_package(
     # Group nodes by part_name, filtering to parts that actually contain >=1 edited segment
     nodes_by_part: dict[str, list[NodeExportInput]] = {}
     expected_plain_snippets_by_part: dict[str, list[str]] = {}
-    placeholder_texts_by_part: dict[str, set[str]] = {}
+    # {part: {placeholder text: expected occurrences}} — counts, not membership, so a slot that
+    # appears twice must survive twice.
+    placeholders_by_part: dict[str, dict[str, int]] = {}
 
     for nd in nodes_for_export:
         ordered_segs = sorted(nd.segments, key=lambda x: x[0])
@@ -469,9 +472,10 @@ def reconstruct_docx_package(
                     glues: list[str] = nd.locator_json.get("inter_segment_glues") or [""] * len(ordered_segs)
                     para_registry: dict[str, dict[str, Any]] = nd.locator_json.get("paragraph_tag_registry") or {}
                     # Record the placeholders this paragraph protects so the validator can prove
-                    # they survived reconstruction instead of assuming it.
-                    placeholder_texts_by_part.setdefault(part_name, set()).update(
-                        collect_placeholder_texts(para_registry)
+                    # every occurrence survived reconstruction instead of assuming it.
+                    merge_placeholder_counts(
+                        placeholders_by_part.setdefault(part_name, {}),
+                        collect_placeholder_texts(para_registry),
                     )
                     blueprint: dict[str, Any] = nd.locator_json.get("paragraph_blueprint") or {}
                     base_rpr_xml: str = blueprint.get("base_rpr_xml") or ""
@@ -574,7 +578,7 @@ def reconstruct_docx_package(
         allowed_modified_parts=modified_parts,
         expected_snippets_by_part=expected_plain_snippets_by_part,
         settings=settings,
-        placeholder_texts_by_part=placeholder_texts_by_part,
+        placeholders_by_part=placeholders_by_part,
     )
     # Verify the source artifact *after* reconstruction, so the checked window is the whole
     # export. Raises rather than recording a False: a mutated source invalidates every other

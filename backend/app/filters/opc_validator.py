@@ -16,6 +16,7 @@ from __future__ import annotations
 import io
 import posixpath
 import zipfile
+from collections.abc import Mapping
 from typing import Any
 
 from lxml import etree
@@ -45,14 +46,14 @@ def validate_reconstructed_opc_package(
     expected_snippets_by_part: dict[str, list[str]],
     text_element_tags: tuple[str, ...],
     settings: Settings,
-    placeholder_texts_by_part: dict[str, set[str]] | None = None,
+    placeholders_by_part: Mapping[str, Mapping[str, int]] | None = None,
 ) -> dict[str, Any]:
     """Validate a reconstructed SpreadsheetML/PresentationML package.
 
-    ``placeholder_texts_by_part`` maps an archive part to the placeholder texts the export
-    re-inserted there. It is optional so existing callers keep their exact behaviour; when it is
-    supplied (even as an empty mapping) the placeholder-integrity check genuinely runs and its
-    outcome is recorded instead of being reported as unavailable.
+    ``placeholders_by_part`` maps an archive part to ``{placeholder text: expected occurrences}``
+    for the slots the export re-inserted there. It is optional so existing callers keep their
+    exact behaviour; when it is supplied (even as an empty mapping) the placeholder-integrity
+    check genuinely runs and its outcome is recorded instead of being reported as unavailable.
     """
     errors: list[str] = []
     checked_xml_parts = 0
@@ -193,8 +194,10 @@ def validate_reconstructed_opc_package(
     if checked_xml_parts > 0:
         report["reparse_ok"] = True
     report["untouched_bytes_verified"] = True
-    if placeholder_texts_by_part is not None:
-        intact, checked_placeholders = verify_placeholder_integrity(package_bytes, placeholder_texts_by_part)
+    if placeholders_by_part is not None:
+        intact, checked_placeholders = verify_placeholder_integrity(
+            package_bytes, placeholders_by_part, settings=settings
+        )
         if not intact:
             raise CatDomainError(
                 DiagnosticErrorCode.EXPORT_PACKAGE_VALIDATION_FAILED,
