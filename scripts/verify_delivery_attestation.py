@@ -37,16 +37,27 @@ Exit codes
 ----------
     0  verified
     1  usage / I/O error (bad arguments, unreadable file)
-    2  signature invalid, or key mismatch between the document and the trusted key
+    2  signature invalid, key mismatch, or the embedded attestation is not the verified one
     3  untrusted key (key id not in the trusted set, or no trusted key supplied)
     4  manifest fingerprint mismatch
     5  member digest or size mismatch
-    6  a signed member is missing from the archive
+    6  a signed member is missing from the archive, or the archive carries no embedded attestation
     7  the archive contains a member the attestation does not list
     8  malformed / unsupported attestation
-    9  malformed or unsafe package archive
+    9  malformed, unsafe or oversized package archive
 
 A non-zero exit code is never downgraded to a warning: the tool prints why it failed and stops.
+
+Memory
+------
+The archive is never loaded into memory. It is opened by ``zipfile`` from its path, and every
+member is hashed in 1 MiB chunks while the decompressed-byte limits are enforced on the bytes
+actually produced. A 2 GiB delivery verifies in a few MiB of working memory, and a hostile
+archive is stopped mid-stream instead of after the fact.
+
+The archive must carry its own attestation member: supplying a valid detached attestation does
+not turn an archive that lost ``delivery_attestation.json`` into a verified package. Signature-only
+mode (``--attestation`` with no archive) remains available, and reports ``package_verified: false``.
 """
 
 from __future__ import annotations
@@ -72,6 +83,7 @@ from app.domain.delivery_attestation import (
     DEFAULT_MAX_TOTAL_BYTES,
     EXIT_OK,
     EXIT_USAGE,
+    READ_CHUNK_BYTES,
     AttestationError,
     VerificationResult,
     verification_result_to_dict,
@@ -87,6 +99,7 @@ _LABELS = {
     "manifest_mismatch": "MANIFEST FINGERPRINT MISMATCH",
     "member_mismatch": "MEMBER DIGEST/SIZE MISMATCH",
     "missing_member": "MISSING MEMBER",
+    "attestation_member_missing": "ATTESTATION MEMBER MISSING",
     "unexpected_member": "UNEXPECTED MEMBER",
     "unsupported_attestation": "UNSUPPORTED ATTESTATION",
     "malformed_attestation": "MALFORMED ATTESTATION",
@@ -94,11 +107,43 @@ _LABELS = {
 }
 
 
-def _read_bytes(path: Path, what: str) -> bytes:
+#: Attestation documents, registries and pinned keys are kilobytes. A cap keeps a mistyped path
+#: (a database dump, a video) from being pulled into memory, and bounds hostile input.
+_MAX_METADATA_BYTES = 8 * 1024 * 1024
+
+
+def _read_small_file(path: Path, what: str, *, max_bytes: int = _MAX_METADATA_BYTES) -> bytes:
+    """Read a small metadata file (attestation, registry, pinned key), with a hard size cap.
+
+    Deliberately **not** used for the package archive: that is streamed by the verifier, never
+    loaded whole.
+    """
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise SystemExit(_usage_error(f"Cannot read {what} at '{path}': {exc}")) from exc
+    if size > max_bytes:
+        raise SystemExit(
+            _usage_error(
+                f"{what.capitalize()} at '{path}' is {size} bytes, above the {max_bytes}-byte "
+                "limit for that file."
+            )
+        )
     try:
         return path.read_bytes()
     except OSError as exc:
-        raise SystemExit(_usage_error(f"Cannot read {what} at '{path}': {exc}"))
+        raise SystemExit(_usage_error(f"Cannot read {what} at '{path}': {exc}")) from exc
+
+
+def _check_archive_readable(path: Path) -> None:
+    """Confirm the archive can be opened, without reading its contents into memory."""
+    if not path.is_file():
+        raise SystemExit(_usage_error(f"The package archive at '{path}' is not a readable file."))
+    try:
+        with path.open("rb") as probe:
+            probe.read(4)  # the local-file-header signature is enough to prove readability
+    except OSError as exc:
+        raise SystemExit(_usage_error(f"Cannot open the package archive at '{path}': {exc}"))
 
 
 def _usage_error(message: str) -> int:
@@ -112,15 +157,35 @@ def _extract_embedded_attestation(zip_path: Path) -> bytes:
 
     try:
         with zipfile.ZipFile(zip_path) as archive:
-            return archive.read(ATTESTATION_ARCHIVE_PATH)
-    except KeyError:
-        raise SystemExit(
-            _usage_error(
-                f"The archive contains no '{ATTESTATION_ARCHIVE_PATH}'. This package predates "
-                "signed delivery, or the attestation file was stripped. Re-supply it with "
-                "--attestation."
-            )
-        ) from None
+            try:
+                info = archive.getinfo(ATTESTATION_ARCHIVE_PATH)
+            except KeyError:
+                raise SystemExit(
+                    _usage_error(
+                        f"The archive contains no '{ATTESTATION_ARCHIVE_PATH}'. This package "
+                        "predates signed delivery, or the attestation file was stripped. Re-supply "
+                        "it with --attestation."
+                    )
+                ) from None
+            if info.file_size > _MAX_METADATA_BYTES:
+                raise SystemExit(
+                    _usage_error(
+                        f"The embedded attestation is {info.file_size} bytes, above the "
+                        f"{_MAX_METADATA_BYTES}-byte limit."
+                    )
+                )
+            payload = bytearray()
+            with archive.open(info) as stream:
+                while chunk := stream.read(READ_CHUNK_BYTES):
+                    payload.extend(chunk)
+                    if len(payload) > _MAX_METADATA_BYTES:
+                        raise SystemExit(
+                            _usage_error(
+                                "The embedded attestation member is larger than the "
+                                f"{_MAX_METADATA_BYTES}-byte limit."
+                            )
+                        )
+            return bytes(payload)
     except (OSError, zipfile.BadZipFile) as exc:
         raise SystemExit(_usage_error(f"Cannot read the archive at '{zip_path}': {exc}")) from exc
 
@@ -173,14 +238,17 @@ def build_parser() -> argparse.ArgumentParser:
             "member's SHA-256 and size."
         ),
         epilog="Exit codes: 0 verified, 1 usage, 2 signature invalid, 3 untrusted key, "
-        "4 manifest mismatch, 5 member mismatch, 6 missing member, 7 unexpected member, "
-        "8 unsupported attestation, 9 malformed package.",
+        "4 manifest mismatch, 5 member mismatch, 6 missing member / missing embedded attestation, "
+        "7 unexpected member, 8 unsupported attestation, 9 malformed package.",
     )
     parser.add_argument(
         "package",
         nargs="?",
         type=Path,
-        help="delivery ZIP to inspect (omit to check the signature only)",
+        help=(
+            "delivery ZIP to inspect; streamed from disk, never loaded whole "
+            "(omit to check the signature only)"
+        ),
     )
     parser.add_argument(
         "--attestation",
@@ -234,24 +302,26 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, name) <= 0:
             return _usage_error(f"--{name.replace('_', '-')} must be a positive integer.")
 
-    package_bytes: bytes | None = None
+    # The archive is handed to the verifier as a *path*: it is opened and streamed member by
+    # member, never read into memory as a whole, so verification memory does not scale with
+    # package size.
     if args.package is not None:
-        package_bytes = _read_bytes(args.package, "the package archive")
+        _check_archive_readable(args.package)
 
     if args.attestation is not None:
-        attestation_bytes = _read_bytes(args.attestation, "the attestation")
+        attestation_bytes = _read_small_file(args.attestation, "the attestation")
     elif args.package is not None:
         attestation_bytes = _extract_embedded_attestation(args.package)
     else:  # pragma: no cover - guarded above
         return _usage_error("No attestation available.")
 
-    trusted_payload = _read_bytes(args.trusted_key, "the trusted key")
+    trusted_payload = _read_small_file(args.trusted_key, "the trusted key")
 
     try:
         result = verify_delivery_attestation(
             attestation=attestation_bytes,
             trusted_keys=trusted_payload,
-            package_zip=package_bytes,
+            package_zip=args.package,
             max_members=args.max_members,
             max_member_bytes=args.max_member_bytes,
             max_total_bytes=args.max_total_bytes,
@@ -265,11 +335,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.as_json:
         payload: dict[str, Any] = verification_result_to_dict(result)
-        payload["package_supplied"] = package_bytes is not None
-        payload["package_verified"] = bool(result.ok and package_bytes is not None)
+        payload["package_supplied"] = args.package is not None
+        payload["package_verified"] = bool(result.ok and args.package is not None)
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
-        _print_human(result, package_supplied=package_bytes is not None)
+        _print_human(result, package_supplied=args.package is not None)
 
     return EXIT_OK if result.ok else result.exit_code
 

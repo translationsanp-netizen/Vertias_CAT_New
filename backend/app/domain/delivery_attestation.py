@@ -38,10 +38,11 @@ import json
 import re
 import unicodedata
 import zipfile
+import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
@@ -107,6 +108,9 @@ STATUS_EXIT_CODES: dict[str, int] = {
     "manifest_mismatch": EXIT_MANIFEST_MISMATCH,
     "member_mismatch": EXIT_MEMBER_MISMATCH,
     "missing_member": EXIT_MISSING_MEMBER,
+    # A package that lost its embedded attestation is not a verifiable signed delivery, even
+    # when a valid detached copy is supplied: the archive must carry its own evidence.
+    "attestation_member_missing": EXIT_MISSING_MEMBER,
     "unexpected_member": EXIT_UNEXPECTED_MEMBER,
     "unsupported_attestation": EXIT_UNSUPPORTED_ATTESTATION,
     "malformed_attestation": EXIT_UNSUPPORTED_ATTESTATION,
@@ -120,12 +124,27 @@ STATUS_EXIT_CODES: dict[str, int] = {
 DEFAULT_MAX_MEMBERS = 512
 DEFAULT_MAX_MEMBER_BYTES = 512 * 1024 * 1024  # 512 MiB per member
 DEFAULT_MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB uncompressed in total
+#: Chunk size for streaming members. Every member is hashed in chunks of this size, so a
+#: verification run holds at most one chunk per member in memory regardless of archive size.
+READ_CHUNK_BYTES = 1024 * 1024
+#: Hard cap for the attestation member itself. It is not part of the signed inventory, so it has
+#: no signed size to compare against; a cap keeps a hostile archive from using it as a bomb.
+MAX_ATTESTATION_MEMBER_BYTES = 8 * 1024 * 1024
 #: Offsets/fragments are rejected so a member cannot be shipped with a second hidden payload.
 _FORBIDDEN_SCHEME_CHARS = ("\\", ":", "\x00")
 
 
 class AttestationError(Exception):
     """Raised when an attestation cannot be produced from the given inputs (signing side)."""
+
+
+class BoundedReadError(Exception):
+    """A stream delivered more bytes than its configured limit allows.
+
+    Raised while the bytes are arriving, which is what makes the limits meaningful: an archive
+    whose central directory understates a member's real decompressed size is stopped mid-stream
+    rather than after the whole member has been inflated into memory.
+    """
 
 
 class AttestationTamperedError(AttestationError):
@@ -735,7 +754,7 @@ def verify_delivery_attestation(
     *,
     attestation: Mapping[str, Any] | bytes | str,
     trusted_keys: Mapping[str, bytes] | str | bytes | None,
-    package_zip: bytes | Path | None = None,
+    package_zip: bytes | str | Path | IO[bytes] | None = None,
     max_members: int = DEFAULT_MAX_MEMBERS,
     max_member_bytes: int = DEFAULT_MAX_MEMBER_BYTES,
     max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
@@ -748,10 +767,18 @@ def verify_delivery_attestation(
     2. trusted key identity (reject → ``untrusted_key``)
     3. signature authenticity over the exact signed bytes (reject → ``signature_invalid``)
     4. archive safety: corruption, duplicates, unsafe paths, limits (reject → ``malformed_package``)
-    5. member inventory: missing / unexpected / digest / size (each with its own status)
+    5. the archive must carry its own attestation member (reject → ``attestation_member_missing``)
+    6. member inventory: missing / unexpected / digest / size (each with its own status)
+    7. the embedded attestation must be the verified attestation, field for field
+       (reject → ``payload_tampered``)
 
     A package is never reported as verified on the strength of the signature alone: the signature
     only proves the inventory is authentic, and the inventory is what must match the bytes.
+
+    ``package_zip`` accepts a filesystem path, a seekable binary file object or raw bytes. Passing
+    a path or a stream is strongly preferred: the archive is then read in bounded chunks instead of
+    being loaded into memory. ``None`` means *signature-only* verification — a mode that is
+    reported as ``package_verified: False`` and never described as package verification.
     """
     try:
         parsed = parse_attestation_document(attestation)
@@ -807,14 +834,23 @@ def verify_delivery_attestation(
     details["expected_member_count"] = len(member_list)
 
     if package_zip is None:
-        # Signature-only verification. Explicitly *not* a package verification.
+        # Signature-only verification. Explicitly *not* a package verification: no archive was
+        # supplied, so no member, digest, size or embedded attestation was checked.
         return VerificationResult(
             status="verified",
             messages=[
                 "Attestation signature is authentic for the supplied trusted key.",
-                "No package archive was supplied, so archive contents were NOT verified.",
+                (
+                    "SIGNATURE ONLY: no package archive was supplied, so archive contents "
+                    "(members, digests, sizes and the embedded attestation) were NOT verified."
+                ),
             ],
-            details={**details, "package_verified": False},
+            details={
+                **details,
+                "package_verified": False,
+                "signature_only": True,
+                "attestation_member_present": None,
+            },
         )
 
     return _verify_package_members(
@@ -889,9 +925,95 @@ def _extract_expected_members(
     return members, manifest_sha256, attestation_path
 
 
+def _stream_member_digest(
+    stream: IO[bytes],
+    *,
+    label: str,
+    max_member_bytes: int,
+    max_total_bytes: int,
+    already_read: int = 0,
+) -> tuple[str, int, int]:
+    """Hash one member in bounded chunks, enforcing limits as the bytes arrive.
+
+    Returns ``(sha256_hex, bytes_read, crc32)``. Reading stops with :class:`BoundedReadError` the
+    moment either limit is exceeded, so a member that decompresses far beyond its declared size
+    cannot be inflated into memory: the guard is on the bytes actually produced, not on the
+    numbers the archive claims. The CRC-32 accumulated here is what replaces
+    ``ZipFile.testzip()``, which would have decompressed the whole archive a second time.
+    """
+    digest = hashlib.sha256()
+    crc = 0
+    total = 0
+    while True:
+        chunk = stream.read(READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_member_bytes:
+            raise BoundedReadError(
+                f"Member {label!r} streamed more than the per-member limit of "
+                f"{max_member_bytes} bytes."
+            )
+        if already_read + total > max_total_bytes:
+            raise BoundedReadError(
+                f"Archive streamed more than the total uncompressed limit of "
+                f"{max_total_bytes} bytes at member {label!r}."
+            )
+        digest.update(chunk)
+        crc = zlib.crc32(chunk, crc)
+    return digest.hexdigest(), total, crc & 0xFFFFFFFF
+
+
+def _read_member_bytes_bounded(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    max_bytes: int,
+) -> bytes:
+    """Read one (small) member with a hard byte cap, in the same bounded chunks."""
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info) as stream:
+        while True:
+            chunk = stream.read(READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise BoundedReadError(
+                    f"Member {info.filename!r} is larger than the {max_bytes}-byte limit for "
+                    "that member."
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _document_field_differences(
+    left: Mapping[str, Any], right: Mapping[str, Any]
+) -> list[str]:
+    """Top-level fields whose values differ between two attestation documents.
+
+    Comparison is on the canonical serialization of each value, so it is insensitive to key order
+    and whitespace but sensitive to every value — including fields nobody currently reads, such as
+    an attacker-added ``note``. Used only to explain a failure; the decision itself is made by
+    comparing the complete canonical documents.
+    """
+    differing: list[str] = []
+    for key in sorted(set(left) | set(right)):
+        if key not in left or key not in right:
+            differing.append(key)
+            continue
+        try:
+            if canonical_json_bytes(left[key]) != canonical_json_bytes(right[key]):
+                differing.append(key)
+        except AttestationError:
+            differing.append(key)
+    return differing
+
+
 def _verify_package_members(
     *,
-    package_zip: bytes | Path,
+    package_zip: bytes | str | Path | IO[bytes],
     parsed: ParsedAttestation,
     member_list: Sequence[SignedMember],
     manifest_sha256: str,
@@ -901,9 +1023,28 @@ def _verify_package_members(
     max_member_bytes: int,
     max_total_bytes: int,
 ) -> VerificationResult:
+    """Verify the archive against the signed inventory, streaming it in bounded chunks.
+
+    Memory behaviour is part of the contract:
+
+    * the archive is never read into memory as a whole — a path or a seekable stream is handed
+      straight to ``zipfile``;
+    * every member is hashed in :data:`READ_CHUNK_BYTES` chunks, so peak extra memory is one
+      chunk no matter how large the package is;
+    * decompressed-byte limits are enforced while the bytes arrive, not just from the sizes the
+      central directory declares;
+    * there is exactly **one** decompression pass — the CRC-32 recorded in the archive is checked
+      against the CRC computed during hashing, replacing ``ZipFile.testzip()`` (which would have
+      inflated the entire archive first and then every member again).
+    """
+    source: Any = (
+        io.BytesIO(bytes(package_zip))
+        if isinstance(package_zip, (bytes, bytearray))
+        else package_zip
+    )
     try:
-        zf = zipfile.ZipFile(io.BytesIO(package_zip) if isinstance(package_zip, bytes) else package_zip)
-    except (zipfile.BadZipFile, OSError) as exc:
+        zf = zipfile.ZipFile(source)
+    except (zipfile.BadZipFile, OSError, ValueError) as exc:
         return _fail("malformed_package", f"Delivery archive cannot be opened: {exc}", **details)
 
     with zf:
@@ -915,6 +1056,7 @@ def _verify_package_members(
                 **details,
             )
         names: list[str] = []
+        by_name: dict[str, zipfile.ZipInfo] = {}
         total_declared = 0
         for info in infos:
             if info.is_dir():
@@ -956,6 +1098,7 @@ def _verify_package_members(
                     **details,
                 )
             names.append(info.filename)
+            by_name[info.filename] = info
 
         duplicates = sorted({name for name in names if names.count(name) > 1})
         if duplicates:
@@ -964,10 +1107,20 @@ def _verify_package_members(
                 f"Archive contains duplicate entry names: {', '.join(duplicates)}.",
                 **details,
             )
-        if zf.testzip() is not None:
-            return _fail("malformed_package", "Archive failed its CRC integrity scan.", **details)
 
         present = set(names)
+        # A signed package must carry its own evidence. A valid *detached* attestation does not
+        # make an archive without the embedded member a verified package: the client would be
+        # holding an archive that cannot be checked on its own, and a stripped member is exactly
+        # what an attacker removes first.
+        if attestation_path not in present:
+            return _fail(
+                "attestation_member_missing",
+                f"The archive does not contain its own attestation member {attestation_path!r}. "
+                "A detached attestation cannot substitute for it, so the package is not verified.",
+                **details,
+            )
+
         expected = {member.path: member for member in member_list}
         missing = sorted(path for path in expected if path not in present)
         if missing:
@@ -991,17 +1144,42 @@ def _verify_package_members(
                 **details,
             )
 
-        # Every member is hashed from the bytes actually delivered, not from any declared value.
+        # Every member is hashed from the bytes actually delivered, streamed and bounded, not from
+        # any declared value.
+        verified_total = 0
         for member in member_list:
-            data = zf.read(member.path)
-            if len(data) != member.size_bytes:
+            info = by_name[member.path]
+            try:
+                with zf.open(info) as stream:
+                    actual, size, crc = _stream_member_digest(
+                        stream,
+                        label=member.path,
+                        max_member_bytes=max_member_bytes,
+                        max_total_bytes=max_total_bytes,
+                        already_read=verified_total,
+                    )
+            except BoundedReadError as exc:
+                return _fail("malformed_package", str(exc), **details)
+            except (zipfile.BadZipFile, zlib.error, EOFError, OSError, RuntimeError, ValueError) as exc:
+                return _fail(
+                    "malformed_package",
+                    f"Archive member {member.path!r} could not be read: {exc}",
+                    **details,
+                )
+            if crc != (info.CRC & 0xFFFFFFFF):
+                return _fail(
+                    "malformed_package",
+                    f"Archive member {member.path!r} failed its CRC-32 integrity check.",
+                    **details,
+                )
+            verified_total += size
+            if size != member.size_bytes:
                 return _fail(
                     "member_mismatch",
-                    f"Member {member.path!r} is {len(data)} bytes; the signed size is {member.size_bytes}.",
+                    f"Member {member.path!r} is {size} bytes; the signed size is {member.size_bytes}.",
                     member=member.path,
                     **details,
                 )
-            actual = hashlib.sha256(data).hexdigest()
             if actual != member.sha256:
                 status = "manifest_mismatch" if member.role == MEMBER_ROLE_MANIFEST else "member_mismatch"
                 return _fail(
@@ -1020,39 +1198,89 @@ def _verify_package_members(
                     **details,
                 )
 
-        embedded = None
-        if attestation_path in present:
-            embedded = json.loads(zf.read(attestation_path).decode("utf-8"))
+        try:
+            embedded_raw = _read_member_bytes_bounded(
+                zf, by_name[attestation_path], max_bytes=MAX_ATTESTATION_MEMBER_BYTES
+            )
+        except BoundedReadError as exc:
+            return _fail("malformed_package", str(exc), **details)
+        except (zipfile.BadZipFile, zlib.error, EOFError, OSError, RuntimeError, ValueError) as exc:
+            return _fail(
+                "malformed_package",
+                f"The embedded attestation member could not be read: {exc}",
+                **details,
+            )
 
+    # Deliberately *without* ``package_verified``: these details are attached to failures below,
+    # and a failed result must never carry a field that reads as "the archive was verified".
     result_details = {
         **details,
-        "package_verified": True,
         "verified_member_count": len(member_list),
-        "attestation_member_present": attestation_path in present,
+        "attestation_member_present": True,
         "package_members": sorted(present),
     }
-    messages = [
-        f"Signature is authentic (Ed25519, key_id {parsed.key_id!r}, issuer {parsed.issuer!r}).",
-        f"All {len(member_list)} signed members are present with matching SHA-256 and size.",
-        "No unexpected, duplicate, unsafe or corrupt archive members.",
-    ]
-    if embedded is not None:
-        try:
-            embedded_parsed = parse_attestation_document(embedded)
-        except AttestationError as exc:
-            return _fail(
-                "unsupported_attestation",
-                f"The attestation embedded in the archive is unusable: {exc}",
-                **result_details,
-            )
-        if embedded_parsed.signed_bytes != parsed.signed_bytes:
-            return _fail(
-                "payload_tampered",
-                "The attestation embedded in the archive is not the attestation that was verified.",
-                **result_details,
-            )
-        messages.append("The attestation embedded in the archive matches the verified attestation.")
-    return VerificationResult(status="verified", messages=messages, details=result_details)
+
+    try:
+        embedded_document = json.loads(embedded_raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return _fail(
+            "unsupported_attestation",
+            f"The attestation embedded in the archive is unusable: {exc}",
+            **result_details,
+        )
+    if not isinstance(embedded_document, Mapping):
+        return _fail(
+            "unsupported_attestation",
+            "The attestation embedded in the archive is not a JSON object.",
+            **result_details,
+        )
+
+    # The whole document must match, not just the signed payload bytes: the signature, key id,
+    # embedded public key, schema/algorithm/encoding and any other serialized field are all part
+    # of the document a client is asked to trust. Comparing the canonical form rejects every one
+    # of those alterations while tolerating whitespace-only reformatting, which carries no
+    # information.
+    try:
+        embedded_canonical = canonical_json_bytes(dict(embedded_document))
+        detached_canonical = canonical_json_bytes(dict(parsed.document))
+    except AttestationError as exc:
+        return _fail(
+            "unsupported_attestation",
+            f"The attestation embedded in the archive is unusable: {exc}",
+            **result_details,
+        )
+    if embedded_canonical != detached_canonical:
+        differing = _document_field_differences(embedded_document, parsed.document)
+        return _fail(
+            "payload_tampered",
+            "The attestation embedded in the archive is not the attestation that was verified"
+            + (
+                f"; differing field(s): {', '.join(sorted(differing)[:5])}."
+                if differing
+                else " (the documents differ in serialized form)."
+            ),
+            differing_fields=sorted(differing),
+            **result_details,
+        )
+
+    return VerificationResult(
+        status="verified",
+        messages=[
+            f"Signature is authentic (Ed25519, key_id {parsed.key_id!r}, issuer {parsed.issuer!r}).",
+            f"All {len(member_list)} signed members are present with matching SHA-256 and size.",
+            "No unexpected, duplicate, unsafe or corrupt archive members.",
+            (
+                "The attestation embedded in the archive is identical, field for field, to the "
+                "verified attestation."
+            ),
+        ],
+        details={
+            **result_details,
+            "package_verified": True,
+            "signature_only": False,
+            "embedded_attestation_matches": True,
+        },
+    )
 
 
 def verification_result_to_dict(result: VerificationResult) -> dict[str, Any]:
@@ -1083,14 +1311,17 @@ __all__ = [
     "EXIT_UNTRUSTED_KEY",
     "EXIT_USAGE",
     "MANIFEST_ARCHIVE_PATH",
+    "MAX_ATTESTATION_MEMBER_BYTES",
     "MEMBER_ROLE_DELIVERABLE",
     "MEMBER_ROLE_MANIFEST",
     "MEMBER_ROLE_SUMMARY",
     "MEMBER_ROLE_SUPPORTING",
+    "READ_CHUNK_BYTES",
     "STATUS_EXIT_CODES",
     "SUMMARY_ARCHIVE_PATH",
     "AttestationError",
     "AttestationTamperedError",
+    "BoundedReadError",
     "ParsedAttestation",
     "SignedMember",
     "VerificationResult",
