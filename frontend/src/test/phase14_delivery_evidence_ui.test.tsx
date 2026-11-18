@@ -153,6 +153,20 @@ function mockEvidence(response: DeliveryEvidenceResponse | null, status = 200) {
   return calls;
 }
 
+/**
+ * Wait until the panel has finished loading.
+ *
+ * The panel element itself renders immediately (with its loading state and an `unavailable`
+ * headline), so `findByTestId("delivery-evidence-panel")` resolves before the fetch settles.
+ * Querying post-fetch nodes straight after that await is a race that only shows up on a slow
+ * runner — it failed CI on PR #53 while passing locally. Wait for the invariant instead.
+ */
+async function waitForEvidenceLoaded() {
+  await waitFor(() =>
+    expect(screen.queryByText(/Loading verification evidence/i)).not.toBeInTheDocument()
+  );
+}
+
 describe("Phase 14 — Delivery verification evidence UI", () => {
   beforeEach(() => {
     clearStoredSession();
@@ -212,6 +226,7 @@ describe("Phase 14 — Delivery verification evidence UI", () => {
     );
 
     render(<DeliveryEvidencePanel packageId="pkg-14" manifestSchemaVersion="1.1" />);
+    await waitForEvidenceLoaded();
 
     const panel = await screen.findByTestId("delivery-evidence-panel");
     expect(within(panel).getByRole("heading", { name: /Verification & Integrity Evidence/i })).toBeInTheDocument();
@@ -263,6 +278,7 @@ describe("Phase 14 — Delivery verification evidence UI", () => {
     );
 
     render(<DeliveryEvidencePanel packageId="pkg-14" manifestSchemaVersion="1.1" />);
+    await waitForEvidenceLoaded();
 
     await screen.findByTestId("delivery-evidence-panel");
     const passed = screen.getByTestId("evidence-check-structure_validated");
@@ -280,6 +296,7 @@ describe("Phase 14 — Delivery verification evidence UI", () => {
   it("shows the pass state, manifest version, delivery timestamp and package check", async () => {
     mockEvidence(payload(block([check("structure_validated", "passed")])));
     render(<DeliveryEvidencePanel packageId="pkg-14" deliveredAt="2026-10-27T10:00:00Z" />);
+    await waitForEvidenceLoaded();
 
     expect(await screen.findByTestId("evidence-overall-status")).toHaveAttribute(
       "data-status",
@@ -308,6 +325,7 @@ describe("Phase 14 — Delivery verification evidence UI", () => {
       )
     );
     render(<DeliveryEvidencePanel packageId="pkg-14" />);
+    await waitForEvidenceLoaded();
 
     expect(await screen.findByTestId("evidence-overall-status")).toHaveAttribute(
       "data-status",
@@ -332,6 +350,7 @@ describe("Phase 14 — Delivery verification evidence UI", () => {
       )
     );
     render(<DeliveryEvidencePanel packageId="pkg-14" />);
+    await waitForEvidenceLoaded();
 
     expect(await screen.findByTestId("evidence-overall-status")).toHaveAttribute(
       "data-status",
@@ -351,6 +370,7 @@ describe("Phase 14 — Delivery verification evidence UI", () => {
       payload(block([check("structure_validated", "passed")]), { manifest_schema_version: "1.0" })
     );
     render(<DeliveryEvidencePanel packageId="pkg-14" manifestSchemaVersion="1.0" evidenceAvailable={false} />);
+    await waitForEvidenceLoaded();
 
     expect(
       await screen.findByText(/This package predates manifest schema 1\.1/i)
@@ -361,6 +381,7 @@ describe("Phase 14 — Delivery verification evidence UI", () => {
   it("surfaces a load failure as 'not available' rather than as a passing state", async () => {
     mockEvidence(null, 403);
     render(<DeliveryEvidencePanel packageId="pkg-14" />);
+    await waitForEvidenceLoaded();
 
     const banner = await screen.findByTestId("evidence-error");
     expect(banner).toHaveTextContent(/Verification evidence not available/i);
@@ -416,6 +437,7 @@ describe("Phase 14 — Delivery verification evidence UI", () => {
       )
     );
     render(<DeliveryEvidencePanel packageId="pkg-14" />);
+    await waitForEvidenceLoaded();
 
     const region = await screen.findByRole("region", { name: /Verification & Integrity Evidence/i });
     expect(region).toBeInTheDocument();
