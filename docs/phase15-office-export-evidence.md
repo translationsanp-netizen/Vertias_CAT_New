@@ -363,6 +363,40 @@ unrecorded check is never upgraded.
   placeholder scan, and it reuses that same hardened path (§5.1).
 * Tenant isolation, read-only client access and authorization are untouched (no route changed).
 
+## 11. CI evidence (PR #55, exact commit)
+
+Verified through the GitHub API against the commit that produced the code in this revision —
+`fbc55b83cdf4ef973df649622e67be4bfd92b5a3` — not inferred from a prior run:
+
+```console
+$ gh api repos/translationsanp-netizen/Vertias_CAT_New/commits/fbc55b8…/check-runs \
+    --jq '.check_runs[] | [.name, .status, .conclusion, .id, .html_url] | @tsv'
+```
+
+All eight required checks report `status: completed`, `conclusion: success`:
+
+| # | Check | Kind / identifier | Result |
+| --- | --- | --- | --- |
+| 1 | Backend MT Gateway Suites & Full Suite (incl. PostgreSQL 16.2) | workflow run `44344155260`, job `134941886700` | success |
+| 2 | Frontend Typecheck, Tests & Production Build | workflow run `44344155260`, job `134941885896` | success |
+| 3 | IDML Filter Security, Round-Trip & Migration Chain | workflow run `44344155105`, job `134941886201` | success |
+| 4 | Isolated Docker + Headless LibreOffice Runtime Verification | workflow run `44344155110`, job `134941886355` | success |
+| 5 | Isolated Docker + Tesseract 5 OCR (eng/fas/pus/ara) Runtime Verification | workflow run `44344155073`, job `134941885837` | success |
+| 6 | Cloudflare Pages (preview build, see §5.2) | check run `134942166666` (app `cloudflare-workers-and-pages`) | success |
+| 7 | Vercel (preview deployment, see §5.2) | commit status → `https://vercel.com/sebghatullah-arifs-projects/vertias_cat_new/9pZ5L9Ur8xMf5TDXQQHRDYVscTgC` | success |
+| 8 | Vercel Preview Comments | check run `134942360860` | success |
+
+Job logs are not retrievable from this sandbox (`gh run view --log` and the job-logs endpoint both
+fail). The evidence above is therefore the check-run/status **conclusion tied to the exact SHA**,
+plus the local executions in §7 — not a claim based on reading CI stdout.
+
+Unrelated integrations also attach check suites to the commit (`netlify`, `render`,
+`northflank-cloud-build-run`, `claude`) and remain `queued`; they are not required checks for this
+repository and none of them is claimed as passing here.
+
+The commit that adds *this* section is documentation-only; its own identical check set is reported
+in the PR conversation with its SHA and links.
+
 ## 10. Deliberately out of scope
 
 No PDF/IDML/localization-resource work, no projection or manifest rewrite, no new evidence system,
