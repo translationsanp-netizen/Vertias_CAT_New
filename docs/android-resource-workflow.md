@@ -25,12 +25,22 @@ Android resource-table evidence (see §3). Supported resource types:
 | Plurals | `<plurals name="songs"><item quantity="one">%d song</item>…</plurals>` | one segment **per `<item quantity>`** — variants are never merged |
 | Product variant | `<string name="brand" product="tablet">…</string>` | distinct resource identity (`product` is part of the key) |
 | `translatable="false"` | `<string name="api_key" translatable="false">…</string>` | preserved, inventoried, **never** translatable |
+| Container-level `translatable="false"` | `<string-array translatable="false">…</string-array>`, `<plurals translatable="false">…` | inherited by **every** nested `<item>` — the attribute lives on the resource element |
 | Resource reference | `<string name="alias">@string/app_name</string>` | preserved, inventoried, never translatable |
 | `formatted="false"` | `<string name="discount" formatted="false">50% off</string>` | literal `%` is prose, **not** a placeholder |
 | Empty value | `<string name="empty"></string>` (or `<string name="x"/>`) | skipped with an explicit warning, bytes preserved |
 | Unknown resource type | `<dimen>`, `<color>`, `<style>`, `<item type=…>`, `<declare-styleable>`, `<public>`, `<overlayable>`, `<skip>`, … | preserved byte-for-byte **and explicitly reported** (`android.unknown_resource_types_preserved`) |
 
 Attributes the workflow reads: `name`, `product`, `translatable`, `formatted`, `quantity`.
+
+`translatable` and `formatted` are **resource-element** attributes in AAPT2: for a nested
+`<item>` the enclosing `<string-array>`/`<plurals>` is authoritative. Reading only the `<item>`
+would publish every item of a `translatable="false"` array/plurals block to translators (and
+would honour `formatted="false"` only when repeated on every item). The loader therefore resolves
+both attributes container-first, accepts an item-level attribute only when it agrees, and refuses a
+contradicting pair (`ANDROID_UNSUPPORTED_STRUCTURE`, `reason: "conflicting_resource_attribute"`)
+instead of guessing which one AAPT2 would keep. `<resources>` itself is never treated as the
+container: AAPT2 does not accept these attributes there.
 Every other attribute (including `tools:ignore`, `tools:targetApi`, `xml:space`,
 `xliff:g/@id`, `xliff:g/@example`) is carried through untouched; attributes are never
 rewritten on export.
@@ -132,8 +142,15 @@ matching and QA.
 **`String.format` placeholders** (`backend/app/filters/android_resources/placeholders.py`)
 follow the `java.util.Formatter` grammar:
 `%[argument_index$][flags][width][.precision]conversion`, plus `%t<date/time-suffix>` and `%%`.
-Recognised conversions: `b B h H s S c C d o x X e E g G a A` and the date/time suffixes
+Recognised conversions: `b B h H s S c C d o x X e E g G a A f` — including the Java
+decimal-float conversion `%f` (`%.2f`, `%1$.10f`, `%,.2f`) — and the date/time suffixes
 `H I k l M S L N p z Z s Q B b h A a C Y y j m d e R T r D F c`.
+
+`%F` (the uppercase C spelling) is **accepted and protected but not claimed to be valid Java**:
+`java.util.Formatter` defines only lowercase `%f`. Values inherited from C toolchains can contain
+it, so refusing the whole file would be worse than translating it, but the token is never
+rewritten and the import emits `android.uppercase_float_conversion_preserved` with the item count
+and a "rewrite as `%f`" hint, so the limitation is visible rather than silent.
 
 * Positional (`%1$s`, `%2$d`), non-positional (`%d`), width/precision (`%1$,.2f`), explicit
   argument re-use (`%1$s … %1$s`) and literal percent (`%%`) are all supported.
@@ -292,7 +309,7 @@ Suites (all fixtures are synthetic, `backend/tests/fixtures/android_resources_fa
 
 | Suite | Coverage |
 |---|---|
-| `backend/tests/integration/test_android_resources_workflow.py` | end-to-end import → translate → export: inventory/stats, identity, plural variants as distinct segments, `<xliff:g>` and printf placeholders, `translatable="false"` protection, `formatted="false"`, RTL/Dari/Pashto and Unicode, CDATA, CRLF/BOM, product variants, byte-identical no-op, byte-surgical changed export with untouched-byte verification, re-import identity, delivery/job persistence, capability reporting, generic-XML non-regression |
+| `backend/tests/integration/test_android_resources_workflow.py` | end-to-end import → translate → export (incl. container-level `translatable="false"`/`formatted="false"` inheritance, the `%f`/`%F` float contract, and item/container attribute-conflict refusal): inventory/stats, identity, plural variants as distinct segments, `<xliff:g>` and printf placeholders, `translatable="false"` protection, `formatted="false"`, RTL/Dari/Pashto and Unicode, CDATA, CRLF/BOM, product variants, byte-identical no-op, byte-surgical changed export with untouched-byte verification, re-import identity, delivery/job persistence, capability reporting, generic-XML non-regression |
 | `backend/tests/security/test_android_resources_import_security.py` | DTD/XXE and entity expansion, malformed XML, deep nesting, broken `tools:locale` files, UTF-16/CP1252, duplicate identities and plural quantities, invalid quantities, five malformed-placeholder shapes, resource-count limit, protected-resource mutation, skeleton tampering, placeholder deletion/duplication/invention with reordering allowed, determinism, no-partial-import, plain-XML non-classification |
 | `backend/tests/postgres/test_postgresql16_security_and_migrations.py` | live PostgreSQL 16: `0001 → 0027` chain, `0027` step-wise upgrade, constraint acceptance/rejection, downgrade guard, re-upgrade |
 | `backend/tests/e2e/test_multiformat_cat_lifecycle_e2e.py` | health document-format set includes `android_resources` |

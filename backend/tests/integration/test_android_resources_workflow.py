@@ -14,14 +14,17 @@ All fixtures are synthetic (``tests/fixtures/android_resources_factory.py``).
 from __future__ import annotations
 
 import hashlib
+import re
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.db.models import DocumentModel, ExportDelivery, ProcessingJob
+from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode
 from app.filters.registry import parse_document_package
 from app.main import create_app
 from app.services.visual_preview_service import get_backend_visual_format_capability
@@ -29,7 +32,10 @@ from tests.fixtures.android_resources_factory import (
     android_like_xml_without_evidence,
     android_values_bom,
     android_values_cdata,
+    android_values_conflicting_item_translatable,
+    android_values_container_translatable_false,
     android_values_crlf,
+    android_values_float_placeholders,
     android_values_full,
     android_values_product_variants,
     android_values_rtl,
@@ -527,3 +533,235 @@ def test_android_generic_xml_is_never_misclassified(tmp_path: Path) -> None:
         "android:string#app_name|product=tablet",
         "android:string#app_name|product=tv",
     }
+
+
+def _parse_values(tmp_path: Path, name: str, payload: bytes, settings: Settings):
+    path = tmp_path / name
+    path.write_bytes(payload)
+    return parse_document_package(
+        path, name, source_locale="en-US", target_locale="fa-AF", settings=settings
+    ), path
+
+
+def test_android_container_protection_applies_to_every_nested_item(
+    tmp_path: Path,
+) -> None:
+    """`translatable="false"` on `<string-array>`/`<plurals>` protects the nested items.
+
+    AAPT2 reads `translatable` from the resource element, so an item-level read would publish
+    secrets and locked counts to translators.
+    """
+    settings = _settings(tmp_path, "android_container.db")
+    parsed, path = _parse_values(
+        tmp_path, "strings.xml", android_values_container_translatable_false(), settings
+    )
+    assert parsed.detected.detected_format == "android_resources"
+
+    translatable = {nd.structural_path for nd in parsed.nodes if nd.translatable}
+    protected = {nd.structural_path for nd in parsed.nodes if not nd.translatable}
+
+    # Every item of both protected containers is inventory-only.
+    assert protected == {
+        "android:string-array#secrets|item=0",
+        "android:string-array#secrets|item=1",
+        "android:plurals#locked_counts|quantity=one",
+        "android:plurals#locked_counts|quantity=other",
+    }
+    # The unprotected array is still fully translatable.
+    assert translatable == {
+        "android:string-array#planets|item=0",
+        "android:string-array#planets|item=1",
+        "android:string-array#raw_percents|item=0",
+        "android:string-array#raw_percents|item=1",
+    }
+    for node in parsed.nodes:
+        if not node.translatable:
+            assert node.locator_json["reason"] == "translatable_false"
+            assert node.locator_json["kind"] == "android_protected_resource"
+            assert node.segments == []
+
+    # `formatted="false"` on the container also reaches the items: literal '%' is prose.
+    raw_nodes = [
+        nd
+        for nd in parsed.nodes
+        if nd.structural_path.startswith("android:string-array#raw_percents")
+    ]
+    assert all(nd.locator_json["formatted"] is False for nd in raw_nodes)
+    assert all("<ph" not in nd.segments[0].source_text for nd in raw_nodes)
+
+    stats = parsed.stats["android_resources"]
+    assert stats["protected_items"] == 4
+    assert stats["translatable_items"] == 4
+    assert stats["formatted_false_items"] == 2
+
+    # Export is refused for a protected array item even when a crafted target is supplied.
+    protected_node = next(nd for nd in parsed.nodes if not nd.translatable)
+    from app.filters.base import NodeExportInput
+    from app.filters.registry import reconstruct_document_package
+
+    crafted = NodeExportInput(
+        node_id="1",
+        part_name=protected_node.part_name,
+        structural_path=protected_node.structural_path,
+        locator_json={**protected_node.locator_json, "kind": "android_resource"},
+        segments=[(0, 1, "source", "متن محرمانه")],
+        statuses=["translated"],
+    )
+    with pytest.raises(CatDomainError) as excinfo:
+        reconstruct_document_package(
+            path,
+            [crafted],
+            detected_format="android_resources",
+            filename="strings.xml",
+            target_locale="fa-AF",
+            settings=settings,
+        )
+    # The refusal names the protection that actually applies to the item.
+    assert excinfo.value.diagnostics["reason"] == "translatable_false"
+    assert excinfo.value.code == DiagnosticErrorCode.EXPORT_RECONSTRUCTION_FAILED
+
+
+def test_android_item_attribute_conflicting_with_container_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """A contradicting item-level attribute cannot be resolved safely, so import is refused."""
+    settings = _settings(tmp_path, "android_conflict.db")
+    path = tmp_path / "conflict.xml"
+    path.write_bytes(android_values_conflicting_item_translatable())
+    with pytest.raises(CatDomainError) as excinfo:
+        parse_document_package(
+            path,
+            "conflict.xml",
+            source_locale="en-US",
+            target_locale="fa-AF",
+            settings=settings,
+        )
+    assert excinfo.value.code == DiagnosticErrorCode.ANDROID_UNSUPPORTED_STRUCTURE
+    assert excinfo.value.diagnostics["reason"] == "conflicting_resource_attribute"
+    assert excinfo.value.diagnostics["attribute"] == "translatable"
+    assert excinfo.value.diagnostics["container_value"] == "false"
+    assert excinfo.value.diagnostics["item_value"] == "true"
+    assert excinfo.value.recovery_hint
+
+
+def test_android_float_placeholders_are_protected_and_uppercase_f_degrades_honestly(
+    tmp_path: Path,
+) -> None:
+    """`%f`/`%.2f` are valid Java conversions; `%F` is preserved but reported, never silent."""
+    settings = _settings(tmp_path, "android_float.db")
+    parsed, path = _parse_values(
+        tmp_path, "strings.xml", android_values_float_placeholders(), settings
+    )
+    stats = parsed.stats["android_resources"]
+
+    # %1$.2f (positional float), %f, %d, %F, %e and %g = 8 argument-consuming tokens;
+    # `%%` is a literal percent and is deliberately not counted as a placeholder.
+    assert stats["printf_placeholders"] == 8
+    assert stats["uppercase_float_placeholders"] == 1
+
+    price = next(
+        nd for nd in parsed.nodes if nd.structural_path == "android:string#price"
+    )
+    price_tokens = [
+        tag.native_ref["raw"]
+        for tag in price.segments[0].tags
+        if tag.kind == "placeholder"
+    ]
+    assert "%1$.2f" in price_tokens, price_tokens
+
+    ratio = next(
+        nd for nd in parsed.nodes if nd.structural_path == "android:string#ratio"
+    )
+    ratio_tokens = [
+        tag.native_ref["raw"]
+        for tag in ratio.segments[0].tags
+        if tag.kind == "placeholder"
+    ]
+    assert "%f" in ratio_tokens
+    assert "%d" in ratio_tokens
+
+    legacy = next(
+        nd for nd in parsed.nodes if nd.structural_path == "android:string#legacy_float"
+    )
+    assert "%F" in legacy.segments[0].source_plain
+    assert legacy.segments[0].source_text.count("<ph") == 1
+    assert "android.uppercase_float_conversion_preserved" in {
+        warning["code"] for warning in parsed.warnings
+    }
+
+    # A float placeholder cannot be dropped or edited by a translation.
+    from app.filters.base import NodeExportInput
+    from app.filters.registry import reconstruct_document_package
+
+    sources = {nd.structural_path: nd.segments[0].source_text for nd in parsed.nodes}
+    for target in ("مبلغ کل", "مبلغ %1$.3f"):
+        nodes = [
+            NodeExportInput(
+                node_id=str(nd.order_index),
+                part_name=nd.part_name,
+                structural_path=nd.structural_path,
+                locator_json=nd.locator_json,
+                segments=[
+                    (
+                        0,
+                        1,
+                        sources[nd.structural_path],
+                        target if nd.structural_path == "android:string#price" else "",
+                    )
+                ],
+                statuses=[
+                    "translated"
+                    if nd.structural_path == "android:string#price"
+                    else "draft"
+                ],
+            )
+            for nd in parsed.nodes
+        ]
+        with pytest.raises(CatDomainError) as excinfo:
+            reconstruct_document_package(
+                path,
+                nodes,
+                detected_format="android_resources",
+                filename="strings.xml",
+                target_locale="fa-AF",
+                settings=settings,
+            )
+        assert excinfo.value.diagnostics["reason"] == "placeholder_mismatch"
+
+    # Reordering the float placeholder (moving it to the end) is legitimate: only the token
+    # multiset is compared, not its position, which RTL languages routinely need.
+    price_token = re.findall(r"<ph\d+/>", sources["android:string#price"])[0]
+    nodes = [
+        NodeExportInput(
+            node_id=str(nd.order_index),
+            part_name=nd.part_name,
+            structural_path=nd.structural_path,
+            locator_json=nd.locator_json,
+            segments=[
+                (
+                    0,
+                    1,
+                    sources[nd.structural_path],
+                    f"مبلغ کل {price_token}"
+                    if nd.structural_path == "android:string#price"
+                    else "",
+                )
+            ],
+            statuses=[
+                "translated"
+                if nd.structural_path == "android:string#price"
+                else "draft"
+            ],
+        )
+        for nd in parsed.nodes
+    ]
+    summary = reconstruct_document_package(
+        path,
+        nodes,
+        detected_format="android_resources",
+        filename="strings.xml",
+        target_locale="fa-AF",
+        settings=settings,
+    )
+    assert summary.validation_report["placeholders_verified"] is True
+    assert "مبلغ کل %1$.2f" in summary.output_bytes.decode("utf-8")

@@ -393,7 +393,8 @@ documents are never reclassified.
   quantities are typed refusals; a `<plurals>` without `other` is accepted and reported
   (`android.plurals_missing_other`) instead of being invented.
 - **Value protection.** `java.util.Formatter` grammar (`%[index$][flags][width][.precision]
-  conversion`, `%t<suffix>`, `%%`) is tokenised into `<phN/>`; positional reordering is allowed
+  conversion`, `%t<suffix>`, `%%`) — including the decimal-float `%f` — is tokenised into `<phN/>`
+  (the uppercase `%F` is protected and reported as non-Java rather than silently accepted); positional reordering is allowed
   (token multiset, not order), removal/duplication/editing/invention is refused, malformed payloads
   are refused at import with an actionable hint, and `formatted="false"` keeps literal `%` as
   prose. `<xliff:g>` is one atomic token keyed by its exact source bytes (so `id`/`example` can

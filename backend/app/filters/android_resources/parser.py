@@ -51,6 +51,7 @@ from app.filters.android_resources.document import (
 )
 from app.filters.android_resources.placeholders import (
     count_printf_placeholders,
+    count_uppercase_float_placeholders,
     tag_android_text,
 )
 from app.filters.android_resources.splice import (
@@ -420,6 +421,7 @@ def parse_android_resources_document(
         "product_variants": doc.counts.get("product_variants", 0),
         "empty_values": 0,
         "printf_placeholders": 0,
+        "uppercase_float_placeholders": 0,
         "positional_placeholders": 0,
         "xliff_g_placeholders": 0,
         "inline_markup_nodes": 0,
@@ -512,6 +514,9 @@ def parse_android_resources_document(
             if str((spec.native_ref or {}).get("kind", "")) == "printf_positional"
         )
         stats_extra["printf_placeholders"] += printf_count
+        stats_extra["uppercase_float_placeholders"] += (
+            count_uppercase_float_placeholders(tagger.registry)
+        )
         stats_extra["positional_placeholders"] += positional_count
         stats_extra["xliff_g_placeholders"] += xliff_g_count
         if tagger.has_inline_markup:
@@ -639,6 +644,21 @@ def parse_android_resources_document(
                     f"{doc.counts['formatted_false_items']} resource item(s) declare "
                     'formatted="false": their "%" characters are literal text and are not '
                     "protected as placeholders."
+                ),
+            }
+        )
+
+    if stats_extra["uppercase_float_placeholders"]:
+        warnings.append(
+            {
+                "code": "android.uppercase_float_conversion_preserved",
+                "part_name": filename,
+                "message": (
+                    f"{stats_extra['uppercase_float_placeholders']} format placeholder(s) use "
+                    "the uppercase '%F' conversion. It is protected and re-emitted verbatim, "
+                    "but java.util.Formatter defines only the lowercase '%f', so aapt2/Java "
+                    "will reject it at build/run time; rewrite it as '%f' in the source if the "
+                    "value really is a decimal float."
                 ),
             }
         )

@@ -36,8 +36,13 @@ from typing import Any
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.domain.tags import TagSpec
 
-# java.util.Formatter conversions that consume an argument.
-PRINTF_CONVERSIONS: frozenset[str] = frozenset("bBhHsScCdoxXeEgGaA")
+# ``java.util.Formatter`` conversions that consume an argument. ``f`` is the Java decimal-float
+# conversion (``%1$.2f``); ``F`` is the uppercase C spelling, which Java does not define but which
+# appears in strings inherited from C toolchains — it is accepted and protected verbatim (see
+# ``UPPERCASE_FLOAT_CONVERSION``) instead of refusing the whole file.
+PRINTF_CONVERSIONS: frozenset[str] = frozenset("bBhHsScCdoxXeEgGaAfF")
+# Conversion whose protection is deliberate but whose Java validity is *not* claimed.
+UPPERCASE_FLOAT_CONVERSION = "F"
 # Date/time suffixes used after ``%t`` / ``%T``.
 DATE_TIME_CONVERSIONS: frozenset[str] = frozenset("HIklMSLNpzZsQBbhAaCYyjmdeRTrDFc")
 # java.util.Formatter flags (``<`` reuses the previous argument).
@@ -358,6 +363,23 @@ def count_printf_placeholders(tag_registry: dict[str, Any]) -> int:
     )
 
 
+def count_uppercase_float_placeholders(tag_registry: dict[str, Any]) -> int:
+    """Number of protected ``%F`` tokens (accepted, but not claimed to be valid Java).
+
+    ``java.util.Formatter`` has no ``F`` conversion; a string inherited from a C toolchain may
+    still contain one. Such tokens are protected and re-emitted verbatim — they are never
+    rewritten — and the count is reported so the limitation is visible instead of silent.
+    """
+    return sum(
+        1
+        for spec in tag_registry.values()
+        if str((spec.native_ref or {}).get("kind", "")).startswith("printf_")
+        and str((spec.native_ref or {}).get("raw", "")).endswith(
+            UPPERCASE_FLOAT_CONVERSION
+        )
+    )
+
+
 def assert_translation_percent_safe(
     text: str,
     *,
@@ -424,8 +446,10 @@ def scan_printf_token(
 __all__ = [
     "DATE_TIME_CONVERSIONS",
     "PRINTF_CONVERSIONS",
+    "UPPERCASE_FLOAT_CONVERSION",
     "assert_translation_percent_safe",
     "count_printf_placeholders",
+    "count_uppercase_float_placeholders",
     "scan_printf_token",
     "tag_android_text",
 ]

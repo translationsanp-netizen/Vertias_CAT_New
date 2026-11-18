@@ -421,17 +421,14 @@ def check_android_encoding(raw: bytes, filename: str) -> str:
     return "utf-8"
 
 
-def _parse_boolean_attribute(
-    element: etree._Element,
+def _parse_boolean_value(
+    raw: Any,
     attribute: str,
     *,
     filename: str,
     label: str,
-    default: bool = True,
+    element: str,
 ) -> bool:
-    raw = element.get(attribute)
-    if raw is None:
-        return default
     value = str(raw).strip().lower()
     if value in _TRUE_VALUES:
         return True
@@ -447,6 +444,115 @@ def _parse_boolean_attribute(
         reason="invalid_boolean_attribute",
         attribute=attribute,
         raw_value=str(raw),
+        element=element,
+    )
+
+
+def _parse_boolean_attribute(
+    element: etree._Element,
+    attribute: str,
+    *,
+    filename: str,
+    label: str,
+    default: bool = True,
+) -> bool:
+    raw = element.get(attribute)
+    if raw is None:
+        return default
+    return _parse_boolean_value(
+        raw,
+        attribute,
+        filename=filename,
+        label=label,
+        element=localname(element.tag),
+    )
+
+
+def _resource_container(container: etree._Element) -> etree._Element | None:
+    """The typed resource element whose attributes an ``<item>`` inherits from.
+
+    AAPT2 declares ``translatable``/``formatted``/``product`` on the *resource* element —
+    ``<string>``, ``<string-array>`` or ``<plurals>``. For a nested ``<item>`` the container is
+    therefore authoritative; ``<resources>`` is not (it is not a resource and AAPT2 does not
+    accept those attributes on it).
+    """
+    if localname(container.tag) in {"string-array", "plurals"}:
+        return container
+    return None
+
+
+def _resolve_resource_boolean(
+    element: etree._Element,
+    container: etree._Element,
+    attribute: str,
+    *,
+    filename: str,
+    label: str,
+) -> bool:
+    """Resolve ``translatable``/``formatted`` for one resource unit, container first.
+
+    Reading only the ``<item>`` (the naive implementation) would offer every item of a
+    ``<string-array translatable="false">`` / ``<plurals translatable="false">`` to translators,
+    because the protection lives on the parent. Both are honoured: the container value wins, and
+    an item-level attribute is accepted only when it agrees — a contradicting pair cannot be
+    resolved without guessing whether protected content is being published, so it fails closed.
+    """
+    parent = _resource_container(container)
+    inherited_raw = parent.get(attribute) if parent is not None else None
+    own_raw = element.get(attribute)
+    if inherited_raw is None and own_raw is None:
+        return True
+    if inherited_raw is not None and own_raw is not None:
+        inherited = _parse_boolean_value(
+            inherited_raw,
+            attribute,
+            filename=filename,
+            label=f"<{localname(parent.tag)}> of {label}",
+            element=localname(parent.tag),
+        )
+        own = _parse_boolean_value(
+            own_raw,
+            attribute,
+            filename=filename,
+            label=label,
+            element=localname(element.tag),
+        )
+        if inherited != own:
+            raise android_error(
+                DiagnosticErrorCode.ANDROID_UNSUPPORTED_STRUCTURE,
+                (
+                    f"{label} in '{filename}' declares {attribute}=\"{own_raw}\" but its "
+                    f'<{localname(parent.tag)}> declares {attribute}="{inherited_raw}". '
+                    "AAPT2 reads the attribute from the resource element, so the two "
+                    "contradict each other and the value cannot be classified safely."
+                ),
+                filename=filename,
+                reason="conflicting_resource_attribute",
+                attribute=attribute,
+                item_value=str(own_raw),
+                container_value=str(inherited_raw),
+                container_element=localname(parent.tag),
+                element=localname(element.tag),
+                recovery_hint=(
+                    f"Remove {attribute} from the <item>, or make it agree with the "
+                    f"<{localname(parent.tag)}>."
+                ),
+            )
+        return inherited
+    if inherited_raw is not None:
+        return _parse_boolean_value(
+            inherited_raw,
+            attribute,
+            filename=filename,
+            label=f"<{localname(parent.tag)}> of {label}",
+            element=localname(parent.tag),
+        )
+    assert own_raw is not None
+    return _parse_boolean_value(
+        own_raw,
+        attribute,
+        filename=filename,
+        label=label,
         element=localname(element.tag),
     )
 
@@ -645,17 +751,14 @@ def load_android_document(
         quantity: str | None,
     ) -> None:
         nonlocal item_index
-        translatable = _parse_boolean_attribute(
-            element,
-            "translatable",
-            filename=filename,
-            label=f"<{localname(element.tag)}> '{name}'",
+        label = f"<{localname(element.tag)}> '{name}'"
+        # `<string-array translatable="false">` / `<plurals translatable="false">` protect every
+        # nested item: the attribute is declared on the resource element, not on the item.
+        translatable = _resolve_resource_boolean(
+            element, container, "translatable", filename=filename, label=label
         )
-        formatted = _parse_boolean_attribute(
-            element,
-            "formatted",
-            filename=filename,
-            label=f"<{localname(element.tag)}> '{name}'",
+        formatted = _resolve_resource_boolean(
+            element, container, "formatted", filename=filename, label=label
         )
         reason = ""
         if not translatable:

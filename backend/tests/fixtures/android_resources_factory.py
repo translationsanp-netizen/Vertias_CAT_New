@@ -122,6 +122,60 @@ def android_values_product_variants() -> bytes:
     )
 
 
+def android_values_float_placeholders() -> bytes:
+    """Java float conversions: ``%f`` is valid, ``%F`` is accepted-but-reported.
+
+    ``java.util.Formatter`` defines ``%f`` (decimal float) and does **not** define ``%F``; the
+    uppercase spelling appears in values inherited from C toolchains. Both must be protected so
+    the translator can neither edit nor drop them.
+    """
+    return build_values(
+        """    <string name="price">Total: %1$.2f</string>
+    <string name="ratio">Ratio %f of %d</string>
+    <string name="legacy_float">Legacy %F value</string>
+    <string name="scientific">%1$e and %1$g</string>
+    <string name="percent_literal">%d%% of %f</string>
+"""
+    )
+
+
+def android_values_container_translatable_false() -> bytes:
+    """Protection declared on the *resource element*, not on the nested ``<item>``.
+
+    AAPT2 reads ``translatable``/``formatted`` from ``<string-array>``/``<plurals>``, so a
+    naive item-level read would publish every item of a protected container to translators.
+    """
+    return build_values(
+        """    <string-array name="secrets" translatable="false">
+        <item>sk-live-SYNTHETIC-ONE</item>
+        <item>sk-live-SYNTHETIC-TWO</item>
+    </string-array>
+    <plurals name="locked_counts" translatable="false">
+        <item quantity="one">%d secret</item>
+        <item quantity="other">%d secrets</item>
+    </plurals>
+    <string-array name="raw_percents" formatted="false">
+        <item>Save 50% today</item>
+        <item>Save 75% today</item>
+    </string-array>
+    <string-array name="planets">
+        <item>Mercury</item>
+        <item>Venus</item>
+    </string-array>
+"""
+    )
+
+
+def android_values_conflicting_item_translatable() -> bytes:
+    """An ``<item>`` that contradicts its container: unresolvable, so it must fail closed."""
+    return build_values(
+        """    <string-array name="secrets" translatable="false">
+        <item translatable="true">sk-live-SYNTHETIC-ONE</item>
+    </string-array>
+"""
+    )
+
+
 def android_values_unknown_types() -> bytes:
     """Only non-string resources: no translatable content, everything preserved."""
     return build_values(
@@ -399,6 +453,8 @@ __all__ = [
     "android_values_billion_laughs",
     "android_values_bom",
     "android_values_cdata",
+    "android_values_conflicting_item_translatable",
+    "android_values_container_translatable_false",
     "android_values_crlf",
     "android_values_deep_nesting",
     "android_values_doctype_xxe",
@@ -406,6 +462,7 @@ __all__ = [
     "android_values_duplicate_plural_quantity",
     "android_values_duplicate_product_variant",
     "android_values_empty_file",
+    "android_values_float_placeholders",
     "android_values_full",
     "android_values_invalid_quantity",
     "android_values_malformed_placeholder",
