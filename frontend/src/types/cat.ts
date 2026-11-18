@@ -1789,7 +1789,64 @@ export interface DeliveryEvidenceResponse {
   };
   documents: DeliveryEvidenceDocument[];
   notes: string[];
+  /** Phase 16 — signed delivery evidence. Additive: everything above is unchanged. */
+  attestation: DeliveryAttestationBlock;
   read_only: boolean;
+}
+
+/* ── Phase 16: signed delivery attestations (read-only, sanitized) ───────── */
+
+/**
+ * Server-derived signature state.
+ *
+ * ``verified`` means the platform re-verified the stored bytes against its own trusted key on this
+ * request — never merely that an attestation file exists. ``untrusted_key`` means the document
+ * names a signing key this installation does not trust; ``failed`` means verification ran and
+ * did not succeed.
+ */
+export type DeliveryAttestationStatus = "verified" | "failed" | "untrusted_key" | "unavailable";
+
+export interface DeliveryAttestationBlock {
+  available: boolean;
+  signature_status: DeliveryAttestationStatus;
+  reason_code: string;
+  reason: string;
+  algorithm: string;
+  attestation_schema_version: string;
+  attestation_path: string;
+  issuer?: string;
+  key_id?: string;
+  attested_at?: string;
+  bound_delivery_ref?: string;
+  bound_revision_number?: number;
+  bound_package_id?: string;
+  manifest_sha256?: string;
+  manifest_schema_version?: string;
+  signed_member_count?: number;
+  signed_total_size_bytes?: number;
+  stored_attestation_sha256?: string;
+  stored_attestation_size_bytes?: number;
+  download_url: string | null;
+  public_key_url: string | null;
+  verification_steps: string[];
+}
+
+export interface DeliveryAttestationPublicKeyResponse {
+  available: boolean;
+  reason_code: string;
+  reason: string;
+  delivery_ref?: string;
+  revision_number?: number;
+  keys: Array<{
+    key_id: string;
+    algorithm: string;
+    public_key_b64: string;
+    status: "active" | "historical";
+    issuer?: string;
+    attestation_sha256?: string;
+  }>;
+  registry?: { keys: Array<{ key_id: string; algorithm: string; public_key_b64: string }> };
+  trust_notice?: string;
 }
 
 export interface ClientHandoverListResponse {

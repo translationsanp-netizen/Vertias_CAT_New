@@ -9,10 +9,20 @@ import ipaddress
 import os
 import re
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.domain.delivery_attestation import (
+    ATTESTATION_ALGORITHM,
+    b64encode,
+    decode_ed25519_public_key,
+    decode_ed25519_seed,
+    public_key_b64_from_seed,
+)
+
 
 def _resolve_repo_root() -> Path:
     explicit = os.getenv("TMU_CAT_APP_ROOT", "").strip()
@@ -44,6 +54,52 @@ DEFAULT_DEV_MFA_AES256_KEY_HEX = (
 MFA_LOGIN_CHALLENGE_TTL_SECONDS = 300  # Fixed 5-minute security policy for login MFA challenges
 _MFA_KEY_VERSION_RE = re.compile(r"^[A-Za-z0-9_\-]{1,32}$")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+# Phase 16: delivery attestation signing key identifiers and policy values.
+_ATTESTATION_KEY_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+_ATTESTATION_POLICIES = frozenset({"optional", "required"})
+
+
+@dataclass(frozen=True)
+class DeliveryAttestationKeyring:
+    """Validated Ed25519 material for signing (private seeds) and verifying (public keys).
+
+    ``public_keys`` always includes the public half of every configured signing key, so a
+    rotated-in key verifies immediately and a retired private key can be dropped from
+    ``signing_keys`` while its public key stays in the registry.
+    """
+
+    configured: bool
+    active_key_id: str
+    signing_keys: dict[str, bytes]
+    public_keys: dict[str, bytes]
+    issuer: str
+    policy: str
+
+    def active_seed(self) -> bytes | None:
+        return self.signing_keys.get(self.active_key_id) if self.configured else None
+
+    def seed_for(self, key_id: str) -> bytes | None:
+        """Private seed for ``key_id``, if this installation still holds it.
+
+        A retired key is deliberately absent here while remaining present in ``public_keys``:
+        it can no longer sign, but historical deliveries signed with it stay verifiable.
+        """
+        return self.signing_keys.get(key_id)
+
+    def public_registry(self) -> list[dict[str, str]]:
+        """Public-only registry document entries, in stable key_id order.
+
+        Contains no private material by construction: ``public_keys`` is the only mapping read
+        here, and it holds derived or explicitly retained public halves.
+        """
+        return [
+            {
+                "key_id": key_id,
+                "algorithm": ATTESTATION_ALGORITHM,
+                "public_key_b64": b64encode(public_key),
+            }
+            for key_id, public_key in sorted(self.public_keys.items())
+        ]
 
 
 def decode_mfa_aes256_key_bytes(raw_encoded: str) -> bytes:
@@ -257,6 +313,20 @@ class Settings(BaseSettings):
     mfa_cleanup_interval_seconds: int = 60
     mfa_cleanup_batch_size: int = 200
     mfa_blocked_audit_interval_seconds: int = 60
+
+    # Phase 16 — Cryptographically signed delivery attestations (Ed25519).
+    # Signing keys are environment-only. Format: "<key_id>:<32-byte-seed-base64-or-hex>", comma
+    # separated. Private seeds never enter the database, the ZIP, an API response, a log line or
+    # version control.
+    delivery_attestation_signing_keys: str = ""
+    delivery_attestation_active_key_id: str = ""
+    # Public keys kept after a private key is retired, so historical attestations stay verifiable.
+    # Format: "<key_id>:<32-byte-raw-public-key-base64>", comma separated.
+    delivery_attestation_public_keys: str = ""
+    delivery_attestation_issuer: str = "TMU VeritasCAT Delivery Authority"
+    # "optional" => deliver unsigned with an honest unavailable signature state when no key is
+    # configured. "required" => refuse to build a package that cannot be signed (fail closed).
+    delivery_attestation_policy: str = "optional"
 
     # Phase 3 Tier-2 Visual Rendering Sidecar configuration (Report §5.6 & §18.2)
     render_sidecar_url: str = ""
@@ -965,6 +1035,7 @@ class Settings(BaseSettings):
         self.validate_login_abuse_configuration()
         self.validate_password_reset_configuration()
         self.validate_mfa_configuration()
+        self.validate_delivery_attestation_configuration()
         return self
 
     def validate_deployment_security(self) -> None:
@@ -985,6 +1056,7 @@ class Settings(BaseSettings):
         self.validate_login_abuse_configuration()
         self.validate_password_reset_configuration()
         self.validate_mfa_configuration()
+        self.validate_delivery_attestation_configuration()
 
         # Validate all configured trusted proxy CIDRs eagerly at startup in every environment.
         trusted_networks = self.parsed_trusted_proxy_networks()
@@ -1127,6 +1199,167 @@ class Settings(BaseSettings):
                         "and missing, placeholder, or short TMU_CAT_OCR_WORKER_SHARED_TOKEN "
                         "(minimum 32 random characters required)."
                     )
+
+
+    # ── Phase 16 delivery attestation key management ────────────────────────
+
+    def delivery_attestation_keyring(self) -> DeliveryAttestationKeyring:
+        """Parse and validate the Ed25519 signing keyring.
+
+        Returns an empty keyring (``configured == False``) when no signing keys are set. Any
+        *non-empty* configuration is validated strictly: malformed input raises at construction
+        time rather than degrading into "package created but silently unsigned".
+        """
+        issuer = self.delivery_attestation_issuer.strip() or "TMU VeritasCAT Delivery Authority"
+        policy = self.delivery_attestation_policy.strip().lower() or "optional"
+
+        signing_keys: dict[str, bytes] = {}
+        raw_signing = self.delivery_attestation_signing_keys.strip()
+        if raw_signing:
+            for item in raw_signing.split(","):
+                entry = item.strip()
+                if not entry or ":" not in entry:
+                    raise ValueError(
+                        "Invalid TMU_CAT_DELIVERY_ATTESTATION_SIGNING_KEYS: each entry must have "
+                        "format '<key_id>:<32-byte-seed-base64-or-hex>'."
+                    )
+                key_id_part, seed_part = entry.split(":", 1)
+                key_id = key_id_part.strip()
+                if not _ATTESTATION_KEY_ID_RE.fullmatch(key_id):
+                    raise ValueError(
+                        f"Invalid delivery attestation key_id {key_id!r}: expected 1..64 "
+                        "[A-Za-z0-9_.-] characters."
+                    )
+                if key_id in signing_keys:
+                    raise ValueError(
+                        f"Duplicate delivery attestation key_id {key_id!r} in "
+                        "TMU_CAT_DELIVERY_ATTESTATION_SIGNING_KEYS."
+                    )
+                seed_text = seed_part.strip()
+                if self._is_placeholder_or_weak_secret(seed_text) or "replace_with" in seed_text.lower():
+                    raise ValueError(
+                        f"Refusing to use a placeholder or weak secret as delivery attestation "
+                        f"signing key {key_id!r}."
+                    )
+                if seed_text in self._forbidden_attestation_key_material():
+                    raise ValueError(
+                        "Refusing to reuse a session, MFA, audit, rate-limit or password-reset "
+                        f"secret as delivery attestation signing key {key_id!r}."
+                    )
+                seed = decode_ed25519_seed(seed_text, field_name=f"signing key {key_id!r}")
+                if len(set(seed)) < 8:
+                    # An all-zero (or near-constant) 32-byte value is the canonical "I left the
+                    # placeholder in" seed. It is structurally a valid Ed25519 seed, so only an
+                    # entropy check can catch it -- and shipping it would mean every delivery is
+                    # signed by a key an attacker can reproduce from public documentation.
+                    raise ValueError(
+                        f"Refusing to use a low-entropy delivery attestation signing key "
+                        f"{key_id!r}; generate 32 random bytes (e.g. `openssl rand -base64 32`)."
+                    )
+                signing_keys[key_id] = seed
+
+        public_keys: dict[str, bytes] = {}
+        raw_public = self.delivery_attestation_public_keys.strip()
+        if raw_public:
+            for item in raw_public.split(","):
+                entry = item.strip()
+                if not entry or ":" not in entry:
+                    raise ValueError(
+                        "Invalid TMU_CAT_DELIVERY_ATTESTATION_PUBLIC_KEYS: each entry must have "
+                        "format '<key_id>:<32-byte-raw-public-key-base64>'."
+                    )
+                key_id_part, key_part = entry.split(":", 1)
+                key_id = key_id_part.strip()
+                if not _ATTESTATION_KEY_ID_RE.fullmatch(key_id):
+                    raise ValueError(
+                        f"Invalid delivery attestation public key_id {key_id!r}."
+                    )
+                if key_id in public_keys:
+                    raise ValueError(
+                        f"Duplicate delivery attestation public key_id {key_id!r} in "
+                        "TMU_CAT_DELIVERY_ATTESTATION_PUBLIC_KEYS."
+                    )
+                public_keys[key_id] = decode_ed25519_public_key(
+                    key_part.strip(), field_name=f"public key {key_id!r}"
+                )
+                # A declared public key must agree with its private seed when both are present;
+                # a mismatch means one of the two was rotated or mistyped, and either would make
+                # every produced attestation unverifiable.
+                if key_id in signing_keys:
+                    derived = public_key_b64_from_seed(signing_keys[key_id])
+                    if derived != key_part.strip():
+                        raise ValueError(
+                            f"Delivery attestation key {key_id!r} public key does not match its "
+                            "configured private seed."
+                        )
+
+        active = self.delivery_attestation_active_key_id.strip()
+        if signing_keys:
+            if not active:
+                raise ValueError(
+                    "TMU_CAT_DELIVERY_ATTESTATION_ACTIVE_KEY_ID is required when "
+                    "TMU_CAT_DELIVERY_ATTESTATION_SIGNING_KEYS is configured."
+                )
+            if active not in signing_keys:
+                raise ValueError(
+                    f"TMU_CAT_DELIVERY_ATTESTATION_ACTIVE_KEY_ID={active!r} is not present in "
+                    "TMU_CAT_DELIVERY_ATTESTATION_SIGNING_KEYS."
+                )
+        elif active:
+            raise ValueError(
+                f"TMU_CAT_DELIVERY_ATTESTATION_ACTIVE_KEY_ID={active!r} is set but no signing key "
+                "is configured in TMU_CAT_DELIVERY_ATTESTATION_SIGNING_KEYS."
+            )
+
+        if policy not in _ATTESTATION_POLICIES:
+            raise ValueError(
+                f"Unsupported TMU_CAT_DELIVERY_ATTESTATION_POLICY={self.delivery_attestation_policy!r}; "
+                f"expected one of {', '.join(sorted(_ATTESTATION_POLICIES))}."
+            )
+        if policy == "required" and not signing_keys:
+            raise ValueError(
+                "TMU_CAT_DELIVERY_ATTESTATION_POLICY='required' needs a configured signing key; "
+                "refusing to start in a state where every delivery would fail closed."
+            )
+
+        # Public registry = every private key's derived public key + explicitly retained keys.
+        registry: dict[str, bytes] = {
+            key_id: base64.b64decode(public_key_b64_from_seed(seed))
+            for key_id, seed in signing_keys.items()
+        }
+        for key_id, key in public_keys.items():
+            registry.setdefault(key_id, key)
+
+        return DeliveryAttestationKeyring(
+            configured=bool(signing_keys),
+            active_key_id=active,
+            signing_keys=signing_keys,
+            public_keys=registry,
+            issuer=issuer,
+            policy=policy,
+        )
+
+    def validate_delivery_attestation_configuration(self) -> None:
+        """Eagerly validate the attestation keyring so misconfiguration fails at startup."""
+        self.delivery_attestation_keyring()
+
+    def _forbidden_attestation_key_material(self) -> set[str]:
+        """Secrets that must never double as delivery attestation signing material.
+
+        Ed25519 seeds are 32 bytes, so an unrelated 32-byte application secret *could* be pasted
+        in by mistake; reusing one would put the delivery authority's root of trust in the same
+        place as session or MFA material. Comparison is on the configured text form.
+        """
+        values = {
+            self.session_secret,
+            self.security_audit_hmac_secret,
+            self.mfa_hmac_secret,
+            self.password_reset_hmac_secret,
+            self.render_sidecar_shared_token,
+            self.ocr_worker_shared_token,
+            DEFAULT_DEV_SESSION_SECRET,
+        }
+        return {value.strip() for value in values if value and value.strip()}
 
 
 def get_settings() -> Settings:

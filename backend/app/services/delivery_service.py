@@ -49,6 +49,13 @@ from app.db.models import (
     ensure_utc,
     utcnow,
 )
+from app.domain.delivery_attestation import (
+    ATTESTATION_ARCHIVE_PATH,
+    MEMBER_ROLE_DELIVERABLE,
+    MEMBER_ROLE_SUPPORTING,
+    SignedMember,
+    utc_timestamp,
+)
 from app.domain.delivery_evidence import (
     EVIDENCE_NOTES,
     EVIDENCE_SCHEMA_VERSION,
@@ -77,6 +84,14 @@ from app.security.permissions import (
     validate_org_user_assignment,
 )
 from app.services.audit_service import record_audit_event
+from app.services.delivery_attestation_service import (
+    describe_attestation_for_client,
+    load_attestation_bytes,
+    persist_attestation,
+    public_key_document_for_package,
+    self_verify_assembled_package,
+    sign_package_contents,
+)
 from app.services.document_service import (
     export_document_native,
     export_document_xliff_package,
@@ -509,8 +524,15 @@ def _assemble_streaming_delivery_zip_and_manifest(
     items: list[DeliveryPackageItem],
     store: ArtifactStore,
     now_ts: datetime,
+    settings: Settings,
 ) -> tuple[Artifact, Artifact, dict[str, Any]]:
-    """Stream verified artifacts in 64 KiB chunks into a disk-backed ZIP package + JSON manifest."""
+    """Stream verified artifacts in 64 KiB chunks into a disk-backed ZIP package + JSON manifest.
+
+    When a delivery-attestation signing key is configured, an Ed25519 attestation is produced for
+    exactly these bytes, embedded in the archive and persisted as an immutable artifact before the
+    ZIP is stored. The assembled archive is then re-verified against that attestation, so a package
+    can never be recorded as signed while being unverifiable.
+    """
     artifacts_by_id = {
         a.id: a
         for a in session.scalars(
@@ -629,6 +651,46 @@ def _assemble_streaming_delivery_zip_and_manifest(
         lifecycle_state="stored",
     )
 
+    # ── Phase 16: signed attestation for exactly these bytes ────────────────
+    # Built before the archive is written because the attestation is embedded inside it. The
+    # inventory is derived from the recorded per-item digests (already re-verified against the
+    # artifact store), and the manifest/summary digests from the bytes about to be written.
+    keyring = settings.delivery_attestation_keyring()
+    signed_attestation = None
+    if keyring.configured:
+        signed_attestation = sign_package_contents(
+            pkg=pkg,
+            manifest_bytes=manifest_bytes,
+            summary_bytes=readme_bytes,
+            manifest_schema_version=str(manifest.get("schema_version") or MANIFEST_SCHEMA_VERSION),
+            document_count=sum(1 for it in items if it.item_kind == "deliverable"),
+            members=[
+                SignedMember(
+                    path=it.archive_member_path,
+                    sha256=it.sha256,
+                    size_bytes=int(it.size_bytes),
+                    role=(
+                        MEMBER_ROLE_SUPPORTING
+                        if it.item_kind == "support"
+                        else MEMBER_ROLE_DELIVERABLE
+                    ),
+                )
+                for it in items
+            ],
+            settings=settings,
+            now_iso=utc_timestamp(now_ts),
+        )
+    elif keyring.policy == "required":
+        # Fail closed: a policy that promises a signature must never ship an unsigned package.
+        raise CatDomainError(
+            DiagnosticErrorCode.DELIVERY_SIGNING_FAILED,
+            "Delivery signing is required by policy but no signing key is configured, so the "
+            "package was not created.",
+            stage=ProcessingStage.DELIVERY_PACKAGE,
+            http_status=500,
+            diagnostics={"policy": keyring.policy},
+        )
+
     store.quarantine_dir.mkdir(parents=True, exist_ok=True)
     tmp_fd = tempfile.NamedTemporaryFile(
         dir=store.quarantine_dir,
@@ -650,6 +712,10 @@ def _assemble_streaming_delivery_zip_and_manifest(
         ) as zf:
             zf.writestr("delivery_manifest.json", manifest_bytes)
             zf.writestr("DELIVERY_SUMMARY.txt", readme_bytes)
+            if signed_attestation is not None:
+                # Written last among the metadata members but excluded from its own signed
+                # inventory (see ``ATTESTATION_ARCHIVE_PATH`` handling in the verifier).
+                zf.writestr(ATTESTATION_ARCHIVE_PATH, signed_attestation.serialized_for_embedding())
 
             for it in items:
                 art = artifacts_by_id.get(it.artifact_id)
@@ -665,6 +731,19 @@ def _assemble_streaming_delivery_zip_and_manifest(
                     zinfo.compress_type = zipfile.ZIP_DEFLATED
                     with verified_item_path.open("rb") as src_fp, zf.open(zinfo, "w") as dst_fp:
                         shutil.copyfileobj(src_fp, dst_fp, length=64 * 1024)
+
+        if signed_attestation is not None:
+            # The archive on disk must already satisfy the attestation we are about to publish.
+            self_verify_assembled_package(
+                zip_path=tmp_zip_path, signed=signed_attestation, settings=settings
+            )
+            persist_attestation(
+                session,
+                pkg=pkg,
+                signed=signed_attestation,
+                store=store,
+                project_id=project.id,
+            )
 
         safe_proj = sanitize_display_filename(project.name).rsplit(".", 1)[0][:48].strip("_") or "Project"
         pkg_filename = f"{pkg.delivery_ref}_{safe_proj}_{pkg.target_locale}.zip"
@@ -1028,6 +1107,7 @@ def create_delivery_package(
         items=pkg_items,
         store=store,
         now_ts=now_ts,
+        settings=settings,
     )
 
     pkg.package_artifact_id = pkg_art.id
@@ -1094,6 +1174,7 @@ def attach_supporting_file_to_package(
     filename: str,
     actor: ActorContext,
     store: ArtifactStore,
+    settings: Settings,
 ) -> dict[str, Any]:
     """Attach a client-safe supporting instruction/reference file before final release."""
     require_roles(actor, {"admin", "pm"}, "attach supporting file to delivery package")
@@ -1204,6 +1285,7 @@ def attach_supporting_file_to_package(
         items=all_items,
         store=store,
         now_ts=now_ts,
+        settings=settings,
     )
     pkg.package_artifact_id = pkg_art.id
     pkg.manifest_artifact_id = manifest_art.id
@@ -1258,6 +1340,7 @@ def update_delivery_package_metadata(
     internal_notes: str | None = None,
     actor: ActorContext,
     store: ArtifactStore,
+    settings: Settings,
 ) -> dict[str, Any]:
     """Update recipient or delivery notes prior to final release."""
     require_roles(actor, {"admin", "pm"}, "update delivery package details")
@@ -1355,6 +1438,7 @@ def update_delivery_package_metadata(
             items=list(pkg.items),
             store=store,
             now_ts=now_ts,
+            settings=settings,
         )
         pkg.package_artifact_id = pkg_art.id
         pkg.manifest_artifact_id = manifest_art.id
@@ -2858,6 +2942,8 @@ def get_client_handover_delivery_evidence(
     *,
     package_id: str,
     actor: ActorContext,
+    store: ArtifactStore,
+    settings: Settings,
 ) -> dict[str, Any]:
     """Read-only, client-authorized verification evidence for one delivered package.
 
@@ -2944,8 +3030,88 @@ def get_client_handover_delivery_evidence(
         },
         "documents": documents,
         "notes": list(EVIDENCE_NOTES),
+        # Phase 16 — additive: the signed-attestation state for this exact package. Present even
+        # when no attestation exists, so a client sees an honest "unsigned" state rather than a
+        # missing key it might read as success.
+        "attestation": describe_attestation_for_client(
+            session, pkg=pkg, store=store, settings=settings
+        ),
         "read_only": True,
     }
+
+
+def _authorize_handover_package_access(
+    session: Session,
+    *,
+    package_id: str,
+    actor: ActorContext,
+) -> DeliveryPackage:
+    """Shared authorization for the signed-attestation handover endpoints.
+
+    Mirrors ``get_client_handover_delivery_evidence`` exactly: role gate, organisation scope,
+    package state, then project/recipient grant. A package in another organisation answers 404
+    (no existence leak); an authorized-but-wrong client answers 403.
+    """
+    pkg = session.scalar(
+        select(DeliveryPackage)
+        .where(
+            DeliveryPackage.id == package_id,
+            DeliveryPackage.organisation_id == actor.organisation_id,
+        )
+    )
+    if pkg is None or pkg.status not in {"ready", "delivered", "acknowledged", "revised"}:
+        raise CatDomainError(
+            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+            "Handover delivery package not found.",
+            http_status=404,
+        )
+    if not is_client_authorized_for_package(session, actor=actor, pkg=pkg):
+        raise CatDomainError(
+            DiagnosticErrorCode.AUTHORIZATION_DENIED,
+            "You do not have access to this project's delivery packages.",
+            http_status=403,
+        )
+    return pkg
+
+
+def get_client_handover_attestation(
+    session: Session,
+    *,
+    package_id: str,
+    actor: ActorContext,
+    store: ArtifactStore,
+) -> tuple[str, bytes, str]:
+    """Return ``(filename, payload, sha256)`` for the detached attestation download.
+
+    Read-only and idempotent: the bytes come from the immutable stored artifact, so repeated
+    downloads return the identical signed document (never a freshly minted signature).
+    """
+    require_roles(actor, {"client", "admin", "pm"}, "download delivery attestation")
+    pkg = _authorize_handover_package_access(session, package_id=package_id, actor=actor)
+    loaded = load_attestation_bytes(session, pkg=pkg, store=store)
+    if loaded is None:
+        raise CatDomainError(
+            DiagnosticErrorCode.ARTIFACT_MISSING,
+            "This delivery has no signed attestation to download.",
+            stage=ProcessingStage.ARTIFACT_VERIFY,
+            http_status=404,
+        )
+    artifact, raw_bytes = loaded
+    return f"{pkg.delivery_ref}_attestation.json", raw_bytes, artifact.sha256
+
+
+def get_client_handover_attestation_public_key(
+    session: Session,
+    *,
+    package_id: str,
+    actor: ActorContext,
+    store: ArtifactStore,
+    settings: Settings,
+) -> dict[str, Any]:
+    """Return the trusted public key material needed to verify this package's attestation."""
+    require_roles(actor, {"client", "admin", "pm"}, "download delivery attestation public key")
+    pkg = _authorize_handover_package_access(session, package_id=package_id, actor=actor)
+    return public_key_document_for_package(session, pkg=pkg, store=store, settings=settings)
 
 
 def list_project_client_access(

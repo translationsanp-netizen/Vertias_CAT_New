@@ -425,6 +425,8 @@ def test_evidence_endpoint_returns_a_stable_documented_contract(tmp_path: Path) 
             "package",
             "documents",
             "notes",
+            # Phase 16 adds exactly one top-level block; nothing above it changed.
+            "attestation",
             "read_only",
         }
         assert body["read_only"] is True
