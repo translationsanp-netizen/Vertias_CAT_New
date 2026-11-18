@@ -541,3 +541,56 @@ Phrase parsers, nor an alias of any of them.
   `gs4tr:translated-segment-count`/`gs4tr:md5checksum` (the algorithms are unverified), WFP6
   confirmation round-trip fidelity, and TXLF split/merge inside VeritasCAT are explicitly out of
   scope and documented (`docs/txlf-wordfast-workflow.md`; Report §16.1–16.2, §30.2 Phase 8).
+
+### Post-v1 Phase 13 — Format Ecosystem Consolidation (post-Phase 12 audit — IMPLEMENTED, no migration)
+
+A **verification-and-fix milestone, not a new format**. Every implemented format was audited
+against the eleven-step lifecycle and exercised end-to-end through the running application
+(18 specialist families / 25 formats), then three real defects were fixed. The full matrix,
+evidence and defect register live in
+[`docs/format-ecosystem-consolidation-audit.md`](format-ecosystem-consolidation-audit.md).
+
+- **Audit result.** The shared spine is genuinely shared: detection/security, IDR identity
+  (`natural_key` + 101 % `context_hash` + `tag_signature`), placeholder/inline-tag protection,
+  revision/idempotency editing, TM/terminology, QA/review, deterministic reconstruction, delivery
+  packaging and audit all run through one implementation. Only grammar, detection rules, identity
+  scheme, status vocabulary and verification strategy are per-family. Registry parity verified by
+  execution: 25/25 formats have a media type, canonical extension, extension route, tier-1 preview
+  label and `ck_deliveries_format` value; the backend and sidecar capability matrices agree on every
+  behavioural field.
+- **D1 (fixed) — export wrote translations into a deliverable that declared another language.**
+  Export-side target-language integrity existed only in the MXLIFF and TXLF filters:
+  `xliff`, `xliff2`, `xliff21`, `xliff22`, `sdlxliff`, `mqxliff` and `po`/`pot` produced
+  `<name>_<project-locale>.<ext>` deliverables whose own in-file declaration said `fr-FR` / `de-DE`
+  / `ps-AF` / `it-it` / `de`, which Trados/memoQ/Phrase/`msgfmt` trust. New shared gate
+  `filters/base.assert_export_target_language_matches()` compares the declared value canonically
+  with the authoritative project/version target locale, refuses with a typed 422 at
+  `reconstruct_document` **before** any byte is rewritten (zero-change path included), never edits
+  a declaration and never invents a missing one. New codes: `XLIFF_TARGET_LANGUAGE_MISMATCH`,
+  `XLIFF2_/XLIFF21_/XLIFF22_TARGET_LANGUAGE_MISMATCH` (profile-selected), `PO_TARGET_LANGUAGE_MISMATCH`,
+  `MQXLIFF_TARGET_LANGUAGE_MISMATCH`; `SDLXLIFF_TARGET_LANGUAGE_MISMATCH` (declared since `0020` but
+  never raised) is now actually enforced. Each exporter records `target_language_gate` in
+  `validation_report`.
+- **D2 (fixed) — `txlf` was missing from `/api/v1/health`.** Wordfast TXLF was importable,
+  exportable, delivery-constrained (`0024`) and previewable while invisible to every API client that
+  reads the supported-format contract. The health payload now lists it (24 `documents` + `pdf`
+  under `pdf_extraction` = 25 supported formats).
+- **D3 (fixed) — `.xcstrings` target-language values were neither imported nor reported.** The only
+  bilingual Apple dialect: a vendor return that already carries target text looked like an empty
+  return. The reader now counts non-empty target leaves and the parser emits
+  `apple.xcstrings_target_values_not_imported` (count only, never a key or a value); import behaviour
+  is unchanged (source-locale driven, values preserved and re-applied by leverage).
+- **Known limitations left in place (documented, not silently fixed).** Classic monolingual formats
+  never receive `target_locale` at import (they have no per-segment declaration to validate;
+  `html`'s `lang` is written correctly on export but not validated on upload); three exporters spell
+  the zero-change flag differently (`no_op_byte_identical` / `byte_identical_noop` / `byte_identical`)
+  and two report `validation.format` with a leading dot — renaming persisted report keys would break
+  consumers for no functional gain.
+- **Integration.** No migration, no new dependency, no infra change; migration head stays
+  `0028_apple_localization_format`. Tests: +32 cases in two new cross-format suites
+  (`test_crossformat_export_language_integrity.py`, `test_crossformat_lifecycle_shared_services.py`),
+  +2 Apple cases, and the old dialect-scoped "other dialects are unaffected" test replaced by eight
+  platform-wide cases. Full backend suite: 1653 passed, 1 skipped.
+- **Next milestone.** Post-v1 Phase 14 — surface the per-format export evidence that exporters
+  already compute (`export_deliveries.validation_json`) in the delivery manifest and client handover
+  view (manifest schema 1.1), so the platform can prove to a recipient what it verified.
