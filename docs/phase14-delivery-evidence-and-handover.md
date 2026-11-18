@@ -146,7 +146,13 @@ and the manifest endpoint's headers.
             "observations": { "checked_xml_parts": 16, "verified_byte_identical_parts": 16 } },
           { "id": "structure_catalog", "category": "structure",
             "label": "String catalog structure", "status": "skipped",
-            "summary": "This check is not applicable to docx deliverables." }
+            "summary": "This check is not applicable to docx deliverables." },
+          { "id": "quality_gate", "category": "quality",
+            "label": "Release quality gate", "status": "warning",
+            "summary": "No blocking quality issue was outstanding; 3 advisory finding(s) were open at export time.",
+            "recorded_in": ["qa_gate", "qa_warnings_count"],
+            "observations": { "blocking_issues": 0, "advisory_findings": 3,
+                              "segments_evaluated": 3 } }
         ],
         "characteristics": {},
         "provenance": {
@@ -190,6 +196,10 @@ separately in delivery_manifest.json -> documents[] -> validation_evidence. They
 reported as passed.
 ```
 
+The export row additionally stores the `qa_gate` record (§4.1.1) alongside the QA counters. It is
+internal provenance: the manifest and the API never embed it verbatim — they only use it to decide
+whether the quality check may report `passed`.
+
 ---
 
 ## 4. Evidence provenance and sanitization rules
@@ -206,6 +216,46 @@ Evidence is **read at request time from the persisted row**. It is never recompu
 document state, so a delivery's evidence cannot drift after the fact, and it matches what was
 verified when the file was produced.
 
+#### 4.1.1 The quality check and why it needs its own record
+
+Quality findings are the one part of the evidence that does **not** live in
+`validation_json`: they are counters on the delivery row (`qa_errors_count`,
+`qa_warnings_count`). A counter is a *finding count*, and a finding count of zero is ambiguous — it
+is equally consistent with "quality was evaluated and nothing was found" and with "quality was never
+evaluated for this content". Reporting `passed` from a zero counter therefore asserts something the
+database does not say.
+
+The exporters now write an explicit record next to the counters when they compute them:
+
+```json
+"qa_gate": {
+  "executed": true,
+  "source": "export_qa_gate",
+  "evaluated_segments": 42,
+  "blocking_errors": 0,
+  "advisory_warnings": 3
+}
+```
+
+This is a record of an evaluation that really happened at export time, against exactly the segments
+the deliverable was built from (`blocking_errors` is the same value the export gate uses to refuse a
+release, and the row counters are now derived from it rather than written as a literal `0`). The
+projection accepts it only if the shape validates — unknown `source`, `executed` not `true`, or a
+malformed counter rejects the whole record and degrades to `unavailable` rather than to a guess.
+
+Resolution rules for the `quality_gate` check:
+
+| Persisted state | Reported | Why |
+| --- | --- | --- |
+| recorded blocking findings > 0 (any provenance) | `failed` | a recorded blocking finding is a failure whatever else is missing |
+| no blocking findings, recorded advisory findings > 0 (any provenance) | `warning` | a positive finding count is genuine evidence in its own right |
+| gate record present, `evaluated_segments` > 0, both counters zero | `passed`, `recorded_in: ["qa_gate"]` | an executed evaluation that recorded nothing |
+| gate record present but `evaluated_segments` == 0 | `unavailable` | a gate that evaluated nothing cannot support a pass |
+| no gate record, both counters zero (pre-correction rows) | `unavailable`, no `recorded_in` | the delivery stores no evidence that quality was evaluated |
+
+If the row counter and the gate record ever disagree, the **worse** claim wins — the record can
+never make a delivery look better than the counters say.
+
 ### 4.2 Executed vs persisted vs unavailable
 
 This distinction is the core of the phase and is stated in the API, the manifest and the UI:
@@ -214,7 +264,7 @@ This distinction is the core of the phase and is stated in the API, the manifest
 | --- | --- |
 | Was the check executed? | Only the exporter knows. The platform records what the exporter reported. |
 | Is it persisted? | Yes for every check with a `recorded_in` field; that field is in `validation_json`. |
-| Was it not executed, or executed and unrecorded? | The platform cannot distinguish these, so it says neither: the check is `unavailable` — "the export pipeline did not record this check for this format". |
+| Was it not executed, or executed and unrecorded? | The platform cannot distinguish these, so it says neither: the check is `unavailable` — "the export pipeline did not record this check for this format". The quality check has an explicit exception mechanism (§4.1.1): a `qa_gate` record proves the evaluation ran, and without one a zero counter is `unavailable`. |
 | Does the check not apply to this file type? | `skipped`, with an explicit reason (e.g. target-language declarations for monolingual DOCX). |
 
 `skipped` and `unavailable` are **not outcomes**: they never lift a block, a document or a package
@@ -231,7 +281,8 @@ to `passed`, and they are never counted in the `passed` counter. Conversely `ove
 | `no_op_byte_identical` / `byte_identical_noop` / `byte_identical` / `no_op` | **export property** — `False` on a translated export is expected | surfaced as `characteristics.zero_change_export` |
 | `raw_compressed_streams_preserved`, `utf8_bom_preserved`, `header_language_updated`, `template_promoted_to_po`, `had_bom` | **property / conditional** | not reported as checks |
 | `protected_units_untouched`, `locked_segments_untouched`, `translated_values_verified`, `checked_xml_parts`, `rewritten_contents`, … | **count** — presence proves the check ran; zero is a valid result | `passed`, "Verified with zero affected items" |
-| `qa_errors_count` / `qa_warnings_count` (row columns, not the report) | **counters** → `failed` / `warning` / `passed` | 3 open findings → `warning` |
+| `qa_errors_count` / `qa_warnings_count` (row columns, not the report) | **findings count** — > 0 → `failed` / `warning`; 0 alone is *not* a pass | 3 open findings → `warning`; 0/0 without a gate record → `unavailable` |
+| `qa_gate` (report key written by the exporter) | **provenance record** — validated, never displayed raw; its presence is what allows `passed` | `evaluated_segments: 42` → `passed`, `recorded_in: ["qa_gate"]` |
 | Everything else | **not read at all** | — |
 
 ### 4.4 Sanitization
@@ -415,11 +466,11 @@ cd frontend && npm run typecheck && npm test && npm run build
 
 | Suite | Result |
 | --- | --- |
-| `test_delivery_evidence_projection.py` | **36 passed** |
-| `test_phase14_delivery_evidence_and_handover.py` | **11 passed** |
-| `phase14_delivery_evidence_ui.test.tsx` | **9 passed** |
-| Full backend suite | **1700 passed, 1 skipped** (see §10) |
-| Frontend `typecheck` / `test` / `build` | clean / **71 passed, 3 skipped** / **built** (see §10) |
+| `test_delivery_evidence_projection.py` | **45 passed** |
+| `test_phase14_delivery_evidence_and_handover.py` | **14 passed** |
+| `phase14_delivery_evidence_ui.test.tsx` | **10 passed** |
+| Full backend suite | **1712 passed, 1 skipped** (see §10) |
+| Frontend `typecheck` / `test` / `build` | clean / **72 passed, 3 skipped** / **built** (see §10) |
 
 ### 7.1 What the tests deliberately pin
 
@@ -445,9 +496,28 @@ unit level (`test_missing_report_yields_unavailable_and_never_passed`,
 `test_empty_report_does_not_upgrade_to_passed`,
 `test_unknown_only_report_still_yields_no_passed_check_from_that_field`).
 
-**Frontend** — all five statuses rendered distinctly; partial evidence; empty evidence; legacy 1.0
-banner; load-failure state; refetch on package change; GET-only; native `<details>` keyboard
-interaction; text (not colour-only) status.
+**Quality provenance (the correction)** — a zero-valued, non-authoritative error counter cannot
+produce `passed` (`test_zero_counters_without_gate_record_are_unavailable_not_passed`); absent QA
+execution evidence yields `unavailable` (`test_missing_qa_execution_evidence_yields_unavailable`,
+`test_quality_check_is_unavailable_when_the_gate_record_is_absent`); malformed, foreign-sourced or
+`executed: false` records are rejected rather than trusted
+(`test_malformed_or_unexecuted_gate_record_is_rejected`); a gate that evaluated zero segments cannot
+pass; a genuinely recorded warning stays `warning` and a genuinely recorded failure stays `failed`
+(`test_recorded_warning_stays_a_warning_without_gate_provenance`,
+`test_recorded_failure_stays_a_failure_without_gate_provenance`); a disagreement between the row
+counter and the gate record resolves to the worse claim
+(`test_gate_record_never_downgrades_a_recorded_finding`); only an executed, successful, non-empty
+evaluation produces `passed` (`test_quality_counters_map_to_passed_warning_and_failed`); missing
+evidence cannot raise the verdict
+(`test_missing_quality_evidence_does_not_raise_the_overall_verdict`). At lifecycle level,
+`test_quality_gate_evidence_is_recorded_by_the_export_and_matches_the_row` proves the persisted
+counters equal the gate record and that manifest, API and database agree, and
+`test_a_recorded_quality_warning_survives_without_gate_provenance` proves a real advisory finding is
+still reported when the provenance record is missing.
+
+**Frontend** — all five statuses rendered distinctly; an unrecorded quality check is never rendered
+green; partial evidence; empty evidence; legacy 1.0 banner; load-failure state; refetch on package
+change; GET-only; native `<details>` keyboard interaction; text (not colour-only) status.
 
 ---
 
@@ -501,6 +571,19 @@ individual findings to a client would leak linguistic working notes.
 ASN-style attestation) is a plausible next step, but it is not implemented and nothing in the API
 claims to be one.
 
+**L7 — The quality verdict describes what the export gate evaluated, not the whole QA suite.** The
+`qa_gate` record covers the persisted quality state of the exported segments (blocking findings
+outstanding, advisory findings open) at export time. It does not attest that every QA rule was
+individually run against the final content, and it does not carry per-rule results — the platform
+does not persist a QA-run manifest, and this phase did not invent one. Deliveries created before
+the correction carry no `qa_gate` record and therefore report their quality check as
+`unavailable`, which is the accurate statement.
+
+**L8 — `qa_errors_count` is recorded, not recomputed at read time.** The projection reads the
+persisted counters and the gate record; it never re-queries segments. That is intentional (evidence
+must not drift), and it means a delivery whose row was hand-edited outside the application would
+report the edited values — the same trust boundary as every other persisted evidence field.
+
 ---
 
 ## 10. Executed verification results
@@ -512,13 +595,13 @@ frontend suite were both re-run after the last source change to the branch.
 
 | Command | Result |
 | --- | --- |
-| `pytest backend/tests -o addopts="" -q` (full suite) | **1700 passed, 1 skipped**, 1 warning, 413.08s |
-| `pytest backend/tests/unit/test_delivery_evidence_projection.py` | **36 passed** |
-| `pytest backend/tests/integration/test_phase14_delivery_evidence_and_handover.py` | **11 passed** |
+| `pytest backend/tests -o addopts="" -q` (full suite) | **1712 passed, 1 skipped**, 1 warning, 434.17s |
+| `pytest backend/tests/unit/test_delivery_evidence_projection.py` | **45 passed** |
+| `pytest backend/tests/integration/test_phase14_delivery_evidence_and_handover.py` | **14 passed** |
 | `./scripts/verify_migrations.sh` | **PASSED** — forward + rollback + re-upgrade, head `0028_apple_localization_format` (unchanged; no migration added) |
 | `npm run typecheck` | clean (strict `tsc --noEmit`) |
-| `npm test` | **15 files passed, 1 skipped; 71 tests passed, 3 skipped** |
-| `npm run build` | **built in 3.02s** — `dist/assets/index-*.js` 659.10 kB (gzip 170.14 kB), CSS 23.29 kB (gzip 5.16 kB); the >500 kB chunk warning is pre-existing |
+| `npm test` | **15 files passed, 1 skipped; 72 tests passed, 3 skipped** |
+| `npm run build` | **built in 4.08s** — the >500 kB chunk warning is pre-existing |
 | `ruff check` on the new module + new suites | **0 findings** |
 
 Baseline for the two pre-existing files that were touched, measured on the same commit pair:
@@ -528,8 +611,9 @@ Baseline for the two pre-existing files that were touched, measured on the same 
 | `backend/app/services/delivery_service.py` | 12 | **12** (no new finding) |
 | `backend/app/api/delivery_routes.py` | 38 | **40** — +2, both the repo's existing `B008` (function call in argument default) pattern from the `Depends(...)` signature, identical to every other route module |
 
-The full-suite delta versus the pre-milestone baseline is **+47 tests, 0 regressions**: 1653 passed /
-1 skipped before, 1700 passed / 1 skipped after, and the 47 new cases are exactly the 36 + 11 above.
+The full-suite delta versus the pre-milestone baseline is **+59 tests, 0 regressions**: 1653 passed /
+1 skipped before this branch, 1712 passed / 1 skipped at the reviewed commit. Of those, 47 cases came
+with the milestone and 12 with the quality-provenance correction (9 projection + 3 lifecycle).
 The single skip is the same long-standing conditional skip, unrelated to delivery.
 
 **Not executed, and not claimed:** no `.docx`/`.xlsx`/`.pptx` was opened in Microsoft Office or

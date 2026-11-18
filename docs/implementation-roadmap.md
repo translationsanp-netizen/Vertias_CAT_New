@@ -626,6 +626,14 @@ the backend. The delivery was auditable by the platform and un-auditable by the 
 - **Small defect closed on the way.** Package XLIFF sidecars were linked with
   `export_delivery_id=None` although their export writes an `ExportDelivery` row, so their
   verification was unreachable; the row is now linked.
+- **Evidence-truth correction (review feedback).** `export_document_native` wrote
+  `qa_errors_count=0` as a literal, and the projection treated a zero/zero counter pair as a
+  passed quality check. A zero finding count is equally consistent with "quality ran and found
+  nothing" and "quality never ran", so it is not evidence of anything. The count is now derived
+  from the same persisted state the export gate evaluates, the exporter records an explicit
+  `qa_gate` record next to it, and the quality check passes only when that record validates and
+  covered at least one segment — otherwise it is `unavailable`. Recorded *positive* counts still
+  report `warning`/`failed` on their own.
 
 **Known limitations (documented in the phase report).** Several DOCX/Office checks are reported as
 *not recorded* rather than fixed by inventing evidence — the honest remedy is for those exporters to

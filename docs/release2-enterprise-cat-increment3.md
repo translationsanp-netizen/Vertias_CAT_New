@@ -88,5 +88,12 @@ carries no `recorded_in`; a check that cannot apply to the format is `skipped` w
 is ever counted as `passed`, and neither can lift a document or package to `passed`. No source or
 target text, internal part path, identifier or raw report member is ever included.
 
+**Quality evidence is a special case.** The `quality_gate` check is derived from the QA counters on
+the export row plus the `qa_gate` record the exporter writes when it computes them. A zero counter
+alone is *not* a pass — it is equally consistent with "evaluated, nothing found" and "never
+evaluated" — so the check passes only when that record validates and covered at least one segment.
+Recorded positive counts still report `warning` (advisory findings) or `failed` (blocking findings)
+on their own.
+
 Full specification, examples, provenance rules and the field-semantics table:
 [`docs/phase14-delivery-evidence-and-handover.md`](phase14-delivery-evidence-and-handover.md).
