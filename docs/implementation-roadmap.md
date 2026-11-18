@@ -594,3 +594,46 @@ evidence and defect register live in
 - **Next milestone.** Post-v1 Phase 14 — surface the per-format export evidence that exporters
   already compute (`export_deliveries.validation_json`) in the delivery manifest and client handover
   view (manifest schema 1.1), so the platform can prove to a recipient what it verified.
+
+### Post-v1 Phase 14 — Delivery Evidence & Client Handover Transparency (IMPLEMENTED, no migration)
+
+**Problem.** Every exporter already computed and persisted a post-reconstruction verification report
+(`export_deliveries.validation_json`), but none of it reached the client: the manifest carried
+filenames, revisions and SHA-256 checksums only, and `validation_json` was readable by nobody outside
+the backend. The delivery was auditable by the platform and un-auditable by the recipient.
+
+**Implemented.**
+
+- **One projection, no second engine.** `app/domain/delivery_evidence.py` maps an allowlist of
+  persisted report fields onto 18 checks in 8 categories with five outcomes
+  (`passed` / `failed` / `warning` / `skipped` / `unavailable`). It reads; it never re-validates.
+  Field semantics are declared per check because the raw vocabulary is not self-describing — e.g.
+  `changed_export_byte_identical: False` means "never claimed", `catalog_structure_verified: False`
+  on `.strings` means "does not apply", and `no_op_byte_identical: False` on a translated export is
+  the expected result rather than a failure. None of those is reported as a failure.
+- **Manifest schema 1.1 (additive).** `documents[].validation_evidence` + `evidence_summary`; every
+  1.0 member unchanged; `DELIVERY_SUMMARY.txt` gains a matching section. Stored 1.0 manifests are
+  served verbatim and never re-versioned, while still gaining live evidence through the read path.
+- **Client evidence API.** `GET /api/v1/handover/deliveries/{package_id}/evidence` — read-only,
+  computed per request from persisted rows, authorized through the existing
+  `require_roles` + org filter + `is_client_authorized_for_package`. Cross-tenant access returns 404
+  (no existence leak); linguists stay outside the handover surface.
+- **Handover UI.** A "Verification & Integrity Evidence" panel in the client workspace: headline
+  status with a plain-language explanation, manifest/evidence version and delivery timestamp,
+  per-deliverable counters, individual recorded checks, and a collapsed "Checks not performed for
+  this file type" group that separates *not applicable* from *not recorded*. Absence renders as
+  "not available", never as green.
+- **Small defect closed on the way.** Package XLIFF sidecars were linked with
+  `export_delivery_id=None` although their export writes an `ExportDelivery` row, so their
+  verification was unreachable; the row is now linked.
+
+**Known limitations (documented in the phase report).** Several DOCX/Office checks are reported as
+*not recorded* rather than fixed by inventing evidence — the honest remedy is for those exporters to
+record the checks, a per-family change deliberately deferred; consumers validating the manifest
+against a strict `additionalProperties: false` 1.0 schema must accept the two new members; packages
+created before this milestone keep `NULL` evidence links and correctly report `unavailable`.
+
+**Integration.** No migration, no new dependency, no infra change; migration head stays
+`0028_apple_localization_format`. Tests: 36 projection unit cases, 11 lifecycle/authorization
+integration cases, 9 frontend cases. Report:
+[`docs/phase14-delivery-evidence-and-handover.md`](phase14-delivery-evidence-and-handover.md).
