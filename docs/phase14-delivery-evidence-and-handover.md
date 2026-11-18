@@ -623,3 +623,31 @@ records and on the projection tests, not on a live client review.
 
 **CI:** recorded on the pull request (lint, backend, migrations, frontend, build). The PR is held
 open and unmerged by instruction; merge state is not part of this report.
+
+### 10.1 Pre-existing failures (not caused by this branch)
+
+The backend CI job went red after an upstream **`pypdf` 7.1.1** release landed between two runs of
+the same branch. `backend/pyproject.toml` allows `pypdf>=5.0.0,<8.0.0`, so CI resolved 7.1.1 while
+the version verified minutes earlier had resolved 7.1.0.
+
+Evidence gathered:
+
+| Observation | Result |
+| --- | --- |
+| `pytest tests/security/test_pdf_stream_filter_guard.py` on this branch, `pypdf` 7.1.0 | **101 passed** |
+| same file on this branch, `pypdf` 7.1.1 | **56 failed, 45 passed** |
+| same file on **pristine `main` (`0b4c97f`)**, `pypdf` 7.1.1 | **56 failed, 45 passed** — identical |
+| Phase 14 suites under `pypdf` 7.1.1 | **59 passed** (unaffected) |
+
+Root cause: `app/security/pdf_guard.py` subclasses pypdf's `ContentStream` and overrides
+`_read_inline_image`. 7.1.1 moved inline-image parsing to a module-level
+`read_inline_image(content_stream=…)` and stopped calling the method, while changing the return
+contract. The guard's override is therefore no longer used, and the caller raises
+`KeyError: 'payload_offset'`, which the guard maps to `PDF_MALFORMED` — so any PDF containing an
+inline image is rejected, legitimate or not. The failing tests are exactly the inline-image and
+PDF-ingestion suites (`test_pdf_stream_filter_guard.py`, `test_phase4_tiered_pdf_and_ocr.py`).
+
+This is a dependency-compatibility defect in the PDF security filter on `main`, not a delivery-evidence
+defect, and it is **not fixed here**: the guard is a security control, and changing either it or the
+dependency contract is out of scope for this phase. Recommended follow-up (separate PR): adapt
+`_StrictInlineContentStream` to the 7.1.1 hook, or pin `pypdf<7.1.1` until that work lands.
