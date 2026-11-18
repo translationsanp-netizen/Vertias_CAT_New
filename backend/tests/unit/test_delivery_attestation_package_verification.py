@@ -538,3 +538,103 @@ def test_unexpected_member_still_reports_unexpected_member(tmp_path: Path) -> No
     result = _verify(path, document, key)
     assert result.status == "unexpected_member"
     assert result.exit_code == 7
+
+
+# ── The CLI's real I/O profile, per mode (the "single pass" claim, pinned) ────
+
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+@pytest.fixture(scope="module")
+def cli() -> Any:
+    """Load the shipped verifier script as a module, so its reads can be counted."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "verify_delivery_attestation_cli", REPO_ROOT / "scripts" / "verify_delivery_attestation.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _count_cli_io(
+    monkeypatch: pytest.MonkeyPatch, cli: Any, tmp_path: Path, argv: list[str]
+) -> tuple[int, int, list[str]]:
+    """Run the CLI and return ``(archive opens, whole-member read() calls, member opens)``."""
+    key = generate_signing_key("io-authority")
+    document = _document(
+        key, [(DELIVERABLE_PATH, DELIVERABLE_BYTES), (SUPPORTING_PATH, SUPPORTING_BYTES)]
+    )
+    package = _write_package(tmp_path / "io.zip", document=document, embedded_document=document)
+    (tmp_path / "attestation.json").write_bytes(_serialize(document))
+    (tmp_path / "keys.json").write_bytes(json.dumps(key.registry()).encode())
+
+    opens = {"archives": 0, "members": [], "read": 0}
+    real_init, real_open, real_read = (
+        zipfile.ZipFile.__init__,
+        zipfile.ZipFile.open,
+        zipfile.ZipFile.read,
+    )
+
+    def counting_init(self: zipfile.ZipFile, *args: Any, **kwargs: Any) -> None:
+        opens["archives"] += 1
+        real_init(self, *args, **kwargs)
+
+    def counting_open(self: zipfile.ZipFile, name: Any, *args: Any, **kwargs: Any) -> Any:
+        opens["members"].append(name.filename if isinstance(name, zipfile.ZipInfo) else name)
+        return real_open(self, name, *args, **kwargs)
+
+    def counting_read(self: zipfile.ZipFile, *args: Any, **kwargs: Any) -> Any:
+        opens["read"] += 1
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "__init__", counting_init)
+    monkeypatch.setattr(zipfile.ZipFile, "open", counting_open)
+    monkeypatch.setattr(zipfile.ZipFile, "read", counting_read)
+
+    argv = [arg.format(package=package, tmp=tmp_path) for arg in argv] + [
+        "--trusted-key",
+        str(tmp_path / "keys.json"),
+    ]
+    assert cli.main(argv) == 0, "the fixture package is valid, so the CLI must verify it"
+    return opens["archives"], opens["read"], opens["members"]
+
+
+def test_cli_with_a_detached_attestation_reads_each_member_exactly_once(
+    monkeypatch: pytest.MonkeyPatch, cli: Any, tmp_path: Path
+) -> None:
+    """The recommended workflow opens the ZIP once, even though the embedded copy is compared too."""
+    archives, whole_member_reads, members = _count_cli_io(
+        monkeypatch, cli, tmp_path, ["{package}", "--attestation", "{tmp}/attestation.json"]
+    )
+    assert archives == 1
+    assert whole_member_reads == 0, "no member may be read with the unbounded ZipFile.read()"
+    assert sorted(members) == [
+        "DELIVERY_SUMMARY.txt",
+        "deliverables/charter_fa-AF.docx",
+        "delivery_attestation.json",
+        "delivery_manifest.json",
+        "supporting/notes.txt",
+    ]
+
+
+def test_cli_bootstrap_reads_only_the_embedded_attestation_twice(
+    monkeypatch: pytest.MonkeyPatch, cli: Any, tmp_path: Path
+) -> None:
+    """Without ``--attestation`` the ZIP is opened twice; signed members are still read once each.
+
+    The two opens are deliberate, and the documented claim is scoped to match: the first read
+    obtains the document to verify (nothing can be verified before it is read), the second is the
+    independent read of the archive's own copy that the whole-document comparison needs. Each
+    *signed* member is decompressed exactly once in either mode.
+    """
+    archives, whole_member_reads, members = _count_cli_io(monkeypatch, cli, tmp_path, ["{package}"])
+    assert archives == 2
+    assert whole_member_reads == 0
+    assert members.count(ATTESTATION_ARCHIVE_PATH) == 2
+    for signed_member in ("delivery_manifest.json", "DELIVERY_SUMMARY.txt",
+                          "deliverables/charter_fa-AF.docx", "supporting/notes.txt"):
+        assert members.count(signed_member) == 1, signed_member

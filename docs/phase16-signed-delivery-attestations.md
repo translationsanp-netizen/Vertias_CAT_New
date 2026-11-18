@@ -23,7 +23,7 @@ the evidence, including runs of the pre-correction verifier against the same pac
 | --- | --- | --- |
 | 1 | A detached attestation made a ZIP **without** `delivery_attestation.json` report as a verified package. | The archive's own attestation member is now mandatory: its absence returns `attestation_member_missing` (exit 6) naming the member and stating that a detached copy cannot substitute. Signature-only mode still exists but is reported as `package_verified: false`, `signature_only: true`, and is never described as package verification. |
 | 2 | Embedded vs detached comparison covered only `signed_bytes`, so an edited embedded `signature`, `public_key_b64` or an added envelope field still verified. | Complete-document comparison in canonical form — every serialized field, including additions and removals — with `differing_fields` in the failure details. Adversarial tests cover signature, key id, public key, algorithm, encoding, schema version, payload, an extra field and a removed field. |
-| 3 | The CLI read the whole ZIP with `Path.read_bytes()` before any limit applied, and verification inflated the archive twice (`testzip()` plus one pass per member). | Path/file-like input (never whole-file bytes), 1 MiB chunked hashing, limits enforced on bytes actually produced, and a single decompression pass whose CRC check replaces `testzip()`. Verified end-to-end: a 133.8 MiB package verifies with a 29.0 MiB peak RSS (the pre-correction tool needed 162.8 MiB). |
+| 3 | The CLI read the whole ZIP with `Path.read_bytes()` before any limit applied, and verification inflated the archive twice (`testzip()` plus one pass per member). | Path/file-like input (never whole-file bytes), 1 MiB chunked hashing, limits enforced on bytes actually produced, and one decompression **per member** whose CRC check replaces `testzip()` (the archive itself may be opened twice in bootstrap mode — §6.6 states the exact per-mode read counts). Verified end-to-end: a 133.8 MiB package verifies with a 29.0 MiB peak RSS (the pre-correction tool needed 162.8 MiB). |
 
 Nothing else changed: no new dependency, no migration change (head stays
 `0029_delivery_attestation`), no API or frontend contract change, and no existing test was weakened.
@@ -293,7 +293,7 @@ the number of bytes **actually produced**, and crossing a limit aborts the read 
 (`BoundedReadError` → `malformed_package`) instead of trusting the directory entry that a hostile
 archive controls.
 
-### 6.6 Memory-bounded verification (one pass, no whole-file read)
+### 6.6 Memory-bounded verification (bounded streaming, one decompression per member)
 
 Verification is designed to run on a recipient's laptop against multi-gigabyte deliveries:
 
@@ -302,8 +302,32 @@ Verification is designed to run on a recipient's laptop against multi-gigabyte d
 | No whole-archive read | The verifier accepts a filesystem path (`str`/`Path`) or a seekable binary stream and hands it straight to `zipfile`; only a caller that already holds bytes (the assembly self-check) passes `bytes`. `scripts/verify_delivery_attestation.py` always passes `args.package` — the *path*. |
 | Bounded chunking | Members are hashed in `READ_CHUNK_BYTES` = 1 MiB reads; SHA-256 and CRC-32 are updated from the same buffer. Peak extra memory is one chunk regardless of package size. |
 | Limits enforced during reads | `_stream_member_digest` counts produced bytes against `max_member_bytes` and the running total against `max_total_bytes`; exceeding either raises mid-read. |
-| One decompression pass | `ZipFile.testzip()` (which inflates the whole archive, then each member again) is gone. The CRC-32 stored in the archive is compared with the CRC computed during hashing, so corruption is still caught inside the single pass. A regression test asserts `testzip` is never called and that each member is opened exactly once. |
+| One decompression **per member** | `ZipFile.testzip()` (which inflates the whole archive, then each member again) is gone. The CRC-32 stored in the archive is compared with the CRC computed during hashing, so corruption is still caught inside the same pass that computes the digest. A regression test asserts `testzip` is never called and that each member is opened exactly once. |
 | Bounded attestation read | The embedded `delivery_attestation.json` is read through `_read_member_bytes_bounded` capped at `MAX_ATTESTATION_MEMBER_BYTES` = 8 MiB, so a "small" embedded member cannot be inflated into memory. The CLI applies the same 8 MiB cap (`_read_small_file`) to the detached attestation and trusted-key files. |
+
+#### What "single pass" does and does not mean
+
+The claim is **one decompression per member**, not one open of the archive. The domain verifier is
+single-pass; the CLI can open the ZIP twice, because the embedded attestation has to be *located*
+before it can be *compared*. Measured profile of the shipped CLI (counting `ZipFile.__init__`,
+`ZipFile.open` and `ZipFile.read` on a four-member package):
+
+| CLI invocation | ZIP opens | Signed-member reads | `delivery_attestation.json` reads | `ZipFile.read()` calls |
+| --- | --- | --- | --- | --- |
+| `pkg.zip --attestation attestation.json` (recommended) | 1 | 4, one each | 1 | 0 |
+| `pkg.zip` (bootstrap from the embedded copy) | 2 | 4, one each | **2** | 0 |
+
+In both modes no signed member is decompressed twice and no member is read with an unbounded
+`ZipFile.read()`. The bootstrap mode's second read is deliberate: the first read obtains the document
+whose signature is checked (nothing can be verified before it exists), and the second is the
+independent read of the archive's own copy that the whole-document comparison of §6.7 requires —
+comparing a buffer with itself would defeat that check. It is bounded (8 MiB cap, 1 MiB chunks) and
+covers one small member.
+
+Both counts are pinned by regression tests
+(`test_cli_with_a_detached_attestation_reads_each_member_exactly_once`,
+`test_cli_bootstrap_reads_only_the_embedded_attestation_twice`), so a future change that starts
+re-reading members — or silently drops the comparison read — fails the suite.
 
 ### 6.7 The detached and embedded attestation must be the same document
 
@@ -447,6 +471,12 @@ python scripts/verify_delivery_attestation.py delivery.zip \
   That mode is *not* package verification and is never labelled as such in any output mode.
 * The ZIP argument is streamed from disk; it is never loaded whole (§6.6), so the required memory
   does not grow with the delivery size.
+* "Single pass" means **one decompression per member**, not one open of the archive. With
+  `--attestation` the ZIP is opened once; without it, the tool first reads the embedded
+  `delivery_attestation.json` to obtain a document to verify (a second, bounded open) and then
+  re-reads that member to compare the archive's own copy against it. Signed members are decompressed
+  exactly once in either mode. §6.6 has the measured counts and why the second read cannot be
+  removed.
 * `--trusted-key` accepts a bare Base64 32-byte key (pins one key regardless of `key_id`) or a JSON
   registry `{"keys": [{"key_id", "algorithm", "public_key_b64"}]}` (pins a set, which is what survives
   a rotation).
@@ -538,21 +568,22 @@ $ PYTHONPATH=backend:sidecar:ocr_worker backend/.venv/bin/python -m pytest \
 
 $ PYTHONPATH=backend:sidecar:ocr_worker backend/.venv/bin/python -m pytest \
     backend/tests/unit/test_delivery_attestation_package_verification.py -o addopts="" -q
-28 passed in 0.22s
+30 passed in 0.19s
 
 $ PYTHONPATH=backend:sidecar:ocr_worker backend/.venv/bin/python -m pytest \
     backend/tests/integration/test_phase16_signed_delivery_attestations.py -o addopts="" -q
 36 passed, 2 warnings in 7.54s
 ```
 
-The 28 package-verification cases are the review-correction suite: path / seekable-stream / raw-bytes
+The 30 package-verification cases are the review-correction suite: path / seekable-stream / raw-bytes
 input, an archive stripped of its attestation member (exit 6), signature-only honesty, the nine
 envelope alterations of finding 2, an attestation swapped in from another package, a non-JSON embedded
 member, whitespace-only reformatting tolerated, per-member and total limits exceeded *while reading*,
 a multi-chunk member hashed correctly, an oversized declared member / archive / embedded attestation,
 a member corrupted in a `ZIP_STORED` archive (CRC caught in the single pass), the assertion that
-`testzip` is never called and each member is opened exactly once, empty/missing archives, and
-missing/unexpected-member ordering.
+`testzip` is never called and each member is opened exactly once, empty/missing archives,
+missing/unexpected-member ordering, and the two CLI I/O-profile cases described in §6.6 (one archive
+open with `--attestation`; two opens but still one read per signed member in bootstrap mode).
 
 Coverage in the other 88 cases: canonical form (determinism, float/surrogate rejection), valid/invalid
 signature, modified payload / modified signature / payload+bytes re-encoded, wrong key, unknown key id,
@@ -693,11 +724,12 @@ unchanged (0029 adds no table).
 
 ```
 $ PYTHONPATH=backend:sidecar:ocr_worker backend/.venv/bin/python -m pytest backend/tests -o addopts="" -q
-1865 passed, 1 skipped, 2 warnings in 457.86s (0:07:37)
+1867 passed, 1 skipped, 2 warnings in 357.51s (0:05:57)
 ```
 
-Baseline on `main` was 1748 passed, 1 skipped. The +117 are exactly 52 crypto unit + 28 package
-verification unit + 36 integration + 1 PostgreSQL case (31 of the 117 arrived with this correction).
+Baseline on `main` was 1748 passed, 1 skipped. The +119 are exactly 52 crypto unit + 30 package
+verification unit + 36 integration + 1 PostgreSQL case (31 of the 119 arrived with the review
+correction; the last 2 are its CLI I/O-profile cases).
 
 ### 13.5 Frontend
 
@@ -740,6 +772,42 @@ Everything else in this revision is additive: `backend/app/domain/delivery_attes
 `scripts/verify_delivery_attestation.py` gained the checks described in §6.4–§6.7, and the failure
 details no longer carry `package_verified` on a failed result (only a successful package verification
 sets it, so a failed run cannot be misread as verified).
+
+### 13.8 One canonical Phase 14/15 regression set (count reconciliation)
+
+Earlier revisions of this report and of the PR description quoted **54** and **64** Phase 14/15
+regression cases. Both numbers were real measurements, but of *different file sets* — neither included
+all four relevant modules, so neither is the number to quote:
+
+```
+$ PYTHONPATH=backend:sidecar:ocr_worker backend/.venv/bin/python -m pytest \
+    backend/tests/integration/test_phase14_delivery_evidence_and_handover.py \
+    backend/tests/integration/test_release2_increment3_delivery_and_handover.py \
+    backend/tests/unit/test_delivery_evidence_projection.py \
+    backend/tests/unit/test_office_export_evidence.py -o addopts="" -q
+100 passed, 1 warning in 21.48s
+```
+
+| Module | Cases |
+| --- | --- |
+| `backend/tests/integration/test_phase14_delivery_evidence_and_handover.py` | 14 |
+| `backend/tests/integration/test_release2_increment3_delivery_and_handover.py` | 5 |
+| `backend/tests/unit/test_delivery_evidence_projection.py` | 45 |
+| `backend/tests/unit/test_office_export_evidence.py` | 36 |
+| **Total (canonical)** | **100** |
+
+`100` is the figure this report and the PR description now use. The two earlier values are superseded,
+and neither can be reproduced as stated:
+
+* `64` was a correct count for the set *phase14 + release2-increment3 + delivery-evidence-projection*
+  (14 + 5 + 45). It was a subset, quoted as if it were the whole regression set.
+* `54` was a **wrong count** for the set *phase14 + release2-increment3 + office-export-evidence*:
+  that set collects 55 cases, and none of those three files is modified by this PR
+  (`git diff 14fc005 -- …` is empty for two of them and touches only an expected-key list in the
+  third), so 55 was also the count when the row was written.
+
+No test in this set was weakened; the numbers moved because the sets were quoted inconsistently and one
+row was simply mis-added.
 
 ## 14. Remaining limitations
 
@@ -805,7 +873,7 @@ platform secret, and never commit the value.
 | `scripts/verify_delivery_attestation.py` | **new** — standalone verifier; path-based, 1 MiB chunked, 8 MiB cap on the small JSON inputs. |
 | `backend/tests/fixtures/attestation_keys.py` | **new** — ephemeral key helpers (no committed keys). |
 | `backend/tests/unit/test_delivery_attestation_crypto.py` | **new** — 52 cases. |
-| `backend/tests/unit/test_delivery_attestation_package_verification.py` | **new** (review correction) — 28 adversarial package-verification cases: missing embedded attestation, envelope alterations, bounds, single pass. |
+| `backend/tests/unit/test_delivery_attestation_package_verification.py` | **new** (review correction) — 30 adversarial package-verification cases: missing embedded attestation, envelope alterations, bounds, single pass, plus the two CLI I/O-profile cases. |
 | `backend/tests/integration/test_phase16_signed_delivery_attestations.py` | **new** — 36 cases (33 + 3 review-correction cases). |
 | `backend/tests/postgres/test_postgresql16_security_and_migrations.py` | head updated to 0029; new 0029 PG16 case. |
 | `backend/tests/integration/test_phase14_delivery_evidence_and_handover.py` | one contract expectation extended by the new top-level member. |
