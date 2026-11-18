@@ -55,6 +55,21 @@ member is hashed in 1 MiB chunks while the decompressed-byte limits are enforced
 actually produced. A 2 GiB delivery verifies in a few MiB of working memory, and a hostile
 archive is stopped mid-stream instead of after the fact.
 
+"Single pass" means **one decompression per member**: no member is inflated twice to hash it, and
+the CRC-32 check rides along with the hashing instead of a separate ``testzip()`` sweep. It does
+not mean the archive is opened once. Concretely, on a four-member delivery:
+
+  * ``--attestation <file>`` (the recommended workflow): the ZIP is opened **once**; each signed
+    member is decompressed once, and the embedded attestation is decompressed once — to compare it
+    against the detached copy you supplied (five member reads in total).
+  * ``--attestation`` omitted (bootstrap from the embedded copy): the ZIP is opened **twice** —
+    once to read ``delivery_attestation.json`` as the document to verify, and once for the member
+    pass — so the attestation member is decompressed twice while each signed member is still
+    decompressed once (six member reads in total). The bootstrap read is bounded by the same 8 MiB
+    cap and 1 MiB chunks; it cannot be dropped without also dropping the independent read that
+    checks the archive's copy against the verified document, which is the comparison that catches a
+    rewritten embedded envelope.
+
 The archive must carry its own attestation member: supplying a valid detached attestation does
 not turn an archive that lost ``delivery_attestation.json`` into a verified package. Signature-only
 mode (``--attestation`` with no archive) remains available, and reports ``package_verified: false``.
@@ -152,7 +167,18 @@ def _usage_error(message: str) -> int:
 
 
 def _extract_embedded_attestation(zip_path: Path) -> bytes:
-    """Read the attestation member out of the ZIP without trusting anything else in it."""
+    """Read the attestation member out of the ZIP without trusting anything else in it.
+
+    This is the *bootstrap* read used when ``--attestation`` is omitted: without a detached copy
+    there is nothing to verify a signature over until the member has been read. The verifier later
+    re-reads the same member from the archive so the copy inside the archive is checked against the
+    document that was verified — that second, independent read is the whole point of the
+    whole-document comparison, so this one is not "the same read twice" (see the module's Memory
+    section for the exact per-mode read counts).
+
+    The read is bounded: the declared size is capped up front and the produced bytes are capped
+    while they arrive, so a hostile archive cannot inflate this "small" member into memory.
+    """
     import zipfile
 
     try:

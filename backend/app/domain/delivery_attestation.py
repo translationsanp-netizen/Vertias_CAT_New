@@ -1033,9 +1033,12 @@ def _verify_package_members(
       chunk no matter how large the package is;
     * decompressed-byte limits are enforced while the bytes arrive, not just from the sizes the
       central directory declares;
-    * there is exactly **one** decompression pass — the CRC-32 recorded in the archive is checked
-      against the CRC computed during hashing, replacing ``ZipFile.testzip()`` (which would have
-      inflated the entire archive first and then every member again).
+    * there is exactly **one** decompression per signed member — the CRC-32 recorded in the archive
+      is checked against the CRC computed during hashing, replacing ``ZipFile.testzip()`` (which
+      would have inflated the entire archive first and then every member again). The embedded
+      attestation is the one extra, separately bounded read (:data:`MAX_ATTESTATION_MEMBER_BYTES`),
+      and a caller that bootstrapped the document *from* the archive will therefore have read that
+      member twice: once to obtain it, once here to prove the archive's copy is the verified one.
     """
     source: Any = (
         io.BytesIO(bytes(package_zip))

@@ -739,10 +739,10 @@ unparseable stored attestation reported `available: false`; it now reports `avai
 `failed`, because unreadable evidence is a failure, not "not applicable".
 
 **Integration.** One migration (artifact kind + nullable FK, fail-closed downgrade), no new dependency,
-no infra change. Executed: 52 crypto/config unit cases, 28 adversarial package-verification unit cases,
+no infra change. Executed: 52 crypto/config unit cases, 30 adversarial package-verification unit cases,
 36 end-to-end integration cases (including the verifier as a separate process against tampered
 archives), 23 live PostgreSQL 16 cases (0029 kind rejected→accepted, nullable FK with
-`ON DELETE SET NULL`, downgrade guard) with the JUnit checker, full backend suite 1865 passed /
+`ON DELETE SET NULL`, downgrade guard) with the JUnit checker, full backend suite 1867 passed /
 1 skipped (baseline 1748 / 1), frontend typecheck + build clean and 82 passed / 3 skipped (10 new
 cases). A security review then tightened three things — the archive must carry its own attestation
 member (exit 6 otherwise), embedded vs detached comparison covers the whole document rather than only
