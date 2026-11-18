@@ -7,6 +7,7 @@ import {
   AuthMeResponse,
   ClientHandoverListResponse,
   ClientHandoverPackageDto,
+  DeliveryEvidenceResponse,
   DashboardData,
   DeliveryOperationsReportResponse,
   DeliveryPackageDto,
@@ -2160,6 +2161,10 @@ export const api = {
 
   getClientHandoverDelivery: (packageId: string) =>
     requestJson<ClientHandoverPackageDto>(`/api/v1/handover/deliveries/${packageId}`),
+
+  /** Read-only, sanitized verification evidence for one authorized delivery package. */
+  getClientHandoverDeliveryEvidence: (packageId: string) =>
+    requestJson<DeliveryEvidenceResponse>(`/api/v1/handover/deliveries/${packageId}/evidence`),
 
   clientAcknowledgeDelivery: (
     packageId: string,
