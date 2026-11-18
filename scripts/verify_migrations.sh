@@ -7,14 +7,15 @@
 # migration that silently stops short can never be reported as verified. The live
 # PostgreSQL 16 equivalent (including the 0020/0021/0022/0023/0024/0025/0026/0027/0028 downgrade guards) is
 # `backend/tests/postgres/test_postgresql16_security_and_migrations.py`, which the
-# "PostgreSQL 16 migration chain (0001 -> 0028_apple_localization_format)" CI step runs and
+# "PostgreSQL 16 migration chain (0001 -> 0029_delivery_attestation)" CI step runs and
 # `scripts/verify_pg16_migrations.py` re-checks from its JUnit report (that checker requires
 # the 0020/0021/0022/0023/0024/0025/0026/0027/0028 migration tests to be present, executed and passing).
-# Head here is 0028_apple_localization_format (Apple .strings/.stringsdict/.xcstrings).
+# Head here is 0029_delivery_attestation (Ed25519 signed delivery evidence; 0029 adds an
+# artifact kind and a nullable FK, no table).
 # ==============================================================================
 set -euo pipefail
 
-EXPECTED_HEAD="${EXPECTED_HEAD:-0028_apple_localization_format}"
+EXPECTED_HEAD="${EXPECTED_HEAD:-0029_delivery_attestation}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_MIG_DIR="$(mktemp -d -t tmu-cat-mig-check-XXXXXX)"

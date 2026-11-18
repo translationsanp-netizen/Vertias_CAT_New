@@ -44,7 +44,7 @@ jobs:
           cd backend && ./.venv/bin/pytest -q \
             tests/integration/test_phase3_visual_rendering_sidecar.py
 
-      - name: Verify reversible migration chain (0028_apple_localization_format head)
+      - name: Verify reversible migration chain (0029_delivery_attestation head)
         env:
-          EXPECTED_HEAD: "0028_apple_localization_format"
+          EXPECTED_HEAD: "0029_delivery_attestation"
         run: ./scripts/verify_migrations.sh

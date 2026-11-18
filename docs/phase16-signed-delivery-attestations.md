@@ -558,9 +558,31 @@ $ … -k "alembic_reversible"
 The new PG test proves on a live server: the kind is rejected at 0028 and accepted at 0029, all earlier
 kinds survive, the column is nullable, the FK is `ON DELETE SET NULL` (`confdeltype = 'n'`), the
 downgrade guard fires while a delivery is linked and mutates nothing, and after the link is cleared the
-downgrade succeeds and the kind is rejected again. The existing heads were updated from
-`0028_apple_localization_format` to `0029_delivery_attestation`; the table count is unchanged (0029
-adds no table).
+downgrade succeeds and the kind is rejected again.
+
+Whole live-PostgreSQL-16 suite plus the JUnit checker (`scripts/verify_pg16_migrations.py`, which fails
+on any skipped or missing case):
+
+```
+$ cd backend && … pytest tests/postgres/test_postgresql16_security_and_migrations.py \
+      -o addopts="" -q --junitxml=/tmp/pg16.xml
+23 passed
+$ python3 scripts/verify_pg16_migrations.py /tmp/pg16.xml
+PostgreSQL 16 suite: tests=23 failed=0 skipped=0
+… 0028_apple_localization_format and 0029_delivery_attestation migration evidence:
+   present, executed and passing.
+```
+
+The reversible SQLite chain (`scripts/verify_migrations.sh`, base → head → base → head) also passes
+with the new head, which exercises the `0029 → 0028` downgrade guard on an empty database.
+
+Because a new revision shifts the head, the pinned expectations were bumped — the same maintenance
+every previous revision needed: `.github/workflows/idml-format-verify.yml`,
+`.github/workflows/phase5-mt-gateway-ci.yml` (`EXPECTED_HEAD`), `scripts/verify_migrations.sh`
+(default + comments) and `scripts/verify_pg16_migrations.py` (required-case list). The first CI run of
+this branch failed exactly there (`Verify reversible migration chain (0028…)`, job `134995340237`)
+because the workflow still pinned 0028; that is fixed in the follow-up commit. The table count is
+unchanged (0029 adds no table).
 
 ### 13.4 Full backend suite
 
@@ -588,9 +610,10 @@ suite (10 cases) still passes unchanged apart from its fixture gaining an unsign
 
 ### 13.6 Not executed here
 
-* No GitHub Actions run exists for this branch yet at the time of writing; the PR description is
-  updated with the exact head SHA and the CI results once available. Nothing in this document claims a
-  CI check that has not been observed.
+* CI is reported in the PR conversation against the exact head SHA, not here: the first run on
+  `4dc3eae` failed only the migration-head step described in §13.3, and the workflow is fixed in the
+  follow-up commit. Job logs are not readable from the authoring sandbox, so results are cited from the
+  check-run API (conclusion, job/run ids, annotations) rather than from log text.
 * No staging/production deployment, no real key provisioning, no live TMU/ANP integration — per the
   milestone's constraints.
 
@@ -660,4 +683,5 @@ platform secret, and never commit the value.
 | `frontend/src/test/phase16_signed_attestation_ui.test.tsx` | **new** — 10 cases. |
 | `frontend/src/test/phase14_delivery_evidence_ui.test.tsx` | fixture gains an unsigned attestation block. |
 | `.env.staging.example` | Phase 16 variables documented (empty values). |
+| `.github/workflows/{idml-format-verify,phase5-mt-gateway-ci}.yml`, `scripts/verify_migrations.sh`, `scripts/verify_pg16_migrations.py` | Migration head pinned to `0029_delivery_attestation`; 0029 added to the required PostgreSQL evidence. |
 | `docs/implementation-roadmap.md`, `docs/testing-strategy.md` | Phase 16 entries. |
