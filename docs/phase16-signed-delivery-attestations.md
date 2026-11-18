@@ -13,6 +13,22 @@ model, the exact schema and canonicalization contract, key provisioning and rota
 and its trust model, the API contract, the frontend states, the database change, backward
 compatibility, executed test results (with the commands), and the remaining limitations.
 
+## 0. Post-review corrections (this revision)
+
+A security review of the first revision found three defects. All three are fixed in this revision,
+with adversarial regression tests; §6.4–§6.7 describe the resulting contract and §13.2 / §13.7 record
+the evidence, including runs of the pre-correction verifier against the same packages.
+
+| # | Finding | Fix |
+| --- | --- | --- |
+| 1 | A detached attestation made a ZIP **without** `delivery_attestation.json` report as a verified package. | The archive's own attestation member is now mandatory: its absence returns `attestation_member_missing` (exit 6) naming the member and stating that a detached copy cannot substitute. Signature-only mode still exists but is reported as `package_verified: false`, `signature_only: true`, and is never described as package verification. |
+| 2 | Embedded vs detached comparison covered only `signed_bytes`, so an edited embedded `signature`, `public_key_b64` or an added envelope field still verified. | Complete-document comparison in canonical form — every serialized field, including additions and removals — with `differing_fields` in the failure details. Adversarial tests cover signature, key id, public key, algorithm, encoding, schema version, payload, an extra field and a removed field. |
+| 3 | The CLI read the whole ZIP with `Path.read_bytes()` before any limit applied, and verification inflated the archive twice (`testzip()` plus one pass per member). | Path/file-like input (never whole-file bytes), 1 MiB chunked hashing, limits enforced on bytes actually produced, and a single decompression pass whose CRC check replaces `testzip()`. Verified end-to-end: a 133.8 MiB package verifies with a 29.0 MiB peak RSS (the pre-correction tool needed 162.8 MiB). |
+
+Nothing else changed: no new dependency, no migration change (head stays
+`0029_delivery_attestation`), no API or frontend contract change, and no existing test was weakened.
+The two expectations that did change are named in §13.7.
+
 ---
 
 ## 1. Why this phase exists
@@ -245,11 +261,18 @@ document (which the shipped verifier does, and which reports `payload_tampered` 
 2. Trusted key identity → `untrusted_key`.
 3. Embedded-vs-trusted key agreement → `key_mismatch`.
 4. Signature over the exact signed bytes → `signature_invalid`.
-5. Archive safety: open, member count, per-member and total size limits, directory/symlink/encrypted
-   entries, unsafe paths, duplicate names, CRC scan → `malformed_package`.
-6. Missing members → `missing_member`; unexpected members → `unexpected_member`.
-7. Per-member size and SHA-256 → `member_mismatch`; manifest role → `manifest_mismatch`.
-8. Embedded attestation member equals the verified attestation (when present).
+5. Archive safety, from the central directory only (no decompression yet): open, member count,
+   declared per-member and total size limits, directory/symlink/encrypted entries, unsafe paths,
+   duplicate names → `malformed_package`.
+6. **The archive's own attestation member is required** → `attestation_member_missing` (exit 6).
+   A detached attestation never substitutes for it (see §6.6).
+7. Missing members → `missing_member`; unexpected members → `unexpected_member`.
+8. Per-member size, SHA-256 and CRC-32, computed from the bytes actually delivered in one bounded
+   streaming pass → `member_mismatch`; manifest role → `manifest_mismatch`.
+9. The embedded attestation must be **identical to the verified one as a whole document**, compared
+   in canonical form — signature, key id, embedded public key, algorithm, encoding, schema version,
+   the readable payload, and any added or missing field → `payload_tampered` with
+   `differing_fields` (see §6.7).
 
 A package is never reported as verified on the strength of the signature alone: the signature proves
 the *inventory* is authentic, and the inventory is what must match the delivered bytes.
@@ -264,6 +287,37 @@ the *inventory* is authentic, and the inventory is what must match the delivered
 
 All three are overridable on the CLI (`--max-members`, `--max-member-bytes`, `--max-total-bytes`) so a
 legitimately larger delivery can still be verified, deliberately and visibly.
+
+Declared sizes are treated as untrusted hints. While a member is read, the counter that advances is
+the number of bytes **actually produced**, and crossing a limit aborts the read mid-stream
+(`BoundedReadError` → `malformed_package`) instead of trusting the directory entry that a hostile
+archive controls.
+
+### 6.6 Memory-bounded verification (one pass, no whole-file read)
+
+Verification is designed to run on a recipient's laptop against multi-gigabyte deliveries:
+
+| Property | Implementation |
+| --- | --- |
+| No whole-archive read | The verifier accepts a filesystem path (`str`/`Path`) or a seekable binary stream and hands it straight to `zipfile`; only a caller that already holds bytes (the assembly self-check) passes `bytes`. `scripts/verify_delivery_attestation.py` always passes `args.package` — the *path*. |
+| Bounded chunking | Members are hashed in `READ_CHUNK_BYTES` = 1 MiB reads; SHA-256 and CRC-32 are updated from the same buffer. Peak extra memory is one chunk regardless of package size. |
+| Limits enforced during reads | `_stream_member_digest` counts produced bytes against `max_member_bytes` and the running total against `max_total_bytes`; exceeding either raises mid-read. |
+| One decompression pass | `ZipFile.testzip()` (which inflates the whole archive, then each member again) is gone. The CRC-32 stored in the archive is compared with the CRC computed during hashing, so corruption is still caught inside the single pass. A regression test asserts `testzip` is never called and that each member is opened exactly once. |
+| Bounded attestation read | The embedded `delivery_attestation.json` is read through `_read_member_bytes_bounded` capped at `MAX_ATTESTATION_MEMBER_BYTES` = 8 MiB, so a "small" embedded member cannot be inflated into memory. The CLI applies the same 8 MiB cap (`_read_small_file`) to the detached attestation and trusted-key files. |
+
+### 6.7 The detached and embedded attestation must be the same document
+
+Byte-identical means *the whole serialized document*, not only `signed_payload_b64`: the signature
+bytes, `key_id`, `public_key_b64`, `algorithm`, `signature_encoding`, `attestation_schema_version`
+and the readable `payload` are all part of what a client is asked to trust. Verification therefore
+compares `canonical_json_bytes(embedded)` with `canonical_json_bytes(detached)` — canonical form, so
+whitespace/indentation differences (which carry no information) are tolerated, while any field
+change, addition or removal is rejected with `payload_tampered` (exit 2) and a `differing_fields`
+list naming the changed top-level fields.
+
+This closes a real bypass: before the correction the check compared signed payload bytes only, and an
+archive whose embedded `signature`, `public_key_b64` or an extra envelope field had been rewritten
+still printed `VERIFIED` (see §13.2).
 
 ## 7. Key management
 
@@ -388,7 +442,11 @@ python scripts/verify_delivery_attestation.py delivery.zip \
 
 * Omit `--attestation` to use the copy embedded at `delivery_attestation.json`.
 * Omit the ZIP (with `--attestation`) to check only the signature — the tool then says explicitly
-  that archive contents were **not** verified.
+  that archive contents were **not** verified: `verified: true, package_supplied: false,
+  package_verified: false, details.signature_only: true`, and the prose line `SIGNATURE ONLY: …`.
+  That mode is *not* package verification and is never labelled as such in any output mode.
+* The ZIP argument is streamed from disk; it is never loaded whole (§6.6), so the required memory
+  does not grow with the delivery size.
 * `--trusted-key` accepts a bare Base64 32-byte key (pins one key regardless of `key_id`) or a JSON
   registry `{"keys": [{"key_id", "algorithm", "public_key_b64"}]}` (pins a set, which is what survives
   a rotation).
@@ -403,7 +461,7 @@ python scripts/verify_delivery_attestation.py delivery.zip \
 | 3 | `untrusted_key` | No trusted key supplied, or the `key_id` is not in the pinned set. |
 | 4 | `manifest_mismatch` | Manifest bytes do not match the signed digest. |
 | 5 | `member_mismatch` | A member's size or SHA-256 differs. |
-| 6 | `missing_member` | A signed member is absent. |
+| 6 | `missing_member` / `attestation_member_missing` | A signed member is absent, or the archive does not carry its own `delivery_attestation.json` (a detached copy cannot substitute). |
 | 7 | `unexpected_member` | The archive contains an unsigned member. |
 | 8 | `unsupported_attestation` | Malformed/unsupported document. |
 | 9 | `malformed_package` | Corrupt, unsafe, duplicated or oversized archive. |
@@ -451,6 +509,9 @@ renders.
 * **Historical unsigned packages.** `attestation_artifact_id` stays `NULL`; the evidence block reports
   `unavailable` with `no_attestation` (issued before signing) or `no_signing_key_configured` (this
   workspace has no signing authority). No attestation is fabricated, no package is retro-signed.
+  Such an archive also cannot be package-verified by the standalone tool (there is neither an embedded
+  nor a detached attestation), and since this correction a detached attestation alone is no longer
+  enough either: the archive must carry its own `delivery_attestation.json` (§6.4 step 6).
 * **Manifest 1.0 and 1.1** remain fully readable; the signed payload records whichever version was
   actually assembled.
 * **Phase 14/15 evidence** is unchanged apart from the additive `attestation` member. The Phase 14
@@ -473,14 +534,27 @@ All commands were run in this workspace at the commit this report describes. Pyt
 ```
 $ PYTHONPATH=backend:sidecar:ocr_worker backend/.venv/bin/python -m pytest \
     backend/tests/unit/test_delivery_attestation_crypto.py -o addopts="" -q
-52 passed
+52 passed in 0.26s
+
+$ PYTHONPATH=backend:sidecar:ocr_worker backend/.venv/bin/python -m pytest \
+    backend/tests/unit/test_delivery_attestation_package_verification.py -o addopts="" -q
+28 passed in 0.22s
 
 $ PYTHONPATH=backend:sidecar:ocr_worker backend/.venv/bin/python -m pytest \
     backend/tests/integration/test_phase16_signed_delivery_attestations.py -o addopts="" -q
-33 passed, 2 warnings
+36 passed, 2 warnings in 7.54s
 ```
 
-Coverage in those 85 cases: canonical form (determinism, float/surrogate rejection), valid/invalid
+The 28 package-verification cases are the review-correction suite: path / seekable-stream / raw-bytes
+input, an archive stripped of its attestation member (exit 6), signature-only honesty, the nine
+envelope alterations of finding 2, an attestation swapped in from another package, a non-JSON embedded
+member, whitespace-only reformatting tolerated, per-member and total limits exceeded *while reading*,
+a multi-chunk member hashed correctly, an oversized declared member / archive / embedded attestation,
+a member corrupted in a `ZIP_STORED` archive (CRC caught in the single pass), the assertion that
+`testzip` is never called and each member is opened exactly once, empty/missing archives, and
+missing/unexpected-member ordering.
+
+Coverage in the other 88 cases: canonical form (determinism, float/surrogate rejection), valid/invalid
 signature, modified payload / modified signature / payload+bytes re-encoded, wrong key, unknown key id,
 embedded-vs-pinned mismatch, envelope/payload disagreement, malformed and unsupported documents,
 unsafe archive paths, key decoding, rotation with retained public keys, and every keyring
@@ -494,46 +568,77 @@ non-regression.
 
 ### 13.2 Verifier against real generated packages
 
+Packages were assembled with the application's own builders using an ephemeral key, and the verifier
+was executed as a **separate process** for each case (`/tmp/demo16_demo.py`), never as an in-process
+call.
+
 ```
-$ python scripts/verify_delivery_attestation.py delivery.zip \
-      --attestation attestation.json --trusted-key authority.pub
+$ python scripts/verify_delivery_attestation.py valid.zip \
+      --attestation attestation.json --trusted-key trusted-keys.json
 Result: VERIFIED
-  - Signature is authentic (Ed25519, key_id 'demo-authority-2026', issuer 'TMU VeritasCAT Delivery Authority').
-  - All 3 signed members are present with matching SHA-256 and size.
+  - Signature is authentic (Ed25519, key_id 'demo-authority', issuer 'TMU VeritasCAT Delivery Authority').
+  - All 4 signed members are present with matching SHA-256 and size.
   - No unexpected, duplicate, unsafe or corrupt archive members.
-  - The attestation embedded in the archive matches the verified attestation.
-Details:
-  issuer: TMU VeritasCAT Delivery Authority
-  key_id: demo-authority-2026
-  attested_at: 2026-11-18T17:27:05Z
-  attestation_schema_version: 1.0
-  algorithm: Ed25519
-  delivery_ref: DLV-2026-0001
-  revision_number: 1
-  manifest_sha256: bc76f067abbbe90b8d3626e6e107a7408b54ce5a77922c9199b6443192316ab2
-  expected_member_count: 3
-  verified_member_count: 3
+  - The attestation embedded in the archive is identical, field for field, to the verified attestation.
 [exit 0]
 
-$ python scripts/verify_delivery_attestation.py delivery.zip --trusted-key other.json
-Result: UNTRUSTED KEY
-  - Trusted key material is unusable: UNTRUSTED_KEY: key_id 'demo-authority-2026' is not present in the trusted key set.
-[exit 3]
+$ python scripts/verify_delivery_attestation.py tampered-member.zip …   # member bytes + 1 byte
+Result: MEMBER DIGEST/SIZE MISMATCH
+  - Member 'deliverables/charter_fa-AF.docx' is 1221 bytes; the signed size is 1220.
+[exit 5]
 
-$ python scripts/verify_delivery_attestation.py missing.zip \
-      --attestation attestation.json --trusted-key authority.pub
-Result: MISSING MEMBER
-  - Signed inventory lists 1 member(s) that are absent from the archive: deliverables/charter_fa-AF.docx
+$ python scripts/verify_delivery_attestation.py stripped.zip …          # member removed from the ZIP only
+Result: ATTESTATION MEMBER MISSING
+  - The archive does not contain its own attestation member 'delivery_attestation.json'. A detached
+    attestation cannot substitute for it, so the package is not verified.
 [exit 6]
 
-$ python scripts/verify_delivery_attestation.py corrupt.zip \
-      --attestation attestation.json --trusted-key authority.pub
-Result: MALFORMED PACKAGE
-  - Delivery archive cannot be opened: File is not a zip file
-[exit 9]
+$ python scripts/verify_delivery_attestation.py tampered-envelope.zip … # embedded key_id rewritten
+Result: ATTESTATION TAMPERED
+  - The attestation embedded in the archive is not the attestation that was verified; differing
+    field(s): key_id.
+[exit 2]
+
+$ python scripts/verify_delivery_attestation.py --attestation attestation.json … # no ZIP
+Result: VERIFIED
+  - Attestation signature is authentic for the supplied trusted key.
+  - SIGNATURE ONLY: no package archive was supplied, so archive contents (members, digests, sizes and
+    the embedded attestation) were NOT verified.
+[exit 0]   (--json: verified=true, package_supplied=false, package_verified=false,
+            details.signature_only=true, details.attestation_member_present=null)
 ```
 
-These are real runs against a package assembled by the application, not fixtures.
+#### Before/after on identical bytes
+
+The pre-correction verifier (`scripts/verify_delivery_attestation.py` at `2c49611`, run from a
+detached worktree against the *same* ZIP files) is the direct evidence for findings 1 and 2:
+
+| Package (only the archive changed) | Pre-correction | Corrected |
+| --- | --- | --- |
+| valid | `VERIFIED`, exit 0 | `VERIFIED`, exit 0 |
+| embedded attestation member removed, valid detached `--attestation` supplied | **`VERIFIED`, exit 0** | `ATTESTATION MEMBER MISSING`, exit 6 |
+| embedded `signature` bytes flipped | **`VERIFIED`, exit 0** | `ATTESTATION TAMPERED` (`signature`), exit 2 |
+| embedded `public_key_b64` replaced with another key | **`VERIFIED`, exit 0** | `ATTESTATION TAMPERED` (`public_key_b64`), exit 2 |
+| extra envelope field `operator_note` added | **`VERIFIED`, exit 0** | `ATTESTATION TAMPERED` (`operator_note`), exit 2 |
+| `signature_encoding` changed | `UNSUPPORTED ATTESTATION`, exit 8 | `ATTESTATION TAMPERED` (`signature_encoding`), exit 2 |
+| `algorithm` changed | `UNSUPPORTED ATTESTATION`, exit 8 | `ATTESTATION TAMPERED` (`algorithm`), exit 2 |
+| `key_id` changed | `UNSUPPORTED ATTESTATION`, exit 8 | `ATTESTATION TAMPERED` (`key_id`), exit 2 |
+| `deliverables/charter_fa-AF.docx` extended by one byte | `MEMBER DIGEST/SIZE MISMATCH`, exit 5 | unchanged, exit 5 |
+
+The exit-8 cases were the old tool refusing the document for an unrelated reason; they are listed for
+completeness, not as a detection. The three bold rows are documents the old tool called verified.
+
+#### Memory behaviour (finding 3)
+
+A 133.8 MiB delivery (one 128 MiB member, stored uncompressed so the package size is real) was
+verified through the CLI; peak child RSS measured with `resource.getrusage(RUSAGE_CHILDREN)`:
+
+| Verifier | Peak RSS | Wall clock |
+| --- | --- | --- |
+| pre-correction (`Path.read_bytes()` on the whole package) | 162.8 MiB | 0.4 s |
+| corrected (path input, 1 MiB chunks, single pass) | **29.0 MiB** | 0.3 s |
+
+The corrected figure is essentially the interpreter plus one chunk, i.e. independent of package size.
 
 ### 13.3 Migrations
 
@@ -588,11 +693,11 @@ unchanged (0029 adds no table).
 
 ```
 $ PYTHONPATH=backend:sidecar:ocr_worker backend/.venv/bin/python -m pytest backend/tests -o addopts="" -q
-1834 passed, 1 skipped, 2 warnings in 441.98s (0:07:21)
+1865 passed, 1 skipped, 2 warnings in 457.86s (0:07:37)
 ```
 
-Baseline on `main` was 1748 passed, 1 skipped. The +86 are exactly 52 unit + 33 integration + 1
-PostgreSQL case.
+Baseline on `main` was 1748 passed, 1 skipped. The +117 are exactly 52 crypto unit + 28 package
+verification unit + 36 integration + 1 PostgreSQL case (31 of the 117 arrived with this correction).
 
 ### 13.5 Frontend
 
@@ -601,7 +706,8 @@ $ npx tsc --noEmit        # clean
 $ npx vitest run
 Test Files  16 passed | 1 skipped (17)
      Tests  82 passed | 3 skipped (85)
-$ npm run build           # ✓ built in 3.15s (pre-existing >500 kB chunk warning)
+$ npm run build           # ✓ built in 4.21s, dist/assets/index-C8PL4q83.js 665.18 kB
+                          # (pre-existing >500 kB chunk warning)
 ```
 
 10 of those cases are new (`frontend/src/test/phase16_signed_attestation_ui.test.tsx`); the Phase 14
@@ -616,6 +722,24 @@ suite (10 cases) still passes unchanged apart from its fixture gaining an unsign
   check-run API (conclusion, job/run ids, annotations) rather than from log text.
 * No staging/production deployment, no real key provisioning, no live TMU/ANP integration — per the
   milestone's constraints.
+
+### 13.7 Expectations changed by this correction (and nothing else)
+
+Two existing assertions were genuinely superseded; the diff is small and named here on purpose:
+
+1. `backend/tests/unit/test_delivery_attestation_package_verification.py`
+   `test_archive_is_opened_in_a_single_decompression_pass` — the fixture package holds **four** signed
+   members (manifest, summary, deliverable, supporting file) plus the embedded attestation, so the
+   correct count of `ZipFile.open` calls is 5, not 4. The assertion itself (each member opened exactly
+   once, `testzip` never called) is stricter than before, not weaker.
+2. `backend/tests/integration/test_phase16_signed_delivery_attestations.py` — three cases were added
+   (stripped archive → exit 6, embedded envelope edit → exit 2, signature-only JSON honesty); no
+   existing case was relaxed.
+
+Everything else in this revision is additive: `backend/app/domain/delivery_attestation.py` and
+`scripts/verify_delivery_attestation.py` gained the checks described in §6.4–§6.7, and the failure
+details no longer carry `package_verified` on a failed result (only a successful package verification
+sets it, so a failed run cannot be misread as verified).
 
 ## 14. Remaining limitations
 
@@ -634,10 +758,15 @@ suite (10 cases) still passes unchanged apart from its fixture gaining an unsign
    "correctly". The endpoint's `trust_notice` and the verifier's closing reminder are there to make
    that dependency impossible to miss — they cannot remove it.
 5. **The verifier trusts Python's `zipfile`.** It rejects duplicate names, symlinks, encrypted entries,
-   directory entries, unsafe paths and over-limit archives before hashing, and runs a CRC scan, but it
-   does not defend against a decompression-bomb implementation bug in the runtime.
+   directory entries, unsafe paths and over-limit archives before hashing, and checks each member's
+   CRC-32 in the same single streaming pass as the digest, but it does not defend against a
+   decompression-bomb implementation bug in the runtime. Verification is memory-bounded (§6.6), not
+   CPU-bounded: a hostile archive can still cost time proportional to its declared size, which is why
+   the declared-size limits are enforced before any decompression starts.
 6. **Signature-only mode is not package verification.** `--attestation` without a ZIP returns
-   `verified` with `package_verified: false` and says so in every output mode.
+   `verified` with `package_verified: false`, `signature_only: true` and says so in every output mode.
+   Conversely, a ZIP without its embedded attestation is never verified on the strength of a detached
+   copy: it fails with `attestation_member_missing` (exit 6).
 7. **`supersedes_delivery_ref` is currently always `null`.** The revision link exists in the schema for
    forward compatibility; wiring it from the package's supersession field would change which bytes are
    signed after the fact, so it was left unset deliberately rather than guessed.
@@ -665,7 +794,7 @@ platform secret, and never commit the value.
 
 | File | Change |
 | --- | --- |
-| `backend/app/domain/delivery_attestation.py` | **new** — canonical form, Ed25519 envelope, package verification, exit codes. |
+| `backend/app/domain/delivery_attestation.py` | **new** — canonical form, Ed25519 envelope, package verification, exit codes; mandatory embedded attestation, whole-document comparison, streaming verification (§6.4–§6.7). |
 | `backend/app/services/delivery_attestation_service.py` | **new** — signing at assembly, self-verification, persistence, client projection, public-key document. |
 | `backend/app/services/delivery_service.py` | assembly signs + embeds + persists; evidence block; two handover service functions. |
 | `backend/app/api/delivery_routes.py` | two read-only handover endpoints; `settings` threaded to two existing service calls. |
@@ -673,10 +802,11 @@ platform secret, and never commit the value.
 | `backend/app/db/models.py` | `ck_artifacts_kind` extended; `DeliveryPackage.attestation_artifact_id`. |
 | `backend/migrations/versions/0029_delivery_attestation.py` | **new** — migration with fail-closed downgrade. |
 | `backend/app/domain/diagnostics.py` | `DELIVERY_SIGNING_FAILED`. |
-| `scripts/verify_delivery_attestation.py` | **new** — standalone verifier. |
+| `scripts/verify_delivery_attestation.py` | **new** — standalone verifier; path-based, 1 MiB chunked, 8 MiB cap on the small JSON inputs. |
 | `backend/tests/fixtures/attestation_keys.py` | **new** — ephemeral key helpers (no committed keys). |
 | `backend/tests/unit/test_delivery_attestation_crypto.py` | **new** — 52 cases. |
-| `backend/tests/integration/test_phase16_signed_delivery_attestations.py` | **new** — 33 cases. |
+| `backend/tests/unit/test_delivery_attestation_package_verification.py` | **new** (review correction) — 28 adversarial package-verification cases: missing embedded attestation, envelope alterations, bounds, single pass. |
+| `backend/tests/integration/test_phase16_signed_delivery_attestations.py` | **new** — 36 cases (33 + 3 review-correction cases). |
 | `backend/tests/postgres/test_postgresql16_security_and_migrations.py` | head updated to 0029; new 0029 PG16 case. |
 | `backend/tests/integration/test_phase14_delivery_evidence_and_handover.py` | one contract expectation extended by the new top-level member. |
 | `frontend/src/types/cat.ts`, `frontend/src/api/client.ts`, `frontend/src/components/DeliveryAndHandoverViews.tsx` | attestation types, download/info actions, signed-attestation section. |

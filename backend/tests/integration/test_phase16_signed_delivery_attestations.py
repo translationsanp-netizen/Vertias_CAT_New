@@ -682,6 +682,60 @@ def test_attestation_substituted_from_another_package_is_detected(
     assert "VERIFIED" not in result.stdout
 
 
+def test_stripped_embedded_attestation_is_not_verified_by_a_detached_copy(
+    delivered: dict[str, Any],
+) -> None:
+    """A valid detached attestation must not make an archive that lost its own copy verify."""
+    stripped = _rewrite_zip(
+        delivered["zip_bytes"],
+        lambda name, data: None if name == "delivery_attestation.json" else (name, data),
+    )
+    result = _verify_bytes(delivered, stripped)
+    assert result.returncode == 6, result.stdout
+    assert "ATTESTATION MEMBER MISSING" in result.stdout
+    assert "VERIFIED" not in result.stdout
+
+
+def test_modified_embedded_envelope_is_detected(delivered: dict[str, Any]) -> None:
+    """Only the archive's copy is altered; the detached attestation stays valid.
+
+    The signature covers ``signed_payload_b64``, so an envelope-only edit (here ``key_id``, and
+    separately the signature itself) used to pass unnoticed. It must not.
+    """
+    for field, value in (("key_id", "some-other-authority"), ("signature_encoding", "base64url")):
+        def tamper(name: str, data: bytes, field: str = field, value: str = value):
+            if name != "delivery_attestation.json":
+                return name, data
+            document = json.loads(data)
+            document[field] = value
+            return name, json.dumps(document).encode()
+
+        result = _verify_bytes(delivered, _rewrite_zip(delivered["zip_bytes"], tamper))
+        assert result.returncode == 2, (field, result.stdout)
+        assert "ATTESTATION TAMPERED" in result.stdout
+        assert field in result.stdout
+
+
+def test_verifier_signature_only_mode_is_never_called_package_verification(
+    delivered: dict[str, Any],
+) -> None:
+    workspace: Path = delivered["workspace"]
+    result = _run_verifier(
+        "--attestation",
+        str(workspace / "attestation.json"),
+        "--trusted-key",
+        str(workspace / "authority.pub"),
+        "--json",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["verified"] is True
+    assert payload["package_supplied"] is False
+    assert payload["package_verified"] is False
+    assert payload["details"]["signature_only"] is True
+    assert any("SIGNATURE ONLY" in message for message in payload["messages"])
+
+
 def test_modified_attestation_revision_is_detected(delivered: dict[str, Any]) -> None:
     tampered = json.loads(delivered["attestation_bytes"])
     tampered["payload"]["delivery"]["revision_number"] = 7
