@@ -326,7 +326,9 @@ never described as ratified.
   with the **whole fragment expression** validated (Part 2 §2.1–§2.3: grammar, no duplicate
   prefixes, `f`→`g`→`u` order, exactly one terminal selector and last, declared ancestor
   selectors matched against the real ancestry, relative references inheriting omitted selectors,
-  absolute references required to name the unit);
+  absolute references required to name the unit) and with the selector character set being the
+  **exact** XML 1.0 ``NMTOKEN``/``NameChar`` production rather than a ``\w`` approximation
+  (combining marks accepted, ``U+00AA``/``U+00B2`` refused);
   mixed 2.0/2.2 core namespaces refused as namespace confusion before the content model runs;
   13 typed `XLIFF22_*` diagnostics.
 - **Plural / Gender / Select (§4.9).** Namespace `urn:oasis:names:tc:xliff:pgs:1.0`, schema

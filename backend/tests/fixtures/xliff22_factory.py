@@ -474,6 +474,29 @@ def _grouped_note_ref(ref: str, *, gid: str = "g1", uid: str = "u1") -> bytes:
     )
 
 
+def note_ref_combining_mark_id_xliff22() -> bytes:
+    """A segment id containing a combining mark (``U+064B``) — a legal XML ``NMTOKEN``.
+
+    Part 2 §2 types ``<id>`` as ``NMTOKEN``, and XML 1.0 (Fifth Edition) §2.3 ``NameChar``
+    includes ``#x0300-#x036F``, so harakat/nukta/diacritics are valid identifier characters.
+    """
+    return _unit_note_ref("#\u0641\u0642\u0631\u0629\u064b", uid="u1").replace(
+        b'<segment id="s1">', b'<segment id="\xd9\x81\xd9\x82\xd8\xb1\xd8\xa9\xd9\x8b">'
+    )
+
+
+def note_ref_nmtoken_punctuation_id_xliff22() -> bytes:
+    """An id built from ``NMTOKEN``-only characters that are not letters: ``.``, ``-``, digits."""
+    return _unit_note_ref("#f=f1/.s-1", uid="u1").replace(
+        b'<segment id="s1">', b'<segment id=".s-1">'
+    )
+
+
+def note_ref_invalid_nmtoken_char_xliff22() -> bytes:
+    """A selector containing ``U+00AA``: accepted by Python's ``\\w``, **not** an XML NameChar."""
+    return _unit_note_ref("#\u00aa1")
+
+
 def _unit_note_ref(ref: str, *, uid: str = "u1") -> bytes:
     """A note (with ``ref``) inside a unit that sits directly inside the file."""
     return build_xliff22(
@@ -1197,14 +1220,17 @@ __all__ = [
     "note_ref_absolute_full_path_xliff22",
     "note_ref_absolute_missing_unit_xliff22",
     "note_ref_bare_id_xliff22",
+    "note_ref_combining_mark_id_xliff22",
     "note_ref_duplicate_file_prefix_xliff22",
     "note_ref_duplicate_terminal_xliff22",
     "note_ref_duplicate_unit_prefix_xliff22",
     "note_ref_group_selector_outside_group_xliff22",
+    "note_ref_invalid_nmtoken_char_xliff22",
     "note_ref_malformed_selector_xliff22",
     "note_ref_missing_terminal_xliff22",
     "note_ref_module_prefix_xliff22",
     "note_ref_nested_group_outer_selector_xliff22",
+    "note_ref_nmtoken_punctuation_id_xliff22",
     "note_ref_not_a_fragment_xliff22",
     "note_ref_out_of_order_group_before_file_xliff22",
     "note_ref_out_of_order_unit_before_file_xliff22",

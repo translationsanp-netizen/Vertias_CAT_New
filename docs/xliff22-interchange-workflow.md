@@ -144,7 +144,7 @@ Grammar and constraints implemented (all from §2, §2.1, §2.3):
 
 | Rule (normative text) | What is enforced |
 | --- | --- |
-| `#` `[/]` `selector {"/" selector}`; `selector ::= [prefix "="] id`; both are NMTOKENs | lexical parse; empty selectors and non-NMTOKEN prefixes/ids are refused |
+| `#` `[/]` `selector {"/" selector}`; `selector ::= [prefix "="] id`; both are **NMTOKEN**s | lexical parse against the **exact** XML 1.0 (Fifth Edition) `NameChar` production (§1.7); empty selectors and non-NMTOKEN prefixes/ids are refused |
 | "There MUST NOT be two identical prefixes in the expression." | duplicate `f`, `g`, `u`, module or terminal prefixes refused |
 | "the following selectors MUST be declared in this order: file selector, group selector and unit selector" | `f` before `g` before `u`; any other order refused |
 | "Only one of them MAY be used" (module/extension, `note`, `segment`/`ignorable`/source-inline, target-inline, `data`) | a second terminal selector is refused |
@@ -182,6 +182,55 @@ boundary, so a tampered skeleton whose earlier selector was rewritten is refused
 unchanged. This correction is made to the 2.2 resolver only, so no 2.0/2.1 behaviour and no merged
 contract moved.
 
+### 1.7 The selector character set is the exact XML `NMTOKEN` production
+
+Part 2 §2 types `<prefix>` and `<id>` as **`NMTOKEN`**, i.e. XML Schema production [7], which is
+XML 1.0 (Fifth Edition) §2.3:
+
+```
+NMTOKEN        ::= (NameChar)+
+NameChar       ::= NameStartChar | "-" | "." | [0-9] | #xB7
+                   | [#x0300-#x036F] | [#x203F-#x2040]
+NameStartChar  ::= ":" | [A-Z] | "_" | [a-z] | [#xC0-#xD6] | [#xD8-#xF6] | [#xF8-#x2FF]
+                   | [#x370-#x37D] | [#x37F-#x1FFF] | [#x200C-#x200D] | [#x2070-#x218F]
+                   | [#x2C00-#x2FEF] | [#x3001-#xD7FF] | [#xF900-#xFDCF] | [#xFDF0-#xFFFD]
+                   | [#x10000-#xEFFFF]
+```
+
+The character set is implemented **exactly**, as an explicit range table
+(`_XML_NAME_START_CHAR_RANGES` + `_XML_NAME_CHAR_EXTRA_RANGES` →
+`_XML_NAME_CHAR_RANGES`), and exposed once as `dialect.is_xml_nmtoken()` so the resolver and its
+tests share a single definition.
+
+Python's `\w` is deliberately **not** used, because it is wrong in both directions:
+
+| Direction | Example | `\w` | XML `NameChar` | Consequence of using `\w` |
+| --- | --- | --- | --- | --- |
+| False reject | `U+0300`–`U+036F` combining marks (Persian/Arabic harakat, Devanagari nukta, Vietnamese tone marks) | no | **yes** | a conformant `<segment id="فقرةً">` / `#فقرةً` reference would be refused |
+| False accept | `U+00AA` ª, `U+00B2` ² | yes | no | a malformed expression would be accepted |
+
+What this means in practice:
+
+* `#فقرةً`, `#مَلَف`, `#क़`, `#á`, `#中文`, `#.s-1`, `#1`, `#my:elem` are **accepted** — every
+  one of them is a legal `NMTOKEN`.
+* `#a b`, `#a\tb`, `#a/b`, `#a=b=c`, `#a#b`, `#ª1`, `#a²`, `U+037E` (the `#x370-#x37D` /
+  `#x37F` gap), `U+FFFE`, `U+FFFF` and control characters are **refused** with
+  `reason=malformed_selector` (or `empty_selector` for a `//` gap) and the offending selector in
+  `diagnostics["selector"]`.
+* Non-BMP identifiers (`#x10000`–`#xEFFFF`) are accepted; the range is written for Python's
+  Unicode strings, so no surrogate splitting is involved.
+
+Verification is not by inspection: `test_xliff22_fragment_nmtoken_is_the_exact_xml_production`
+compares `is_xml_nmtoken()` against an **independently written** copy of the production at every
+range edge and its neighbours (so an off-by-one cannot pass), plus named accept/reject cases, and
+`test_xliff22_note_ref_accepts_nmtoken_identifiers` proves a combining-mark and a punctuation id
+survive import **and** a byte-identical no-op export. Locally the same comparison was also run
+exhaustively over all 1 114 112 code points of `U+0000`–`U+10FFFF`: **0 mismatches**.
+
+**Scope:** this is lexical compatibility for the 2.2 fragment resolver only. Identifier
+*declarations* (`<unit>/@id`, `<segment>/@id`, …) are not restricted by this filter beyond the
+uniqueness rules Part 1 §3.3.1.21 states, so no document that imported before is refused now.
+
 ## 2. Requirement → implementation → test (evidence table)
 
 Every applicable 2.2 requirement this milestone implements, with the code that enforces it and
@@ -205,6 +254,7 @@ the test that proves it. Test names are unqualified; integration tests live in
 | 12 | `xml:lang` on `source`/`target` must agree with the declared language | comparison after canonicalisation, attribute never rewritten | `test_xliff22_rejects_a_source_xml_lang_mismatch`, `test_xliff22_rejects_a_target_xml_lang_mismatch` |
 | 13 | `note/@ref` must target a `segment`/`source`/`target` **in the enclosing unit** (§3.3.1.27) | `validate_note_refs` with side-aware lookup (`t=` → target side only, bare → source side only) and unit scoping | `test_xliff22_note_ref_forms_resolve_within_the_unit`, `test_xliff22_rejects_a_note_ref_pointing_outside_the_unit`, `test_xliff22_rejects_a_file_level_note_ref`, `test_xliff22_rejects_an_unresolved_note_ref`, `test_xliff22_rejects_a_note_ref_to_a_note`, `test_xliff22_export_refuses_a_tampered_note_ref` |
 | 13a | The **whole fragment expression** must be validated — grammar, no duplicate prefixes, `f`→`g`→`u` order, one terminal selector, last; declared ancestor selectors must match the real ancestry; relative references inherit omitted selectors (§2.1–§2.3) | `_parse_fragment_expression` → `_selector_structure_error` → `_resolve_fragment` (`dialect.py`) | `test_xliff22_note_ref_rejects_a_wrong_ancestor_selector` (4), `…rejects_duplicate_or_misordered_ancestor_selectors` (4), `…rejects_invalid_terminal_selectors` (6), `…rejects_a_malformed_expression` (2), `…accepts_truthful_expressions` (8), `…t_inline_selectors_are_side_aware` (2), `…ambiguity_is_refused_not_guessed`, `test_xliff22_export_refuses_a_skeleton_with_a_wrong_ancestor_selector` |
+| 13b | `<prefix>`/`<id>` are `NMTOKEN`s (§2 grammar), i.e. the exact XML `NameChar` set — not a `\w` approximation | `is_xml_nmtoken()` over an explicit XML 1.0 (Fifth Edition) range table (§1.7) | `test_xliff22_fragment_nmtoken_is_the_exact_xml_production`, `…note_ref_accepts_nmtoken_identifiers` (combining mark, punctuation), `…note_ref_rejects_a_non_nmtoken_character` (`U+00AA`), `…note_ref_rejects_other_non_nmtoken_selectors` |
 | 14 | Plural/Gender/Select: `switch`/`case` grammar, keywords, value spaces, arity | `parse_switch` + `validate_pgs`; a PGS module **element** is refused (the module defines none) | `test_xliff22_pgs_selector_kinds_are_accepted` (plural/ordinal/gender/select/combined), `test_xliff22_rejects_an_unknown_selector_keyword`, `test_xliff22_rejects_a_switch_item_without_a_colon`, `test_xliff22_rejects_an_empty_switch`, `test_xliff22_rejects_a_case_without_a_switch`, `test_xliff22_rejects_a_case_arity_mismatch`, `test_xliff22_rejects_a_case_value_incompatible_with_its_selector`, `test_xliff22_rejects_the_icu_equals_spelling`, `test_xliff22_rejects_a_pgs_module_element`, `test_xliff22_rejects_a_pgs_attribute_on_the_wrong_element`, `test_xliff22_export_refuses_tampered_pgs_arity` |
 | 15 | Variants must never be flattened into one string | every `case` segment is an **independent CAT segment** with its own source/target; the `switch`/`case` attributes are never rewritten | `test_xliff22_pgs_variants_are_independent_segments_never_flattened`, `test_xliff22_pgs_selector_kinds_are_accepted` (asserts verbatim `switch` after a changed export) |
 | 16 | ITS Module (§4.8) structure, attributes, references | `validate_its`: container placement (`ITS_ELEMENT_PARENTS`), `its:version`, `xml:id` uniqueness + ≥1 record child, document-wide standoff refs, data-category attribute counting, ITSM-namespace element counting, legacy `itsm:2.1` accounting | `test_xliff22_its_is_validated_and_preserved_but_not_interpreted`, `test_xliff22_its_legacy_namespace_is_reported_not_rewritten`, `test_xliff22_rejects_a_misplaced_its_element`, `test_xliff22_rejects_an_its_version_other_than_2_0`, `test_xliff22_rejects_an_unresolved_its_standoff_reference` |
@@ -402,16 +452,16 @@ PYTHONPATH=backend:sidecar:ocr_worker backend/.venv/bin/python -m pytest \
 # (includes the 28 fragment-identification cases of §1.6)
 PYTHONPATH=backend:sidecar:ocr_worker backend/.venv/bin/python -m pytest \
   backend/tests/security/test_xliff22_import_security.py -o addopts="" -q
-# → 100 passed, 1 warning
+# → 108 passed, 1 warning
 
 # The four XLIFF 2.x suites together (2.2 + 2.1 workflow/security)
-# → 233 passed, 1 warning
+# → 241 passed, 1 warning
 
 # Whole backend suite, one tree (the PostgreSQL-16 directory included; the single skip is the
 # pre-existing optional-extra Argos engine test, reported as a skip — never as a pass)
 PYTHONPATH=backend:sidecar:ocr_worker backend/.venv/bin/python -m pytest \
   backend/tests -o addopts="" -q
-# → 1395 passed, 1 skipped
+# → 1403 passed, 1 skipped
 
 # PostgreSQL 16 directory + migration verifier
 PYTHONPATH=backend:sidecar:ocr_worker backend/.venv/bin/python -m pytest \

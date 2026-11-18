@@ -34,6 +34,7 @@ from app.filters.xliff2.signature import document_inventory
 from app.filters.xliff21.parser import parse_xliff21_document
 from app.filters.xliff22.dialect import (
     _resolve_fragment,
+    is_xml_nmtoken,
     iter_core,
 )
 from app.filters.xliff22.dialect import validate_root as validate_xliff22_root
@@ -68,14 +69,17 @@ from tests.fixtures.xliff22_factory import (
     note_ref_absolute_full_path_xliff22,
     note_ref_absolute_missing_unit_xliff22,
     note_ref_bare_id_xliff22,
+    note_ref_combining_mark_id_xliff22,
     note_ref_duplicate_file_prefix_xliff22,
     note_ref_duplicate_terminal_xliff22,
     note_ref_duplicate_unit_prefix_xliff22,
     note_ref_group_selector_outside_group_xliff22,
+    note_ref_invalid_nmtoken_char_xliff22,
     note_ref_malformed_selector_xliff22,
     note_ref_missing_terminal_xliff22,
     note_ref_module_prefix_xliff22,
     note_ref_nested_group_outer_selector_xliff22,
+    note_ref_nmtoken_punctuation_id_xliff22,
     note_ref_not_a_fragment_xliff22,
     note_ref_out_of_order_group_before_file_xliff22,
     note_ref_out_of_order_unit_before_file_xliff22,
@@ -928,6 +932,124 @@ def test_xliff22_note_ref_t_inline_selectors_are_side_aware(
     assert in_target is (side == "target")
     assert detail["absolute"] is False
     assert detail["selectors"] == [ref.lstrip("#")]
+
+
+# The `NMTOKEN` production is XML 1.0 (Fifth Edition) §2.3 [7]/[4]/[4a], restated here
+# **independently** of the implementation so the two definitions can be compared.
+_XML_NAME_START_RANGES = (
+    (0x3A, 0x3A), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A),
+    (0xC0, 0xD6), (0xD8, 0xF6), (0xF8, 0x2FF), (0x370, 0x37D), (0x37F, 0x1FFF),
+    (0x200C, 0x200D), (0x2070, 0x218F), (0x2C00, 0x2FEF), (0x3001, 0xD7FF),
+    (0xF900, 0xFDCF), (0xFDF0, 0xFFFD), (0x10000, 0xEFFFF),
+)
+_XML_NAME_CHAR_RANGES = _XML_NAME_START_RANGES + (
+    (0x2D, 0x2D), (0x2E, 0x2E), (0x30, 0x39), (0xB7, 0xB7), (0x300, 0x36F), (0x203F, 0x2040)
+)
+
+
+def _is_name_char(cp: int) -> bool:
+    return any(low <= cp <= high for low, high in _XML_NAME_CHAR_RANGES)
+
+
+def _nmtoken_boundaries() -> list[int]:
+    """Every range edge, plus its neighbours, so an off-by-one cannot pass unnoticed."""
+    codes: set[int] = set()
+    for low, high in _XML_NAME_CHAR_RANGES:
+        for edge in (low, high):
+            codes.update({edge - 1, edge, edge + 1})
+    return sorted(code for code in codes if 0 <= code <= 0x10FFFF)
+
+
+def test_xliff22_fragment_nmtoken_is_the_exact_xml_production() -> None:
+    """The selector character set is XML's ``NameChar``, not a language-specific approximation.
+
+    Part 2 §2 types ``<prefix>``/``<id>`` as ``NMTOKEN``. Python's ``\\w`` is *not* that set: it
+    rejects combining marks (legal ``NameChar``, and required for Persian/Arabic/Devanagari
+    identifiers) and accepts characters XML excludes (``U+00AA``, ``U+00B2``). Every range edge of
+    the production is checked against an independently written predicate.
+    """
+    offenders = [
+        f"U+{cp:04X}"
+        for cp in _nmtoken_boundaries()
+        if is_xml_nmtoken(chr(cp)) != _is_name_char(cp)
+    ]
+    assert offenders == [], f"NMTOKEN set disagrees with XML 1.0 NameChar at {offenders}"
+
+    accepted = {
+        "s1": "letters and digits",
+        "1": "a digit may start an NMTOKEN",
+        "-x": "leading hyphen",
+        ".x": "leading dot",
+        ":x": "leading colon",
+        "my:elem": "colon inside",
+        "a\u0301": "combining acute",
+        "\u0645\u064e": "Arabic letter + fatha",
+        "\u0915\u093c": "Devanagari ka + nukta",
+        "\u00b7": "middle dot",
+        "\u203f": "undertie",
+        "\u4e2d\u6587": "CJK",
+    }
+    for value, why in accepted.items():
+        assert is_xml_nmtoken(value), f"{value!r} ({why}) must be a valid NMTOKEN"
+
+    rejected = {
+        "": "empty",
+        "a b": "space",
+        "a\tb": "tab",
+        "a/b": "selector separator",
+        "a=b": "prefix separator",
+        "#a": "fragment marker",
+        "\u037e": "U+037E Greek question mark (excluded by the #x370-#x37D / #x37F gap)",
+        "\u00aa": "U+00AA (matched by Python \\w, not a NameChar)",
+        "\u00b2": "U+00B2 (matched by Python \\w, not a NameChar)",
+        "\ufffe": "U+FFFE (not in the production)",
+        "\uffff": "U+FFFF (not in the production)",
+    }
+    for value, why in rejected.items():
+        assert not is_xml_nmtoken(value), f"{value!r} ({why}) must not be a valid NMTOKEN"
+
+
+@pytest.mark.parametrize(
+    ("payload_fn", "name"),
+    [
+        # A combining mark inside an identifier: refused by a ``\w``-based approximation,
+        # required here because Part 2 §2 types <id> as NMTOKEN.
+        (note_ref_combining_mark_id_xliff22, "combining.xlf"),
+        # ``.``, ``-`` and digits are NameChars that are not letters.
+        (note_ref_nmtoken_punctuation_id_xliff22, "punctuation.xlf"),
+    ],
+)
+def test_xliff22_note_ref_accepts_nmtoken_identifiers(
+    tmp_path: Path, payload_fn, name: str
+) -> None:
+    settings = _settings(tmp_path, f"{name}.db")
+    parsed = _parse(tmp_path, payload_fn(), settings, name=name)
+    assert parsed.stats["xliff22"]["note_refs"] == 1
+    # The reference also survives a byte-identical no-op export.
+    summary = _export(tmp_path / name, parsed, settings)
+    assert summary.output_bytes == payload_fn()
+
+
+def test_xliff22_note_ref_rejects_a_non_nmtoken_character(tmp_path: Path) -> None:
+    r"""``U+00AA`` is matched by Python's ``\w`` but is not an XML ``NameChar``."""
+    exc = _assert_refused(
+        tmp_path, note_ref_invalid_nmtoken_char_xliff22(), _NOTE_REF, name="nmtoken_bad.xlf"
+    )
+    assert exc.diagnostics["reason"] == "malformed_selector"
+    assert exc.diagnostics["selector"] == "\u00aa1"
+
+
+@pytest.mark.parametrize("bad", ["#a b", "#a\tb", "#a=b=c", "#a#b"])
+def test_xliff22_note_ref_rejects_other_non_nmtoken_selectors(bad: str) -> None:
+    """Whitespace, extra separators and the fragment marker itself are not NMTOKEN characters."""
+    payload = (
+        f'<unit xmlns="{XLIFF22_NS}" id="u1"><notes><note ref="{bad}">x</note></notes>'
+        "<segment id=\"s1\"><source>A</source></segment></unit>"
+    ).encode()
+    root = etree.fromstring(payload)
+    resolved, reason, detail = _resolve_fragment(root, root, bad)
+    assert resolved is None
+    assert reason in {"malformed_selector", "empty_selector"}, (reason, detail)
 
 
 def test_xliff22_note_ref_ambiguity_is_refused_not_guessed() -> None:

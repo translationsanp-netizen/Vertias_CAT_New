@@ -919,9 +919,82 @@ ANCESTOR_SELECTOR_ORDER = {"f": 0, "g": 1, "u": 2}
 #: §4.9 ``pgs``), i.e. the prefixes §2.2 allows in a selector.
 MODULE_FRAGMENT_PREFIXES = ("mtc", "gls", "fs", "mda", "res", "slr", "val", "its", "pgs")
 
-#: Part 2 §2 grammar defines both ``<prefix>`` and ``<id>`` as NMTOKENs; this is a conservative
-#: approximation of the XML ``NameChar`` production (letters, digits, ``_ . : -``).
-_FRAGMENT_NMTOKEN_RE = re.compile(r"^[\w.:\-]+$")
+#: Part 2 §2 grammar (``<prefix>`` and ``<id>``) is expressed in ``NMTOKEN``, i.e. the XML Schema
+#: simple type, which is production **[7]** of XML 1.0 (Fifth Edition) §2.3:
+#:
+#:     NMTOKEN        ::= (NameChar)+
+#:     NameChar       ::= NameStartChar | "-" | "." | [0-9] | #xB7
+#:                        | [#x0300-#x036F] | [#x203F-#x2040]
+#:     NameStartChar  ::= ":" | [A-Z] | "_" | [a-z] | [#xC0-#xD6] | [#xD8-#xF6] | [#xF8-#x2FF]
+#:                        | [#x370-#x37D] | [#x37F-#x1FFF] | [#x200C-#x200D] | [#x2070-#x218F]
+#:                        | [#x2C00-#x2FEF] | [#x3001-#xD7FF] | [#xF900-#xFDCF] | [#xFDF0-#xFFFD]
+#:                        | [#x10000-#xEFFFF]
+#:
+#: The set is written out **exactly** instead of being approximated with a language-specific
+#: character class: Python's ``\w`` is not the XML ``NameChar`` set — it rejects combining marks
+#: (``#x0300-#x036F``), which are legal in an ``NMTOKEN`` and occur in the Persian/Arabic,
+#: Devanagari and Vietnamese identifiers this workflow has to accept, while it *accepts* characters
+#: XML excludes (e.g. ``U+00AA``, ``U+00B2``). An approximation in either direction is wrong: it
+#: would either refuse a conformant document or accept a non-conformant expression.
+#:
+#: Every code point outside these productions — including whitespace, ``/``, ``=``, ``#``, control
+#: characters, ``U+037E`` and ``U+FFFE``/``U+FFFF`` — is not an ``NMTOKEN`` character, so a selector
+#: containing one is lexically malformed (Part 2 §2) and is refused.
+_XML_NAME_START_CHAR_RANGES: tuple[tuple[int, int], ...] = (
+    (0x3A, 0x3A),  # ":"
+    (0x41, 0x5A),  # "A"-"Z"
+    (0x5F, 0x5F),  # "_"
+    (0x61, 0x7A),  # "a"-"z"
+    (0xC0, 0xD6),
+    (0xD8, 0xF6),
+    (0xF8, 0x2FF),
+    (0x370, 0x37D),
+    (0x37F, 0x1FFF),
+    (0x200C, 0x200D),
+    (0x2070, 0x218F),
+    (0x2C00, 0x2FEF),
+    (0x3001, 0xD7FF),
+    (0xF900, 0xFDCF),
+    (0xFDF0, 0xFFFD),
+    (0x10000, 0xEFFFF),
+)
+
+#: ``NameChar`` — ``NameStartChar`` plus the six additional productions.
+_XML_NAME_CHAR_EXTRA_RANGES: tuple[tuple[int, int], ...] = (
+    (0x2D, 0x2D),  # "-"
+    (0x2E, 0x2E),  # "."
+    (0x30, 0x39),  # "0"-"9"
+    (0xB7, 0xB7),  # middle dot
+    (0x300, 0x36F),  # combining marks
+    (0x203F, 0x2040),  # undertie, character tie
+)
+
+_XML_NAME_CHAR_RANGES: tuple[tuple[int, int], ...] = tuple(
+    sorted(_XML_NAME_START_CHAR_RANGES + _XML_NAME_CHAR_EXTRA_RANGES)
+)
+
+
+def _ranges_to_class_body(ranges: tuple[tuple[int, int], ...]) -> str:
+    """Render sorted code-point ranges as the body of a regular-expression character class."""
+    parts: list[str] = []
+    for low, high in ranges:
+        if low == high:
+            parts.append(re.escape(chr(low)))
+        else:
+            parts.append(f"{re.escape(chr(low))}-{re.escape(chr(high))}")
+    return "".join(parts)
+
+
+_FRAGMENT_NMTOKEN_RE = re.compile(rf"^[{_ranges_to_class_body(_XML_NAME_CHAR_RANGES)}]+$")
+
+
+def is_xml_nmtoken(value: str) -> bool:
+    """True when ``value`` is an XML 1.0 (Fifth Edition) ``NMTOKEN`` — one or more ``NameChar``.
+
+    Exposed so the fragment resolver and its tests share **one** definition of the production
+    instead of two approximations.
+    """
+    return bool(value) and _FRAGMENT_NMTOKEN_RE.match(value) is not None
 
 
 def _parse_fragment_expression(
@@ -954,15 +1027,15 @@ def _parse_fragment_expression(
     for token in tokens:
         prefix, sep, value = token.partition("=")
         if not sep:
-            if not _FRAGMENT_NMTOKEN_RE.match(token):
+            if not is_xml_nmtoken(token):
                 return absolute, [], "malformed_selector", {"selector": token}
             selectors.append((None, token))
             continue
         if (
             not prefix
-            or not _FRAGMENT_NMTOKEN_RE.match(prefix)
+            or not is_xml_nmtoken(prefix)
             or not value
-            or not _FRAGMENT_NMTOKEN_RE.match(value)
+            or not is_xml_nmtoken(value)
         ):
             return absolute, [], "malformed_selector", {"selector": token}
         selectors.append((prefix, value))
@@ -1466,6 +1539,7 @@ __all__ = [
     "is_change_tracking_namespace",
     "is_its_namespace",
     "is_pgs_namespace",
+    "is_xml_nmtoken",
     "iter_core",
     "parse_switch",
     "validate_change_tracking_is_extension",
