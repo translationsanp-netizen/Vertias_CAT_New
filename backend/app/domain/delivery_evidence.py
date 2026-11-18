@@ -29,6 +29,13 @@ Truth rules (enforced by construction and asserted in the regression suite):
 5. **No confidential content.** Only booleans, bounded integers, allowlisted tokens and a
    whitelisted projection of the target-language gate are exposed — never source or target
    text, file paths, message ids, stack traces or free-form notes.
+6. **A zero counter is not a passed check.** ``qa_errors_count``/``qa_warnings_count`` are
+   *findings counts*, not a record that a quality check ran: an export that never evaluated
+   quality leaves both at ``0``. The quality check therefore passes only when the delivery
+   carries the export-time quality-gate record the exporter writes alongside those counts
+   (``validation_json["qa_gate"]``). Without that record a zero pair is ``unavailable`` — a
+   recorded *positive* count on the other hand is real evidence and is reported as ``warning``
+   or ``failed`` whatever its provenance.
 """
 
 from __future__ import annotations
@@ -116,6 +123,14 @@ _SAFE_NOTE_PREFIXES = ("encoding_preserved:",)
 
 #: Target-language gate projection: only these sub-keys ever leave the server.
 _GATE_SUBKEYS = ("result", "export_target_locale", "declarations_checked")
+
+#: Export-time quality-gate record, written by ``document_service`` next to the QA counters.
+#: Its presence is what distinguishes "the export evaluated quality and recorded nothing" from
+#: "nobody recorded anything", which the bare counters cannot express.
+QA_GATE_KEY = "qa_gate"
+#: The only accepted value of the record's ``source`` field.
+QA_GATE_SOURCE = "export_qa_gate"
+_QA_GATE_SOURCES = frozenset({QA_GATE_SOURCE})
 
 
 def _safe_text(value: Any) -> str | None:
@@ -737,6 +752,34 @@ def _export_characteristics(report: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _quality_provenance(report: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Validate the export-time quality-gate record, or ``None`` when it is absent/unusable.
+
+    The record is written by the exporter and is the *only* persisted statement that a quality
+    evaluation happened at export time. It is validated field by field rather than trusted: an
+    unknown source, a non-boolean ``executed`` or a malformed counter rejects the whole record,
+    which degrades to ``unavailable`` rather than to a guess.
+    """
+    raw = report.get(QA_GATE_KEY)
+    if not isinstance(raw, Mapping):
+        return None
+    if _safe_text(raw.get("source")) not in _QA_GATE_SOURCES:
+        return None
+    executed = _safe_bool(raw.get("executed"))
+    if executed is not True:
+        return None
+    blocking = _safe_int(raw.get("blocking_errors"))
+    advisory = _safe_int(raw.get("advisory_warnings"))
+    evaluated = _safe_int(raw.get("evaluated_segments"))
+    if blocking is None or advisory is None or evaluated is None:
+        return None
+    return {
+        "blocking_errors": blocking,
+        "advisory_warnings": advisory,
+        "evaluated_segments": evaluated,
+    }
+
+
 # ── Public builders ──────────────────────────────────────────────────────────
 def _no_evidence_block(reason: str, *, reason_code: str) -> dict[str, Any]:
     return {
@@ -840,41 +883,73 @@ def build_document_evidence(
         observed = _evaluate_rule(rule, validation_report)
         checks.append(_observed_to_dict(observed))
 
-    # Quality counters live on the delivery row, not the report: the export gate refuses to
-    # produce a file while blocking QA errors are unresolved, so a persisted count > 0 is
-    # itself the evidence.
-    quality_errors = max(0, int(quality_errors or 0))
-    quality_warnings = max(0, int(quality_warnings or 0))
-    if quality_errors > 0:
+    # Quality counters live on the delivery row, not in the exporter report. They are *finding
+    # counts*, and a finding count of zero is ambiguous: it means either "quality was evaluated
+    # and nothing was found" or "quality was never evaluated for this content". The counters
+    # alone therefore cannot support a `passed` claim. Positive counts are genuine evidence in
+    # the other direction — a recorded blocking finding is a failure and a recorded advisory
+    # finding is a warning, whatever their provenance.
+    row_errors = _safe_int(quality_errors) or 0
+    row_warnings = _safe_int(quality_warnings) or 0
+    gate = _quality_provenance(validation_report)
+    blocking = max(row_errors, gate["blocking_errors"]) if gate else row_errors
+    advisory = max(row_warnings, gate["advisory_warnings"]) if gate else row_warnings
+    # Name only the fields that actually carried the verdict: the gate record when present, and
+    # any row counter that itself recorded a finding. A zero counter that merely sat next to the
+    # gate record is not credited as a source.
+    quality_recorded_in: list[str] = []
+    if gate is not None:
+        quality_recorded_in.append(QA_GATE_KEY)
+        if row_errors > 0:
+            quality_recorded_in.append("qa_errors_count")
+        if row_warnings > 0:
+            quality_recorded_in.append("qa_warnings_count")
+    else:
+        quality_recorded_in.extend(["qa_errors_count", "qa_warnings_count"])
+
+    if blocking > 0:
         quality_status = EvidenceStatus.FAILED
-        quality_summary = (
-            f"{quality_errors} blocking quality issue(s) were recorded at export."
-        )
-    elif quality_warnings > 0:
+        quality_summary = f"{blocking} blocking quality issue(s) were recorded at export."
+    elif advisory > 0:
         quality_status = EvidenceStatus.WARNING
         quality_summary = (
-            f"No blocking quality issues; {quality_warnings} advisory finding(s) were open at "
-            "export time."
+            f"No blocking quality issue was outstanding; {advisory} advisory finding(s) were "
+            "open at export time."
         )
-    else:
+    elif gate is not None and gate["evaluated_segments"] > 0:
         quality_status = EvidenceStatus.PASSED
         quality_summary = (
-            "No blocking or advisory quality findings were recorded at export."
+            "The export quality gate evaluated all "
+            f"{gate['evaluated_segments']} segment(s) of this deliverable and recorded no "
+            "blocking quality issue and no open advisory finding."
         )
-    checks.append(
-        {
-            "id": "quality_gate",
-            "category": "quality",
-            "label": "Release quality gate",
-            "status": quality_status.value,
-            "summary": quality_summary,
-            "recorded_in": ["qa_errors_count", "qa_warnings_count"],
-            "observations": {
-                "blocking_issues": quality_errors,
-                "advisory_findings": quality_warnings,
-            },
+    else:
+        quality_status = EvidenceStatus.UNAVAILABLE
+        quality_summary = (
+            "The delivery stores no quality-gate record, so the recorded count of zero cannot "
+            "be read as a passed quality check."
+            if gate is None
+            else "The recorded quality gate evaluated no segments, so it cannot support a "
+            "passed quality check for this deliverable."
+        )
+        quality_recorded_in = []
+    quality_check: dict[str, Any] = {
+        "id": "quality_gate",
+        "category": "quality",
+        "label": "Release quality gate",
+        "status": quality_status.value,
+        "summary": quality_summary,
+    }
+    if quality_recorded_in:
+        quality_check["recorded_in"] = quality_recorded_in
+    if quality_status is not EvidenceStatus.UNAVAILABLE:
+        quality_check["observations"] = {
+            "blocking_issues": blocking,
+            "advisory_findings": advisory,
         }
-    )
+        if gate is not None:
+            quality_check["observations"]["segments_evaluated"] = gate["evaluated_segments"]
+    checks.append(quality_check)
 
     counts = _counts(checks)
     overall = _overall_status(checks)

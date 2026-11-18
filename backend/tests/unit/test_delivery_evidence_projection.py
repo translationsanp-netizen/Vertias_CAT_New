@@ -46,6 +46,24 @@ def _block(report: dict[str, Any] | None, *, fmt: str = "docx", **kwargs: Any) -
     )
 
 
+def _qa_gate(
+    *,
+    segments: int = 12,
+    blocking: int = 0,
+    advisory: int = 0,
+    executed: bool = True,
+    source: str = "export_qa_gate",
+) -> dict[str, Any]:
+    """The export-time quality-gate record written next to the QA counters."""
+    return {
+        "executed": executed,
+        "source": source,
+        "evaluated_segments": segments,
+        "blocking_errors": blocking,
+        "advisory_warnings": advisory,
+    }
+
+
 def _check(block: dict[str, Any], check_id: str) -> dict[str, Any]:
     for check in block["checks"]:
         if check["id"] == check_id:
@@ -108,10 +126,12 @@ def test_empty_report_does_not_upgrade_to_passed() -> None:
 
 def test_unknown_only_report_still_yields_no_passed_check_from_that_field() -> None:
     block = _block({"some_future_exporter_flag": True}, fmt="docx")
-    # Only the quality check (derived from row counters) may pass; nothing invented.
+    # Nothing is invented from an unknown field, and the zero-valued QA counters are *not*
+    # evidence of a passed quality check, so this report earns no passed outcome at all.
     assert _check(block, "structure_validated")["status"] == "unavailable"
-    assert block["counts"]["passed"] == 1
-    assert [c["id"] for c in block["checks"] if c["status"] == "passed"] == ["quality_gate"]
+    assert _check(block, "quality_gate")["status"] == "unavailable"
+    assert block["counts"]["passed"] == 0
+    assert [c["id"] for c in block["checks"] if c["status"] == "passed"] == []
 
 
 # ── partial evidence ───────────────────────────────────────────────────────
@@ -200,17 +220,113 @@ def test_counts_are_presence_proof_not_pass_inference() -> None:
 
 
 def test_quality_counters_map_to_passed_warning_and_failed() -> None:
-    passed = _block({"valid": True})
+    # `passed` requires the export-time gate record, not merely zero counters.
+    passed = _block({"valid": True, "qa_gate": _qa_gate()})
     assert _check(passed, "quality_gate")["status"] == "passed"
+    assert _check(passed, "quality_gate")["recorded_in"] == ["qa_gate"]
+    assert _check(passed, "quality_gate")["observations"]["segments_evaluated"] == 12
+    assert passed["status"] == "passed"
 
-    warning = _block({"valid": True}, quality_warnings=3)
+    warning = _block({"valid": True, "qa_gate": _qa_gate(advisory=3)}, quality_warnings=3)
     assert _check(warning, "quality_gate")["status"] == "warning"
     assert _check(warning, "quality_gate")["observations"]["advisory_findings"] == 3
     assert warning["status"] == "warning"
 
-    failed = _block({"valid": True}, quality_errors=2)
+    failed = _block({"valid": True, "qa_gate": _qa_gate(blocking=2)}, quality_errors=2)
     assert _check(failed, "quality_gate")["status"] == "failed"
     assert failed["status"] == "failed"
+
+
+# ── quality evidence provenance (Phase 14 correction) ──────────────────────
+def test_zero_counters_without_gate_record_are_unavailable_not_passed() -> None:
+    """A hard-coded/absent zero error count is not evidence that QA was executed."""
+    block = _block({"some_future_flag": True}, quality_errors=0, quality_warnings=0)
+    quality = _check(block, "quality_gate")
+    assert quality["status"] == "unavailable"
+    assert "no quality-gate record" in quality["summary"]
+    # An unavailable check carries no provenance and no observations to misread.
+    assert "recorded_in" not in quality
+    assert "observations" not in quality
+    assert block["counts"]["passed"] == 0
+
+
+def test_missing_qa_execution_evidence_yields_unavailable() -> None:
+    for report in (
+        {"some_flag": True},
+        {"valid": True},
+        {"valid": True, "qa_gate": None},
+        {"qa_gate": "yes"},
+    ):
+        block = _block(report)
+        assert _check(block, "quality_gate")["status"] == "unavailable", report
+
+
+def test_malformed_or_unexecuted_gate_record_is_rejected() -> None:
+    unusable = [
+        _qa_gate(executed=False),
+        _qa_gate(source="some_other_source"),
+        _qa_gate(source=""),
+        {**_qa_gate(), "blocking_errors": "0"},
+        {**_qa_gate(), "advisory_warnings": -1},
+        {**_qa_gate(), "evaluated_segments": None},
+        {key: value for key, value in _qa_gate().items() if key != "blocking_errors"},
+        ["export_qa_gate"],
+    ]
+    for record in unusable:
+        block = _block({"valid": True, "qa_gate": record})
+        assert _check(block, "quality_gate")["status"] == "unavailable", record
+
+
+def test_gate_that_evaluated_no_segments_cannot_pass() -> None:
+    block = _block({"valid": True, "qa_gate": _qa_gate(segments=0)})
+    quality = _check(block, "quality_gate")
+    assert quality["status"] == "unavailable"
+    assert "evaluated no segments" in quality["summary"]
+
+
+def test_recorded_warning_stays_a_warning_without_gate_provenance() -> None:
+    block = _block({"valid": True}, quality_warnings=4)
+    quality = _check(block, "quality_gate")
+    assert quality["status"] == "warning"
+    assert quality["observations"] == {"blocking_issues": 0, "advisory_findings": 4}
+    assert quality["recorded_in"] == ["qa_errors_count", "qa_warnings_count"]
+
+
+def test_recorded_failure_stays_a_failure_without_gate_provenance() -> None:
+    block = _block({"valid": True}, quality_errors=2)
+    quality = _check(block, "quality_gate")
+    assert quality["status"] == "failed"
+    assert quality["observations"]["blocking_issues"] == 2
+
+
+def test_gate_record_never_downgrades_a_recorded_finding() -> None:
+    """Disagreement between the row counter and the gate record resolves to the worse claim."""
+    block = _block({"valid": True, "qa_gate": _qa_gate(blocking=0)}, quality_errors=3)
+    assert _check(block, "quality_gate")["status"] == "failed"
+    block = _block({"valid": True, "qa_gate": _qa_gate(advisory=0)}, quality_warnings=2)
+    assert _check(block, "quality_gate")["status"] == "warning"
+
+
+def test_gate_record_cannot_upgrade_a_zero_counter_to_failure() -> None:
+    """The gate record is a record of evaluation, not an extra source of findings."""
+    block = _block({"valid": True, "qa_gate": _qa_gate(blocking=0, advisory=0)}, quality_errors=0)
+    assert _check(block, "quality_gate")["status"] == "passed"
+
+
+def test_missing_quality_evidence_does_not_raise_the_overall_verdict() -> None:
+    with_gate = _block({"valid": True, "qa_gate": _qa_gate()})
+    without_gate = _block({"valid": True})
+    # The same delivery, minus the gate record: one fewer passed outcome, one more unavailable,
+    # same overall verdict. Missing evidence can only ever make the picture less complete.
+    assert with_gate["counts"]["passed"] == without_gate["counts"]["passed"] + 1
+    assert without_gate["counts"]["unavailable"] == with_gate["counts"]["unavailable"] + 1
+    assert without_gate["counts"]["failed"] == 0
+    assert without_gate["status"] == with_gate["status"] == "passed"
+    assert not [
+        check
+        for check in without_gate["checks"]
+        if check["id"] == "quality_gate" and check["status"] == "passed"
+    ]
 
 
 def test_warnings_outrank_passes_but_not_failures() -> None:
@@ -222,19 +338,18 @@ def test_warnings_outrank_passes_but_not_failures() -> None:
 def test_skipped_and_unavailable_checks_are_excluded_from_outcome_counts() -> None:
     block = _block({"catalog_structure_verified": False}, fmt="apple_strings")
     counts = block["counts"]
-    # Only the release quality gate produced an outcome; every format check was skipped or
-    # unavailable, and none of them was counted as passed or failed.
-    assert counts["passed"] == 1
+    # The quality gate produced no outcome either (no gate record), so a report that is all
+    # skipped/unavailable has an empty outcome set — and nothing is counted as passed.
+    assert counts["passed"] == 0
     assert counts["failed"] == 0
     assert counts["skipped"] >= 1
     assert counts["unavailable"] >= 1
     assert counts["total"] == sum(
         value for key, value in counts.items() if key != "total"
     )
-    assert block["status"] == "passed"  # earned only by the quality outcome
-    for check in block["checks"]:
-        if check["status"] in {"skipped", "unavailable"}:
-            assert check["id"] != "quality_gate"
+    # Nothing applicable was recorded, so the block reports no outcome at all.
+    assert block["status"] == "skipped"
+    assert block["counts"]["passed"] == 0
 
 
 def test_out_of_domain_checks_are_skipped_not_unavailable() -> None:
