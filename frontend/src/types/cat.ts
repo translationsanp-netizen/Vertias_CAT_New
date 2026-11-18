@@ -232,6 +232,9 @@ export type NativeDocumentFormat =
   | "html"
   | "xml"
   | "android_resources"
+  | "apple_strings"
+  | "apple_stringsdict"
+  | "xcstrings"
   | "md"
   | "json"
   | "pdf"
@@ -247,7 +250,7 @@ export type PdfExtractionMode = "auto" | "native" | "ocr" | "hybrid";
 export type PdfExtractionProvenance = "native" | "ocr" | "hybrid" | "unreadable";
 
 export const SUPPORTED_SOURCE_ACCEPT =
-  ".docx,.xlsx,.pptx,.html,.htm,.xml,.md,.markdown,.json,.pdf,.idml,.xlf,.xliff,.sdlxliff,.mqxliff,.mxliff,.txlf,.yaml,.yml,.po,.pot,.resx";
+  ".docx,.xlsx,.pptx,.html,.htm,.xml,.md,.markdown,.json,.pdf,.idml,.xlf,.xliff,.sdlxliff,.mqxliff,.mxliff,.txlf,.yaml,.yml,.po,.pot,.resx,.strings,.stringsdict,.xcstrings";
 
 export function resolveFormatExtension(
   format?: string | null,
@@ -270,6 +273,9 @@ export function resolveFormatExtension(
   if (cleanFmt === "html") return lowerName.endsWith(".htm") ? ".htm" : ".html";
   if (cleanFmt === "xml") return ".xml";
   if (cleanFmt === "android_resources") return ".xml";
+  if (cleanFmt === "apple_strings") return ".strings";
+  if (cleanFmt === "apple_stringsdict") return ".stringsdict";
+  if (cleanFmt === "xcstrings") return ".xcstrings";
   if (cleanFmt === "md") return lowerName.endsWith(".markdown") ? ".markdown" : ".md";
   if (cleanFmt === "json") return ".json";
   if (cleanFmt === "idml") return ".idml";
@@ -300,6 +306,9 @@ export function resolveFormatExtension(
     ".po",
     ".pot",
     ".resx",
+    ".strings",
+    ".stringsdict",
+    ".xcstrings",
     ".sdlxliff",
     ".mqxliff",
     ".mxliff",
@@ -328,6 +337,12 @@ export function formatExportFormatLabel(format: string): string {
       return "Native XML (.xml)";
     case "android_resources":
       return "Android Resources (.xml)";
+    case "apple_strings":
+      return "Apple Strings (.strings)";
+    case "apple_stringsdict":
+      return "Apple Stringsdict (.stringsdict)";
+    case "xcstrings":
+      return "Xcode String Catalog (.xcstrings)";
     case "md":
       return "Native Markdown (.md)";
     case "json":

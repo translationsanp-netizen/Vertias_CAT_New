@@ -5,16 +5,16 @@
 #
 # The chain is asserted against the *expected head revision* so a stale step name or a
 # migration that silently stops short can never be reported as verified. The live
-# PostgreSQL 16 equivalent (including the 0020/0021/0022/0023/0024/0025/0026/0027 downgrade guards) is
+# PostgreSQL 16 equivalent (including the 0020/0021/0022/0023/0024/0025/0026/0027/0028 downgrade guards) is
 # `backend/tests/postgres/test_postgresql16_security_and_migrations.py`, which the
-# "PostgreSQL 16 migration chain (0001 -> 0027_android_resources_format)" CI step runs and
+# "PostgreSQL 16 migration chain (0001 -> 0028_apple_localization_format)" CI step runs and
 # `scripts/verify_pg16_migrations.py` re-checks from its JUnit report (that checker requires
-# the 0020/0021/0022/0023/0024/0025/0026/0027 migration tests to be present, executed and passing).
-# Head here is 0027_android_resources_format (Android res/values delivery format).
+# the 0020/0021/0022/0023/0024/0025/0026/0027/0028 migration tests to be present, executed and passing).
+# Head here is 0028_apple_localization_format (Apple .strings/.stringsdict/.xcstrings).
 # ==============================================================================
 set -euo pipefail
 
-EXPECTED_HEAD="${EXPECTED_HEAD:-0027_android_resources_format}"
+EXPECTED_HEAD="${EXPECTED_HEAD:-0028_apple_localization_format}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_MIG_DIR="$(mktemp -d -t tmu-cat-mig-check-XXXXXX)"

@@ -1,6 +1,6 @@
 """Live PostgreSQL 16 Security, Authorization, Transaction, and Migration Suite (P0-A §6).
 
-Executes real SQL queries, Alembic migrations (`0001..0027`, head `0027_android_resources_format`),
+Executes real SQL queries, Alembic migrations (`0001..0028`, head `0028_apple_localization_format`),
 PostgreSQL CHECK / FK constraints, `SELECT ... FOR UPDATE` row-locking / rollback semantics,
 RBAC enforcement, correlated `EXISTS` assignment-isolation subqueries, cross-tenant FK /
 notification scoping, and `review-action` watermark invalidation + delivery immutability
@@ -164,7 +164,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     pg16_admin_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify Alembic 0001..0027 (head `0027_android_resources_format`) upgrade -> downgrade
+    """Verify Alembic 0001..0028 (head `0028_apple_localization_format`) upgrade -> downgrade
     base -> upgrade head and native PG16 constraints."""
     pg_url = _create_isolated_pg_database(pg16_admin_url, "p0a_mig")
     cfg = _alembic_cfg(pg_url, monkeypatch)
@@ -180,7 +180,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0027_android_resources_format"
+            assert rev == "0028_apple_localization_format"
 
             tables = set(inspect(conn).get_table_names())
             assert len(tables - {"alembic_version"}) == 46
@@ -272,7 +272,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0027_android_resources_format"
+            assert rev2 == "0028_apple_localization_format"
             assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 46
     finally:
         engine3.dispose()
@@ -5188,5 +5188,203 @@ def test_pg16_migration_0027_android_resources_constraint_and_downgrade_guard(
                 == "0027_android_resources_format"
             )
             assert "'android_resources'" in _constraint_def(conn)
+    finally:
+        engine.dispose()
+
+
+def test_pg16_migration_0028_apple_localization_constraint_and_downgrade_guard(
+    pg16_admin_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """0028 on live PG16: the three Apple format labels and the fail-closed downgrade guard.
+
+    Proves on a real PostgreSQL 16 server:
+    1. `0027_android_resources_format` does **not** accept `export_format='apple_strings'`,
+       `'apple_stringsdict'` or `'xcstrings'`, so those deliverables could only have been
+       mislabelled `xml`/`json` (the defect 0028 fixes: plural-category and variation
+       identity, Apple placeholder protection and the specialist capability matrix would all
+       be attributed to a generic workflow);
+    2. stepping to `0028_apple_localization_format` adds exactly those three values and every
+       earlier format — including `'android_resources'` from 0027 — survives the rewrite;
+    3. all three Apple delivery rows are accepted at 0028 while look-alike/unknown formats
+       are still rejected, and `processing_jobs.ck_jobs_type` was **not** touched (the Apple
+       filters reuse the generic `export_document` job type: no new job type, no schema
+       change);
+    4. downgrading `0028 -> 0027` while such a row exists fails closed and mutates nothing;
+    5. after the rows are gone the downgrade succeeds and the Apple values are rejected again
+       while `'android_resources'` (introduced by 0027) is still accepted;
+    6. re-upgrading restores the constraint (the chain remains reversible).
+
+    0028 adds **no table** and no column, so the schema fingerprint asserted by
+    `test_pg16_alembic_reversible_migrations_constraints_and_dialect` only changes in its
+    head revision.
+    """
+    pg_url = _create_isolated_pg_database(pg16_admin_url, "mig0028")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    settings = Settings(
+        database_url=pg_url,
+        storage_root=tmp_path / "storage_0028",
+        storage_backend="local",
+    )
+    apple_formats = ("apple_strings", "apple_stringsdict", "xcstrings")
+
+    def _constraint_def(conn: object, name: str = "ck_deliveries_format") -> str:
+        return str(
+            conn.execute(  # type: ignore[attr-defined]
+                text(
+                    "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                    "WHERE conname = :name"
+                ),
+                {"name": name},
+            ).scalar_one()
+        )
+
+    # 1. Stop at the revision immediately before the Apple localization migration.
+    command.upgrade(cfg, "0027_android_resources_format")
+    engine = create_engine(pg_url, future=True)
+    try:
+        with engine.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0027_android_resources_format"
+            )
+            constraint_def = _constraint_def(conn)
+            jobs_def = _constraint_def(conn, "ck_jobs_type")
+        for fmt in apple_formats:
+            assert f"'{fmt}'" not in constraint_def, (fmt, constraint_def)
+        assert "'android_resources'" in constraint_def and "'resx'" in constraint_def
+
+        with Session(engine) as session:
+            seeded = _seed_sdlxliff_delivery_graph(session, settings)
+        for fmt in apple_formats:
+            with pytest.raises(IntegrityError), Session(engine) as session:
+                session.execute(
+                    text("UPDATE export_deliveries SET export_format = :fmt WHERE id = :id"),
+                    {"fmt": fmt, "id": seeded["delivery_id"]},
+                )
+                session.commit()
+
+        # 2. Step to 0028 explicitly (not just `head`).
+        command.upgrade(cfg, "0028_apple_localization_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0028_apple_localization_format"
+            )
+            upgraded_def = _constraint_def(conn)
+            upgraded_jobs_def = _constraint_def(conn, "ck_jobs_type")
+        for fmt in apple_formats:
+            assert f"'{fmt}'" in upgraded_def, (fmt, upgraded_def)
+        for fmt in (
+            "docx",
+            "xlsx",
+            "pptx",
+            "html",
+            "xml",
+            "md",
+            "json",
+            "idml",
+            "yaml",
+            "po",
+            "pot",
+            "resx",
+            "pdf_translated_docx",
+            "xliff12",
+            "sdlxliff",
+            "xliff2",
+            "mqxliff",
+            "mxliff",
+            "txlf",
+            "xliff21",
+            "xliff22",
+            "android_resources",
+        ):
+            assert f"'{fmt}'" in upgraded_def, (fmt, upgraded_def)
+        # The Apple workflows reuse the existing export job type: no job-schema change.
+        assert upgraded_jobs_def == jobs_def
+
+        # 3. Every Apple format label is accepted; look-alikes and unknown values are not.
+        for fmt in apple_formats:
+            with Session(engine) as session:
+                session.execute(
+                    text("UPDATE export_deliveries SET export_format = :fmt WHERE id = :id"),
+                    {"fmt": fmt, "id": seeded["delivery_id"]},
+                )
+                session.commit()
+                stored = session.execute(
+                    text("SELECT export_format FROM export_deliveries WHERE id = :id"),
+                    {"id": seeded["delivery_id"]},
+                ).scalar_one()
+            assert stored == fmt
+        for unsupported in (
+            "apple_string",
+            "strings",
+            "stringsdict",
+            "xcstrings_v2",
+            "apple-localization",
+        ):
+            with pytest.raises(IntegrityError), Session(engine) as session:
+                session.execute(
+                    text("UPDATE export_deliveries SET export_format = :fmt WHERE id = :id"),
+                    {"fmt": unsupported, "id": seeded["delivery_id"]},
+                )
+                session.commit()
+
+        # 4. Downgrade must fail closed while any Apple delivery is recorded.
+        with Session(engine) as session:
+            session.execute(
+                text("UPDATE export_deliveries SET export_format = 'apple_strings' WHERE id = :id"),
+                {"id": seeded["delivery_id"]},
+            )
+            session.commit()
+        with pytest.raises(RuntimeError, match="Refusing to downgrade migration 0028"):
+            command.downgrade(cfg, "0027_android_resources_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0028_apple_localization_format"
+            )
+            assert "'xcstrings'" in _constraint_def(conn)
+            assert (
+                conn.execute(
+                    text("SELECT export_format FROM export_deliveries WHERE id = :id"),
+                    {"id": seeded["delivery_id"]},
+                ).scalar_one()
+                == "apple_strings"
+            )
+
+        # 5. Once no Apple delivery remains, the downgrade narrows the constraint cleanly.
+        with Session(engine) as session:
+            session.execute(
+                text("UPDATE export_deliveries SET export_format = 'xml' WHERE id = :id"),
+                {"id": seeded["delivery_id"]},
+            )
+            session.commit()
+        command.downgrade(cfg, "0027_android_resources_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0027_android_resources_format"
+            )
+            narrowed_def = _constraint_def(conn)
+        for fmt in apple_formats:
+            assert f"'{fmt}'" not in narrowed_def, (fmt, narrowed_def)
+        assert "'android_resources'" in narrowed_def
+        with pytest.raises(IntegrityError), Session(engine) as session:
+            session.execute(
+                text("UPDATE export_deliveries SET export_format = 'xcstrings' WHERE id = :id"),
+                {"id": seeded["delivery_id"]},
+            )
+            session.commit()
+
+        # 6. Re-upgrade restores Apple localization support.
+        command.upgrade(cfg, "0028_apple_localization_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0028_apple_localization_format"
+            )
+            assert "'xcstrings'" in _constraint_def(conn)
     finally:
         engine.dispose()

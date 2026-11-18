@@ -410,6 +410,68 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, dict[str, Any]] = {
             "Only values with Android resource evidence are classified as Android; other .xml files keep the generic XML workflow.",
         ],
     },
+    "apple_strings": {
+        "format": "apple_strings",
+        "support_status": "unsupported",
+        "supported": False,
+        "canonical_extension": ".strings",
+        "pdf_export_filter": None,
+        "adapter_id": None,
+        "fidelity_tier": None,
+        "fidelity_label": (
+            "Unsupported for Tier-2 Visual Rendering (Tier-1 Structural Apple .strings Preview Active)"
+        ),
+        "honest_explanation": (
+            "Apple .strings files are ordered key/value tables with no page geometry; "
+            "neither LibreOffice nor the render sidecar can draw them, and no page preview is "
+            "fabricated. Tier-1 Structural Preview shows keys, developer comments and "
+            "protected Foundation format placeholders."
+        ),
+        "security_notes": [
+            "Apple .strings files are read as OpenStep text with strict escape validation; unsupported or ambiguous encodings are refused instead of guessed.",
+        ],
+    },
+    "apple_stringsdict": {
+        "format": "apple_stringsdict",
+        "support_status": "unsupported",
+        "supported": False,
+        "canonical_extension": ".stringsdict",
+        "pdf_export_filter": None,
+        "adapter_id": None,
+        "fidelity_tier": None,
+        "fidelity_label": (
+            "Unsupported for Tier-2 Visual Rendering (Tier-1 Structural .stringsdict Preview Active)"
+        ),
+        "honest_explanation": (
+            "Apple .stringsdict files are XML property lists of plural-rule dictionaries "
+            "with no page geometry; no page preview is fabricated. Tier-1 Structural Preview "
+            "shows NSStringLocalizedFormatKey, every declared plural category and protected "
+            "%#@variable@ references."
+        ),
+        "security_notes": [
+            "Stringsdict files are parsed with the hardened XML boundary (no DTD loading, no entities, depth/size guards); non-plural variable dictionaries are preserved, never interpreted.",
+        ],
+    },
+    "xcstrings": {
+        "format": "xcstrings",
+        "support_status": "unsupported",
+        "supported": False,
+        "canonical_extension": ".xcstrings",
+        "pdf_export_filter": None,
+        "adapter_id": None,
+        "fidelity_tier": None,
+        "fidelity_label": (
+            "Unsupported for Tier-2 Visual Rendering (Tier-1 Structural String Catalog Preview Active)"
+        ),
+        "honest_explanation": (
+            "Xcode String Catalogs are JSON localization catalogs with no page geometry; "
+            "no page preview is fabricated. Tier-1 Structural Preview shows keys, "
+            "plural/device variations, localization states and comments exactly as declared."
+        ),
+        "security_notes": [
+            "String catalogs are parsed by a dedicated bounded JSON reader (duplicate-key detection, depth/node ceilings, strict escapes); unknown fields are preserved verbatim.",
+        ],
+    },
     "idml": {
         "format": "idml",
         "support_status": "unsupported",

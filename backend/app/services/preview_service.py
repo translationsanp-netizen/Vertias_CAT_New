@@ -291,6 +291,27 @@ def build_verified_document_preview(
             "translatable=\"false\" values and unsupported resource types are listed as "
             "preserved — there is no page rendering because Android has no page geometry."
         ),
+        "apple_strings": (
+            "Tier 1 — Verified Apple .strings Preview: Renders the ordered key/value table "
+            "with each key's developer comment and protected Foundation format specifiers "
+            "(%@, %1$d, %ld, %.2f, %%) from the SHA-256-verified string table. Apple "
+            "localization tables have no page layout; this structural view is the honest "
+            "preview."
+        ),
+        "apple_stringsdict": (
+            "Tier 1 — Verified Apple .stringsdict Preview: Renders each plural-rule entry as "
+            "NSStringLocalizedFormatKey plus its variable dictionaries and every declared "
+            "plural category (zero/one/two/few/many/other) as a separate unit, with "
+            "%#@variable@ references and Foundation specifiers protected. Non-plural "
+            "variable dictionaries are listed as preserved."
+        ),
+        "xcstrings": (
+            "Tier 1 — Verified Xcode String Catalog Preview: Renders every catalog key with "
+            "its source-language value, plural and device variations, localization state, "
+            "developer comment and extraction state from the SHA-256-verified .xcstrings "
+            "file. Variations are never flattened into one string and states are shown "
+            "exactly as declared."
+        ),
         "idml": (
             "Tier 1 — Verified InDesign IDML Story Preview: Renders story/paragraph/character-style "
             "runs, hyperlink anchors, table cells, and protected fields from the SHA-256-verified "
