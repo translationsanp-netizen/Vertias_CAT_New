@@ -23,6 +23,7 @@ from lxml import etree
 from app.config import Settings
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.filters.docx.constants import CT_NS, PKG_REL_NS
+from app.filters.office_evidence import verify_placeholder_integrity
 from app.security.archive_guard import safe_xml_fromstring
 
 
@@ -44,11 +45,20 @@ def validate_reconstructed_opc_package(
     expected_snippets_by_part: dict[str, list[str]],
     text_element_tags: tuple[str, ...],
     settings: Settings,
+    placeholder_texts_by_part: dict[str, set[str]] | None = None,
 ) -> dict[str, Any]:
+    """Validate a reconstructed SpreadsheetML/PresentationML package.
+
+    ``placeholder_texts_by_part`` maps an archive part to the placeholder texts the export
+    re-inserted there. It is optional so existing callers keep their exact behaviour; when it is
+    supplied (even as an empty mapping) the placeholder-integrity check genuinely runs and its
+    outcome is recorded instead of being reported as unavailable.
+    """
     errors: list[str] = []
     checked_xml_parts = 0
     checked_relationships = 0
     verified_byte_identical = 0
+    verified_snippets = 0
 
     try:
         zf = zipfile.ZipFile(io.BytesIO(package_bytes), "r")
@@ -141,10 +151,14 @@ def validate_reconstructed_opc_package(
                 if (not tag_set or el.tag in tag_set)
             )
             for snip in snippets:
-                if snip and snip not in part_text:
+                if not snip:
+                    continue
+                if snip not in part_text:
                     errors.append(
                         f"Expected translated text snippet '{snip[:24]}' missing from reconstructed part '{part_name}'."
                     )
+                else:
+                    verified_snippets += 1
 
     if errors:
         raise CatDomainError(
@@ -155,12 +169,40 @@ def validate_reconstructed_opc_package(
             diagnostics={"validation_errors": errors},
         )
 
-    return {
+    report: dict[str, Any] = {
         "valid": True,
         "format": format_label,
+        # ZIP CRC scan (``testzip``) completed with no corrupt member.
+        "archive_integrity_verified": True,
+        # No original entry was dropped, and no entry appeared beyond the parts the exporter
+        # declared it would create (e.g. a sharedStrings.xml for an inline-only workbook).
+        "structure_inventory_equal": True,
+        # Every internal OPC relationship Target resolves to an entry in the package.
+        "relationship_targets_verified": True,
+        # Every part has a [Content_Types].xml Default or Override.
+        "content_types_verified": True,
         "checked_entries": len(exported_names),
         "checked_xml_parts": checked_xml_parts,
         "checked_relationships": checked_relationships,
         "verified_byte_identical_parts": verified_byte_identical,
+        # Count of expected target snippets found in the reconstructed parts; zero is a valid,
+        # recorded result (zero-change export) and the key's presence proves the check ran.
+        "verified_targets": verified_snippets,
         "modified_parts": sorted(allowed_modified_parts),
     }
+    if checked_xml_parts > 0:
+        report["reparse_ok"] = True
+    report["untouched_bytes_verified"] = True
+    if placeholder_texts_by_part is not None:
+        intact, checked_placeholders = verify_placeholder_integrity(package_bytes, placeholder_texts_by_part)
+        if not intact:
+            raise CatDomainError(
+                DiagnosticErrorCode.EXPORT_PACKAGE_VALIDATION_FAILED,
+                f"Reconstructed {format_label} dropped or altered a protected placeholder slot.",
+                stage=ProcessingStage.PACKAGE_VALIDATE,
+                http_status=500,
+            )
+        report["placeholders_intact"] = True
+        # Zero is a recorded result: the package carried no protected inline placeholders.
+        report["verified_placeholders"] = checked_placeholders
+    return report

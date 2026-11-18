@@ -33,6 +33,11 @@ from app.domain.tags import (
 from app.filters.base import DocumentExportSummary, NodeExportInput, has_any_translated_segment
 from app.filters.detector import FORMAT_MEDIA_TYPES
 from app.filters.docx.constants import XML
+from app.filters.office_evidence import (
+    assert_source_unchanged,
+    capture_source_fingerprint,
+    collect_placeholder_texts,
+)
 from app.filters.opc_validator import validate_reconstructed_opc_package
 from app.filters.xlsx.parser import S, S_NS
 from app.security.archive_guard import safe_xml_fromstring
@@ -221,6 +226,8 @@ def reconstruct_xlsx_package(
     settings: Settings,
 ) -> DocumentExportSummary:
     """Reconstruct a translated `.xlsx` workbook deterministically and validate its OPC package."""
+    # Fingerprint the pinned source so the export can attest it was never modified in place.
+    source_fingerprint = capture_source_fingerprint(archive_path)
     with zipfile.ZipFile(archive_path, "r") as zin:
         orig_infos = zin.infolist()
         original_parts: dict[str, bytes] = {
@@ -238,9 +245,15 @@ def reconstruct_xlsx_package(
             original_parts=original_parts,
             allowed_modified_parts=set(),
             expected_snippets_by_part={},
+            # Zero-change export: nothing is re-inserted, so the check trivially holds. Recorded
+            # as a verified zero rather than left out, so the delivery does not report
+            # "not recorded" merely because the file needed no changes.
+            placeholder_texts_by_part={},
             text_element_tags=(S + "t", S + "v"),
             settings=settings,
         )
+        assert_source_unchanged(source_fingerprint, archive_path, format_label=".xlsx")
+        validation["source_sha256_unchanged"] = True
         return DocumentExportSummary(
             output_bytes=raw_bytes,
             export_format="xlsx",
@@ -283,11 +296,16 @@ def reconstruct_xlsx_package(
 
     target_is_rtl = is_rtl_locale(target_locale)
     modified_worksheets: set[str] = set()
+    # Placeholder texts re-inserted per part, so the validator can prove they survived.
+    placeholder_texts_by_part: dict[str, set[str]] = {}
 
     for nd in translated_nodes:
         loc = nd.locator_json or {}
         kind = str(loc.get("kind") or "xlsx_cell")
         tag_reg_raw = loc.get("tag_registry") or {}
+        placeholder_texts_by_part.setdefault(nd.part_name, set()).update(
+            collect_placeholder_texts(tag_reg_raw)
+        )
         base_rpr_xml = loc.get("base_rpr_xml")
         full_tagged, _ = _reconstruct_full_tagged_string(nd)
 
@@ -456,7 +474,11 @@ def reconstruct_xlsx_package(
         expected_snippets_by_part=expected_snippets,
         text_element_tags=(S + "t", S + "v"),
         settings=settings,
+        placeholder_texts_by_part=placeholder_texts_by_part,
     )
+
+    assert_source_unchanged(source_fingerprint, archive_path, format_label=".xlsx")
+    validation["source_sha256_unchanged"] = True
 
     return DocumentExportSummary(
         output_bytes=out_bytes,

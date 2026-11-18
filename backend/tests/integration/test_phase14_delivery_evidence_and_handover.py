@@ -518,7 +518,13 @@ def test_displayed_evidence_matches_persisted_export_validation(tmp_path: Path) 
 
 
 def test_unrecorded_checks_are_never_reported_as_passed(tmp_path: Path) -> None:
-    """docx records structure + QA only; every other check must be skipped or unavailable."""
+    """Only checks the DOCX exporter really recorded may be passed; the rest must stay open.
+
+    Phase 15 extended what the DOCX exporter records (source immutability, translated-target
+    counts, re-inserted placeholders), so those three checks now legitimately report ``passed``
+    for a translated deliverable. Anything the exporter still does not record must remain
+    ``unavailable`` with no claimed field — that is the invariant this test protects.
+    """
     client, ctx = _build_delivered_package(tmp_path, "phase14_unrecorded.db")
     try:
         evidence = client.get(
@@ -531,8 +537,11 @@ def test_unrecorded_checks_are_never_reported_as_passed(tmp_path: Path) -> None:
         for check_id in (
             "source_unchanged",
             "translation_applied",
-            "deterministic_output",
+            "placeholders_verified",
         ):
+            assert by_id[check_id]["status"] == "passed", check_id
+            assert by_id[check_id]["recorded_in"], check_id
+        for check_id in ("deterministic_output",):
             assert by_id[check_id]["status"] == "unavailable", check_id
             assert "recorded_in" not in by_id[check_id]
         for check_id in (

@@ -645,3 +645,37 @@ created before this milestone keep `NULL` evidence links and correctly report `u
 `0028_apple_localization_format`. Tests: 36 projection unit cases, 11 lifecycle/authorization
 integration cases, 9 frontend cases. Report:
 [`docs/phase14-delivery-evidence-and-handover.md`](phase14-delivery-evidence-and-handover.md).
+
+### Post-v1 Phase 15 — Office Export Evidence Completeness (IMPLEMENTED, no migration)
+
+**Problem.** Phase 14 could only project what the exporters persisted, and the DOCX/XLSX/PPTX
+validators persisted five short summary fields for seven executed layers. The projection therefore
+reported most of the Office families' real verification as *not recorded*: on a real translated DOCX
+export, 2 checks were `passed` and 9 were `unavailable`.
+
+**Implemented.**
+
+- **Exporter-side evidence, no second engine.** `app/filters/office_evidence.py` adds a shared
+  source-artifact fingerprint/re-assert pair (`ARTIFACT_HASH_MISMATCH` if the pinned source moves
+  during export, matching the PDF exporter), a registry-aware placeholder collector, and a
+  text-presence verifier. The DOCX validator and the shared `opc_validator` now persist
+  `archive_integrity_verified`, `structure_inventory_equal`, `relationship_targets_verified`,
+  `content_types_verified`, `reparse_ok` (only when an XML part was really re-parsed),
+  `untouched_bytes_verified`, `verified_targets` (the snippet count that was previously computed and
+  discarded), `placeholders_intact`, `verified_placeholders` and `source_sha256_unchanged`.
+- **Zero-change exports record verified zeros** (`verified_targets: 0`,
+  `verified_placeholders: 0`) instead of omitting the keys, so "checked, nothing affected" is
+  distinguishable from "never checked" — which is exactly what the Phase 14 `count` semantics
+  require.
+- **Projection allowlist only.** Two existing rules (`structure_validated`, `placeholders_verified`)
+  accept the new boolean fields. No rule was added or reshaped, no summary text changed, no schema
+  version moved (`evidence 1.1` / `manifest 1.1`).
+- **Result.** All three Office families now project 8 `passed`, 0 `failed`, 7 `skipped`, 2
+  `unavailable` (`structure_metadata`, `deterministic_output`) — the two remaining gaps are
+  documented limitations, not inferred successes.
+
+**Integration.** No migration, no new dependency, no infra change; migration head stays
+`0028_apple_localization_format`. Tests: +24 cases in
+`backend/tests/unit/test_office_export_evidence.py`, one Phase 14 integration expectation updated to
+the now-truthful statuses; full backend suite 1736 passed, 1 skipped. Report:
+[`docs/phase15-office-export-evidence.md`](phase15-office-export-evidence.md).

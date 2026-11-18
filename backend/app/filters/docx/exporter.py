@@ -34,6 +34,11 @@ from app.domain.tags import (
 )
 from app.filters.docx.constants import W, XML
 from app.filters.docx.validator import validate_reconstructed_docx
+from app.filters.office_evidence import (
+    assert_source_unchanged,
+    capture_source_fingerprint,
+    collect_placeholder_texts,
+)
 from app.security.archive_guard import safe_xml_fromstring
 
 # Canonical ECMA-376 Part 1 child element sequences for Word desktop schema validity
@@ -398,10 +403,13 @@ def reconstruct_docx_package(
 ) -> DocxExportSummary:
     """Rebuild a translated .docx package deterministically and validate it thoroughly."""
     rtl_target = is_rtl_locale(target_locale)
+    # Fingerprint the pinned source so the export can attest it was never modified in place.
+    source_fingerprint = capture_source_fingerprint(source_docx_path)
 
     # Group nodes by part_name, filtering to parts that actually contain >=1 edited segment
     nodes_by_part: dict[str, list[NodeExportInput]] = {}
     expected_plain_snippets_by_part: dict[str, list[str]] = {}
+    placeholder_texts_by_part: dict[str, set[str]] = {}
 
     for nd in nodes_for_export:
         ordered_segs = sorted(nd.segments, key=lambda x: x[0])
@@ -460,6 +468,11 @@ def reconstruct_docx_package(
                     ordered_segs = sorted(nd.segments, key=lambda x: x[0])
                     glues: list[str] = nd.locator_json.get("inter_segment_glues") or [""] * len(ordered_segs)
                     para_registry: dict[str, dict[str, Any]] = nd.locator_json.get("paragraph_tag_registry") or {}
+                    # Record the placeholders this paragraph protects so the validator can prove
+                    # they survived reconstruction instead of assuming it.
+                    placeholder_texts_by_part.setdefault(part_name, set()).update(
+                        collect_placeholder_texts(para_registry)
+                    )
                     blueprint: dict[str, Any] = nd.locator_json.get("paragraph_blueprint") or {}
                     base_rpr_xml: str = blueprint.get("base_rpr_xml") or ""
 
@@ -561,7 +574,13 @@ def reconstruct_docx_package(
         allowed_modified_parts=modified_parts,
         expected_snippets_by_part=expected_plain_snippets_by_part,
         settings=settings,
+        placeholder_texts_by_part=placeholder_texts_by_part,
     )
+    # Verify the source artifact *after* reconstruction, so the checked window is the whole
+    # export. Raises rather than recording a False: a mutated source invalidates every other
+    # claim in this report.
+    assert_source_unchanged(source_fingerprint, source_docx_path, format_label=".docx")
+    validation_report["source_sha256_unchanged"] = True
 
     return DocxExportSummary(
         docx_bytes=docx_bytes,
