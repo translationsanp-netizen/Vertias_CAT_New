@@ -30,6 +30,7 @@ from app.db.models import (
     ensure_utc,
     utcnow,
 )
+from app.domain.delivery_evidence import QA_GATE_KEY, QA_GATE_SOURCE
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.domain.identifiers import is_rtl_locale
 from app.domain.lifecycle import (
@@ -1312,7 +1313,21 @@ def export_document_native(
         lifecycle_state="stored",
     )
 
+    # Quality counters are *findings counts*, derived from the persisted QA state of exactly the
+    # segments this export wrote (`blocking_segments` is empty — the gate above is what empties
+    # it). They are recorded together with an explicit gate record, because a count of zero on
+    # its own cannot distinguish "evaluated, nothing found" from "never evaluated", and a client
+    # reading only the counters would be entitled to assume the stronger claim.
     open_warnings_total = sum(s.qa_warning_count for s in segments)
+    blocking_errors_total = len(blocking_segments)
+    export_validation_report = dict(summary.validation_report)
+    export_validation_report[QA_GATE_KEY] = {
+        "executed": True,
+        "source": QA_GATE_SOURCE,
+        "evaluated_segments": len(segments),
+        "blocking_errors": blocking_errors_total,
+        "advisory_warnings": open_warnings_total,
+    }
     delivery = ExportDelivery(
         organisation_id=actor.organisation_id,
         project_id=sfv.project_id,
@@ -1324,9 +1339,9 @@ def export_document_native(
         sha256=export_artifact.sha256,
         size_bytes=len(summary.output_bytes),
         exported_by=actor.user_id,
-        qa_errors_count=0,
+        qa_errors_count=blocking_errors_total,
         qa_warnings_count=open_warnings_total,
-        validation_json=summary.validation_report,
+        validation_json=export_validation_report,
         notes=notes.strip(),
     )
     session.add(delivery)
@@ -1448,6 +1463,8 @@ def export_document_xliff_package(
         media_type="application/xliff+xml",
         lifecycle_state="stored",
     )
+    blocking_errors_total = sum(1 for s in segments if s.has_blocking_qa)
+    warning_total = sum(s.qa_warning_count for s in segments)
     delivery = ExportDelivery(
         organisation_id=actor.organisation_id,
         project_id=sfv.project_id,
@@ -1459,9 +1476,19 @@ def export_document_xliff_package(
         sha256=art.sha256,
         size_bytes=len(xliff_bytes),
         exported_by=actor.user_id,
-        qa_errors_count=sum(1 for s in segments if s.has_blocking_qa),
-        qa_warnings_count=sum(s.qa_warning_count for s in segments),
-        validation_json={"valid": True, "format": "OASIS XLIFF 1.2"},
+        qa_errors_count=blocking_errors_total,
+        qa_warnings_count=warning_total,
+        validation_json={
+            "valid": True,
+            "format": "OASIS XLIFF 1.2",
+            QA_GATE_KEY: {
+                "executed": True,
+                "source": QA_GATE_SOURCE,
+                "evaluated_segments": len(segments),
+                "blocking_errors": blocking_errors_total,
+                "advisory_warnings": warning_total,
+            },
+        },
     )
     session.add(delivery)
     record_audit_event(

@@ -49,6 +49,15 @@ from app.db.models import (
     ensure_utc,
     utcnow,
 )
+from app.domain.delivery_evidence import (
+    EVIDENCE_NOTES,
+    EVIDENCE_SCHEMA_VERSION,
+    MANIFEST_SCHEMA_VERSION,
+    build_assembly_check,
+    build_document_evidence,
+    build_package_check,
+    summarize,
+)
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.domain.lifecycle import (
     compute_document_content_sha256,
@@ -120,6 +129,44 @@ def _load_users_by_id(session: Session, user_ids: set[str]) -> dict[str, User]:
         u.id: u
         for u in session.scalars(select(User).where(User.id.in_(clean_ids))).all()
     }
+
+
+def _load_export_deliveries_for_items(
+    session: Session,
+    *,
+    organisation_id: str,
+    items: list[DeliveryPackageItem],
+) -> dict[str, ExportDelivery]:
+    """Load the persisted export validation rows linked to a package's items (tenant-scoped)."""
+    ids = {it.export_delivery_id for it in items if it.export_delivery_id}
+    if not ids:
+        return {}
+    return {
+        row.id: row
+        for row in session.scalars(
+            select(ExportDelivery).where(
+                ExportDelivery.id.in_(ids),
+                ExportDelivery.organisation_id == organisation_id,
+            )
+        ).all()
+    }
+
+
+def _document_evidence_block(
+    item: DeliveryPackageItem,
+    export_rows: dict[str, ExportDelivery],
+) -> dict[str, Any]:
+    """Evidence block for one packaged deliverable, derived only from the persisted row."""
+    row = export_rows.get(item.export_delivery_id or "")
+    return build_document_evidence(
+        validation_report=row.validation_json if row is not None else None,
+        quality_errors=row.qa_errors_count if row is not None else 0,
+        quality_warnings=row.qa_warnings_count if row is not None else 0,
+        recorded_at=row.created_at if row is not None else None,
+        export_format=row.export_format if row is not None else item.file_format,
+        file_format=item.file_format,
+        has_linked_export=row is not None,
+    )
 
 
 def _next_delivery_reference(session: Session, organisation_id: str, now_ts: datetime) -> str:
@@ -410,6 +457,43 @@ def _render_manifest_readme_text(manifest: dict[str, Any]) -> str:
             lines.append(
                 f"{idx}. {s_item['filename']} ({s_item['size_bytes']} bytes, SHA-256: {s_item['sha256']})"
             )
+
+    evidence = manifest.get("evidence_summary") or {}
+    if evidence:
+        lines.extend(["", "Verification Evidence:", "----------------------"])
+        lines.append(
+            f"Manifest schema    : {manifest.get('schema_version')} "
+            f"(evidence schema {evidence.get('schema_version')})"
+        )
+        lines.append(
+            f"Overall status     : {str(evidence.get('overall_status') or 'unavailable').upper()}"
+        )
+        lines.append(
+            f"Documents validated: {evidence.get('documents_with_evidence', 0)} of "
+            f"{evidence.get('documents_total', 0)}"
+        )
+        for idx, doc_entry in enumerate(manifest.get("documents", []), start=1):
+            block = doc_entry.get("validation_evidence") or {}
+            counts = block.get("counts") or {}
+            if not block.get("available"):
+                lines.append(
+                    f"{idx}. {doc_entry['deliverable_filename']}: "
+                    "no validation evidence recorded."
+                )
+                continue
+            lines.append(
+                f"{idx}. {doc_entry['deliverable_filename']}: "
+                f"{str(block.get('status') or 'unavailable').upper()} "
+                f"({counts.get('passed', 0)} verified, {counts.get('warning', 0)} warning, "
+                f"{counts.get('failed', 0)} failed, {counts.get('skipped', 0)} not applicable, "
+                f"{counts.get('unavailable', 0)} not recorded)"
+            )
+        lines.append("")
+        lines.append(
+            "Checks that are not applicable to a file type, and checks the exporter did not "
+            "record, are listed separately in delivery_manifest.json -> documents[] -> "
+            "validation_evidence. They are never reported as passed."
+        )
     lines.append("")
     return "\n".join(lines)
 
@@ -433,6 +517,10 @@ def _assemble_streaming_delivery_zip_and_manifest(
             select(Artifact).where(Artifact.id.in_({it.artifact_id for it in items}))
         ).all()
     }
+
+    export_rows = _load_export_deliveries_for_items(
+        session, organisation_id=pkg.organisation_id, items=items
+    )
 
     doc_entries: list[dict[str, Any]] = []
     supporting_entries: list[dict[str, Any]] = []
@@ -462,6 +550,7 @@ def _assemble_streaming_delivery_zip_and_manifest(
                         "approved_by": it.approved_by_name,
                         "approved_at": _iso(it.approved_at),
                     },
+                    "validation_evidence": _document_evidence_block(it, export_rows),
                 }
             )
         else:
@@ -476,8 +565,21 @@ def _assemble_streaming_delivery_zip_and_manifest(
                 }
             )
 
+    package_checks = [
+        build_assembly_check(
+            deliverable_count=sum(1 for it in items if it.item_kind == "deliverable"),
+            verified_artifacts=len(artifacts_by_id),
+        )
+    ]
+    evidence_summary: dict[str, Any] = {
+        "schema_version": EVIDENCE_SCHEMA_VERSION,
+        **summarize(documents=doc_entries, package_checks=package_checks),
+        "checks": package_checks,
+        "notes": list(EVIDENCE_NOTES),
+    }
+
     manifest: dict[str, Any] = {
-        "schema_version": "1.0",
+        "schema_version": MANIFEST_SCHEMA_VERSION,
         "delivery_ref": pkg.delivery_ref,
         "revision_number": pkg.revision_number,
         "supersedes_delivery_ref": supersedes_ref,
@@ -508,6 +610,8 @@ def _assemble_streaming_delivery_zip_and_manifest(
         },
         "documents": doc_entries,
         "supporting_files": supporting_entries,
+        # Additive since schema 1.1: schema-1.0 consumers ignore unknown members.
+        "evidence_summary": evidence_summary,
     }
 
     manifest_bytes = json.dumps(manifest, indent=2, ensure_ascii=False).encode("utf-8")
@@ -870,6 +974,14 @@ def create_delivery_package(
                 store=store,
             )
             xlf_member = _disambiguate_archive_filename(used_archive_names, xliff_art.original_filename)
+            # The interchange export records its own ExportDelivery row; link it so the client
+            # evidence surface can report the sidecar's verification instead of "unavailable".
+            xliff_delivery_row = session.scalar(
+                select(ExportDelivery).where(
+                    ExportDelivery.artifact_id == xliff_art.id,
+                    ExportDelivery.organisation_id == actor.organisation_id,
+                )
+            )
             xliff_item = DeliveryPackageItem(
                 organisation_id=actor.organisation_id,
                 package_id=pkg.id,
@@ -878,7 +990,9 @@ def create_delivery_package(
                 document_id=doc.id,
                 source_file_version_id=sfv.id,
                 approval_decision_id=dec_row.id,
-                export_delivery_id=None,
+                export_delivery_id=(
+                    xliff_delivery_row.id if xliff_delivery_row is not None else None
+                ),
                 artifact_id=xliff_art.id,
                 logical_filename=sfv.logical_filename,
                 deliverable_filename=xliff_art.original_filename,
@@ -2495,6 +2609,11 @@ def _serialize_client_handover_package(
         "acknowledgement_note": pkg.acknowledgement_note,
         "revised_at": _iso(pkg.revised_at),
         "can_acknowledge": bool(can_acknowledge and pkg.status == "delivered"),
+        "manifest_schema_version": str((pkg.manifest_json or {}).get("schema_version") or "1.0"),
+        "evidence_available": bool((pkg.manifest_json or {}).get("evidence_summary")),
+        "evidence_url": (
+            f"/api/v1/handover/deliveries/{pkg.id}/evidence" if download_released else None
+        ),
         "deliverables": [
             {
                 "id": it.id,
@@ -2732,6 +2851,101 @@ def get_client_handover_delivery_detail(
         can_acknowledge=can_ack,
         include_timeline=True,
     )
+
+
+def get_client_handover_delivery_evidence(
+    session: Session,
+    *,
+    package_id: str,
+    actor: ActorContext,
+) -> dict[str, Any]:
+    """Read-only, client-authorized verification evidence for one delivered package.
+
+    Evidence is projected from the persisted export validation rows at request time, so it works
+    identically for schema-1.0 and schema-1.1 packages and always matches what was recorded (it
+    is never recomputed from the current document state, and a client can never edit it).
+    """
+    require_roles(actor, {"client", "admin", "pm"}, "inspect delivery verification evidence")
+    pkg = session.scalar(
+        select(DeliveryPackage)
+        .where(
+            DeliveryPackage.id == package_id,
+            DeliveryPackage.organisation_id == actor.organisation_id,
+        )
+        .options(selectinload(DeliveryPackage.items))
+    )
+    if pkg is None or pkg.status not in {"ready", "delivered", "acknowledged", "revised"}:
+        raise CatDomainError(
+            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+            "Handover delivery package not found.",
+            http_status=404,
+        )
+    if not is_client_authorized_for_package(session, actor=actor, pkg=pkg):
+        raise CatDomainError(
+            DiagnosticErrorCode.AUTHORIZATION_DENIED,
+            "You do not have access to this project's delivery packages.",
+            http_status=403,
+        )
+
+    proj = session.get(Project, pkg.project_id)
+    items = sorted(
+        (it for it in pkg.items if it.item_kind in {"deliverable", "xliff"}),
+        key=lambda it: it.logical_filename,
+    )
+    export_rows = _load_export_deliveries_for_items(
+        session, organisation_id=pkg.organisation_id, items=items
+    )
+
+    documents: list[dict[str, Any]] = []
+    for it in items:
+        documents.append(
+            {
+                "deliverable_id": it.id,
+                "document_name": it.logical_filename,
+                "deliverable_filename": it.deliverable_filename,
+                "file_format": it.file_format,
+                "source_locale": it.source_locale,
+                "target_locale": it.target_locale,
+                "sha256": it.sha256,
+                "size_bytes": it.size_bytes,
+                "approved_revision_no": it.approved_revision_no,
+                "evidence": _document_evidence_block(it, export_rows),
+            }
+        )
+
+    package_checks = [
+        build_package_check(
+            package_sha256=pkg.package_sha256,
+            package_size_bytes=pkg.package_size_bytes,
+            deliverable_count=sum(1 for it in items if it.item_kind == "deliverable"),
+        )
+    ]
+    summary = summarize(documents=documents, package_checks=package_checks)
+
+    return {
+        "delivery_ref": pkg.delivery_ref,
+        "revision_number": pkg.revision_number,
+        "title": pkg.title,
+        "status": pkg.status,
+        "project_name": proj.name if proj is not None else "Project",
+        "source_locale": pkg.source_locale,
+        "target_locale": pkg.target_locale,
+        "delivered_at": _iso(pkg.delivered_at),
+        "acknowledged_at": _iso(pkg.acknowledged_at),
+        "manifest_schema_version": str((pkg.manifest_json or {}).get("schema_version") or "1.0"),
+        "evidence_schema_version": EVIDENCE_SCHEMA_VERSION,
+        "overall_status": summary["overall_status"],
+        "summary": summary,
+        "package": {
+            "filename": pkg.package_filename or None,
+            "sha256": pkg.package_sha256 or None,
+            "size_bytes": pkg.package_size_bytes,
+            "checks": package_checks,
+        },
+        "documents": documents,
+        "notes": list(EVIDENCE_NOTES),
+        "read_only": True,
+    }
 
 
 def list_project_client_access(

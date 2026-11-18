@@ -115,6 +115,33 @@ Two invariants hold for every format and are enforced centrally rather than per 
 Full matrix, evidence, defect register and known limitations:
 [`docs/format-ecosystem-consolidation-audit.md`](format-ecosystem-consolidation-audit.md).
 
+### 2.2 Delivery evidence — one projection, three surfaces
+
+The exporters' verification results are persisted per export in
+`export_deliveries.validation_json` (per-family vocabulary: flags, counters, conditional checks and
+plain export properties are mixed together). Phase 14 adds exactly one reader,
+`domain/delivery_evidence.py`, and no second validation engine:
+
+`export_deliveries.validation_json` → **projection** (allowlisted fields → 18 checks × 8 categories,
+five-state outcomes) → {`manifest.documents[].validation_evidence` + `evidence_summary` (schema 1.1),
+`GET /api/v1/handover/deliveries/{id}/evidence`, client handover evidence panel}.
+
+Invariants:
+
+1. **Absence is never success.** A field the exporter did not record yields `unavailable`, not
+   `passed`; a check that cannot apply to the format yields `skipped` with a reason. Neither can lift
+   a document or a package to `passed`.
+2. **One reader, one truth.** The manifest, the API and the UI all render the same projection of the
+   same persisted row, so a client cannot be told something the database does not say. Evidence is
+   read at request time and never recomputed from current document state.
+3. **Allowlist, not pass-through.** Only named fields are read, through type-checked sanitizers; no
+   segment text, part path, internal identifier, free-form note or raw report member can be exposed.
+4. **Additive compatibility.** Manifest 1.1 only adds members; stored 1.0 manifests are served
+   verbatim and still gain live evidence through the read path.
+
+Design, provenance rules, field-semantics table and limitations:
+[`docs/phase14-delivery-evidence-and-handover.md`](phase14-delivery-evidence-and-handover.md).
+
 ---
 
 ## 3. Data Model & Persistence Design (`Directive §9`, `Report §28`)

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
   BarChart3,
   CheckCircle2,
   Clock,
@@ -11,6 +12,7 @@ import {
   GitBranch,
   History,
   Lock,
+  MinusCircle,
   Package,
   Paperclip,
   Plus,
@@ -19,6 +21,7 @@ import {
   Search,
   Send,
   ShieldCheck,
+  ShieldQuestion,
   X,
 } from "lucide-react";
 import { api } from "../api/client";
@@ -26,11 +29,15 @@ import { isOrgManagerRole } from "../types/cat";
 import type {
   ClientHandoverListResponse,
   ClientHandoverPackageDto,
+  DeliveryEvidenceBlock,
+  DeliveryEvidenceCheck,
+  DeliveryEvidenceResponse,
   DeliveryOperationsReportResponse,
   DeliveryPackageDto,
   DeliveryPackageStatus,
   DocumentLifecycleResponse,
   DocumentSummary,
+  EvidenceStatus,
   ProjectClientAccessResponse,
   ProjectDetail,
   ProjectSummary,
@@ -2194,6 +2201,347 @@ export const DeliveryManagementView: React.FC<{ currentRole: UserRole }> = ({ cu
 };
 
 /* ═══════════════════════════════════════════════════════════════════════════
+   PHASE 14 — DELIVERY VERIFICATION EVIDENCE (read-only, sanitized)
+   Nothing here is derived in the browser: every status comes from the persisted
+   export validation record, and "not recorded" is never rendered as success.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+export function formatEvidenceStatusLabel(status: EvidenceStatus | string): string {
+  switch (status) {
+    case "passed":
+      return "Verified";
+    case "failed":
+      return "Failed";
+    case "warning":
+      return "Advisory";
+    case "skipped":
+      return "Not applicable";
+    case "unavailable":
+      return "Not recorded";
+    default:
+      return "Unknown";
+  }
+}
+
+export function evidenceStatusBadgeClass(status: EvidenceStatus | string): string {
+  switch (status) {
+    case "passed":
+      return "badge badge-success";
+    case "failed":
+      return "badge badge-danger";
+    case "warning":
+      return "badge badge-warning";
+    case "skipped":
+      return "badge";
+    case "unavailable":
+      return "badge";
+    default:
+      return "badge";
+  }
+}
+
+const EvidenceStatusIcon: React.FC<{ status: EvidenceStatus | string }> = ({ status }) => {
+  switch (status) {
+    case "passed":
+      return <CheckCircle2 size={13} style={{ color: "var(--success, #059669)" }} aria-hidden />;
+    case "failed":
+      return <AlertCircle size={13} style={{ color: "var(--danger, #dc2626)" }} aria-hidden />;
+    case "warning":
+      return <AlertTriangle size={13} style={{ color: "var(--warning, #b45309)" }} aria-hidden />;
+    case "skipped":
+      return <MinusCircle size={13} style={{ color: "var(--text-muted)" }} aria-hidden />;
+    default:
+      return <ShieldQuestion size={13} style={{ color: "var(--text-muted)" }} aria-hidden />;
+  }
+};
+
+/** Plain-language explanation shown under the headline; never implies more than was recorded. */
+export function describeEvidenceOverall(status: EvidenceStatus | string): string {
+  switch (status) {
+    case "passed":
+      return "All checks recorded for this delivery were satisfied. Checks the export pipeline did not record are listed separately and are not counted as passed.";
+    case "warning":
+      return "All blocking checks were satisfied. Some advisory quality findings were open when the deliverable was produced; review them below.";
+    case "failed":
+      return "A recorded check did not pass. Contact your project manager before accepting this delivery.";
+    case "skipped":
+      return "No verification check applies to the deliverables in this package.";
+    default:
+      return "No verification evidence was recorded for this delivery. This does not mean the delivery failed — it means the platform cannot certify the checks for it.";
+  }
+}
+
+const EvidenceCheckRow: React.FC<{ check: DeliveryEvidenceCheck }> = ({ check }) => (
+  <li
+    data-testid={`evidence-check-${check.id}`}
+    data-status={check.status}
+    style={{
+      display: "flex",
+      gap: 8,
+      alignItems: "flex-start",
+      padding: "6px 0",
+      borderBottom: "1px solid var(--border-color)",
+    }}
+  >
+    <span style={{ marginTop: 2 }}>
+      <EvidenceStatusIcon status={check.status} />
+    </span>
+    <span style={{ flex: 1, minWidth: 0 }}>
+      <span style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        <strong style={{ fontSize: 12.5 }}>{check.label}</strong>
+        <span className={evidenceStatusBadgeClass(check.status)}>
+          {formatEvidenceStatusLabel(check.status)}
+        </span>
+      </span>
+      <span style={{ display: "block", fontSize: 11.5, color: "var(--text-secondary)" }}>
+        {check.summary}
+      </span>
+    </span>
+  </li>
+);
+
+const EvidenceDocumentBlock: React.FC<{ document: DeliveryEvidenceResponse["documents"][number] }> = ({
+  document,
+}) => {
+  const evidence: DeliveryEvidenceBlock = document.evidence;
+  const performed = evidence.checks.filter(
+    (check) => check.status !== "skipped" && check.status !== "unavailable"
+  );
+  const notPerformed = evidence.checks.filter(
+    (check) => check.status === "skipped" || check.status === "unavailable"
+  );
+
+  return (
+    <div
+      data-testid={`evidence-document-${document.deliverable_id}`}
+      style={{ border: "1px solid var(--border-color)", borderRadius: 6, padding: 12 }}
+    >
+      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        <strong style={{ fontSize: 13 }}>{document.deliverable_filename}</strong>
+        <span className="badge badge-blue">{document.file_format.toUpperCase()}</span>
+        <span className={evidenceStatusBadgeClass(evidence.status)}>
+          {formatEvidenceStatusLabel(evidence.status)}
+        </span>
+        <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+          {document.source_locale} → {document.target_locale} · Rev r{document.approved_revision_no}
+        </span>
+      </div>
+
+      {!evidence.available ? (
+        <div
+          data-testid="evidence-unavailable"
+          style={{ marginTop: 8, fontSize: 12, color: "var(--text-secondary)" }}
+        >
+          <ShieldQuestion size={13} aria-hidden /> {evidence.reason || "No verification evidence is available for this deliverable."}
+        </div>
+      ) : (
+        <>
+          <div style={{ marginTop: 6, fontSize: 11.5, color: "var(--text-secondary)" }}>
+            {evidence.counts.passed} verified · {evidence.counts.warning} advisory ·{" "}
+            {evidence.counts.failed} failed · {evidence.counts.skipped} not applicable ·{" "}
+            {evidence.counts.unavailable} not recorded
+            {evidence.provenance?.recorded_at ? (
+              <>
+                {" "}
+                · recorded {formatShortDateTime(evidence.provenance.recorded_at)}
+              </>
+            ) : null}
+          </div>
+
+          {performed.length > 0 && (
+            <ul
+              aria-label={`Recorded checks for ${document.deliverable_filename}`}
+              style={{ listStyle: "none", margin: "8px 0 0", padding: 0 }}
+            >
+              {performed.map((check) => (
+                <EvidenceCheckRow key={check.id} check={check} />
+              ))}
+            </ul>
+          )}
+
+          {notPerformed.length > 0 && (
+            <details style={{ marginTop: 8 }}>
+              <summary style={{ fontSize: 12, cursor: "pointer", color: "var(--text-secondary)" }}>
+                Checks not performed for this file type ({notPerformed.length})
+              </summary>
+              <ul
+                aria-label={`Checks not performed for ${document.deliverable_filename}`}
+                style={{ listStyle: "none", margin: "6px 0 0", padding: 0 }}
+              >
+                {notPerformed.map((check) => (
+                  <EvidenceCheckRow key={check.id} check={check} />
+                ))}
+              </ul>
+            </details>
+          )}
+        </>
+      )}
+    </div>
+  );
+};
+
+export const DeliveryEvidencePanel: React.FC<{
+  packageId: string;
+  /** Timestamp of the delivery, shown next to the manifest version. */
+  deliveredAt?: string | null;
+  /** Manifest version advertised by the handover detail (works for pre-1.1 packages). */
+  manifestSchemaVersion?: string;
+  /** False when the stored manifest predates schema 1.1. */
+  evidenceAvailable?: boolean | null;
+}> = ({ packageId, deliveredAt, manifestSchemaVersion, evidenceAvailable }) => {
+  const [evidence, setEvidence] = useState<DeliveryEvidenceResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    api
+      .getClientHandoverDeliveryEvidence(packageId)
+      .then((payload) => {
+        if (cancelled) return;
+        // Defensive shape check: never render a half-valid payload as evidence.
+        if (!payload || !Array.isArray((payload as DeliveryEvidenceResponse).documents)) {
+          setError("Verification evidence is unavailable for this delivery.");
+          setEvidence(null);
+          return;
+        }
+        setEvidence(payload);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setEvidence(null);
+        setError(
+          err instanceof Error
+            ? err.message
+            : "Verification evidence could not be loaded for this delivery."
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [packageId]);
+
+  const overall = evidence?.overall_status ?? "unavailable";
+  const schemaVersion = evidence?.manifest_schema_version ?? manifestSchemaVersion ?? "1.0";
+
+  return (
+    <section
+      data-testid="delivery-evidence-panel"
+      aria-labelledby="delivery-evidence-heading"
+      style={{
+        border: "1px solid var(--border-color)",
+        borderRadius: 8,
+        padding: 14,
+        display: "flex",
+        flexDirection: "column",
+        gap: 10,
+      }}
+    >
+      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        <ShieldCheck size={15} aria-hidden />
+        <h3 id="delivery-evidence-heading" style={{ fontSize: 13, fontWeight: 700, margin: 0 }}>
+          Verification &amp; Integrity Evidence
+        </h3>
+        <span
+          data-testid="evidence-overall-status"
+          data-status={overall}
+          className={evidenceStatusBadgeClass(overall)}
+        >
+          <EvidenceStatusIcon status={overall} /> {formatEvidenceStatusLabel(overall)}
+        </span>
+      </div>
+
+      <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+        Manifest schema {schemaVersion} · Evidence schema{" "}
+        {evidence?.evidence_schema_version ?? "—"} · Delivered{" "}
+        {formatShortDateTime(evidence?.delivered_at || deliveredAt || null)}
+      </div>
+
+      {loading && (
+        <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+          Loading verification evidence…
+        </div>
+      )}
+
+      {!loading && error && (
+        <div
+          data-testid="evidence-error"
+          className="banner banner-info"
+          style={{ margin: 0, alignItems: "flex-start" }}
+        >
+          <ShieldQuestion size={15} aria-hidden />
+          <div>
+            <strong>Verification evidence not available.</strong> {error}
+          </div>
+        </div>
+      )}
+
+      {!loading && !error && evidence && (
+        <>
+          <p
+            data-testid="evidence-overall-description"
+            style={{ margin: 0, fontSize: 12, color: "var(--text-secondary)" }}
+          >
+            {describeEvidenceOverall(evidence.overall_status)}
+          </p>
+
+          {evidenceAvailable === false && (
+            <div className="banner banner-info" style={{ margin: 0 }}>
+              <ShieldQuestion size={15} aria-hidden />
+              <div>
+                This package predates manifest schema 1.1, so its stored manifest has no evidence
+                summary. The evidence below is read from the delivery&apos;s recorded export
+                validation.
+              </div>
+            </div>
+          )}
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {evidence.documents.map((document) => (
+              <EvidenceDocumentBlock key={document.deliverable_id} document={document} />
+            ))}
+          </div>
+
+          <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+            {evidence.summary.documents_with_evidence} of {evidence.summary.documents_total}{" "}
+            deliverable(s) carry recorded evidence ·{" "}
+            {evidence.package.checks.map((check) => (
+              <span key={check.id} data-testid={`evidence-package-${check.id}`}>
+                {check.label}: {formatEvidenceStatusLabel(check.status)}.{" "}
+              </span>
+            ))}
+          </div>
+
+          {evidence.notes.length > 0 && (
+            <ul
+              aria-label="Evidence notes"
+              style={{
+                margin: 0,
+                paddingLeft: 16,
+                fontSize: 11,
+                color: "var(--text-muted)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 2,
+              }}
+            >
+              {evidence.notes.map((note) => (
+                <li key={note}>{note}</li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+    </section>
+  );
+};
+
+/* ═══════════════════════════════════════════════════════════════════════════
    DEDICATED CLIENT HANDOVER WORKSPACE (/handover)
    Strictly sanitized client experience — zero internal notes/comments/discussions
    ═══════════════════════════════════════════════════════════════════════════ */
@@ -2585,6 +2933,14 @@ export const ClientHandoverView: React.FC<{
                     <div style={{ whiteSpace: "pre-wrap" }}>{selected.delivery_notes}</div>
                   </div>
                 )}
+
+                {/* Phase 14 — Verification & Integrity Evidence (read-only) */}
+                <DeliveryEvidencePanel
+                  packageId={selected.id}
+                  deliveredAt={selected.delivered_at || selected.ready_at}
+                  manifestSchemaVersion={selected.manifest_schema_version}
+                  evidenceAvailable={selected.evidence_available}
+                />
 
                 {/* Deliverables Table */}
                 <div>

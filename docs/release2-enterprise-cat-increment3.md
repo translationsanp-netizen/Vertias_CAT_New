@@ -46,3 +46,54 @@
 | `GET /api/v1/documents/{document_id}/lifecycle` | Coherent 7-stage lifecycle status, revision watermarks, and audit trail |
 | `POST /api/v1/documents/{document_id}/reopen-revision` | Controlled post-delivery revision reopening (`in_translation`) |
 | `GET /api/v1/reports/deliveries` | Batched delivery operations, handover progress, and turnaround reporting |
+| `GET /api/v1/handover/deliveries/{package_id}/evidence` | **Phase 14.** Read-only, sanitized verification evidence for one authorized delivery package |
+
+---
+
+## 3. Delivery manifest schema
+
+The manifest is written twice — `delivery_manifest.json` inside the archive and the same document
+served by `GET /api/v1/delivery-packages/{package_id}/manifest` — and persisted on
+`delivery_packages.manifest_json`. It is immutable once the package leaves `prepared`/`ready`.
+
+### 3.1 Version 1.0 (historical)
+
+Members: `schema_version` (`"1.0"`), `delivery_ref`, `revision_number`, `supersedes_delivery_ref`,
+`package_timestamp`, `organisation_name`, `project{id,name,client_name,domain,source_locale,target_locale}`,
+`prepared_by{display_name}`, `recipient{name,email,organisation}`, `delivery_notes`,
+`summary{document_count,deliverable_files_count,supporting_files_count,total_words}`,
+`documents[]`, `supporting_files[]`.
+
+Manifests stored by packages created before Phase 14 keep `schema_version: "1.0"` and are served
+verbatim; they are never re-versioned on read.
+
+### 3.2 Version 1.1 (current)
+
+Adds two members and changes nothing else:
+
+* `documents[].validation_evidence` — sanitized evidence for that deliverable, derived from the
+  linked `export_deliveries.validation_json` row: `evidence_schema_version`, `status`
+  (`passed`/`failed`/`warning`/`skipped`/`unavailable`), `available`, `reason_code`, `reason`,
+  `counts{total,passed,failed,warning,skipped,unavailable}`, `categories[]`, `checks[]` (each with
+  `id`, `category`, `label`, `status`, `summary`, optional `recorded_in`, optional `observations`),
+  `characteristics` (sanitized export properties) and `provenance{source,recorded_at,export_format}`.
+* `evidence_summary` — `schema_version`, `overall_status`, `documents_total`,
+  `documents_with_evidence`, `documents_without_evidence`, aggregated `counts`, package-level
+  `checks[]` (the archive re-verification) and `notes[]`.
+
+`DELIVERY_SUMMARY.txt` gains a matching "Verification Evidence" section.
+
+**Truth rules (normative):** a check that the export pipeline did not record is `unavailable` and
+carries no `recorded_in`; a check that cannot apply to the format is `skipped` with a reason; neither
+is ever counted as `passed`, and neither can lift a document or package to `passed`. No source or
+target text, internal part path, identifier or raw report member is ever included.
+
+**Quality evidence is a special case.** The `quality_gate` check is derived from the QA counters on
+the export row plus the `qa_gate` record the exporter writes when it computes them. A zero counter
+alone is *not* a pass — it is equally consistent with "evaluated, nothing found" and "never
+evaluated" — so the check passes only when that record validates and covered at least one segment.
+Recorded positive counts still report `warning` (advisory findings) or `failed` (blocking findings)
+on their own.
+
+Full specification, examples, provenance rules and the field-semantics table:
+[`docs/phase14-delivery-evidence-and-handover.md`](phase14-delivery-evidence-and-handover.md).

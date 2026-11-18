@@ -1681,6 +1681,12 @@ export interface ClientHandoverPackageDto {
   acknowledgement_note: string;
   revised_at: string | null;
   can_acknowledge: boolean;
+  /** Schema version of the stored delivery manifest ("1.0" for pre-Phase-14 packages). */
+  manifest_schema_version?: string;
+  /** True when the stored manifest carries a schema-1.1 evidence summary. */
+  evidence_available?: boolean;
+  /** Read-only evidence endpoint, or null while the package is not yet released. */
+  evidence_url?: string | null;
   deliverables: ClientHandoverDeliverableDto[];
   supporting_files: ClientHandoverSupportingFileDto[];
   timeline?: Array<{
@@ -1690,6 +1696,100 @@ export interface ClientHandoverPackageDto {
     summary: string;
     created_at: string | null;
   }>;
+}
+
+/* ── Phase 14: delivery verification evidence (read-only, sanitized) ─────── */
+
+export type EvidenceStatus = "passed" | "failed" | "warning" | "skipped" | "unavailable";
+
+export interface DeliveryEvidenceCheck {
+  id: string;
+  category: string;
+  label: string;
+  status: EvidenceStatus;
+  summary: string;
+  /** Persisted fields this check was derived from (absent when nothing was recorded). */
+  recorded_in?: string[];
+  observations?: Record<string, unknown>;
+}
+
+export interface DeliveryEvidenceCategory {
+  id: string;
+  label: string;
+  description: string;
+  status: EvidenceStatus;
+  checks: string[];
+  counts: DeliveryEvidenceCounts;
+}
+
+export interface DeliveryEvidenceCounts {
+  total: number;
+  passed: number;
+  failed: number;
+  warning: number;
+  skipped: number;
+  unavailable: number;
+}
+
+export interface DeliveryEvidenceBlock {
+  evidence_schema_version: string;
+  status: EvidenceStatus;
+  available: boolean;
+  reason_code: string | null;
+  reason: string | null;
+  counts: DeliveryEvidenceCounts;
+  categories: DeliveryEvidenceCategory[];
+  checks: DeliveryEvidenceCheck[];
+  characteristics: Record<string, unknown>;
+  provenance?: {
+    source: string;
+    recorded_at: string | null;
+    export_format?: string | null;
+  };
+}
+
+export interface DeliveryEvidenceDocument {
+  deliverable_id: string;
+  document_name: string;
+  deliverable_filename: string;
+  file_format: string;
+  source_locale: string;
+  target_locale: string;
+  sha256: string;
+  size_bytes: number;
+  approved_revision_no: number;
+  evidence: DeliveryEvidenceBlock;
+}
+
+export interface DeliveryEvidenceResponse {
+  delivery_ref: string;
+  revision_number: number;
+  title: string;
+  status: DeliveryPackageStatus;
+  project_name: string;
+  source_locale: string;
+  target_locale: string;
+  delivered_at: string | null;
+  acknowledged_at: string | null;
+  manifest_schema_version: string;
+  evidence_schema_version: string;
+  overall_status: EvidenceStatus;
+  summary: DeliveryEvidenceCounts & {
+    evidence_schema_version: string;
+    overall_status: EvidenceStatus;
+    documents_total: number;
+    documents_with_evidence: number;
+    documents_without_evidence: number;
+  };
+  package: {
+    filename: string | null;
+    sha256: string | null;
+    size_bytes: number;
+    checks: DeliveryEvidenceCheck[];
+  };
+  documents: DeliveryEvidenceDocument[];
+  notes: string[];
+  read_only: boolean;
 }
 
 export interface ClientHandoverListResponse {
