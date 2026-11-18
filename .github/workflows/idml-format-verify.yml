@@ -44,7 +44,7 @@ jobs:
           cd backend && ./.venv/bin/pytest -q \
             tests/integration/test_phase3_visual_rendering_sidecar.py
 
-      - name: Verify reversible migration chain (0027_android_resources_format head)
+      - name: Verify reversible migration chain (0028_apple_localization_format head)
         env:
-          EXPECTED_HEAD: "0027_android_resources_format"
+          EXPECTED_HEAD: "0028_apple_localization_format"
         run: ./scripts/verify_migrations.sh

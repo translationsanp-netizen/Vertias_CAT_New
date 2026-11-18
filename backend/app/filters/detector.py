@@ -85,6 +85,12 @@ SUPPORTED_DOCUMENT_FORMATS: tuple[str, ...] = (
     # Android `res/values` resource files keep the `.xml` extension and are distinguished
     # from generic/localization XML by *structural evidence*, never by the extension.
     "android_resources",
+    # Apple localization resources: three distinct grammars (OpenStep `.strings`, XML
+    # property-list `.stringsdict`, JSON String Catalog `.xcstrings`). Registered as
+    # separate format keys so delivery labels and capability reporting stay honest.
+    "apple_strings",
+    "apple_stringsdict",
+    "xcstrings",
     "sdlxliff",
     "mqxliff",
     "mxliff",
@@ -112,6 +118,11 @@ FORMAT_MEDIA_TYPES: dict[str, str] = {
     # Android values files are plain XML; no registered media type exists for the
     # resource-table shape, so the informative vendor type is used for deliveries.
     "android_resources": "application/x-android-resources+xml; charset=utf-8",
+    # Apple `.strings` files are usually UTF-16 on disk; deliveries are always written back
+    # in the uploaded codec, so the charset parameter describes the canonical UTF-8 form.
+    "apple_strings": "text/x-apple-strings; charset=utf-8",
+    "apple_stringsdict": "application/x-apple-plist+xml; charset=utf-8",
+    "xcstrings": "application/x-xcode-string-catalog+json; charset=utf-8",
     "sdlxliff": "application/x-sdlxliff+xml; charset=utf-8",
     # memoQ bilingual exports are OASIS XLIFF 1.2 documents with a vendor namespace; the
     # format key keeps them explicitly separate from plain XLIFF 1.2.
@@ -150,6 +161,9 @@ FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
     "pot": ".pot",
     "resx": ".resx",
     "android_resources": ".xml",
+    "apple_strings": ".strings",
+    "apple_stringsdict": ".stringsdict",
+    "xcstrings": ".xcstrings",
     "sdlxliff": ".sdlxliff",
     "mqxliff": ".mqxliff",
     "mxliff": ".mxliff",
@@ -178,10 +192,26 @@ EXTENSION_TO_FORMAT: dict[str, str] = {
     ".po": "po",
     ".pot": "pot",
     ".resx": "resx",
+    # Apple localization resources. The extension only proposes a candidate dialect; each
+    # Apple branch validates the *structure* before the format is accepted.
+    ".strings": "apple_strings",
+    ".stringsdict": "apple_stringsdict",
+    ".xcstrings": "xcstrings",
     ".sdlxliff": "sdlxliff",
     ".mqxliff": "mqxliff",
     ".mxliff": "mxliff",
     ".txlf": "txlf",
+}
+
+# Apple localization dialect keys and their delivery metadata (the values live in
+# FORMAT_MEDIA_TYPES / FORMAT_CANONICAL_EXTENSIONS so the rest of the system sees one map).
+_APPLE_EXTENSION_FORMATS: frozenset[str] = frozenset(
+    {"apple_strings", "apple_stringsdict", "xcstrings"}
+)
+_APPLE_FILTER_IDS: dict[str, str] = {
+    "apple_strings": "apple-strings-v1",
+    "apple_stringsdict": "apple-stringsdict-v1",
+    "xcstrings": "apple-xcstrings-v1",
 }
 
 # Vendor bilingual extensions that VeritasCAT recognises but deliberately does not import.
@@ -210,7 +240,9 @@ class DetectedDocumentPackage:
     entry_names: list[str]
     part_inventory: list[dict[str, Any]]
     package_warnings: list[dict[str, Any]]
-    media_type: str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    media_type: str = (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    )
     canonical_extension: str = ".docx"
 
 
@@ -276,7 +308,11 @@ def _inspect_opc_content_types_and_inventory(
                 continue
             pname = info.filename
             p_ext = pname.rsplit(".", 1)[-1].lower() if "." in pname else ""
-            resolved_ctype = override_types.get(pname) or default_types.get(p_ext) or "OOXML Package Part"
+            resolved_ctype = (
+                override_types.get(pname)
+                or default_types.get(p_ext)
+                or "OOXML Package Part"
+            )
             is_translatable_part = (
                 pname
                 in {
@@ -286,11 +322,17 @@ def _inspect_opc_content_types_and_inventory(
                     "word/comments.xml",
                     "xl/sharedStrings.xml",
                 }
-                or (pname.startswith(("word/header", "word/footer")) and pname.endswith(".xml"))
+                or (
+                    pname.startswith(("word/header", "word/footer"))
+                    and pname.endswith(".xml")
+                )
                 or (pname.startswith("xl/worksheets/sheet") and pname.endswith(".xml"))
                 or (pname.startswith("xl/comments") and pname.endswith(".xml"))
                 or (pname.startswith("ppt/slides/slide") and pname.endswith(".xml"))
-                or (pname.startswith("ppt/notesSlides/notesSlide") and pname.endswith(".xml"))
+                or (
+                    pname.startswith("ppt/notesSlides/notesSlide")
+                    and pname.endswith(".xml")
+                )
             )
             part_inventory.append(
                 {
@@ -301,7 +343,9 @@ def _inspect_opc_content_types_and_inventory(
                     "translatable": is_translatable_part,
                 }
             )
-            if pname.startswith(("word/charts/", "xl/charts/", "ppt/charts/")) and pname.endswith(".xml"):
+            if pname.startswith(
+                ("word/charts/", "xl/charts/", "ppt/charts/")
+            ) and pname.endswith(".xml"):
                 warnings.append(
                     {
                         "code": "UNTRANSLATED_EMBEDDED_CHART",
@@ -312,7 +356,9 @@ def _inspect_opc_content_types_and_inventory(
                         ),
                     }
                 )
-            elif pname.startswith(("word/diagrams/", "xl/diagrams/", "ppt/diagrams/")) and pname.endswith(".xml"):
+            elif pname.startswith(
+                ("word/diagrams/", "xl/diagrams/", "ppt/diagrams/")
+            ) and pname.endswith(".xml"):
                 warnings.append(
                     {
                         "code": "UNTRANSLATED_SMARTART_DIAGRAM",
@@ -326,7 +372,9 @@ def _inspect_opc_content_types_and_inventory(
     return part_inventory, warnings
 
 
-def detect_and_validate_docx(archive_path: Path, filename: str, settings: Settings) -> DetectedDocxPackage:
+def detect_and_validate_docx(
+    archive_path: Path, filename: str, settings: Settings
+) -> DetectedDocxPackage:
     """Validate archive safety and OPC structure for a Word .docx package."""
     entry_names = validate_zip_archive_safety(archive_path, filename, settings)
     name_set = set(entry_names)
@@ -370,7 +418,9 @@ def detect_and_validate_docx(archive_path: Path, filename: str, settings: Settin
     )
 
 
-def detect_and_validate_xlsx(archive_path: Path, filename: str, settings: Settings) -> DetectedDocumentPackage:
+def detect_and_validate_xlsx(
+    archive_path: Path, filename: str, settings: Settings
+) -> DetectedDocumentPackage:
     """Validate archive safety and OPC structure for an Excel .xlsx workbook."""
     entry_names = validate_ooxml_zip_archive_safety(archive_path, filename, settings)
     name_set = set(entry_names)
@@ -414,7 +464,9 @@ def detect_and_validate_xlsx(archive_path: Path, filename: str, settings: Settin
     )
 
 
-def detect_and_validate_pptx(archive_path: Path, filename: str, settings: Settings) -> DetectedDocumentPackage:
+def detect_and_validate_pptx(
+    archive_path: Path, filename: str, settings: Settings
+) -> DetectedDocumentPackage:
     """Validate archive safety and OPC structure for a PowerPoint .pptx presentation."""
     entry_names = validate_ooxml_zip_archive_safety(archive_path, filename, settings)
     name_set = set(entry_names)
@@ -456,7 +508,6 @@ def detect_and_validate_pptx(archive_path: Path, filename: str, settings: Settin
         media_type=FORMAT_MEDIA_TYPES["pptx"],
         canonical_extension=".pptx",
     )
-
 
 
 def _detect_mqxliff_package(
@@ -586,7 +637,14 @@ def _looks_like_android_resources_root(raw: bytes) -> bool:
         if declaration_end == -1:
             return False
         text = text[declaration_end + 2 :].lstrip()
-    return text.startswith(b"<resources") and text[10:11] in {b" ", b"\t", b"\r", b"\n", b">", b"/"}
+    return text.startswith(b"<resources") and text[10:11] in {
+        b" ",
+        b"\t",
+        b"\r",
+        b"\n",
+        b">",
+        b"/",
+    }
 
 
 def _android_typed_parse_failure(
@@ -663,7 +721,11 @@ def detect_and_validate_document(
                 f"Uploaded '{filename}' has extension '{ext or '(none)'}', but its binary header is '%PDF-'.",
                 stage=ProcessingStage.FORMAT_DETECT,
                 recovery_hint="Rename the file with a '.pdf' extension before uploading.",
-                diagnostics={"filename": filename, "extension": ext, "detected_signature": "pdf"},
+                diagnostics={
+                    "filename": filename,
+                    "extension": ext,
+                    "detected_signature": "pdf",
+                },
             )
         vendor_hint = VENDOR_DIALECT_EXTENSION_HINTS.get(ext)
         if vendor_hint is not None:
@@ -686,7 +748,7 @@ def detect_and_validate_document(
             recovery_hint=(
                 "Supported formats: .docx, .xlsx, .pptx, .html, .xml, .md, .json, .pdf, "
                 ".idml, .xlf, .xliff, .sdlxliff, .mqxliff, .mxliff, .txlf, .yml, .yaml, .po, "
-                ".pot, and .resx."
+                ".pot, .resx, .strings, .stringsdict, and .xcstrings."
             ),
             diagnostics={
                 "filename": filename,
@@ -702,7 +764,11 @@ def detect_and_validate_document(
             f"Uploaded '{filename}' has a '{ext}' extension, but its binary header is '%PDF-'.",
             stage=ProcessingStage.FORMAT_DETECT,
             recovery_hint="Rename the file with a '.pdf' extension before uploading.",
-            diagnostics={"filename": filename, "extension": ext, "detected_signature": "pdf"},
+            diagnostics={
+                "filename": filename,
+                "extension": ext,
+                "detected_signature": "pdf",
+            },
         )
     if fmt == "pdf":
         from app.security.pdf_guard import PDF_MEDIA_TYPE, validate_pdf_document_safety
@@ -717,7 +783,9 @@ def detect_and_validate_document(
                 "rotation_deg": p.rotation_deg,
                 "image_count": p.image_count,
                 "size_bytes": pdf_summary.file_size_bytes if p.page_number == 1 else 0,
-                "compress_size": pdf_summary.file_size_bytes if p.page_number == 1 else 0,
+                "compress_size": pdf_summary.file_size_bytes
+                if p.page_number == 1
+                else 0,
                 "content_type": PDF_MEDIA_TYPE,
                 "translatable": True,
             }
@@ -1072,7 +1140,10 @@ def detect_and_validate_document(
                 f"'{_local(xliff_root.tag) or '(none)'}', not 'xliff'.",
                 stage=ProcessingStage.INTERCHANGE_PARSE,
                 recovery_hint="Export a genuine OASIS XLIFF 1.2 document and upload again.",
-                diagnostics={"filename": filename, "root_element": _local(xliff_root.tag)},
+                diagnostics={
+                    "filename": filename,
+                    "root_element": _local(xliff_root.tag),
+                },
             )
         # Exact OASIS namespace required (prefix-agnostic: `x:xliff` with the
         # correct URI is accepted; missing/foreign namespaces fail closed).
@@ -1168,7 +1239,7 @@ def detect_and_validate_document(
                 recovery_hint=(
                     'Declare xmlns="urn:oasis:names:tc:xliff:document:1.2" on the root '
                     "element (any prefix such as `x:` is accepted). A plain "
-                    "<xliff version=\"1.2\"> without the namespace is not valid XLIFF 1.2."
+                    '<xliff version="1.2"> without the namespace is not valid XLIFF 1.2.'
                 ),
                 diagnostics={
                     "filename": filename,
@@ -1309,6 +1380,34 @@ def detect_and_validate_document(
             canonical_extension=FORMAT_CANONICAL_EXTENSIONS["resx"],
         )
 
+    # Apple localization resources. The extension is only a candidate: each dialect's own
+    # hardened reader must accept the *structure* before the format is claimed, so a
+    # `.strings` that is really an XML plist, a `.stringsdict` that is not a property list or
+    # a `.xcstrings` that is generic JSON is refused with a format-specific diagnostic.
+    if fmt in _APPLE_EXTENSION_FORMATS:
+        from app.filters.apple_localization.document import validate_apple_document
+
+        raw = file_path.read_bytes()
+        validate_apple_document(raw, filename, fmt=fmt, settings=settings)
+        return DetectedDocumentPackage(
+            detected_format=fmt,
+            filter_id=_APPLE_FILTER_IDS[fmt],
+            filter_version="1.0.0",
+            entry_names=[filename],
+            part_inventory=[
+                {
+                    "part_name": filename,
+                    "size_bytes": len(raw),
+                    "compress_size": len(raw),
+                    "content_type": FORMAT_MEDIA_TYPES[fmt],
+                    "translatable": True,
+                }
+            ],
+            package_warnings=[],
+            media_type=FORMAT_MEDIA_TYPES[fmt],
+            canonical_extension=FORMAT_CANONICAL_EXTENSIONS[fmt],
+        )
+
     # Text-based native formats: html, xml, md, json
     _text, _had_bom, raw = validate_utf8_text_document_safety(
         file_path,
@@ -1317,6 +1416,34 @@ def detect_and_validate_document(
         check_html_dtd=(fmt == "html"),
     )
     if fmt == "xml":
+        # A `.stringsdict` renamed to `.xml` is still a stringsdict: `NSStringLocalizedFormatKey`
+        # in a property list is unambiguous structural evidence.
+        from app.filters.apple_localization.document import apple_stringsdict_evidence
+
+        if apple_stringsdict_evidence(raw):
+            from app.filters.apple_localization.document import validate_apple_document
+
+            validate_apple_document(
+                raw, filename, fmt="apple_stringsdict", settings=settings
+            )
+            return DetectedDocumentPackage(
+                detected_format="apple_stringsdict",
+                filter_id="apple-stringsdict-v1",
+                filter_version="1.0.0",
+                entry_names=[filename],
+                part_inventory=[
+                    {
+                        "part_name": filename,
+                        "size_bytes": len(raw),
+                        "compress_size": len(raw),
+                        "content_type": FORMAT_MEDIA_TYPES["apple_stringsdict"],
+                        "translatable": True,
+                    }
+                ],
+                package_warnings=[],
+                media_type=FORMAT_MEDIA_TYPES["apple_stringsdict"],
+                canonical_extension=FORMAT_CANONICAL_EXTENSIONS["apple_stringsdict"],
+            )
         try:
             xml_root = safe_xml_fromstring(
                 raw[3:] if raw.startswith(b"\xef\xbb\xbf") else raw,
@@ -1325,7 +1452,9 @@ def detect_and_validate_document(
                 max_depth=settings.max_xml_depth,
             )
         except CatDomainError as xml_exc:
-            raise _android_typed_parse_failure(raw, filename, settings, xml_exc) from xml_exc
+            raise _android_typed_parse_failure(
+                raw, filename, settings, xml_exc
+            ) from xml_exc
         # `.xml` never decides the dialect on its own: an Android `res/values` document is
         # recognised by its resource-table structure (see `android_resource_evidence`).
         # Anything else keeps the existing generic/localization XML behaviour unchanged.
@@ -1370,6 +1499,36 @@ def detect_and_validate_document(
                 package_warnings=[],
                 media_type=FORMAT_MEDIA_TYPES["android_resources"],
                 canonical_extension=FORMAT_CANONICAL_EXTENSIONS["android_resources"],
+            )
+
+    if fmt == "json":
+        # A String Catalog uploaded with a `.json` extension keeps its specialist workflow:
+        # `sourceLanguage` + `strings` + `version` is unambiguous catalog evidence, and the
+        # catalog reader validates it before the format is claimed.
+        from app.filters.apple_localization.document import (
+            apple_json_catalog_evidence,
+            validate_apple_document,
+        )
+
+        if apple_json_catalog_evidence(raw).get("is_catalog"):
+            validate_apple_document(raw, filename, fmt="xcstrings", settings=settings)
+            return DetectedDocumentPackage(
+                detected_format="xcstrings",
+                filter_id="apple-xcstrings-v1",
+                filter_version="1.0.0",
+                entry_names=[filename],
+                part_inventory=[
+                    {
+                        "part_name": filename,
+                        "size_bytes": len(raw),
+                        "compress_size": len(raw),
+                        "content_type": FORMAT_MEDIA_TYPES["xcstrings"],
+                        "translatable": True,
+                    }
+                ],
+                package_warnings=[],
+                media_type=FORMAT_MEDIA_TYPES["xcstrings"],
+                canonical_extension=FORMAT_CANONICAL_EXTENSIONS["xcstrings"],
             )
 
     filter_ids = {

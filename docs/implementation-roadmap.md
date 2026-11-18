@@ -424,6 +424,77 @@ documents are never reclassified.
   `<skip>`, `<eat-comment>`, foreign-namespace elements) are preserved byte-for-byte and reported,
   never flattened into prose (`docs/android-resource-workflow.md`).
 
+### Post-v1 Phase 12 — Apple `.strings` / `.stringsdict` / `.xcstrings` localization workflow (`0028_apple_localization_format` — IMPLEMENTED)
+
+A **dedicated Apple string-resource filter** (`backend/app/filters/apple_localization/`:
+`loading.py`, `placeholders.py`, `strings_syntax.py`, `stringsdict_syntax.py`,
+`xcstrings_syntax.py`, `splice.py`, `document.py`, `parser.py`, `exporter.py`). The three Apple
+formats are unrelated grammars that all masquerade as something generic: an OpenStep `.strings`
+table looks like prose to a text filter, a `.stringsdict` looks like ordinary XML, and an
+`.xcstrings` looks like a plain JSON resource. Each generic route silently destroys plural
+categories, variation paths, localization states and key identity, so they were never wired to
+the generic filters.
+
+- **Detection by structure, never by extension.** The extension only proposes a dialect and the
+  dialect's own hardened reader must accept the structure: `.strings` must parse as an OpenStep
+  table (an XML-plist `.strings` or binary plist is refused with a conversion hint),
+  `.stringsdict` must be a `<plist>` with exactly one top-level `<dict>`, and `.xcstrings` must
+  be JSON whose root carries `version` + `sourceLanguage` + `strings`. Conversely a `.json` file
+  that is really a String Catalog and a `.xml` file that is really a stringsdict are recognised
+  from their content, while generic JSON (even with a `version` field) and generic XML keep their
+  existing workflows.
+- **Identity and segmentation.** `key:<key>` for `.strings`;
+  `key:<key>\u0001format` plus `key:<key>\u0001<variable>\u0001<category>` for `.stringsdict`;
+  `catalog:<key>` / `catalog:<key>|plural:few` / `catalog:<key>|plural:one|device:iphone` for
+  `.xcstrings`. One node and one segment per unit (`context_key` = identity, no sentence
+  splitting, so 101 % context matches cannot collide between plural categories or device
+  variants). Duplicate keys, duplicate JSON members and duplicate categories are typed refusals,
+  never silent last-wins overwrites.
+- **Value protection.** Apple's Foundation format grammar — `%[argnum$][flags][width][.precision][length]<conversion>`
+  over `@ d D i u U o O x X f F e E g G a A c C s S p` plus `%%` — is tokenised into `<phN/>`;
+  `%#@variable@` references are atomic tokens; a literal `%` that cannot start a conversion is
+  protected as a literal-percent token and reported. Reordering is allowed (token multiset),
+  while removal, duplication, editing and invention are refused; malformed source conversions
+  are refused at import and an undefined stringsdict variable reference is refused rather than
+  left to crash at runtime. Document syntax (OpenStep escapes, XML entities, JSON escapes) is
+  decoded on import and re-applied on export, so translators never edit syntax.
+- **Plural and variation semantics.** `.stringsdict` categories are independent units, `other` is
+  required (`APPLE_STRINGSDICT_MISSING_OTHER`), category-like misspellings are refused and
+  non-plural variable dictionaries are preserved untouched rather than interpreted. In
+  `.xcstrings`, every plural/device leaf (including device variations nested inside plural
+  variations) is its own unit; existing localization `state`s are never rewritten, an existing
+  target localization only has its `value` replaced, and a wholly missing target localization is
+  created only in the shape Xcode writes (`stringUnit` with `state: translated`), counted in the
+  validation report. A missing matching variation path is refused — no category or device
+  variation is ever fabricated.
+- **Preservation & verification.** Byte-identical zero-change export (UTF-16 and CRLF included).
+  Changed export splices only authorised value spans (comments, key order, layout, XML
+  declaration and DOCTYPE, unknown metadata, states, `substitutions` and untouched values keep
+  their bytes), then masks the authorised spans in source and output and requires equality,
+  re-reads the deliverable to compare inventory/identity/variation paths, re-verifies the emitted
+  placeholder tokens, compares `.xcstrings` against a predicted catalogue model (so states,
+  `sourceLanguage`, `version` and unknown fields cannot drift), refuses import-time skeleton
+  tampering via per-unit SHA-256, and re-runs the plan for determinism.
+- **Security.** Encoding is never guessed (UTF-32, BOM-less UTF-16, Latin-1 and UTF-16 JSON are
+  refused with `APPLE_UNSUPPORTED_ENCODING`), XXE/entity expansion and non-standard DOCTYPEs are
+  refused before parsing while Apple's standard plist DOCTYPE is blanked before a network-free
+  non-validating parse, the String Catalog is read by a span-exact JSON scanner that refuses
+  duplicate members, and `max_apple_units` / `max_apple_structure_depth` /
+  `max_apple_structure_nodes` / `max_single_xml_bytes` fail closed with `APPLE_LIMIT_EXCEEDED`.
+  Diagnostics carry structural labels, reason codes, counts and declared language tags only —
+  never source or target text.
+- **Integration.** Delivery formats `apple_strings`, `apple_stringsdict` and `xcstrings` via
+  `0028_apple_localization_format` (only `ck_deliveries_format` changes; the job type stays the
+  generic `export_document`, so `ck_jobs_type` is untouched), health/capability metadata,
+  frontend upload/deliverable mapping, and Tier-1-only structural preview in the backend **and**
+  sidecar (`supported=False`, `fidelity_tier=null`, no fabricated page rendering — none of the
+  three formats has page geometry).
+- **Honest scope.** One file per upload: no `.lproj` tree, `.xcstrings` project bundle,
+  `.app`/`.ipa` discovery, no `genstrings`/`xcodebuild`/`plutil` invocation, no `NSLocalizedString`
+  call-site resolution, no generated-symbol validation and no compilation. The `.xcstrings`
+  surface is documented as **observed** (Apple publishes no schema): versions `1.0`/`1.1` only,
+  every unknown field preserved verbatim (`docs/apple-localization-workflow.md`).
+
 ### Post-v1 Phase 8 — Wordfast TXLF specialist workflow (`0024_txlf_format` — IMPLEMENTED)
 
 Dedicated Wordfast bilingual filter (`backend/app/filters/txlf/`: `dialect.py`, `segments.py`,

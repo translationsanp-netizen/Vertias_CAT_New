@@ -114,6 +114,23 @@ describe("Multi-Format Workspace, Preview, and Export UI", () => {
     expect(formatExportFormatLabel("android_resources")).not.toBe(
       formatExportFormatLabel("xml")
     );
+    // Apple localization resources are three separate specialist workflows: their own
+    // extensions, their own labels, never aliased to generic JSON/XML/text.
+    expect(SUPPORTED_SOURCE_ACCEPT).toContain(".strings");
+    expect(SUPPORTED_SOURCE_ACCEPT).toContain(".stringsdict");
+    expect(SUPPORTED_SOURCE_ACCEPT).toContain(".xcstrings");
+    expect(resolveFormatExtension("apple_strings")).toBe(".strings");
+    expect(resolveFormatExtension("apple_stringsdict")).toBe(".stringsdict");
+    expect(resolveFormatExtension("xcstrings")).toBe(".xcstrings");
+    expect(resolveFormatExtension(null, "Localizable.strings")).toBe(".strings");
+    expect(resolveFormatExtension(null, "Localizable.stringsdict")).toBe(".stringsdict");
+    expect(resolveFormatExtension(null, "Localizable.xcstrings")).toBe(".xcstrings");
+    expect(formatExportFormatLabel("apple_strings")).toBe("Apple Strings (.strings)");
+    expect(formatExportFormatLabel("apple_stringsdict")).toBe(
+      "Apple Stringsdict (.stringsdict)"
+    );
+    expect(formatExportFormatLabel("xcstrings")).toBe("Xcode String Catalog (.xcstrings)");
+    expect(formatExportFormatLabel("xcstrings")).not.toBe(formatExportFormatLabel("json"));
     expect(SUPPORTED_SOURCE_ACCEPT).toContain(".sdlxliff");
     expect(resolveFormatExtension("sdlxliff")).toBe(".sdlxliff");
     expect(resolveFormatExtension(null, "sample.sdlxliff")).toBe(".sdlxliff");

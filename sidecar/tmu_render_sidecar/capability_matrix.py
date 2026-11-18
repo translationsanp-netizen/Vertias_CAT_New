@@ -429,6 +429,69 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, VisualFormatCapability] = {
             "payloads.",
         ),
     ),
+    "apple_strings": VisualFormatCapability(
+        format="apple_strings",
+        support_status="unsupported",
+        supported=False,
+        fidelity_tier=None,
+        libreoffice_component=None,
+        pdf_export_filter=None,
+        adapter_id=None,
+        canonical_extension=".strings",
+        fidelity_label=(
+            "Unsupported for Tier-2 Visual Rendering (Use Tier-1 Structural Apple .strings Preview)"
+        ),
+        honest_explanation=(
+            "Apple .strings files are key/value localization tables without page geometry; "
+            "LibreOffice cannot render them and no page preview is fabricated."
+        ),
+        limitations=(
+            "Tier-1 Verified .strings Preview remains available for keys, comments and "
+            "protected Foundation format placeholders.",
+        ),
+    ),
+    "apple_stringsdict": VisualFormatCapability(
+        format="apple_stringsdict",
+        support_status="unsupported",
+        supported=False,
+        fidelity_tier=None,
+        libreoffice_component=None,
+        pdf_export_filter=None,
+        adapter_id=None,
+        canonical_extension=".stringsdict",
+        fidelity_label=(
+            "Unsupported for Tier-2 Visual Rendering (Use Tier-1 Structural .stringsdict Preview)"
+        ),
+        honest_explanation=(
+            "Apple .stringsdict plural-rule property lists carry no page geometry; "
+            "LibreOffice cannot render them and no page preview is fabricated."
+        ),
+        limitations=(
+            "Tier-1 Verified .stringsdict Preview remains available for format keys, plural "
+            "categories and %#@variable@ references.",
+        ),
+    ),
+    "xcstrings": VisualFormatCapability(
+        format="xcstrings",
+        support_status="unsupported",
+        supported=False,
+        fidelity_tier=None,
+        libreoffice_component=None,
+        pdf_export_filter=None,
+        adapter_id=None,
+        canonical_extension=".xcstrings",
+        fidelity_label=(
+            "Unsupported for Tier-2 Visual Rendering (Use Tier-1 Structural String Catalog Preview)"
+        ),
+        honest_explanation=(
+            "Xcode String Catalogs are JSON localization catalogs without page geometry; "
+            "LibreOffice cannot render them and no page preview is fabricated."
+        ),
+        limitations=(
+            "Tier-1 Verified String Catalog Preview remains available for keys, plural/device "
+            "variations, localization states and comments.",
+        ),
+    ),
     "idml": VisualFormatCapability(
         format="idml",
         support_status="unsupported",

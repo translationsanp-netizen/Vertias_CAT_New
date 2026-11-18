@@ -300,6 +300,12 @@ class Settings(BaseSettings):
     # (`<string>` + array/plurals `<item>`) in one values file, fail-closed with
     # ANDROID_LIMIT_EXCEEDED.
     max_android_resources: int = 100_000
+    # Apple localization specialist filter (`.strings`, `.stringsdict`, `.xcstrings`):
+    # translatable-unit ceiling per file, JSON/plist structural depth ceiling and total node
+    # ceiling for the string catalog. All fail closed with APPLE_LIMIT_EXCEEDED.
+    max_apple_units: int = 100_000
+    max_apple_structure_depth: int = 64
+    max_apple_structure_nodes: int = 200_000
     # Post-v1 SDLXLIFF specialist filter: total segment ("mrk mtype=seg") ceiling and the
     # per-file trans-unit ceiling, both fail-closed with SDLXLIFF_LIMIT_EXCEEDED.
     max_sdlxliff_segments: int = 200_000

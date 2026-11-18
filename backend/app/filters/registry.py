@@ -264,6 +264,25 @@ def parse_document_package(
             extraction_options=extraction_options,
             settings=settings,
         )
+    if fmt in ("apple_strings", "apple_stringsdict", "xcstrings"):
+        # Apple localization resources have three unrelated grammars (OpenStep string table,
+        # XML property list, String Catalog JSON). They must never route through the generic
+        # JSON/XML filters, which would flatten plural categories and device variations and
+        # lose the key identity that export needs.
+        from app.filters.apple_localization.parser import (
+            parse_apple_localization_document,
+        )
+
+        return parse_apple_localization_document(
+            file_path,
+            filename,
+            source_locale=source_locale,
+            target_locale=target_locale,
+            segmentation_profile_version=segmentation_profile_version,
+            extraction_options=extraction_options,
+            settings=settings,
+            fmt=fmt,
+        )
     if fmt == "resx":
         return parse_resx_document(
             file_path,
@@ -478,6 +497,18 @@ def reconstruct_document_package(
         )
 
         return reconstruct_android_resources_document(
+            source_path,
+            export_nodes,
+            filename=filename,
+            target_locale=target_locale,
+            settings=settings,
+        )
+    if fmt in ("apple_strings", "apple_stringsdict", "xcstrings"):
+        from app.filters.apple_localization.exporter import (
+            reconstruct_apple_localization_document,
+        )
+
+        return reconstruct_apple_localization_document(
             source_path,
             export_nodes,
             filename=filename,
