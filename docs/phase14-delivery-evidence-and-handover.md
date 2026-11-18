@@ -505,13 +505,14 @@ claims to be one.
 
 ## 10. Executed verification results
 
-Run on the reviewed commit (`ff1392f` and its parent) in the development sandbox. Python 3.11,
-SQLite test databases, Node/Vite as configured in the repository. Nothing below is inferred: every
-number is copied from the command that produced it.
+Run in the development sandbox on the Phase 14 branch; the pull request names the reviewed commit
+SHA. Python 3.11, SQLite test databases, Node/Vite as configured in the repository. Nothing below is
+inferred: every number is copied from the command that produced it. The full backend suite and the
+frontend suite were both re-run after the last source change to the branch.
 
 | Command | Result |
 | --- | --- |
-| `pytest backend/tests -o addopts="" -q` (full suite) | **1700 passed, 1 skipped**, 1 warning, 418.50s |
+| `pytest backend/tests -o addopts="" -q` (full suite) | **1700 passed, 1 skipped**, 1 warning, 413.08s |
 | `pytest backend/tests/unit/test_delivery_evidence_projection.py` | **36 passed** |
 | `pytest backend/tests/integration/test_phase14_delivery_evidence_and_handover.py` | **11 passed** |
 | `./scripts/verify_migrations.sh` | **PASSED** — forward + rollback + re-upgrade, head `0028_apple_localization_format` (unchanged; no migration added) |
