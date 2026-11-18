@@ -8,6 +8,12 @@ Implements Report §22.2, §29.12, and Appendix A:
 5. [Content_Types].xml Default/Override coverage check
 6. Byte-for-byte identity of every non-whitelisted package part
 7. Presence of expected translated text in modified story parts
+
+Every layer above is *executed* on every export; the report records the outcome of each one so a
+delivery can prove what was checked instead of leaving it implicit (Phase 15). Fields are recorded
+only where the check actually ran, and a failing check raises rather than being recorded as
+``False`` — with one exception: the counts are recorded on success so a consumer can distinguish
+"verified, zero items" from "never checked".
 """
 
 from __future__ import annotations
@@ -22,6 +28,7 @@ from lxml import etree
 from app.config import Settings
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.filters.docx.constants import CT_NS, PKG_REL_NS, W
+from app.filters.office_evidence import verify_placeholder_integrity
 from app.security.archive_guard import safe_xml_fromstring
 
 
@@ -44,11 +51,20 @@ def validate_reconstructed_docx(
     allowed_modified_parts: set[str],
     expected_snippets_by_part: dict[str, list[str]],
     settings: Settings,
+    placeholder_texts_by_part: dict[str, set[str]] | None = None,
 ) -> dict[str, Any]:
+    """Validate a reconstructed .docx package.
+
+    ``placeholder_texts_by_part`` is supplied by the exporter for every export it performs; it
+    maps a story part to the placeholder texts its paragraphs protect. Passing the mapping (even
+    when every entry is empty) is what makes the placeholder-integrity check genuinely executed,
+    so its outcome can be recorded instead of reported as unavailable.
+    """
     errors: list[str] = []
     checked_xml_parts = 0
     checked_relationships = 0
     verified_byte_identical = 0
+    verified_snippets = 0
 
     try:
         zf = zipfile.ZipFile(io.BytesIO(docx_bytes), "r")
@@ -140,10 +156,14 @@ def validate_reconstructed_docx(
                 continue
             part_text = "".join(t.text or "" for t in root.iter(W + "t"))
             for snip in snippets:
-                if snip and snip not in part_text:
+                if not snip:
+                    continue
+                if snip not in part_text:
                     errors.append(
                         f"Expected translated text snippet '{snip[:24]}' missing from reconstructed part '{part_name}'."
                     )
+                else:
+                    verified_snippets += 1
 
     if errors:
         raise CatDomainError(
@@ -154,10 +174,46 @@ def validate_reconstructed_docx(
             diagnostics={"validation_errors": errors},
         )
 
-    return {
+    report: dict[str, Any] = {
         "valid": True,
+        # ZIP CRC scan (``testzip``) completed with no corrupt member.
+        "archive_integrity_verified": True,
+        # No original entry dropped and no entry invented: the exported inventory is the
+        # source inventory.
+        "structure_inventory_equal": True,
+        # Every internal OPC relationship Target resolves to an entry in the package.
+        "relationship_targets_verified": True,
+        # Every part has a [Content_Types].xml Default or Override.
+        "content_types_verified": True,
         "checked_xml_parts": checked_xml_parts,
         "checked_relationships": checked_relationships,
         "verified_byte_identical_parts": verified_byte_identical,
+        # Count of expected target snippets found in the reconstructed story parts. Recorded
+        # even when zero (a zero-change export has nothing to verify) because the key's
+        # presence is what separates "checked, nothing to find" from "not checked".
+        "verified_targets": verified_snippets,
         "modified_parts": sorted(allowed_modified_parts),
     }
+    # Only claim a successful re-parse when at least one XML part was actually parsed; a package
+    # with no XML has nothing to re-open, so the key stays absent and the check reports
+    # "not recorded" rather than a vacuous pass.
+    if checked_xml_parts > 0:
+        report["reparse_ok"] = True
+    # Every non-modified entry was compared byte-for-byte against the source. A mismatch above
+    # appends an error and raises, so reaching here means all of them matched.
+    report["untouched_bytes_verified"] = True
+    if placeholder_texts_by_part is not None:
+        # Every protected placeholder the exported paragraphs carry must still be present in the
+        # delivered part. A missing placeholder is a delivery defect, not a warning.
+        intact, checked_placeholders = verify_placeholder_integrity(docx_bytes, placeholder_texts_by_part)
+        if not intact:
+            raise CatDomainError(
+                DiagnosticErrorCode.EXPORT_PACKAGE_VALIDATION_FAILED,
+                "Reconstructed .docx dropped or altered a protected placeholder slot.",
+                stage=ProcessingStage.PACKAGE_VALIDATE,
+                http_status=500,
+            )
+        report["placeholders_intact"] = True
+        # Zero is a recorded result: the document carried no protected inline placeholders.
+        report["verified_placeholders"] = checked_placeholders
+    return report

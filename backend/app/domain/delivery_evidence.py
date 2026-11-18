@@ -263,7 +263,15 @@ CHECK_RULES: tuple[CheckRule, ...] = (
         "structure_validated",
         "structure",
         "Export validation",
-        ("valid",),
+        (
+            "valid",
+            # Office package-integrity layers (Phase 15). Absent for other families, so their
+            # verdict is unchanged; when present they are genuine outcomes of the OPC validator
+            # and a recorded ``False`` fails the check.
+            "archive_integrity_verified",
+            "content_types_verified",
+            "relationship_targets_verified",
+        ),
         "all_flags",
         description="The exporter's own post-reconstruction validation verdict.",
     ),
@@ -413,7 +421,14 @@ CHECK_RULES: tuple[CheckRule, ...] = (
         "placeholders_verified",
         "placeholders",
         "Placeholders and inline tags",
-        ("placeholders_verified",),
+        (
+            "placeholders_verified",
+            # DOCX/XLSX/PPTX (Phase 15): the validator confirms every protected placeholder the
+            # export re-inserted is still present in the delivered part. Recorded as a boolean
+            # outcome plus a bounded count, so a file without placeholders reports a verified
+            # zero rather than a silent gap.
+            "placeholders_intact",
+        ),
         "all_flags",
         description="Variables, printf/ICU placeholders and inline tags were re-verified in the "
         "written file.",
