@@ -22,6 +22,7 @@ from app.services.delivery_service import (
     build_delivery_operations_report,
     create_delivery_package,
     get_client_handover_delivery_detail,
+    get_client_handover_delivery_evidence,
     get_delivery_package_detail,
     get_document_lifecycle_details,
     is_client_authorized_for_package,
@@ -366,6 +367,15 @@ def build_delivery_router(
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
         return get_client_handover_delivery_detail(session, package_id=package_id, actor=actor)
+
+    @router.get("/api/v1/handover/deliveries/{package_id}/evidence")
+    def api_get_client_handover_delivery_evidence(
+        package_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        """Read-only, sanitized verification evidence for one delivered package."""
+        return get_client_handover_delivery_evidence(session, package_id=package_id, actor=actor)
 
     @router.post("/api/v1/handover/deliveries/{package_id}/acknowledge")
     def api_client_acknowledge_delivery(
