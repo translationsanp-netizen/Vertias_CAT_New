@@ -34,6 +34,7 @@ An independent, clean-room, production-oriented Computer-Assisted Translation (C
 | `.tmx` (TMX 1.4b) | **Interchange** | **Supported & Verified** | Import (with duplicate/conflict report) & export |
 | `.tbx` / `.csv` | **Interchange** | **Supported & Verified** | Concept glossary import & formula-safe export |
 | `.xlf` (XLIFF 1.2) | **Interchange Export** | **Supported & Verified** | Bilingual audit/handoff export preserving `<g>`, `<x/>`, `<ph>` |
+| `.xml` (Android `res/values`) | **Full End-to-End (specialist resource workflow)** | **Supported & Verified** | Structural detection (extension never trusted; plain XML never reclassified), identity `android:string#<name>` / `|item=<n>` / `|quantity=<q>` / `|product=<…>`, one CAT segment per plural quantity and array item, `translatable="false"`/`@string` protection, `formatted="false"` literal `%`, `%1$s`/`%2$d`/`%%` protection with reorder-safe tokens, `<xliff:g>` and inline-markup byte blueprints, byte-identical no-op export and byte-surgical translated export with post-export inventory verification, delivery format `android_resources` (`0027`), Tier-1 structural preview only (`docs/android-resource-workflow.md`) |
 | `.doc` (Legacy Binary) | Rejected Explicitly | `LEGACY_DOC_UNSUPPORTED` | Clear recovery hint to convert to `.docx` |
 | `.docm` (Macro Word) | Rejected Explicitly | `MACRO_DOCUMENT_REJECTED` | Blocked by security policy |
 | `.xlsx`, `.pptx`, `.pdf`, `.idml` | Deferred (Phase 2+) | Rejected Explicitly | Never silently lossy-converted |
@@ -80,5 +81,6 @@ npm run dev --prefix frontend
 - [`docs/release2-enterprise-cat-increment2.md`](docs/release2-enterprise-cat-increment2.md) — Release 2 Increment 2 professional review workspace, AST-preserving tracked changes, revision comparison/restore, threaded comments, and approval governance
 - [`docs/release2-enterprise-cat-increment3.md`](docs/release2-enterprise-cat-increment3.md) — Release 2 Increment 3 controlled delivery packages, sanitized client handover portal, exact revision watermarks, and document lifecycle governance
 - [`docs/phase3-visual-rendering-sidecar.md`](docs/phase3-visual-rendering-sidecar.md) — Post-v1 Phase 3 isolated headless LibreOffice Tier-2 visual rendering sidecar, format capability matrix, defense-in-depth security model, font availability telemetry, and Docker runbook
+- [`docs/android-resource-workflow.md`](docs/android-resource-workflow.md) — Android `res/values` localization resource workflow: supported constructs, identity & plural semantics, `String.format`/`<xliff:g>`/inline-markup protection, detection precedence, preservation guarantees, security boundaries, and honest capability limits
 
 

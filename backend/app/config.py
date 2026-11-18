@@ -296,6 +296,10 @@ class Settings(BaseSettings):
     # Post-v1 gettext / .NET RESX resource filters
     max_gettext_entries: int = 100_000
     max_resx_resources: int = 100_000
+    # Android `res/values` specialist filter: ceiling on the number of resource units
+    # (`<string>` + array/plurals `<item>`) in one values file, fail-closed with
+    # ANDROID_LIMIT_EXCEEDED.
+    max_android_resources: int = 100_000
     # Post-v1 SDLXLIFF specialist filter: total segment ("mrk mtype=seg") ceiling and the
     # per-file trans-unit ceiling, both fail-closed with SDLXLIFF_LIMIT_EXCEEDED.
     max_sdlxliff_segments: int = 200_000

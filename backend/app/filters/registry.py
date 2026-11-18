@@ -246,6 +246,24 @@ def parse_document_package(
             extraction_options=extraction_options,
             settings=settings,
         )
+    if fmt == "android_resources":
+        # Android `res/values` files are their own resource-table grammar (plural quantity
+        # identities, printf placeholders, `<xliff:g>` payloads); they must never route
+        # through the generic XML filter, which would treat `<string>` as prose and flatten
+        # plural variants.
+        from app.filters.android_resources.parser import (
+            parse_android_resources_document,
+        )
+
+        return parse_android_resources_document(
+            file_path,
+            filename,
+            source_locale=source_locale,
+            target_locale=target_locale,
+            segmentation_profile_version=segmentation_profile_version,
+            extraction_options=extraction_options,
+            settings=settings,
+        )
     if fmt == "resx":
         return parse_resx_document(
             file_path,
@@ -448,6 +466,18 @@ def reconstruct_document_package(
         )
     if fmt in {"po", "pot"}:
         return reconstruct_gettext_document(
+            source_path,
+            export_nodes,
+            filename=filename,
+            target_locale=target_locale,
+            settings=settings,
+        )
+    if fmt == "android_resources":
+        from app.filters.android_resources.exporter import (
+            reconstruct_android_resources_document,
+        )
+
+        return reconstruct_android_resources_document(
             source_path,
             export_nodes,
             filename=filename,

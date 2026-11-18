@@ -1,6 +1,6 @@
 """Live PostgreSQL 16 Security, Authorization, Transaction, and Migration Suite (P0-A §6).
 
-Executes real SQL queries, Alembic migrations (`0001..0026`, head `0026_xliff22_format`),
+Executes real SQL queries, Alembic migrations (`0001..0027`, head `0027_android_resources_format`),
 PostgreSQL CHECK / FK constraints, `SELECT ... FOR UPDATE` row-locking / rollback semantics,
 RBAC enforcement, correlated `EXISTS` assignment-isolation subqueries, cross-tenant FK /
 notification scoping, and `review-action` watermark invalidation + delivery immutability
@@ -164,12 +164,12 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     pg16_admin_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify Alembic 0001..0026 (head `0026_xliff22_format`) upgrade -> downgrade base ->
-    upgrade head and native PG16 constraints."""
+    """Verify Alembic 0001..0027 (head `0027_android_resources_format`) upgrade -> downgrade
+    base -> upgrade head and native PG16 constraints."""
     pg_url = _create_isolated_pg_database(pg16_admin_url, "p0a_mig")
     cfg = _alembic_cfg(pg_url, monkeypatch)
 
-    # 1. Forward upgrade base -> head (0026_xliff22_format)
+    # 1. Forward upgrade base -> head (0027_android_resources_format)
     command.upgrade(cfg, "head")
 
     engine = create_engine(pg_url, future=True)
@@ -180,7 +180,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0026_xliff22_format"
+            assert rev == "0027_android_resources_format"
 
             tables = set(inspect(conn).get_table_names())
             assert len(tables - {"alembic_version"}) == 46
@@ -272,7 +272,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0026_xliff22_format"
+            assert rev2 == "0027_android_resources_format"
             assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 46
     finally:
         engine3.dispose()
@@ -4998,5 +4998,195 @@ def test_pg16_migration_0026_xliff22_constraint_and_downgrade_guard(
                 == "0026_xliff22_format"
             )
             assert "'xliff22'" in _constraint_def(conn)
+    finally:
+        engine.dispose()
+
+
+def test_pg16_migration_0027_android_resources_constraint_and_downgrade_guard(
+    pg16_admin_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """0027 on live PG16: step-wise upgrade, the `android_resources` value, downgrade guard.
+
+    Proves on a real PostgreSQL 16 server (not SQLite, not a mock):
+    1. `0026_xliff22_format` does **not** accept `export_format='android_resources'`, so an
+       Android `res/values` deliverable could only have been mislabelled `xml` (the defect
+       0027 fixes: plural quantity variants, `translatable="false"` protection and
+       `<xliff:g>` payloads would all be attributed to the generic XML workflow);
+    2. stepping to `0027_android_resources_format` adds exactly that value and every earlier
+       format — including `'xliff22'` from 0026 — survives the constraint rewrite;
+    3. an `android_resources` delivery row is accepted at 0027 while unknown formats are still
+       rejected, and `processing_jobs.ck_jobs_type` was **not** touched (the Android filter
+       reuses the generic `export_document` job type — no new job type, no job-schema change);
+    4. downgrading `0027 -> 0026` while such a row exists fails closed and mutates nothing;
+    5. after the row is gone the downgrade succeeds and `android_resources` is rejected again
+       while `xliff22` (introduced by 0026) is still accepted;
+    6. re-upgrading restores the constraint (the chain remains reversible).
+
+    Note that 0027 adds **no table** and no column, so the schema fingerprint asserted by
+    `test_pg16_alembic_reversible_migrations_constraints_and_dialect` is unchanged apart from
+    the head revision.
+    """
+    pg_url = _create_isolated_pg_database(pg16_admin_url, "mig0027")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    settings = Settings(
+        database_url=pg_url,
+        storage_root=tmp_path / "storage_0027",
+        storage_backend="local",
+    )
+
+    def _constraint_def(conn: object, name: str = "ck_deliveries_format") -> str:
+        return str(
+            conn.execute(  # type: ignore[attr-defined]
+                text(
+                    "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                    "WHERE conname = :name"
+                ),
+                {"name": name},
+            ).scalar_one()
+        )
+
+    # 1. Stop at the revision immediately before the Android resource migration.
+    command.upgrade(cfg, "0026_xliff22_format")
+    engine = create_engine(pg_url, future=True)
+    try:
+        with engine.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0026_xliff22_format"
+            )
+            constraint_def = _constraint_def(conn)
+            jobs_def = _constraint_def(conn, "ck_jobs_type")
+        assert "'android_resources'" not in constraint_def, constraint_def
+        assert "'xliff22'" in constraint_def and "'resx'" in constraint_def
+
+        # An Android resource delivery cannot be recorded as such yet on PG16.
+        with Session(engine) as session:
+            seeded = _seed_sdlxliff_delivery_graph(session, settings)
+        with pytest.raises(IntegrityError), Session(engine) as session:
+            session.execute(
+                text(
+                    "UPDATE export_deliveries SET export_format = 'android_resources' "
+                    "WHERE id = :id"
+                ),
+                {"id": seeded["delivery_id"]},
+            )
+            session.commit()
+
+        # 2. Step to 0027 explicitly (not just `head`).
+        command.upgrade(cfg, "0027_android_resources_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0027_android_resources_format"
+            )
+            upgraded_def = _constraint_def(conn)
+            upgraded_jobs_def = _constraint_def(conn, "ck_jobs_type")
+        assert "'android_resources'" in upgraded_def, upgraded_def
+        for fmt in (
+            "docx",
+            "xlsx",
+            "pptx",
+            "html",
+            "xml",
+            "md",
+            "json",
+            "idml",
+            "yaml",
+            "po",
+            "pot",
+            "resx",
+            "pdf_translated_docx",
+            "xliff12",
+            "sdlxliff",
+            "xliff2",
+            "mqxliff",
+            "mxliff",
+            "txlf",
+            "xliff21",
+            "xliff22",
+        ):
+            assert f"'{fmt}'" in upgraded_def, (fmt, upgraded_def)
+        # The Android workflow reuses the existing export job type: no job-schema change.
+        assert upgraded_jobs_def == jobs_def
+
+        # 3. The constraint now accepts a real Android resource delivery record...
+        with Session(engine) as session:
+            session.execute(
+                text(
+                    "UPDATE export_deliveries SET export_format = 'android_resources' "
+                    "WHERE id = :id"
+                ),
+                {"id": seeded["delivery_id"]},
+            )
+            session.commit()
+            stored = session.execute(
+                text("SELECT export_format FROM export_deliveries WHERE id = :id"),
+                {"id": seeded["delivery_id"]},
+            ).scalar_one()
+        assert stored == "android_resources"
+        # ...while an unknown format is still refused (the constraint is not loosened).
+        for unsupported in ("android_resources_v2", "android", "values", "androidres"):
+            with pytest.raises(IntegrityError), Session(engine) as session:
+                session.execute(
+                    text(
+                        "UPDATE export_deliveries SET export_format = :fmt WHERE id = :id"
+                    ),
+                    {"fmt": unsupported, "id": seeded["delivery_id"]},
+                )
+                session.commit()
+
+        # 4. Downgrade must fail closed while an Android resource delivery is recorded.
+        with pytest.raises(RuntimeError, match="Refusing to downgrade migration 0027"):
+            command.downgrade(cfg, "0026_xliff22_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0027_android_resources_format"
+            )
+            assert "'android_resources'" in _constraint_def(conn)
+            assert (
+                conn.execute(
+                    text("SELECT export_format FROM export_deliveries WHERE id = :id"),
+                    {"id": seeded["delivery_id"]},
+                ).scalar_one()
+                == "android_resources"
+            )
+
+        # 5. Once no Android resource delivery remains, the downgrade is clean and re-narrows.
+        with Session(engine) as session:
+            session.execute(
+                text("UPDATE export_deliveries SET export_format = 'xml' WHERE id = :id"),
+                {"id": seeded["delivery_id"]},
+            )
+            session.commit()
+        command.downgrade(cfg, "0026_xliff22_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0026_xliff22_format"
+            )
+            narrowed_def = _constraint_def(conn)
+        assert "'android_resources'" not in narrowed_def, narrowed_def
+        assert "'xliff22'" in narrowed_def and "'resx'" in narrowed_def
+        with pytest.raises(IntegrityError), Session(engine) as session:
+            session.execute(
+                text(
+                    "UPDATE export_deliveries SET export_format = 'android_resources' "
+                    "WHERE id = :id"
+                ),
+                {"id": seeded["delivery_id"]},
+            )
+            session.commit()
+
+        # 6. Re-upgrade restores the Android resource support.
+        command.upgrade(cfg, "0027_android_resources_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0027_android_resources_format"
+            )
+            assert "'android_resources'" in _constraint_def(conn)
     finally:
         engine.dispose()

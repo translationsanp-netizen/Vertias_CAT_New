@@ -389,6 +389,27 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, dict[str, Any]] = {
             "RESX is parsed with the hardened XML boundary (DTD/XXE/entity/depth/size guards); typed payloads are never deserialized.",
         ],
     },
+    "android_resources": {
+        "format": "android_resources",
+        "support_status": "unsupported",
+        "supported": False,
+        "canonical_extension": ".xml",
+        "pdf_export_filter": None,
+        "adapter_id": None,
+        "fidelity_tier": None,
+        "fidelity_label": "Unsupported for Tier-2 Visual Rendering (Tier-1 Structural Preview Active)",
+        "honest_explanation": (
+            "Android resource values files (res/values/*.xml) are typed key/value resource "
+            "tables — strings, string arrays and plural quantity variants — with no page "
+            "geometry; neither LibreOffice nor the render sidecar can draw them, and no page "
+            "preview is fabricated. Tier-1 Structural Preview shows resource identity, plural "
+            "variants, protected String.format placeholders and <xliff:g> payloads."
+        ),
+        "security_notes": [
+            "Android values files are parsed with the hardened XML boundary (DTD/XXE/entity/depth/size guards).",
+            "Only values with Android resource evidence are classified as Android; other .xml files keep the generic XML workflow.",
+        ],
+    },
     "idml": {
         "format": "idml",
         "support_status": "unsupported",

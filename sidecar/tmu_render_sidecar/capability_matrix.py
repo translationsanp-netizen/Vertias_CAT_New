@@ -408,6 +408,27 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, VisualFormatCapability] = {
             "comments and protected composite-format placeholders.",
         ),
     ),
+    "android_resources": VisualFormatCapability(
+        format="android_resources",
+        support_status="unsupported",
+        supported=False,
+        fidelity_tier=None,
+        libreoffice_component=None,
+        pdf_export_filter=None,
+        adapter_id=None,
+        canonical_extension=".xml",
+        fidelity_label="Unsupported for Tier-2 Visual Rendering (Use Tier-1 Structural Android Resource Preview)",
+        honest_explanation=(
+            "Android res/values resource tables (strings, string arrays, plural variants) "
+            "have no page geometry; LibreOffice cannot render them and no page preview is "
+            "fabricated."
+        ),
+        limitations=(
+            "Tier-1 Verified Android Resource Preview remains available for resource "
+            "identity, plural quantities, protected format placeholders and <xliff:g> "
+            "payloads.",
+        ),
+    ),
     "idml": VisualFormatCapability(
         format="idml",
         support_status="unsupported",

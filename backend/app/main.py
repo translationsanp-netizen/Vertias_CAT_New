@@ -355,6 +355,7 @@ def create_app(
                     "po",
                     "pot",
                     "resx",
+                    "android_resources",
                     "sdlxliff",
                     "mqxliff",
                     "mxliff",
