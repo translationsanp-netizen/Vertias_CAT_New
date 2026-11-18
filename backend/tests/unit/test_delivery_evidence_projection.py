@@ -14,11 +14,10 @@ client can read, so these tests pin its truth rules directly:
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-
 from app.domain.delivery_evidence import (
     EVIDENCE_CATEGORIES,
     EVIDENCE_NOTES,
@@ -34,7 +33,7 @@ from app.domain.delivery_evidence import (
     worst_status,
 )
 
-RECORDED_AT = datetime(2026, 10, 27, 9, 30, tzinfo=timezone.utc)
+RECORDED_AT = datetime(2026, 10, 27, 9, 30, tzinfo=UTC)
 
 
 def _block(report: dict[str, Any] | None, *, fmt: str = "docx", **kwargs: Any) -> dict[str, Any]:
