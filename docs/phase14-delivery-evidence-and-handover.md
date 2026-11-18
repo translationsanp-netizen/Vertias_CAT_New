@@ -418,8 +418,8 @@ cd frontend && npm run typecheck && npm test && npm run build
 | `test_delivery_evidence_projection.py` | **36 passed** |
 | `test_phase14_delivery_evidence_and_handover.py` | **11 passed** |
 | `phase14_delivery_evidence_ui.test.tsx` | **9 passed** |
-| Full backend suite | see §10 (recorded with the PR) |
-| Frontend `typecheck` / `test` / `build` | see §10 |
+| Full backend suite | **1700 passed, 1 skipped** (see §10) |
+| Frontend `typecheck` / `test` / `build` | clean / **71 passed, 3 skipped** / **built** (see §10) |
 
 ### 7.1 What the tests deliberately pin
 
@@ -505,7 +505,36 @@ claims to be one.
 
 ## 10. Executed verification results
 
-_See the PR description for the exact command output of the full backend suite, the migration
-verification and the frontend build for the reviewed commit._ Focused results are recorded in §7;
-pre-existing lint findings in touched files were measured before and after and no new finding was
-introduced in the projection module or the new tests.
+Run on the reviewed commit (`ff1392f` and its parent) in the development sandbox. Python 3.11,
+SQLite test databases, Node/Vite as configured in the repository. Nothing below is inferred: every
+number is copied from the command that produced it.
+
+| Command | Result |
+| --- | --- |
+| `pytest backend/tests -o addopts="" -q` (full suite) | **1700 passed, 1 skipped**, 1 warning, 418.50s |
+| `pytest backend/tests/unit/test_delivery_evidence_projection.py` | **36 passed** |
+| `pytest backend/tests/integration/test_phase14_delivery_evidence_and_handover.py` | **11 passed** |
+| `./scripts/verify_migrations.sh` | **PASSED** — forward + rollback + re-upgrade, head `0028_apple_localization_format` (unchanged; no migration added) |
+| `npm run typecheck` | clean (strict `tsc --noEmit`) |
+| `npm test` | **15 files passed, 1 skipped; 71 tests passed, 3 skipped** |
+| `npm run build` | **built in 3.02s** — `dist/assets/index-*.js` 659.10 kB (gzip 170.14 kB), CSS 23.29 kB (gzip 5.16 kB); the >500 kB chunk warning is pre-existing |
+| `ruff check` on the new module + new suites | **0 findings** |
+
+Baseline for the two pre-existing files that were touched, measured on the same commit pair:
+
+| File | `ruff check` before (`0b4c97f`) | after |
+| --- | --- | --- |
+| `backend/app/services/delivery_service.py` | 12 | **12** (no new finding) |
+| `backend/app/api/delivery_routes.py` | 38 | **40** — +2, both the repo's existing `B008` (function call in argument default) pattern from the `Depends(...)` signature, identical to every other route module |
+
+The full-suite delta versus the pre-milestone baseline is **+47 tests, 0 regressions**: 1653 passed /
+1 skipped before, 1700 passed / 1 skipped after, and the 47 new cases are exactly the 36 + 11 above.
+The single skip is the same long-standing conditional skip, unrelated to delivery.
+
+**Not executed, and not claimed:** no `.docx`/`.xlsx`/`.pptx` was opened in Microsoft Office or
+LibreOffice; no Docker OCR run; no staging or production deployment; no Vercel preview interaction
+beyond CI's existing build. Evidence correctness for those paths rests on the exporters' persisted
+records and on the projection tests, not on a live client review.
+
+**CI:** recorded on the pull request (lint, backend, migrations, frontend, build). The PR is held
+open and unmerged by instruction; merge state is not part of this report.
