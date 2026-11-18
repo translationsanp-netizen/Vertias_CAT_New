@@ -46,10 +46,11 @@ from app.filters.base import (
 from app.filters.detector import FORMAT_MEDIA_TYPES
 from app.filters.xliff2.dialect import (
     INLINE_ELEMENTS,
-    XLIFF2_NS,
+    active_core_ns,
     child_element,
     effective_flag,
     file_key_for,
+    is_core_namespace,
     iter_containers,
     iter_files,
     iter_units,
@@ -122,7 +123,7 @@ def _source_inline_lookup(
         for inner in root_el.iter():
             if not isinstance(inner.tag, str):
                 continue
-            if namespace_of(inner.tag) != XLIFF2_NS:
+            if not is_core_namespace(namespace_of(inner.tag)):
                 continue
             name = localname(inner.tag)
             if name not in INLINE_ELEMENTS:
@@ -311,7 +312,7 @@ def reconstruct_xliff2_document(
             validation_report={
                 "no_op_byte_identical": True,
                 "xliff_version": str(root.get("version") or ""),
-                "xliff_namespace": XLIFF2_NS,
+                "xliff_namespace": active_core_ns(),
                 "xliff_profile": profile.version,
                 "files": len(files),
                 "units_total": units_total,
@@ -346,7 +347,7 @@ def reconstruct_xliff2_document(
             "no_op_byte_identical": False,
             "changed_export_byte_identical": False,  # never claimed: skeleton-preserving, not byte-copy
             "xliff_version": str(root.get("version") or ""),
-            "xliff_namespace": XLIFF2_NS,
+            "xliff_namespace": active_core_ns(),
             "xliff_profile": profile.version,
             "files": len(files),
             "units_total": units_total,

@@ -309,6 +309,28 @@ VISUAL_FORMAT_CAPABILITY_MATRIX: dict[str, VisualFormatCapability] = {
             ),
         ),
     ),
+    "xliff22": VisualFormatCapability(
+        format="xliff22",
+        support_status="unsupported",
+        supported=False,
+        fidelity_tier=None,
+        libreoffice_component=None,
+        pdf_export_filter=None,
+        adapter_id=None,
+        canonical_extension=".xlf",
+        fidelity_label="Unsupported for Tier-2 Visual Rendering (Use Tier-1 Structural XLIFF 2.2 Preview)",
+        honest_explanation=(
+            "XLIFF 2.2 is a bilingual interchange container of units, segments, ignorables and "
+            "inline codes, plus Plural/Gender/Select variant segments and optional ITS "
+            "structures; it carries no page geometry, so LibreOffice has no meaningful page "
+            "layout to render from it."
+        ),
+        limitations=(
+            "Tier-1 Verified XLIFF 2.2 Bilingual Preview remains available for units, segments, "
+            "state/subState, inline codes and Plural/Gender/Select variants; preserved modules "
+            "are shown but not interpreted.",
+        ),
+    ),
     "xliff21": VisualFormatCapability(
         format="xliff21",
         support_status="unsupported",

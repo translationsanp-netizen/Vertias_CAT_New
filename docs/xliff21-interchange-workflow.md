@@ -98,9 +98,13 @@ purely so the defect is diagnosable). A padded 2.1 is deliberately **not** repor
 6. **Change Tracking shape** (§5.6.4): only `changeTrack > revisions > revision > item`,
    `revisions/@appliesTo` and `item/@property` required, unknown `ctr:` elements refused
    (`XLIFF21_CHANGE_TRACKING_INVALID`).
-7. **2.2 is refused, not downgraded.** A root in `urn:oasis:names:tc:xliff:document:2.2` →
+7. **2.2 is never accepted here, and never downgraded.** A root in
+   `urn:oasis:names:tc:xliff:document:2.2` handed to the 2.1 parser →
    `XLIFF21_CORE_NAMESPACE_UNSUPPORTED`; `@version="2.2"` under the shared 2.0/2.1 namespace →
    `XLIFF2_VERSION_UNSUPPORTED` (the shared version gate, message listing `["2.0","2.1"]`).
+   *Detection* routes a 2.2-namespace document to its own dedicated profile
+   ([xliff22-interchange-workflow.md](xliff22-interchange-workflow.md)) since that milestone; it
+   is never silently parsed as 2.0 or 2.1.
 
 ### 1.4 The Change Tracking namespace discrepancy (handled, not resolved)
 
@@ -121,7 +125,7 @@ the discrepancy is visible in the import report.
 | 1 | Namespace is shared with 2.0, so dispatch must not use it alone (§1.3) | `detector._detect_xliff21_package` reached only when root QName is the 2.x core ns **and** `@version == "2.1"` exactly | `test_xliff21_workflow.py::test_xliff21_detection_uses_declared_version_in_the_shared_namespace`, `…::test_xliff21_a_2_0_document_is_not_imported_as_2_1`; `test_xliff21_import_security.py::test_xliff21_rejects_version_and_namespace_confusion` |
 | 2 | 2.0 must not be weakened | `PROFILE_20` is the default of every shared entry point; 2.0 statistics/warnings unchanged; 2.0 diagnostics untouched | `test_xliff2_workflow.py` (28) + `test_xliff2_import_security.py` (55) unchanged and green; `…::test_xliff21_a_2_0_document_still_uses_the_2_0_profile` |
 | 3 | No accidental 2.1 acceptance by the 2.0 path | 2.0 root validator still requires `"2.0"` exactly and is re-run by the 2.0 parser (it never trusts the detector) | `test_xliff2_import_security.py::test_xliff2_profile_still_refuses_a_2_1_document` |
-| 4 | No accidental 2.2 acceptance | 2.2 core namespace → `XLIFF21_CORE_NAMESPACE_UNSUPPORTED`; `@version="2.2"` → `XLIFF2_VERSION_UNSUPPORTED` | `test_xliff21_import_security.py::test_xliff21_2_2_namespace_refusal_is_actionable`, `…[version_22_xliff21]`, `test_xliff2_import_security.py::test_xliff2_unsupported_version_error_is_actionable` |
+| 4 | No accidental 2.2 acceptance | 2.2 core namespace handed to the 2.1 parser → `XLIFF21_CORE_NAMESPACE_UNSUPPORTED` (detection routes it to the dedicated 2.2 profile); `@version="2.2"` → `XLIFF2_VERSION_UNSUPPORTED` | `test_xliff21_import_security.py::test_xliff21_2_2_namespace_refusal_is_actionable`, `…[version_22_xliff21]`, `test_xliff2_import_security.py::test_xliff2_unsupported_version_error_is_actionable` |
 | 5 | Prefix variation | only namespace URIs are compared, never prefixes | `test_xliff21_workflow.py::test_xliff21_prefix_variation_is_accepted` |
 | 6 | `trgLang` iff targets (§4.2.2.1) | import refusal + export guard that runs **before** any target is written; zero-change byte copy still allowed | `test_xliff21_workflow.py::test_xliff21_export_refuses_to_create_a_target_without_trg_lang`; security `[trg_lang_missing_with_target_xliff21]` |
 | 7 | `xs:language` on `srcLang`/`trgLang` | `validate_language_tag` (no rewriting) | security `[invalid_language_tag_xliff21]`, `[invalid_target_language_tag_xliff21]`, `[itsm_bad_lang_xliff21]` |
@@ -160,7 +164,9 @@ root QName {urn:oasis:names:tc:xliff:document:2.0}xliff     (raw @version, untri
 │                         never reported as an unsupported 2.0 version)
 ├── @version == "2.2"  → XLIFF2_VERSION_UNSUPPORTED (supported_versions ["2.0","2.1"])
 └── anything else      → XLIFF2_VERSION_UNSUPPORTED
-root QName {urn:oasis:names:tc:xliff:document:2.2}xliff  → XLIFF21_CORE_NAMESPACE_UNSUPPORTED
+root QName {urn:oasis:names:tc:xliff:document:2.2}xliff
+                     → the dedicated XLIFF 2.2 profile (never this one); the 2.1 parser
+                       refuses it directly with XLIFF21_CORE_NAMESPACE_UNSUPPORTED
 root QName {urn:oasis:names:tc:xliff:document:1.2}xliff  → the XLIFF 1.2 filter (unchanged)
 ```
 
@@ -226,7 +232,9 @@ statement of what was interpreted versus merely preserved.
   `sizerestriction`, `validation`) are preserved, not interpreted.
 * `target/@order` is validated and preserved but **never applied** (no reordering), exactly as
   in the 2.0 workflow.
-* XLIFF 2.2 is **deferred** and explicitly refused.
+* XLIFF 2.2 is implemented by its own dedicated profile
+  ([xliff22-interchange-workflow.md](xliff22-interchange-workflow.md)) with its own core
+  namespace; nothing of it is interpreted here.
 
 ## 6. Security boundary
 
@@ -302,8 +310,10 @@ Skips are reported as skips, never as passes: the single backend skip is the pre
 
 ## 9. Deferred / out of scope
 
-* **XLIFF 2.2 remains deferred** (new core namespace, enumerated `@version`); it is refused with
-  a typed diagnostic rather than accepted or downgraded.
+* **XLIFF 2.2 is out of scope for *this* workflow** (new core namespace, enumerated
+  `@version`): the 2.1 parser refuses it with a typed diagnostic rather than accepting or
+  downgrading it. It is implemented separately — see
+  [xliff22-interchange-workflow.md](xliff22-interchange-workflow.md).
 * ITS data-category interpretation, Change Tracking accept/reject, Schematron/NVDL execution,
   `.xlf`-package (zip) variants, and any vendor-specific 2.1 profile.
 * No production/staging access, no deployment and no data migration is part of this workflow.

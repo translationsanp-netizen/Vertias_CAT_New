@@ -59,8 +59,9 @@ Accepted: root `xliff` in exactly `urn:oasis:names:tc:xliff:document:2.0` (any p
 the URI is compared), `version="2.0"`, mandatory `srcLang`, optional `trgLang`.
 
 **Not accepted:** the XLIFF 1.0/1.1/1.2 namespaces (those are 1.x documents — the 1.2 filter
-handles 1.2 and rejects the rest), `version` values other than `2.0` (2.1/2.2 are rejected
-rather than partially interpreted: `XLIFF2_VERSION_UNSUPPORTED`), a missing/empty `srcLang`,
+handles 1.2 and rejects the rest), `version` values other than `2.0` (2.1 is rejected here and
+handled by its own version-dispatched profile, 2.2 by its own core-namespace profile; neither is
+partially interpreted by this filter: `XLIFF2_VERSION_UNSUPPORTED`), a missing/empty `srcLang`,
 DTD/entity declarations, malformed XML and payloads beyond the XML size/depth limits.
 
 This milestone implements the **XLIFF 2.0 core** specification only. It does **not** claim
@@ -354,7 +355,9 @@ duplicate, a value exceeding the unit container count and out-of-vocabulary valu
 ## 8. Deferred
 
 - XLIFF 2.1 / 2.2 (they are different versions with new core attributes; not partially
-  interpreted here).
+  interpreted here — 2.1 has its own profile over this engine, and 2.2 has its own profile in its
+  own core namespace: see [xliff21-interchange-workflow.md](xliff21-interchange-workflow.md) and
+  [xliff22-interchange-workflow.md](xliff22-interchange-workflow.md)).
 - Interpretation of the optional modules (`metadata`, `glossary`, `matches`, `changetracking`,
   `validation`, `sizerestriction`, `fs`, `resourcedata`).
 - `subFlows` modelling as separate segments.

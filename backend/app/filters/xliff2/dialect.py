@@ -32,6 +32,9 @@ comparison in ``signature.py``.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from lxml import etree
@@ -40,6 +43,44 @@ from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, Processi
 
 XLIFF2_NS = "urn:oasis:names:tc:xliff:document:2.0"
 XLIFF2_VERSION = "2.0"
+
+#: XLIFF 2.2 moved the core vocabulary to its own namespace (Part 1 §"Declared XML
+#: Namespaces"). The *shape* of the core grammar is backwards compatible — §1.1 of Part 2:
+#: "All valid XLIFF 2.0 and 2.1 files are valid XLIFF 2.2 files" — so the shared traversal,
+#: inline engine, identity/signature layer and exporter are reused; only the namespace URI
+#: of the core elements changes. That URI is therefore a *scoped* property of the running
+#: import/export (see :func:`core_namespace`), not a hardcoded constant of the engine.
+#:
+#: This is deliberately **not** a permission widening: both the 2.0 and 2.1 profiles still
+#: gate the root namespace inside ``validate_root`` before any traversal happens, so a 2.2
+#: document can never enter the 2.0/2.1 paths. What changes here is only the *structural*
+#: predicate "is this element part of the XLIFF 2.x core vocabulary".
+XLIFF22_CORE_NS = "urn:oasis:names:tc:xliff:document:2.2"
+CORE_NAMESPACES = (XLIFF2_NS, XLIFF22_CORE_NS)
+
+#: The core namespace of the import/export in flight. Defaults to 2.0, which is the merged
+#: behaviour of every pre-existing caller (2.0 and 2.1 share ``XLIFF2_NS``).
+_ACTIVE_CORE_NS: ContextVar[str] = ContextVar("xliff_active_core_ns", default=XLIFF2_NS)
+
+
+def active_core_ns() -> str:
+    """Core namespace URI of the XLIFF 2.x document being traversed (default 2.0)."""
+    return _ACTIVE_CORE_NS.get()
+
+
+@contextmanager
+def core_namespace(ns: str) -> Iterator[None]:
+    """Scope the core namespace used by :func:`qname` and the structural predicates."""
+    token = _ACTIVE_CORE_NS.set(ns)
+    try:
+        yield
+    finally:
+        _ACTIVE_CORE_NS.reset(token)
+
+
+def is_core_namespace(ns: str) -> bool:
+    """True for any XLIFF 2.x core namespace (2.0 shared with 2.1, or 2.2)."""
+    return ns in CORE_NAMESPACES
 XLIFF2_NS_PREFIX = "urn:oasis:names:tc:xliff:"
 XML_NS = "http://www.w3.org/XML/1998/namespace"
 XML_SPACE_ATTR = f"{{{XML_NS}}}space"
@@ -142,14 +183,19 @@ def namespace_of(tag: Any) -> str:
     return ""
 
 
-def qname(local: str, ns: str = XLIFF2_NS) -> str:
-    """Clark-notation QName for a core (or other) namespace element."""
-    return f"{{{ns}}}{local}"
+def qname(local: str, ns: str | None = None) -> str:
+    """Clark-notation QName for a core (or other) namespace element.
+
+    Without an explicit ``ns`` this uses the core namespace of the import/export in flight
+    (:func:`active_core_ns`), which defaults to the 2.0 namespace for every pre-existing
+    caller.
+    """
+    return f"{{{ns or active_core_ns()}}}{local}"
 
 
 def classify_namespace(ns: str) -> str:
     """Classify a namespace URI as ``core``, ``module``, ``xliff-1x``, ``vendor`` or ``none``."""
-    if ns == XLIFF2_NS:
+    if is_core_namespace(ns):
         return "core"
     if ns in MODULE_NAMESPACES:
         return "module"
@@ -184,11 +230,15 @@ def _error(
 
 
 def require_core_ns(el: etree._Element, local: str, context: str) -> None:
-    """Fail closed unless ``el`` is the named element in the XLIFF 2.0 core namespace.
+    """Fail closed unless ``el`` is the named element in the *active* core namespace.
 
-    Prefix-agnostic: lxml expands ``x:unit`` to ``{urn:…:2.0}unit``, so only the URI is
-    compared. A namespace reset (``xmlns=""``) is a hard error, never a silent fallback.
+    Prefix-agnostic: lxml expands ``x:unit`` to ``{urn:…}unit``, so only the URI is compared.
+    A namespace reset (``xmlns=""``) is a hard error, never a silent fallback. The expected URI
+    is the core namespace of the import/export in flight (2.0 for every pre-existing caller,
+    2.2 while the ``xliff22`` profile runs), so a 2.2 document is never accepted as 2.0
+    content and vice versa.
     """
+    expected_ns = active_core_ns()
     expected = qname(local)
     if el.tag == expected:
         return
@@ -197,18 +247,18 @@ def require_core_ns(el: etree._Element, local: str, context: str) -> None:
     raise _error(
         DiagnosticErrorCode.XLIFF2_NAMESPACE_MISMATCH,
         (
-            f"XLIFF 2.0 element '{local}' in {context} must use the OASIS XLIFF 2.0 core "
-            f"namespace '{XLIFF2_NS}'; found namespace '{actual_ns or '(none)'}'"
+            f"XLIFF 2.0 element '{local}' in {context} must use the OASIS XLIFF core "
+            f"namespace '{expected_ns}'; found namespace '{actual_ns or '(none)'}'"
             f" ({kind})."
         ),
         recovery_hint=(
-            f'Declare xmlns="{XLIFF2_NS}" on the root element (any prefix is accepted; '
+            f'Declare xmlns="{expected_ns}" on the root element (any prefix is accepted; '
             'resetting it with xmlns="" is not).'
         ),
         diagnostics={
             "context": context,
             "element": local,
-            "expected_namespace": XLIFF2_NS,
+            "expected_namespace": expected_ns,
             "actual_namespace": actual_ns or "(none)",
             "namespace_kind": kind,
         },
@@ -641,6 +691,7 @@ def register_identifier(
 __all__ = [
     "CAN_RESEGMENT_VALUES",
     "CORE_ELEMENTS",
+    "CORE_NAMESPACES",
     "IMPORTABLE_STATES",
     "INLINE_ELEMENTS",
     "MODULE_NAMES",
@@ -651,10 +702,14 @@ __all__ = [
     "XLIFF2_NS",
     "XLIFF2_STATES",
     "XLIFF2_VERSION",
+    "XLIFF22_CORE_NS",
     "XLIFF_1X_NAMESPACES",
     "XML_SPACE_ATTR",
+    "active_core_ns",
     "classify_namespace",
+    "core_namespace",
     "effective_flag",
+    "is_core_namespace",
     "localname",
     "module_name_for",
     "namespace_of",
@@ -773,5 +828,5 @@ def foreign_children(parent: etree._Element) -> list[etree._Element]:
     return [
         child
         for child in parent
-        if isinstance(child.tag, str) and namespace_of(child.tag) != XLIFF2_NS
+        if isinstance(child.tag, str) and not is_core_namespace(namespace_of(child.tag))
     ]

@@ -5,7 +5,7 @@
 neither `TMU_CAT_TEST_POSTGRES_URL` nor `pgserver` is available. A green step that only
 skipped its tests would be a false claim of migration evidence, so this checker reads the
 JUnit XML produced by the run and fails on any skip, failure, empty run, or a missing
-migration-0020/0021/0022/0023/0024/0025 test case.
+migration-0020/0021/0022/0023/0024/0025/0026 test case.
 
 Usage: verify_pg16_migrations.py <junit.xml> [required-test-substring ...]
 """
@@ -22,6 +22,7 @@ DEFAULT_REQUIRED = (
     "test_pg16_migration_0023_mxliff_constraint_and_downgrade_guard",
     "test_pg16_migration_0024_txlf_constraint_and_downgrade_guard",
     "test_pg16_migration_0025_xliff21_constraint_and_downgrade_guard",
+    "test_pg16_migration_0026_xliff22_constraint_and_downgrade_guard",
 )
 
 
@@ -58,7 +59,8 @@ def main(argv: list[str]) -> int:
 
     print(
         "0020_sdlxliff_format, 0021_xliff2_format, 0022_mqxliff_format, "
-        "0023_mxliff_format, 0024_txlf_format and 0025_xliff21_format migration "
+        "0023_mxliff_format, 0024_txlf_format, 0025_xliff21_format and "
+        "0026_xliff22_format migration "
         "evidence: present, executed and passing."
     )
     return 0

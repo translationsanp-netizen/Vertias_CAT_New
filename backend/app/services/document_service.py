@@ -1363,6 +1363,7 @@ def export_document_native(
         "txlf": "export_document",
         "xliff2": "export_document",
         "xliff21": "export_document",
+        "xliff22": "export_document",
     }.get(summary.export_format, f"export_{summary.export_format}")
     audit_action_name = (
         "document.exported_docx"

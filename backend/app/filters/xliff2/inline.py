@@ -41,6 +41,7 @@ from app.filters.xliff2.dialect import (
     INLINE_ELEMENTS,
     XLIFF2_NS,
     attribute_snapshot,
+    is_core_namespace,
     localname,
     namespace_of,
     qname,
@@ -214,7 +215,7 @@ class InlineExtractor:
         for child in parent:
             name = localname(child.tag)
             ns = namespace_of(child.tag)
-            if ns != XLIFF2_NS:
+            if not is_core_namespace(ns):
                 raise _error(
                     DiagnosticErrorCode.XLIFF2_UNSUPPORTED_INLINE,
                     (
@@ -509,7 +510,7 @@ class InlineExtractor:
                 continue
             ns = namespace_of(inner.tag)
             name = localname(inner.tag)
-            if ns != XLIFF2_NS:
+            if not is_core_namespace(ns):
                 raise _error(
                     DiagnosticErrorCode.XLIFF2_UNSUPPORTED_INLINE,
                     (

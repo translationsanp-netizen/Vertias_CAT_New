@@ -4,7 +4,9 @@ XLIFF 2.1 (OASIS Standard, 13 February 2018) shares the 2.0 core namespace and t
 XML Schema, so this suite concentrates on what actually distinguishes 2.1:
 
 * **version-based dispatch** — the same namespace must route ``version="2.1"`` to the 2.1
-  profile, ``version="2.0"`` to the 2.0 profile and ``version="2.2"`` nowhere;
+  profile, ``version="2.0"`` to the 2.0 profile and ``version="2.2"`` nowhere under this
+  namespace (a 2.2 declaration or the 2.2 core namespace belongs to the separate
+  :mod:`app.filters.xliff22` profile);
 * the **ITS Module** (``its:2.0`` namespace + ``urn:…:itsm:2.1``) being structurally
   validated, counted and preserved — and explicitly **not interpreted**;
 * the **Change Tracking** extension (demoted to informative in 2.1) being preserved only;

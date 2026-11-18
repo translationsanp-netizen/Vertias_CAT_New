@@ -153,6 +153,22 @@ describe("Multi-Format Workspace, Preview, and Export UI", () => {
     expect(formatExportFormatLabel("xliff21")).not.toBe(
       formatExportFormatLabel("xliff12")
     );
+    // OASIS XLIFF 2.2 reuses .xlf again but moved to *its own* core namespace, and it is a
+    // Committee Specification (13 March 2025), not an OASIS Standard: the label says 2.2 and
+    // never collapses into the 2.0 or 2.1 label.
+    expect(SUPPORTED_SOURCE_ACCEPT).toContain(".xlf");
+    expect(resolveFormatExtension("xliff22")).toBe(".xlf");
+    expect(resolveFormatExtension(null, "bilingual_22.xlf")).toBe(".xlf");
+    expect(formatExportFormatLabel("xliff22")).toBe("XLIFF 2.2 (.xlf)");
+    expect(formatExportFormatLabel("xliff22")).not.toBe(
+      formatExportFormatLabel("xliff21")
+    );
+    expect(formatExportFormatLabel("xliff22")).not.toBe(
+      formatExportFormatLabel("xliff2")
+    );
+    expect(formatExportFormatLabel("xliff22")).not.toBe(
+      formatExportFormatLabel("xliff12")
+    );
 
     expect(resolveFormatExtension("docx")).toBe(".docx");
     expect(resolveFormatExtension("xlsx")).toBe(".xlsx");
