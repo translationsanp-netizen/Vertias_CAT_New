@@ -35,6 +35,7 @@ from app.filters.office_evidence import (
     assert_source_unchanged,
     capture_source_fingerprint,
     collect_placeholder_texts,
+    merge_placeholder_counts,
     verify_placeholder_integrity,
 )
 from app.filters.registry import parse_document_package, reconstruct_document_package
@@ -44,6 +45,67 @@ from pptx import Presentation
 
 _EN_SOURCE_TEXT = "Grant disbursement requires Finance approval."
 _TRANSLATED_TEXT = "پرداخت کمک مالی به تایید مالی نیاز دارد."
+
+
+#: One node carrying the *same* protected placeholder twice. The parser gives each occurrence
+#: its own tag code, so the exporter must expect two occurrences in the delivered part.
+_DUPLICATED_PLACEHOLDER_TEXT = "Pay {amount} then {amount} again"
+
+
+def _build_duplicate_xlsx(path: Path) -> Path:
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = _DUPLICATED_PLACEHOLDER_TEXT
+    wb.save(path)
+    return path
+
+
+def _build_duplicate_pptx(path: Path) -> Path:
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[1])
+    slide.shapes.title.text = _DUPLICATED_PLACEHOLDER_TEXT
+    prs.save(path)
+    return path
+
+
+def _build_duplicate_docx(path: Path) -> Path:
+    document = docx.Document()
+    document.add_paragraph(_DUPLICATED_PLACEHOLDER_TEXT)
+    document.save(path)
+    return path
+
+
+def _export_inputs_dropping_second_occurrence(parsed: Any) -> list[NodeExportInput]:
+    """Translate every segment while dropping its *second* `<ph2/>` occurrence.
+
+    This is the real-world shape of the defect: a translation that keeps `{amount}` once where
+    the source carried it twice. With set-membership verification the dropped occurrence went
+    unnoticed; with occurrence counting the export must fail.
+    """
+    out: list[NodeExportInput] = []
+    for nd in parsed.nodes:
+        segs: list[tuple[int, int, str, str]] = []
+        for seg in nd.segments:
+            if seg.source_plain.strip() and "<ph2/>" in seg.source_text:
+                segs.append(
+                    (
+                        seg.ordinal_in_node,
+                        1,
+                        seg.source_text,
+                        seg.source_text.replace("<ph2/>", ""),
+                    )
+                )
+            else:
+                segs.append((seg.ordinal_in_node, 0, seg.source_text, ""))
+        out.append(
+            NodeExportInput(
+                node_id=f"node-{nd.order_index}",
+                part_name=nd.part_name,
+                structural_path=nd.structural_path,
+                locator_json=nd.locator_json,
+                segments=segs,
+            )
+        )
+    return out
 
 
 def _export_inputs(parsed: Any, translated: bool) -> list[NodeExportInput]:
@@ -160,7 +222,7 @@ def test_missing_source_raises_artifact_missing(tmp_path: Path) -> None:
 # ── placeholder primitive ──────────────────────────────────────────────────
 
 
-def test_collect_placeholder_texts_reads_both_registry_dialects() -> None:
+def test_collect_placeholder_texts_reads_both_registry_dialects_as_counts() -> None:
     registry = {
         "ph1": {  # DOCX parser dialect
             "native_ref": {"slot_kind": "placeholder", "protected_text": "{amount}"},
@@ -170,30 +232,119 @@ def test_collect_placeholder_texts_reads_both_registry_dialects() -> None:
             "native_ref": {"kind": "placeholder", "raw": "{{year}}"},
             "protected_text": "{{year}}",
         },
+        # The same literal placeholder appearing twice in one node gets two tag codes; the
+        # collector must report *two* occurrences, not one membership flag.
+        "ph3": {
+            "native_ref": {"slot_kind": "placeholder", "protected_text": "{amount}"},
+            "protected_text": "{amount}",
+        },
         "xml1": {  # structural slot: internal markup, must NOT be treated as a placeholder
             "native_ref": {"slot_kind": "inline_xml_in_run", "element_xml": "<w:br/>"},
             "protected_text": "<w:br/>",
         },
     }
-    assert collect_placeholder_texts(registry) == {"{amount}", "{{year}}"}
-    assert collect_placeholder_texts({}) == set()
-    assert collect_placeholder_texts(None) == set()
+    assert collect_placeholder_texts(registry) == {"{amount}": 2, "{{year}}": 1}
+    assert collect_placeholder_texts({}) == {}
+    assert collect_placeholder_texts(None) == {}
 
 
-def test_placeholder_integrity_detects_dropped_and_missing_slots() -> None:
+def test_merge_placeholder_counts_accumulates_across_nodes() -> None:
+    """Two paragraphs that each carry `{amount}` add up to two expected occurrences."""
+    per_part: dict[str, int] = {}
+    merge_placeholder_counts(per_part, {"{amount}": 1})
+    merge_placeholder_counts(per_part, {"{amount}": 1, "{{name}}": 1})
+    assert per_part == {"{amount}": 2, "{{name}}": 1}
+
+
+def _package_with(parts: dict[str, str]) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("word/document.xml", "<document>Amount {amount} due</document>")
-        zf.writestr("word/header1.xml", "<hdr>Header {{name}}</hdr>")
-    package = buf.getvalue()
+        for name, content in parts.items():
+            zf.writestr(name, content)
+    return buf.getvalue()
 
-    assert verify_placeholder_integrity(package, {"word/document.xml": {"{amount}"}}) == (True, 1)
-    # Present in the part but not re-inserted by this export → failure, not silence.
-    assert verify_placeholder_integrity(package, {"word/header1.xml": {"{amount}"}}) == (False, 1)
+
+def test_placeholder_integrity_counts_occurrences_not_membership() -> None:
+    """Two expected, one delivered must fail — the previous set-based check passed silently."""
+    package = _package_with(
+        {
+            "word/document.xml": "<document>Amount {amount} due</document>",
+            "word/header1.xml": "<hdr>Header {{name}}</hdr>",
+        }
+    )
+    settings = Settings(storage_root=Path("/tmp/unused-store"))
+
+    assert verify_placeholder_integrity(
+        package, {"word/document.xml": {"{amount}": 1}}, settings=settings
+    ) == (True, 1)
+    # Present, but only once where twice was expected → failure, not silence.
+    assert verify_placeholder_integrity(
+        package, {"word/document.xml": {"{amount}": 2}}, settings=settings
+    ) == (False, 2)
+    # Repeated occurrences that really are there all pass.
+    assert verify_placeholder_integrity(
+        package,
+        {"word/document.xml": {"{amount}": 1}, "word/header1.xml": {"{{name}}": 1}},
+        settings=settings,
+    ) == (True, 2)
     # Part absent from the package → failure.
-    assert verify_placeholder_integrity(package, {"word/missing.xml": {"{amount}"}}) == (False, 1)
+    assert verify_placeholder_integrity(
+        package, {"word/missing.xml": {"{amount}": 1}}, settings=settings
+    ) == (False, 0)
     # Nothing to check is a verified zero, and it is still reported as such.
-    assert verify_placeholder_integrity(package, {"word/document.xml": set()}) == (True, 0)
+    assert verify_placeholder_integrity(
+        package, {"word/document.xml": {}}, settings=settings
+    ) == (True, 0)
+
+
+def test_placeholder_integrity_tolerates_untouched_copies() -> None:
+    """More occurrences than expected is not a defect: untouched paragraphs keep their own."""
+    package = _package_with({"word/document.xml": "<document>{x} and {x} and {x}</document>"})
+    settings = Settings(storage_root=Path("/tmp/unused-store"))
+    assert verify_placeholder_integrity(
+        package, {"word/document.xml": {"{x}": 2}}, settings=settings
+    ) == (True, 2)
+
+
+def test_placeholder_integrity_uses_the_hardened_xml_path() -> None:
+    """Placeholder verification must not become a weaker second parser.
+
+    The shared hardened path raises typed domain errors for a DOCTYPE/ENTITY payload, an
+    oversized part and excessive nesting. Each must propagate instead of the check quietly
+    reading the part with a permissive parser (or reporting a plain ``False``).
+    """
+    settings = Settings(storage_root=Path("/tmp/unused-store"), max_xml_depth=4)
+
+    dtd_package = _package_with(
+        {
+            "word/document.xml": (
+                '<!DOCTYPE document [<!ENTITY x "{amount}">]>'
+                "<document>&x; {amount}</document>"
+            )
+        }
+    )
+    with pytest.raises(CatDomainError) as dtd_exc:
+        verify_placeholder_integrity(
+            dtd_package, {"word/document.xml": {"{amount}": 1}}, settings=settings
+        )
+    assert dtd_exc.value.code.value == "XML_ENTITY_OR_DTD_DISALLOWED"
+
+    deep_package = _package_with(
+        {"word/document.xml": "<a>" * 8 + "{amount}" + "</a>" * 8}
+    )
+    with pytest.raises(CatDomainError) as depth_exc:
+        verify_placeholder_integrity(
+            deep_package, {"word/document.xml": {"{amount}": 1}}, settings=settings
+        )
+    assert depth_exc.value.code.value == "XML_DEPTH_EXCEEDED"
+
+    oversized = Settings(storage_root=Path("/tmp/unused-store"), max_single_xml_bytes=32)
+    size_package = _package_with({"word/document.xml": "<d>{amount}</d>" + " " * 64})
+    with pytest.raises(CatDomainError) as size_exc:
+        verify_placeholder_integrity(
+            size_package, {"word/document.xml": {"{amount}": 1}}, settings=oversized
+        )
+    assert size_exc.value.code.value == "XML_PART_TOO_LARGE"
 
 
 # ── exporter-side evidence: real exports ───────────────────────────────────
@@ -321,6 +472,73 @@ def test_placeholder_check_fails_the_export_when_a_slot_is_lost(
     with pytest.raises(CatDomainError) as exc:
         _export(source, fmt="docx", settings=settings, translated=True)
     assert exc.value.code.value == "EXPORT_PACKAGE_VALIDATION_FAILED"
+
+
+# ── duplicate placeholders (review finding: multiplicity) ──────────────────
+
+_DUPLICATE_CASES = [
+    ("docx", _build_duplicate_docx, "fa-AF"),
+    ("xlsx", _build_duplicate_xlsx, "fa-AF"),
+    ("pptx", _build_duplicate_pptx, "ps-AF"),
+]
+
+
+@pytest.mark.parametrize(("fmt", "builder", "locale"), _DUPLICATE_CASES)
+def test_duplicate_placeholders_are_counted_and_verified(
+    tmp_path: Path, fmt: str, builder: Any, locale: str
+) -> None:
+    """A slot that appears twice in the source must be counted twice and verified twice."""
+    settings = Settings(storage_root=tmp_path / "store")
+    source = builder(tmp_path / f"duplicate.{fmt}")
+
+    summary = _export(source, fmt=fmt, settings=settings, translated=True, locale=locale)
+    report = summary.validation_report
+
+    assert report["placeholders_intact"] is True
+    assert report["verified_placeholders"] == 2, report["verified_placeholders"]
+    # The repeated occurrences really are in the delivered bytes, not just in the report.
+    with zipfile.ZipFile(io.BytesIO(summary.output_bytes)) as zf:
+        delivered = "".join(zf.read(n).decode("utf-8") for n in zf.namelist() if n.endswith(".xml"))
+    assert delivered.count("{amount}") == 2
+
+
+@pytest.mark.parametrize(("fmt", "builder", "locale"), _DUPLICATE_CASES)
+def test_valid_repeated_placeholders_keep_the_export_green(
+    tmp_path: Path, fmt: str, builder: Any, locale: str
+) -> None:
+    """Repetition is not a defect: preserving both occurrences must still pass every check."""
+    settings = Settings(storage_root=tmp_path / "store")
+    source = builder(tmp_path / f"repeated.{fmt}")
+
+    summary = _export(source, fmt=fmt, settings=settings, translated=True, locale=locale)
+
+    block = _block(summary.validation_report, fmt)
+    assert _check(block, "placeholders_verified")["status"] == "passed"
+    assert block["counts"]["failed"] == 0
+    assert summary.validation_report["valid"] is True
+
+
+@pytest.mark.parametrize(("fmt", "builder", "locale"), _DUPLICATE_CASES)
+def test_dropping_one_of_two_identical_placeholders_fails_the_export(
+    tmp_path: Path, fmt: str, builder: Any, locale: str
+) -> None:
+    """Regression: set membership used to pass here because `{amount}` was still present once."""
+    settings = Settings(storage_root=tmp_path / "store")
+    source = builder(tmp_path / f"dropped.{fmt}")
+    parsed = parse_document_package(source, source.name, source_locale="en-US", settings=settings)
+
+    with pytest.raises(CatDomainError) as exc:
+        reconstruct_document_package(
+            source,
+            _export_inputs_dropping_second_occurrence(parsed),
+            detected_format=fmt,
+            filename=source.name,
+            target_locale=locale,
+            settings=settings,
+        )
+    # Fails at the placeholder-integrity layer specifically, not somewhere incidental.
+    assert exc.value.code.value == "EXPORT_PACKAGE_VALIDATION_FAILED"
+    assert "placeholder" in str(getattr(exc.value, "message", exc.value)).lower()
 
 
 # ── report confidentiality ─────────────────────────────────────────────────

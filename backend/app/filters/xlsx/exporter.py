@@ -37,6 +37,7 @@ from app.filters.office_evidence import (
     assert_source_unchanged,
     capture_source_fingerprint,
     collect_placeholder_texts,
+    merge_placeholder_counts,
 )
 from app.filters.opc_validator import validate_reconstructed_opc_package
 from app.filters.xlsx.parser import S, S_NS
@@ -248,7 +249,7 @@ def reconstruct_xlsx_package(
             # Zero-change export: nothing is re-inserted, so the check trivially holds. Recorded
             # as a verified zero rather than left out, so the delivery does not report
             # "not recorded" merely because the file needed no changes.
-            placeholder_texts_by_part={},
+            placeholders_by_part={},
             text_element_tags=(S + "t", S + "v"),
             settings=settings,
         )
@@ -296,15 +297,17 @@ def reconstruct_xlsx_package(
 
     target_is_rtl = is_rtl_locale(target_locale)
     modified_worksheets: set[str] = set()
-    # Placeholder texts re-inserted per part, so the validator can prove they survived.
-    placeholder_texts_by_part: dict[str, set[str]] = {}
+    # {part: {placeholder text: expected occurrences}} re-inserted, so the validator can prove
+    # every occurrence survived (counts, not membership).
+    placeholders_by_part: dict[str, dict[str, int]] = {}
 
     for nd in translated_nodes:
         loc = nd.locator_json or {}
         kind = str(loc.get("kind") or "xlsx_cell")
         tag_reg_raw = loc.get("tag_registry") or {}
-        placeholder_texts_by_part.setdefault(nd.part_name, set()).update(
-            collect_placeholder_texts(tag_reg_raw)
+        merge_placeholder_counts(
+            placeholders_by_part.setdefault(nd.part_name, {}),
+            collect_placeholder_texts(tag_reg_raw),
         )
         base_rpr_xml = loc.get("base_rpr_xml")
         full_tagged, _ = _reconstruct_full_tagged_string(nd)
@@ -474,7 +477,7 @@ def reconstruct_xlsx_package(
         expected_snippets_by_part=expected_snippets,
         text_element_tags=(S + "t", S + "v"),
         settings=settings,
-        placeholder_texts_by_part=placeholder_texts_by_part,
+        placeholders_by_part=placeholders_by_part,
     )
 
     assert_source_unchanged(source_fingerprint, archive_path, format_label=".xlsx")

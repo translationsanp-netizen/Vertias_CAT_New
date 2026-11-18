@@ -674,8 +674,18 @@ export, 2 checks were `passed` and 9 were `unavailable`.
   `unavailable` (`structure_metadata`, `deterministic_output`) — the two remaining gaps are
   documented limitations, not inferred successes.
 
+**Review correction (second revision).** The first revision represented expected placeholders as a
+`set[str]`, which silently accepted "two identical placeholders expected, one delivered", and
+verified parts with a plain `etree.fromstring()`. Expectations are now per-occurrence counts
+(`{text: count}` per part, accumulated across nodes) and verification fails when the delivered part
+holds fewer occurrences than expected, while still passing valid repeats. The check now parses
+through the shared hardened `safe_xml_fromstring` path with the configured size/depth limits — no
+second, weaker parser. Reporting shape is unchanged (`placeholders_intact` + `verified_placeholders`,
+same allowlist, evidence schema 1.1); only the integer's semantics are stronger.
+
 **Integration.** No migration, no new dependency, no infra change; migration head stays
-`0028_apple_localization_format`. Tests: +24 cases in
-`backend/tests/unit/test_office_export_evidence.py`, one Phase 14 integration expectation updated to
-the now-truthful statuses; full backend suite 1736 passed, 1 skipped. Report:
-[`docs/phase15-office-export-evidence.md`](phase15-office-export-evidence.md).
+`0028_apple_localization_format`. Tests: +36 cases in
+`backend/tests/unit/test_office_export_evidence.py` (including duplicate/missing/repeated
+placeholders for DOCX, XLSX and PPTX and the hardened-parser regression), one Phase 14 integration
+expectation updated to the now-truthful statuses; full backend suite 1748 passed, 1 skipped.
+Report: [`docs/phase15-office-export-evidence.md`](phase15-office-export-evidence.md).
