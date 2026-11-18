@@ -28,6 +28,8 @@ import { api } from "../api/client";
 import { isOrgManagerRole } from "../types/cat";
 import type {
   ClientHandoverListResponse,
+  DeliveryAttestationBlock,
+  DeliveryAttestationStatus,
   ClientHandoverPackageDto,
   DeliveryEvidenceBlock,
   DeliveryEvidenceCheck,
@@ -2271,6 +2273,235 @@ export function describeEvidenceOverall(status: EvidenceStatus | string): string
   }
 }
 
+/* ── Phase 16: signed delivery attestation (Ed25519) ─────────────────────── */
+
+/**
+ * Client-facing label for the signed-attestation state.
+ *
+ * Deliberately a pure function of the *server-derived* status: the platform re-verifies the
+ * stored bytes on request, so a present-but-unverifiable attestation can never render as success.
+ * A distinction is also kept between "this package predates signing" and "this workspace has no
+ * signing authority at all" — both are unsigned, but only the first is a historical artifact.
+ */
+export function formatAttestationStatusLabel(
+  status: DeliveryAttestationStatus | string,
+  reasonCode?: string | null
+): string {
+  if (status === "verified") return "Signed and verified";
+  if (status === "failed") return "Verification failed";
+  if (status === "untrusted_key") return "Signing-key untrusted";
+  if (status === "unavailable") {
+    return reasonCode === "no_attestation"
+      ? "Legacy package without attestation"
+      : "Signature unavailable";
+  }
+  return "Signature unavailable";
+}
+
+export function attestationStatusBadgeClass(status: DeliveryAttestationStatus | string): string {
+  if (status === "verified") return "badge badge-success";
+  if (status === "failed") return "badge badge-danger";
+  if (status === "untrusted_key") return "badge badge-warning";
+  return "badge";
+}
+
+export function describeAttestationStatus(
+  status: DeliveryAttestationStatus | string,
+  reasonCode?: string | null
+): string {
+  if (status === "verified") {
+    return "The delivery authority signed this package with Ed25519, and this platform re-verified that signature against its own trusted key for the same bytes you can download.";
+  }
+  if (status === "failed") {
+    return "An attestation is present, but its signature did not verify. Treat the package as unauthenticated and contact the issuing project manager before relying on it.";
+  }
+  if (status === "untrusted_key") {
+    return "The attestation names a signing key this installation does not trust, so its signature cannot be accepted. Ask the issuing authority to confirm the key id and public key out of band.";
+  }
+  if (reasonCode === "no_attestation") {
+    return "This delivery was issued before signed attestations were enabled, so there is no signature to check. The platform does not create one retroactively.";
+  }
+  return "This workspace has no delivery signing authority configured, so this delivery is unsigned. Verify the archive through another channel you already trust.";
+}
+
+const SignedAttestationSection: React.FC<{
+  attestation: DeliveryAttestationBlock;
+  deliveryRef?: string;
+}> = ({ attestation, deliveryRef }) => {
+  const [downloading, setDownloading] = useState<"attestation" | "keys" | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const packageIdForLinks = attestation.bound_package_id ?? "";
+
+  const download = useCallback(
+    async (which: "attestation" | "keys") => {
+      if (!packageIdForLinks) {
+        setDownloadError("This package reference is missing, so the file cannot be downloaded.");
+        return;
+      }
+      setDownloading(which);
+      setDownloadError(null);
+      try {
+        if (which === "attestation") {
+          await api.downloadDeliveryAttestation(packageIdForLinks, deliveryRef);
+        } else {
+          await api.downloadDeliveryAttestationPublicKey(packageIdForLinks, deliveryRef);
+        }
+      } catch (err: unknown) {
+        setDownloadError(
+          err instanceof Error ? err.message : "The file could not be downloaded."
+        );
+      } finally {
+        setDownloading(null);
+      }
+    },
+    [deliveryRef, packageIdForLinks]
+  );
+
+  const label = formatAttestationStatusLabel(
+    attestation.signature_status,
+    attestation.reason_code
+  );
+  const canDownload = attestation.available && Boolean(attestation.download_url);
+
+  return (
+    <section
+      data-testid="delivery-attestation-section"
+      data-status={attestation.signature_status}
+      aria-labelledby="delivery-attestation-heading"
+      style={{
+        border: "1px solid var(--border-color)",
+        borderRadius: 8,
+        padding: 12,
+        display: "flex",
+        flexDirection: "column",
+        gap: 8,
+        background: "var(--surface-subtle, transparent)",
+      }}
+    >
+      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        <Lock size={14} aria-hidden />
+        <h4 id="delivery-attestation-heading" style={{ fontSize: 12.5, fontWeight: 700, margin: 0 }}>
+          Signed delivery attestation
+        </h4>
+        <span
+          data-testid="attestation-status"
+          data-status={attestation.signature_status}
+          className={attestationStatusBadgeClass(attestation.signature_status)}
+        >
+          {label}
+        </span>
+        {attestation.algorithm && (
+          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{attestation.algorithm}</span>
+        )}
+      </div>
+
+      <p
+        data-testid="attestation-description"
+        style={{ margin: 0, fontSize: 11.5, color: "var(--text-secondary)" }}
+      >
+        {describeAttestationStatus(attestation.signature_status, attestation.reason_code)}
+      </p>
+
+      <dl
+        data-testid="attestation-facts"
+        style={{
+          display: "grid",
+          gridTemplateColumns: "max-content 1fr",
+          gap: "2px 10px",
+          margin: 0,
+          fontSize: 11.5,
+        }}
+      >
+        <dt style={{ color: "var(--text-muted)" }}>Signing authority</dt>
+        <dd style={{ margin: 0 }}>{attestation.issuer ?? "—"}</dd>
+        <dt style={{ color: "var(--text-muted)" }}>Key id</dt>
+        <dd style={{ margin: 0 }}>{attestation.key_id ?? "—"}</dd>
+        <dt style={{ color: "var(--text-muted)" }}>Schema version</dt>
+        <dd style={{ margin: 0 }}>{attestation.attestation_schema_version}</dd>
+        <dt style={{ color: "var(--text-muted)" }}>Signed at (UTC)</dt>
+        <dd style={{ margin: 0 }}>
+          {attestation.attested_at ? formatShortDateTime(attestation.attested_at) : "—"}
+        </dd>
+        <dt style={{ color: "var(--text-muted)" }}>Package reference</dt>
+        <dd style={{ margin: 0 }}>
+          {attestation.bound_delivery_ref ?? deliveryRef ?? "—"} · revision{" "}
+          {attestation.bound_revision_number ?? "—"}
+        </dd>
+        <dt style={{ color: "var(--text-muted)" }}>Manifest fingerprint</dt>
+        <dd style={{ margin: 0, wordBreak: "break-all" }}>
+          {attestation.manifest_sha256 ? `SHA-256 ${attestation.manifest_sha256}` : "—"}
+        </dd>
+      </dl>
+
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm"
+          onClick={() => void download("attestation")}
+          disabled={!canDownload || downloading !== null}
+          data-testid="download-attestation"
+          title={
+            canDownload
+              ? "Download the signed attestation JSON for independent verification"
+              : "No signed attestation is available for this delivery"
+          }
+        >
+          <Download size={13} aria-hidden />{" "}
+          {downloading === "attestation" ? "Preparing…" : "Download attestation"}
+        </button>
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm"
+          onClick={() => void download("keys")}
+          disabled={!attestation.public_key_url || downloading !== null}
+          data-testid="download-public-key"
+          title="Download the trusted public key material for this signing authority"
+        >
+          <Download size={13} aria-hidden />{" "}
+          {downloading === "keys" ? "Preparing…" : "Download public key info"}
+        </button>
+      </div>
+
+      {downloadError && (
+        <div
+          data-testid="attestation-download-error"
+          className="banner banner-warning"
+          style={{ margin: 0 }}
+          role="alert"
+        >
+          <AlertTriangle size={14} aria-hidden />
+          <div>{downloadError}</div>
+        </div>
+      )}
+
+      <details data-testid="attestation-verification-steps">
+        <summary style={{ cursor: "pointer", fontSize: 11.5, fontWeight: 600 }}>
+          Verify this delivery independently
+        </summary>
+        <ol
+          style={{
+            margin: "6px 0 0",
+            paddingLeft: 18,
+            fontSize: 11.5,
+            color: "var(--text-secondary)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 3,
+          }}
+        >
+          {attestation.verification_steps.map((step) => (
+            <li key={step}>{step}</li>
+          ))}
+          <li>
+            The verifier checks the signature, the manifest fingerprint and every archive member
+            without contacting this platform, and exits non-zero if any of them disagree.
+          </li>
+        </ol>
+      </details>
+    </section>
+  );
+};
+
 const EvidenceCheckRow: React.FC<{ check: DeliveryEvidenceCheck }> = ({ check }) => (
   <li
     data-testid={`evidence-check-${check.id}`}
@@ -2489,6 +2720,13 @@ export const DeliveryEvidencePanel: React.FC<{
           >
             {describeEvidenceOverall(evidence.overall_status)}
           </p>
+
+          {evidence.attestation && (
+            <SignedAttestationSection
+              attestation={evidence.attestation}
+              deliveryRef={evidence.delivery_ref}
+            />
+          )}
 
           {evidenceAvailable === false && (
             <div className="banner banner-info" style={{ margin: 0 }}>

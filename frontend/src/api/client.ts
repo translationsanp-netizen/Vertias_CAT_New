@@ -9,6 +9,7 @@ import {
   ClientHandoverPackageDto,
   DeliveryEvidenceResponse,
   DashboardData,
+  DeliveryAttestationPublicKeyResponse,
   DeliveryOperationsReportResponse,
   DeliveryPackageDto,
   DocumentFindReplaceResponse,
@@ -2131,6 +2132,33 @@ export const api = {
       fallbackFilename: `${deliveryRef || packageId.slice(0, 8)}_manifest.json`,
       expectedExtension: ".json",
     }),
+
+  /**
+   * Phase 16 — detached, byte-stable signed attestation for independent verification.
+   *
+   * The same bytes the package embeds: the server never re-signs per request.
+   */
+  downloadDeliveryAttestation: (packageId: string, deliveryRef?: string) =>
+    downloadAuthenticatedFile(`/api/v1/handover/deliveries/${packageId}/attestation`, {
+      fallbackFilename: `${deliveryRef || packageId.slice(0, 8)}_attestation.json`,
+      expectedExtension: ".json",
+    }),
+
+  /** Phase 16 — trusted public key material (public halves only) for the pinned-key workflow. */
+  downloadDeliveryAttestationPublicKey: (packageId: string, deliveryRef?: string) =>
+    downloadAuthenticatedFile(
+      `/api/v1/handover/deliveries/${packageId}/attestation/public-key`,
+      {
+        fallbackFilename: `${deliveryRef || packageId.slice(0, 8)}_trusted_keys.json`,
+        expectedExtension: ".json",
+      }
+    ),
+
+  /** Phase 16 — signature state and binding metadata (never key material). */
+  getClientHandoverDeliveryAttestationInfo: (packageId: string) =>
+    requestJson<DeliveryAttestationPublicKeyResponse>(
+      `/api/v1/handover/deliveries/${packageId}/attestation/public-key`
+    ),
 
   getProjectClientAccess: (projectId: string) =>
     requestJson<ProjectClientAccessResponse>(`/api/v1/projects/${projectId}/client-access`),

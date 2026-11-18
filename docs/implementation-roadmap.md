@@ -689,3 +689,59 @@ same allowlist, evidence schema 1.1); only the integer's semantics are stronger.
 placeholders for DOCX, XLSX and PPTX and the hardened-parser regression), one Phase 14 integration
 expectation updated to the now-truthful statuses; full backend suite 1748 passed, 1 skipped.
 Report: [`docs/phase15-office-export-evidence.md`](phase15-office-export-evidence.md).
+
+### Post-v1 Phase 16 — Cryptographically Signed Delivery Evidence & Independent Client Verification (IMPLEMENTED, migration `0029_delivery_attestation`)
+
+**Problem.** Phase 14/15 evidence is *self-reported*: it records what the issuing platform says it
+verified, but it travels inside the same ZIP it describes, so anyone able to rewrite the archive can
+rewrite the evidence and recompute any checksum. A client archiving a delivery had no way to prove,
+later and independently, that the bytes on their disk were the bytes we issued.
+
+**Implemented.**
+
+- **Real asymmetric authenticity.** Every eligible delivery carries an Ed25519 attestation (existing
+  `cryptography` dependency; no second crypto library) over the manifest fingerprint and a complete,
+  path-sorted inventory of expected archive members with their SHA-256 and size. The ZIP's own digest
+  is never signed (the attestation is inside it) — the verifier independently inspects the archive
+  against the signed inventory instead.
+- **Two surfaces, one set of bytes.** The attestation is embedded at the stable path
+  `delivery_attestation.json` **and** persisted as an immutable artifact (`delivery_attestation` kind)
+  that the client can download detached. Repeated downloads are byte-identical — no fresh timestamp
+  or signature per request.
+- **Standalone verifier.** `scripts/verify_delivery_attestation.py` runs on the recipient's machine
+  with no database, API, session or workspace: signature, pinned key identity, manifest digest,
+  per-member SHA-256 and size, missing/unexpected/duplicate/unsafe members, corrupt archives and
+  safety limits, with ten distinct exit codes. A public key carried inside the attestation is never
+  treated as proof of trust; the key must be pinned out of band.
+- **Key management.** Environment-only keyring (`TMU_CAT_DELIVERY_ATTESTATION_*`) with active-key
+  selection, multiple key ids, retained historical public keys for rotation, and fail-closed
+  validation (malformed, duplicated, placeholder, low-entropy or reused-secret keys are refused;
+  `policy=required` refuses startup without a key).
+- **Client API.** Additive: the Phase 14 handover evidence response gains an `attestation` block, and
+  two read-only endpoints serve the detached attestation and the public-key information. Tenant
+  isolation, project/recipient authorization, `require_roles`, 404-vs-403 distinction and read-only
+  enforcement are inherited from the existing handover surface.
+- **Frontend.** The Phase 14 evidence panel gains a signed-attestation section with five truthful
+  states (Signed and verified / Signature unavailable / Verification failed / Signing-key untrusted /
+  Legacy package without attestation), the binding facts, both downloads and the independent
+  verification instructions. Green requires a server-verified signature, never the presence of a file.
+- **Honest policy when unsigned.** With no key configured, deliveries are still produced and every
+  surface reports `unavailable` — distinguishing "predates signing" from "this workspace has no
+  signing authority". Nothing is retro-signed or fabricated.
+
+**Review corrections made during implementation.** (1) `verify_delivery_attestation` treated a parsed
+registry document as a raw `{key_id: bytes}` map, which would have reported an authentic delivery as
+`untrusted_key`; inputs are now normalised. (2) A payload edited without re-encoding its signed bytes
+was reported as `unsupported_attestation`; a distinct `AttestationTamperedError` now maps it to
+`payload_tampered`, so "cannot read this" is never confused with "this was edited". (3) An all-zero
+seed passed validation (structurally valid Ed25519); a low-entropy check now refuses it. (4) An
+unparseable stored attestation reported `available: false`; it now reports `available: true` with
+`failed`, because unreadable evidence is a failure, not "not applicable".
+
+**Integration.** One migration (artifact kind + nullable FK, fail-closed downgrade), no new dependency,
+no infra change. Executed: 52 crypto/config unit cases, 33 end-to-end integration cases (including the
+verifier as a separate process against tampered archives), 1 PostgreSQL 16 migration case (kind
+rejected→accepted, nullable FK with `ON DELETE SET NULL`, downgrade guard), full backend suite 1834
+passed / 1 skipped (baseline 1748 / 1), frontend typecheck + build clean and 82 passed / 3 skipped
+(10 new cases). Report:
+[`docs/phase16-signed-delivery-attestations.md`](phase16-signed-delivery-attestations.md).

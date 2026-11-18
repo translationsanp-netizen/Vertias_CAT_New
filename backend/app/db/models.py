@@ -905,7 +905,7 @@ class Artifact(Base):
     __tablename__ = "artifacts"
     __table_args__ = (
         CheckConstraint(
-            "kind IN ('source','skeleton','preview','export','xliff_export','report','tm_import','term_import','delivery_package','delivery_manifest','delivery_support')",
+            "kind IN ('source','skeleton','preview','export','xliff_export','report','tm_import','term_import','delivery_package','delivery_manifest','delivery_support','delivery_attestation')",
             name="ck_artifacts_kind",
         ),
         CheckConstraint(
@@ -1673,6 +1673,18 @@ class DeliveryPackage(Base):
     )
     manifest_artifact_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("artifacts.id", ondelete="SET NULL"), nullable=True
+    )
+    # Phase 16: the immutable, signed attestation for this exact package contents. NULL for
+    # packages built without a signing key (or before Phase 16) — rendered as "unsigned", never
+    # as "verified".
+    attestation_artifact_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey(
+            "artifacts.id",
+            ondelete="SET NULL",
+            name="fk_delivery_pkg_attestation_artifact",
+        ),
+        nullable=True,
     )
     manifest_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     package_filename: Mapped[str] = mapped_column(String(512), nullable=False, default="")

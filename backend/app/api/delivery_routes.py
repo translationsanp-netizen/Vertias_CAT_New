@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from fastapi import APIRouter, Depends, File, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Query, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -21,6 +21,8 @@ from app.services.delivery_service import (
     attach_supporting_file_to_package,
     build_delivery_operations_report,
     create_delivery_package,
+    get_client_handover_attestation,
+    get_client_handover_attestation_public_key,
     get_client_handover_delivery_detail,
     get_client_handover_delivery_evidence,
     get_delivery_package_detail,
@@ -176,6 +178,7 @@ def build_delivery_router(
             internal_notes=payload.internal_notes,
             actor=actor,
             store=artifact_store,
+            settings=settings,
         )
 
     @router.post("/api/v1/delivery-packages/{package_id}/supporting-files", status_code=201)
@@ -193,6 +196,7 @@ def build_delivery_router(
             filename=file.filename or "supporting_note.txt",
             actor=actor,
             store=artifact_store,
+            settings=settings,
         )
 
     @router.post("/api/v1/delivery-packages/{package_id}/transition")
@@ -375,7 +379,49 @@ def build_delivery_router(
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
         """Read-only, sanitized verification evidence for one delivered package."""
-        return get_client_handover_delivery_evidence(session, package_id=package_id, actor=actor)
+        return get_client_handover_delivery_evidence(
+            session,
+            package_id=package_id,
+            actor=actor,
+            store=artifact_store,
+            settings=settings,
+        )
+
+    @router.get("/api/v1/handover/deliveries/{package_id}/attestation")
+    def api_get_client_handover_delivery_attestation(
+        package_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> Response:
+        """Detached signed attestation JSON for one package (read-only, byte-stable)."""
+        filename, payload, digest = get_client_handover_attestation(
+            session, package_id=package_id, actor=actor, store=artifact_store
+        )
+        return Response(
+            content=payload,
+            media_type="application/json",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                # Lets a client compare the downloaded bytes against the manifest inventory.
+                "ETag": f'"{digest}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @router.get("/api/v1/handover/deliveries/{package_id}/attestation/public-key")
+    def api_get_client_handover_delivery_attestation_public_key(
+        package_id: str,
+        session: Session = Depends(get_db),
+        actor: ActorContext = Depends(get_actor),
+    ) -> dict[str, Any]:
+        """Trusted public key information for an independent out-of-band verification."""
+        return get_client_handover_attestation_public_key(
+            session,
+            package_id=package_id,
+            actor=actor,
+            store=artifact_store,
+            settings=settings,
+        )
 
     @router.post("/api/v1/handover/deliveries/{package_id}/acknowledge")
     def api_client_acknowledge_delivery(

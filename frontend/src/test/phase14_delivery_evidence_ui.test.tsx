@@ -9,6 +9,7 @@ import {
   formatEvidenceStatusLabel,
 } from "../components/DeliveryAndHandoverViews";
 import type {
+  DeliveryAttestationBlock,
   DeliveryEvidenceBlock,
   DeliveryEvidenceCheck,
   DeliveryEvidenceResponse,
@@ -79,6 +80,22 @@ function block(
   };
 }
 
+function unsignedAttestation(): DeliveryAttestationBlock {
+  return {
+    available: false,
+    signature_status: "unavailable",
+    reason_code: "no_attestation",
+    reason:
+      "This delivery was issued before signed attestations were enabled, so there is no signature to check.",
+    algorithm: "Ed25519",
+    attestation_schema_version: "1.0",
+    attestation_path: "delivery_attestation.json",
+    download_url: null,
+    public_key_url: null,
+    verification_steps: [],
+  };
+}
+
 function payload(
   evidence: DeliveryEvidenceBlock,
   overrides: Partial<DeliveryEvidenceResponse> = {}
@@ -136,6 +153,7 @@ function payload(
     notes: [
       "Evidence summarises the verification the export pipeline performed and recorded for each deliverable. A check that was not recorded is reported as unavailable — never as passed.",
     ],
+    attestation: unsignedAttestation(),
     read_only: true,
     ...overrides,
   };

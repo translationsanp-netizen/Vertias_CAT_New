@@ -1,6 +1,6 @@
 """Live PostgreSQL 16 Security, Authorization, Transaction, and Migration Suite (P0-A §6).
 
-Executes real SQL queries, Alembic migrations (`0001..0028`, head `0028_apple_localization_format`),
+Executes real SQL queries, Alembic migrations (`0001..0029`, head `0029_delivery_attestation`),
 PostgreSQL CHECK / FK constraints, `SELECT ... FOR UPDATE` row-locking / rollback semantics,
 RBAC enforcement, correlated `EXISTS` assignment-isolation subqueries, cross-tenant FK /
 notification scoping, and `review-action` watermark invalidation + delivery immutability
@@ -164,12 +164,12 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     pg16_admin_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify Alembic 0001..0028 (head `0028_apple_localization_format`) upgrade -> downgrade
+    """Verify Alembic 0001..0029 (head `0029_delivery_attestation`) upgrade -> downgrade
     base -> upgrade head and native PG16 constraints."""
     pg_url = _create_isolated_pg_database(pg16_admin_url, "p0a_mig")
     cfg = _alembic_cfg(pg_url, monkeypatch)
 
-    # 1. Forward upgrade base -> head (0027_android_resources_format)
+    # 1. Forward upgrade base -> head (0029_delivery_attestation)
     command.upgrade(cfg, "head")
 
     engine = create_engine(pg_url, future=True)
@@ -180,7 +180,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0028_apple_localization_format"
+            assert rev == "0029_delivery_attestation"
 
             tables = set(inspect(conn).get_table_names())
             assert len(tables - {"alembic_version"}) == 46
@@ -272,7 +272,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0028_apple_localization_format"
+            assert rev2 == "0029_delivery_attestation"
             assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 46
     finally:
         engine3.dispose()
@@ -5386,5 +5386,234 @@ def test_pg16_migration_0028_apple_localization_constraint_and_downgrade_guard(
                 == "0028_apple_localization_format"
             )
             assert "'xcstrings'" in _constraint_def(conn)
+    finally:
+        engine.dispose()
+
+
+def test_pg16_migration_0029_delivery_attestation_kind_fk_and_downgrade_guard(
+    pg16_admin_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """0029 on live PG16: the attestation artifact kind, the nullable FK, and the downgrade guard.
+
+    Proves on a real PostgreSQL 16 server that:
+
+    1. at `0028_apple_localization_format` the `ck_artifacts_kind` CHECK rejects
+       `kind='delivery_attestation'` (so a signed attestation could only have been mislabelled as
+       the package ZIP, the manifest or a customer attachment — each of which would misrepresent
+       what the row is) and `delivery_packages` has no `attestation_artifact_id` column;
+    2. stepping to `0029_delivery_attestation` accepts the new kind while every earlier kind
+       survives, adds a **nullable** column and an `ON DELETE SET NULL` foreign key to
+       `artifacts.id` (deleting the artifact must not cascade-delete the delivery record);
+    3. downgrading `0029 -> 0028` while any delivery is linked fails closed and mutates nothing;
+    4. after the link is cleared and the attestation row removed, the downgrade succeeds, the
+       column disappears and the kind is rejected again;
+    5. re-upgrading restores the capability (the chain stays reversible).
+
+    0029 adds **no table**, so the schema fingerprint asserted by
+    `test_pg16_alembic_reversible_migrations_constraints_and_dialect` changes only in its head
+    revision.
+    """
+    from app.db.models import Artifact as ArtifactModel
+    from app.db.models import DeliveryPackage as DeliveryPackageModel
+    from app.db.models import Organisation as OrganisationModel
+    from app.db.models import Project as ProjectModel
+    from sqlalchemy.exc import ProgrammingError
+
+    pg_url = _create_isolated_pg_database(pg16_admin_url, "mig0029")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+
+    def _kind_def(conn: object) -> str:
+        return str(
+            conn.execute(  # type: ignore[attr-defined]
+                text(
+                    "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                    "WHERE conname = 'ck_artifacts_kind'"
+                )
+            ).scalar_one()
+        )
+
+    def _columns(conn: object, table: str) -> dict[str, str]:
+        return {
+            str(row[0]): str(row[1])
+            for row in conn.execute(  # type: ignore[attr-defined]
+                text(
+                    "SELECT column_name, is_nullable FROM information_schema.columns "
+                    "WHERE table_name = :t"
+                ),
+                {"t": table},
+            )
+        }
+
+    # 1. Stop immediately before the attestation migration.
+    command.upgrade(cfg, "0028_apple_localization_format")
+    engine = create_engine(pg_url, future=True)
+    try:
+        with engine.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0028_apple_localization_format"
+            )
+            before_def = _kind_def(conn)
+            before_cols = _columns(conn, "delivery_packages")
+        assert "'delivery_attestation'" not in before_def
+        for earlier in ("'delivery_package'", "'delivery_manifest'", "'delivery_support'"):
+            assert earlier in before_def, earlier
+        assert "attestation_artifact_id" not in before_cols
+
+        # The new kind is genuinely rejected by the 0028 constraint, and the column is absent.
+        with Session(engine) as session:
+            org = OrganisationModel(name="PG16 0029 Org", slug=f"pg16-0029-{uuid.uuid4().hex[:8]}")
+            session.add(org)
+            session.flush()
+            project = ProjectModel(
+                organisation_id=org.id,
+                name="PG16 0029 Project",
+                source_locale="en-US",
+                target_locale="fa-AF",
+            )
+            session.add(project)
+            session.flush()
+            org_id, project_id = org.id, project.id
+            artifact = ArtifactModel(
+                organisation_id=org_id,
+                project_id=project_id,
+                kind="delivery_manifest",
+                object_key=f"{org_id}/delivery_manifest/aa/{uuid.uuid4().hex}_att.json",
+                original_filename="delivery_attestation.json",
+                sha256="0" * 64,
+                size_bytes=1,
+                media_type="application/json",
+                lifecycle_state="stored",
+            )
+            session.add(artifact)
+            session.commit()
+            artifact_id = artifact.id
+        with pytest.raises(IntegrityError), Session(engine) as session:
+            session.execute(
+                text("UPDATE artifacts SET kind = 'delivery_attestation' WHERE id = :id"),
+                {"id": artifact_id},
+            )
+            session.commit()
+        with pytest.raises(ProgrammingError), Session(engine) as session:
+            # The column does not exist yet, so even addressing it fails.
+            session.execute(
+                text("UPDATE delivery_packages SET attestation_artifact_id = NULL WHERE id = 'x'")
+            )
+
+        # 2. Step to 0029 explicitly.
+        command.upgrade(cfg, "0029_delivery_attestation")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0029_delivery_attestation"
+            )
+            after_def = _kind_def(conn)
+            after_cols = _columns(conn, "delivery_packages")
+            fk = conn.execute(
+                text(
+                    "SELECT confdeltype FROM pg_constraint "
+                    "WHERE conname = 'fk_delivery_pkg_attestation_artifact'"
+                )
+            ).scalar_one()
+        assert "'delivery_attestation'" in after_def
+        for earlier in ("'delivery_package'", "'delivery_manifest'", "'delivery_support'", "'source'"):
+            assert earlier in after_def, (earlier, after_def)
+        assert after_cols["attestation_artifact_id"] == "YES", after_cols
+        # 'n' = ON DELETE SET NULL: removing the artifact must never delete the delivery record.
+        assert fk == "n", fk
+
+        # The kind is accepted and a delivery can be linked to it.
+        with Session(engine) as session:
+            assert (
+                session.execute(
+                    text("UPDATE artifacts SET kind = 'delivery_attestation' WHERE id = :id"),
+                    {"id": artifact_id},
+                ).rowcount
+                == 1
+            )
+            package = DeliveryPackageModel(
+                organisation_id=org_id,
+                project_id=project_id,
+                delivery_ref="DLV-2026-9001",
+                revision_number=1,
+                title="PG16 signed bundle",
+                status="delivered",
+                source_locale="en-US",
+                target_locale="fa-AF",
+                attestation_artifact_id=artifact_id,
+            )
+            session.add(package)
+            session.commit()
+            package_id = package.id
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text(
+                        "SELECT attestation_artifact_id FROM delivery_packages WHERE id = :id"
+                    ),
+                    {"id": package_id},
+                ).scalar_one()
+                == artifact_id
+            )
+
+        # 3. Downgrade must fail closed while a signed delivery is linked.
+        with pytest.raises(RuntimeError, match="Refusing to downgrade migration 0029"):
+            command.downgrade(cfg, "0028_apple_localization_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0029_delivery_attestation"
+            )
+            assert "attestation_artifact_id" in _columns(conn, "delivery_packages")
+            assert "'delivery_attestation'" in _kind_def(conn)
+            assert (
+                conn.execute(
+                    text(
+                        "SELECT attestation_artifact_id FROM delivery_packages WHERE id = :id"
+                    ),
+                    {"id": package_id},
+                ).scalar_one()
+                == artifact_id
+            )
+
+        # 4. Once the link and the artifact row are gone, the downgrade narrows cleanly.
+        with Session(engine) as session:
+            session.execute(
+                text("UPDATE delivery_packages SET attestation_artifact_id = NULL WHERE id = :id"),
+                {"id": package_id},
+            )
+            session.execute(
+                text("UPDATE artifacts SET kind = 'delivery_manifest' WHERE id = :id"),
+                {"id": artifact_id},
+            )
+            session.commit()
+        command.downgrade(cfg, "0028_apple_localization_format")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0028_apple_localization_format"
+            )
+            narrowed_def = _kind_def(conn)
+            assert "attestation_artifact_id" not in _columns(conn, "delivery_packages")
+        assert "'delivery_attestation'" not in narrowed_def
+        assert "'delivery_manifest'" in narrowed_def
+        with pytest.raises(IntegrityError), Session(engine) as session:
+            session.execute(
+                text("UPDATE artifacts SET kind = 'delivery_attestation' WHERE id = :id"),
+                {"id": artifact_id},
+            )
+            session.commit()
+
+        # 5. Re-upgrading restores signed delivery support.
+        command.upgrade(cfg, "0029_delivery_attestation")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0029_delivery_attestation"
+            )
+            assert "'delivery_attestation'" in _kind_def(conn)
+            assert "attestation_artifact_id" in _columns(conn, "delivery_packages")
     finally:
         engine.dispose()
