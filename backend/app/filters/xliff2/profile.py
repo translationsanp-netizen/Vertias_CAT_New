@@ -37,6 +37,7 @@ from typing import Any
 
 from lxml import etree
 
+from app.domain.diagnostics import DiagnosticErrorCode
 from app.filters.xliff2.dialect import (
     MODULE_NAMESPACES,
     XLIFF2_NS,
@@ -75,6 +76,15 @@ class Xliff2xProfile:
 
     requires_target_language_for_export: bool = False
     """True when the version makes ``trgLang`` mandatory as soon as a target exists."""
+
+    target_language_error_code: DiagnosticErrorCode = (
+        DiagnosticErrorCode.XLIFF2_TARGET_LANGUAGE_MISMATCH
+    )
+    """Typed refusal raised when the skeleton's ``trgLang`` contradicts the project target.
+
+    Each supported minor version keeps its own taxonomy (``XLIFF2_*`` / ``XLIFF21_*`` /
+    ``XLIFF22_*``), so a 2.2 refusal is never reported as a 2.0 one.
+    """
 
     # Namespace buckets reported in ``stats``. The 2.0 buckets are unchanged; 2.1 adds the
     # ITS and change-tracking buckets so those structures are never lumped in with vendor

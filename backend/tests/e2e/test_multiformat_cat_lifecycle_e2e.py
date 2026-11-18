@@ -84,6 +84,7 @@ def test_full_multiformat_cat_review_delivery_and_client_handover_lifecycle(tmp_
             "sdlxliff",
             "mqxliff",
             "mxliff",
+            "txlf",
             "xliff2",
             "xliff21",
             "xliff22",

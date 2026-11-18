@@ -28,8 +28,10 @@ from lxml import etree
 from app.config import Settings
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.filters.base import (
+    EXPORT_TARGET_LANGUAGE_GATE_KEY,
     DocumentExportSummary,
     NodeExportInput,
+    assert_export_target_language_matches,
 )
 from app.filters.detector import FORMAT_MEDIA_TYPES
 from app.filters.sdlxliff.dialect import (
@@ -111,9 +113,24 @@ def reconstruct_sdlxliff_document(
     target_locale: str,
     settings: Settings,
 ) -> DocumentExportSummary:
-    _ = target_locale
     raw = source_path.read_bytes()
     root, had_bom = _parse_source(raw, filename, settings)
+
+    # Export-side language integrity (Trados Studio reloads the file under every
+    # `<file target-language>`), on the zero-change path too: a skeleton that declares another
+    # language is refused before any segment is rewritten, like the MXLIFF/TXLF gates.
+    gate_seen_files: set[str] = set()
+    language_gate = assert_export_target_language_matches(
+        [
+            (str(file_key(el, index, gate_seen_files)), el.get("target-language"))
+            for index, el in enumerate(iter_files(root))
+        ],
+        target_locale=target_locale,
+        filename=filename,
+        format_label="SDL XLIFF",
+        error_code=DiagnosticErrorCode.SDLXLIFF_TARGET_LANGUAGE_MISMATCH,
+    )
+    gate_report = {EXPORT_TARGET_LANGUAGE_GATE_KEY: language_gate} if language_gate else {}
 
     nodes_by_key: dict[str, NodeExportInput] = {}
     for node in export_nodes:
@@ -440,6 +457,7 @@ def reconstruct_sdlxliff_document(
                 "protected_units_untouched": protected_units,
                 "locked_segments_untouched": locked_segments_untouched,
                 "preserved_metadata_verified": True,
+                **gate_report,
             },
         )
 
@@ -606,6 +624,7 @@ def reconstruct_sdlxliff_document(
             "preserved_metadata_verified": preserved_verified,
             "reparse_ok": True,
             "deterministic_reserialization": True,
+            **gate_report,
         },
     )
 

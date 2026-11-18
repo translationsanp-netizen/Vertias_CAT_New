@@ -73,11 +73,47 @@ flowchart LR
 | 6 | Translation persistence & revision control | `backend/app/services/segment_service.py`, `backend/app/db/models.py` | Immutable source; append-only `SegmentRevision` with `based_on_revision_no` + `idempotency_key`. |
 | 7 | Inline tags, placeholders & formatting preservation | `backend/app/domain/tags.py`, `backend/app/filters/base.py`, `backend/app/filters/docx/run_mapper.py` | Paired/standalone/placeholder tags (`<gN>`, `<xN/>`, `<phN/>`) carrying native OOXML/HTML/XML/Markdown/JSON blueprints and protected placeholders (`{{var}}`, `%1$s`, `{0}`). |
 | 8 | Translation memory & terminology | `backend/app/services/tm_service.py`, `backend/app/services/term_service.py`, `backend/app/interchange/` | Multi-TM/TB cascade, FTS5/trigram candidate recall + token/number/tag reranker; concept-oriented termbase + TBX/TMX. |
-| 9 | QA & validation | `backend/app/qa/engine.py` | Pure rule functions (`error` vs `warning`), audited warning overrides, hard confirm/export tag & placeholder gates across all 11 native formats. |
+| 9 | QA & validation | `backend/app/qa/engine.py` | Pure rule functions (`error` vs `warning`), audited warning overrides, hard confirm/export tag & placeholder gates across every implemented format (18 families / 25 formats — see `docs/format-ecosystem-consolidation-audit.md`). |
 | 10 | Document reconstruction & export | `backend/app/filters/{docx,xlsx,pptx,html,xml,markdown,json_filter,pdf,idml,xliff,yaml_filter}/exporter.py`, `backend/app/filters/opc_validator.py` | Zero-change byte-identical output for native formats; de-aliased `sharedStrings.xml`; untouched slide/sheet/code-block byte preservation; 7-layer OPC & DOM/JSON/Markdown validation; plus Reflowed Translated-DOCX (`pdf_translated_docx`) export for immutable PDF sources (`docs/phase4-pdf-extraction-and-ocr.md`). |
 | 11 | Project progress, audit history & diagnostics | `backend/app/services/audit_service.py`, `backend/app/services/job_service.py` | Stage-tracked `ProcessingJob` records + append-only `AuditEvent` log + health diagnostics endpoint. |
 | 12 | Authentication & authorization boundaries | `backend/app/security/auth.py` | Server-side `ActorContext` (`user_id`, `organisation_id`, `role`: `admin`, `pm`, `translator`, `reviewer`); standalone local actor header/session with clean OIDC/Supabase JWTverifier seam for Stage H. |
 | 13 | Automated & integration testing | `backend/tests/{unit,integration,security,concurrency,fidelity,performance,e2e}/`, `frontend/src/__tests__/` | Multi-layer deterministic pytest + Vitest real-HTTP full-stack test suites. |
+
+### 2.1 Format ecosystem — one lifecycle, 18 specialist families, 25 formats
+
+Post-v1 added eleven specialist format workflows on top of the original seven native ones. They
+share one lifecycle and one persistence contract, and each keeps its own grammar:
+
+`detect (structure, never extension)` → `security/quarantine` → `native parse into the IDR` →
+`stable node/segment identity` → `placeholder + inline-tag protection` → `editing/revisions` →
+`TM + terminology` → `QA/review` → `deterministic reconstruction` → `post-export verification` →
+`delivery packaging/audit`.
+
+| Layer | Single implementation | Per-family variation |
+|---|---|---|
+| Dispatch | `filters/detector.py`, `filters/registry.py` | detection rules, accepted dialects |
+| IDR contract | `filters/base.py` (`natural_key`, 101 % `context_hash`, `tag_signature`, `<phN/>` protection, `finalize_parsed_document`) | grammar, identity scheme, placeholder syntax |
+| Ingest | `services/document_service.py` | extraction stats/warnings |
+| Editing | `services/segment_service.py` | status vocabulary → six platform statuses |
+| TM / QA / review | `services/{tm_service,term_service,review_service}.py`, `qa/engine.py` | — |
+| Export | `services/document_service.export_document_native` → `filters/registry.reconstruct_document_package` | skeleton-preserving rewrite strategy + verification strategy |
+| Delivery | `services/delivery_service.py` | `file_format` / `ck_deliveries_format` value |
+
+Two invariants hold for every format and are enforced centrally rather than per filter:
+
+1. **No false fidelity claims.** Only formats with page geometry may report a visual tier; the
+   backend and sidecar capability matrices agree on all behavioural fields, and unknown formats
+   resolve to tier-1 structural preview with `supported: false`.
+2. **No wrong-language delivery.** Every bilingual format (`xliff`, `xliff2`, `xliff21`, `xliff22`,
+   `sdlxliff`, `mqxliff`, `mxliff`, `txlf`, `po`, `pot`) declares its target language *inside the
+   file*, and the receiving CAT tool trusts that declaration. Export therefore refuses to write
+   translations into a skeleton that declares anything other than the authoritative
+   project/version target locale
+   (`filters/base.assert_export_target_language_matches`, typed `*_TARGET_LANGUAGE_MISMATCH`
+   codes, enforced on the zero-change path too). Missing declarations are never invented.
+
+Full matrix, evidence, defect register and known limitations:
+[`docs/format-ecosystem-consolidation-audit.md`](format-ecosystem-consolidation-audit.md).
 
 ---
 

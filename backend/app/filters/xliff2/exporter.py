@@ -39,8 +39,10 @@ from lxml import etree
 from app.config import Settings
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.filters.base import (
+    EXPORT_TARGET_LANGUAGE_GATE_KEY,
     DocumentExportSummary,
     NodeExportInput,
+    assert_export_target_language_matches,
     has_any_translated_segment,
 )
 from app.filters.detector import FORMAT_MEDIA_TYPES
@@ -178,7 +180,6 @@ def reconstruct_xliff2_document(
     ``profile`` selects the exact-version root validator and the format identity; the 2.0
     profile is the default, so the merged 2.0 export behaviour is untouched.
     """
-    _ = target_locale
     raw, root = _read_source(source_path, filename, settings, profile=profile)
     if profile.validate_document is not None:
         # Re-validate the 2.1-only document constraints on the skeleton we are about to
@@ -193,6 +194,20 @@ def reconstruct_xliff2_document(
             project_src="",
             project_tgt=None,
         )
+    # Export-side language integrity: the root `trgLang` is preserved verbatim by the
+    # skeleton-preserving rewrite, so a document declaring another target language is refused
+    # before any `<target>` is written. (`trgLang` *missing* while a target must be created is a
+    # separate, stricter §4.2.2.1 refusal further below.)
+    language_gate = assert_export_target_language_matches(
+        [("xliff", root.get("trgLang"))],
+        target_locale=target_locale,
+        filename=filename,
+        format_label=profile.label,
+        error_code=profile.target_language_error_code,
+        attribute_label="trgLang",
+    )
+    gate_report = {EXPORT_TARGET_LANGUAGE_GATE_KEY: language_gate} if language_gate else {}
+
     nodes_by_key: dict[str, NodeExportInput] = {}
     for node in export_nodes:
         locator = node.locator_json or {}
@@ -321,6 +336,7 @@ def reconstruct_xliff2_document(
                 "source_texts_unchanged": True,
                 "module_and_vendor_content_preserved": True,
                 "deterministic_repeat_export": True,
+                **gate_report,
             },
         )
 
@@ -362,6 +378,7 @@ def reconstruct_xliff2_document(
             "reparse_ok": True,
             "structure_inventory_equal": True,
             "deterministic_repeat_export": True,
+            **gate_report,
         },
     )
 

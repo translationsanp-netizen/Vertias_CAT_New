@@ -31,8 +31,10 @@ from app.config import Settings
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.domain.tags import parse_tagged_text_to_ast
 from app.filters.base import (
+    EXPORT_TARGET_LANGUAGE_GATE_KEY,
     DocumentExportSummary,
     NodeExportInput,
+    assert_export_target_language_matches,
     has_any_translated_segment,
 )
 from app.filters.detector import FORMAT_MEDIA_TYPES
@@ -261,6 +263,22 @@ def reconstruct_gettext_document(
     source_is_template = Path(filename).suffix.lower() == ".pot"
     source_format = "pot" if source_is_template else "po"
 
+    # Export-side language integrity: gettext tooling loads a catalog under its own ``Language:``
+    # header, which this exporter never overwrites (only a *missing* line is added, for
+    # templates). A catalog declaring another language is therefore refused before a single
+    # ``msgstr`` is written — on the zero-change path too, because the delivery artifact/manifest
+    # would still claim it is a ``target_locale`` deliverable.
+    catalog = load_catalog(text, filename, max_entries=settings.max_gettext_entries)
+    language_gate = assert_export_target_language_matches(
+        [("header", catalog.header.get("language"))],
+        target_locale=target_locale,
+        filename=filename,
+        format_label="gettext PO",
+        error_code=DiagnosticErrorCode.PO_TARGET_LANGUAGE_MISMATCH,
+        attribute_label="Language",
+    )
+    gate_report = {EXPORT_TARGET_LANGUAGE_GATE_KEY: language_gate} if language_gate else {}
+
     translated_nodes = [nd for nd in export_nodes if has_any_translated_segment(nd)]
 
     if not translated_nodes:
@@ -277,10 +295,10 @@ def reconstruct_gettext_document(
                 "valid": True,
                 "format": source_format,
                 "byte_identical_noop": True,
+                **gate_report,
             },
         )
 
-    catalog = load_catalog(text, filename, max_entries=settings.max_gettext_entries)
     by_key: dict[str, Any] = {}
     for entry in catalog.entries:
         if entry.obsolete or entry.is_header:
@@ -361,6 +379,7 @@ def reconstruct_gettext_document(
                 "format": source_format,
                 "byte_identical_noop": True,
                 "translations_already_present": translated_slot_count,
+                **gate_report,
             },
         )
 
@@ -416,5 +435,6 @@ def reconstruct_gettext_document(
             "comments_and_metadata_preserved": True,
             "deterministic_output": True,
             "normalization_notes": normalization_notes,
+            **gate_report,
         },
     )

@@ -239,6 +239,9 @@ def parse_apple_localization_document(
                 "units": len(doc.catalog.units),
                 "states": dict(doc.catalog.states),
                 "unknown_fields": dict(doc.catalog.unknown_field_counts),
+                "existing_target_values": doc.catalog.counts.get(
+                    "existing_target_values", 0
+                ),
                 "target_language": doc.catalog.units[0].target_language
                 if doc.catalog.units
                 else None,
@@ -278,6 +281,23 @@ def parse_apple_localization_document(
             "max_units_limit": settings.max_apple_units,
         }
     )
+
+    existing_target_values = int(stats_extra.get("existing_target_values") or 0)
+    if existing_target_values:
+        warnings.append(
+            {
+                "code": "apple.xcstrings_target_values_not_imported",
+                "part_name": filename,
+                "message": (
+                    f"{existing_target_values} value(s) already exist in the catalog's "
+                    "target language. They are preserved byte-for-byte (the exporter only "
+                    "rewrites the value of a translated unit) but are NOT imported as "
+                    "translations, because every format's import path is source-locale "
+                    "driven; re-uploading this catalog as a new version of the same document "
+                    "carries the translations over through leverage instead."
+                ),
+            }
+        )
 
     if skipped_empty:
         warnings.append(

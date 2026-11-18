@@ -315,6 +315,7 @@ PROFILE_21 = Xliff2xProfile(
     validate_root=dialect21.validate_root,
     validate_document=validate_document,
     requires_target_language_for_export=True,
+    target_language_error_code=DiagnosticErrorCode.XLIFF21_TARGET_LANGUAGE_MISMATCH,
     stats_initializer=init_stats,
     warnings_provider=extra_warnings,
     capability=CAPABILITY_21,

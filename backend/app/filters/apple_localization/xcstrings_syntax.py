@@ -996,6 +996,12 @@ def parse_catalog_document(
     non_translatable = 0
     missing_target_keys: list[int] = []
     missing_target_paths: list[int] = []
+    # Non-empty values that already exist in the *target* language. They are the catalog's own
+    # shipped translations: the filter preserves them byte-for-byte and rewrites only their
+    # ``value`` on export, but it never imports them as CAT translations (the import path is
+    # source-locale driven for every format). The count is reported so an import never looks
+    # like "the vendor sent nothing" when the catalog already carries target text.
+    existing_target_values = 0
 
     for entry_index, (key, entry) in enumerate(strings.items()):
         key_path = ("strings", key)
@@ -1131,6 +1137,8 @@ def parse_catalog_document(
                 None,
             )
             for target_leaf in target_leaves:
+                if target_leaf.text.strip():
+                    existing_target_values += 1
                 source_leaf = (
                     source_by_path.get(target_leaf.variation_path)
                     or source_other
@@ -1353,6 +1361,7 @@ def parse_catalog_document(
             "units": len(units),
             "languages": len(declared),
             "non_translatable_entries": non_translatable,
+            "existing_target_values": existing_target_values,
             "nodes": scan.node_count,
         },
     )

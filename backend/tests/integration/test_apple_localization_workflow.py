@@ -989,3 +989,49 @@ def test_xcstrings_api_lifecycle_records_specialist_delivery_format(
                 _write(tmp_path, "copy.xcstrings", download.content).read_bytes()
             ).hexdigest()
         )
+
+
+def test_xcstrings_existing_target_values_are_reported_not_silently_ignored(
+    tmp_path: Path,
+) -> None:
+    """A catalog that already carries target-language text says so on import.
+
+    ``.xcstrings`` is the only bilingual Apple dialect: a vendor return can arrive with the
+    target language already filled in. Import is source-locale driven for every format, so those
+    values are preserved byte-for-byte and re-applied through leverage when the catalog is
+    re-uploaded as a new version — but the upload must never look like an empty return, and the
+    delivery report must never imply the platform produced text it did not translate.
+    """
+    settings = _settings(tmp_path, "xcstrings_existing_targets.db")
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        project_id = _create_project(client, "Catalog With Targets")
+        upload = _upload(
+            client,
+            project_id,
+            "Localizable.xcstrings",
+            factory.catalog_bytes(factory.catalog_basic()),
+        )
+        warnings = {w["code"]: w["message"] for w in upload["warnings"]}
+        assert "apple.xcstrings_target_values_not_imported" in warnings
+        assert "target language" in warnings["apple.xcstrings_target_values_not_imported"]
+
+        stats = upload["stats"]["xcstrings"]
+        assert stats["existing_target_values"] > 0
+        # Nothing was imported as a translation: the CAT model starts empty, from the source.
+        segments = client.get(f"/api/v1/documents/{upload['id']}/segments").json()["items"]
+        assert segments
+        assert all((segment["target_text"] or "") == "" for segment in segments)
+
+        # A source-only catalog raises no such warning.
+        project_only = _create_project(client, "Source Only Catalog")
+        source_only = _upload(
+            client,
+            project_only,
+            "Localizable.xcstrings",
+            factory.catalog_bytes(factory.catalog_source_only()),
+        )
+        assert "apple.xcstrings_target_values_not_imported" not in {
+            w["code"] for w in source_only["warnings"]
+        }

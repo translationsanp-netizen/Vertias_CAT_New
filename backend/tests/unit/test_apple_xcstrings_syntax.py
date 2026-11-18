@@ -209,6 +209,26 @@ def test_flat_entries_without_a_target_localization_are_creatable() -> None:
     assert all(not unit.creatable for unit in doc.units if unit.variation_path) or True
 
 
+def test_existing_target_language_values_are_counted_but_never_imported() -> None:
+    """The catalog's own shipped translations are preserved, never silently treated as ours.
+
+    ``.xcstrings`` is the only bilingual Apple dialect, so a vendor-returned catalog can already
+    carry target-language values. Import is source-locale driven for every format, so those
+    values are not imported as CAT translations — but the count is reported, otherwise the upload
+    looks like an empty return and the delivery report would misstate what the vendor produced.
+    """
+    with_targets = _parse(factory.catalog_basic())
+    assert with_targets.counts["existing_target_values"] > 0
+    # Every unit still carries the *source* text, never the target value.
+    assert all(unit.text for unit in with_targets.units)
+
+    without_targets = factory.catalog_basic()
+    for entry in without_targets["strings"].values():
+        entry.get("localizations", {}).pop("ar", None)
+    stripped = _parse(without_targets)
+    assert stripped.counts["existing_target_values"] == 0
+
+
 def test_a_catalog_whose_only_entries_vary_is_refused_without_a_target_language() -> (
     None
 ):

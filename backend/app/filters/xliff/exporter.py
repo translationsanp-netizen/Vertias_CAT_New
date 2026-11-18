@@ -30,8 +30,10 @@ from lxml import etree
 from app.config import Settings
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.filters.base import (
+    EXPORT_TARGET_LANGUAGE_GATE_KEY,
     DocumentExportSummary,
     NodeExportInput,
+    assert_export_target_language_matches,
     has_any_translated_segment,
 )
 from app.filters.detector import FORMAT_MEDIA_TYPES
@@ -180,9 +182,26 @@ def reconstruct_xliff_document(
     settings: Settings,
 ) -> DocumentExportSummary:
     """Rewrite only changed ``<target>`` elements; preserve the rest of the file."""
-    _ = target_locale
     raw = source_path.read_bytes()
     root = _parse_source(raw, filename, settings)
+
+    # Export-side language integrity: the file keeps its own `<file target-language>` (the
+    # exporter never edits it), so a skeleton declaring another language is refused before a
+    # single `<target>` is rewritten — on the zero-change path too, because the delivery
+    # artifact/manifest still claims this is a `<target_locale>` deliverable.
+    gate_seen: set[str] = set()
+    language_gate = assert_export_target_language_matches(
+        [
+            (str(file_key(el, index, gate_seen)), el.get("target-language"))
+            for index, el in enumerate(root)
+            if localname(el.tag) == "file"
+        ],
+        target_locale=target_locale,
+        filename=filename,
+        format_label="XLIFF 1.2",
+        error_code=DiagnosticErrorCode.XLIFF_TARGET_LANGUAGE_MISMATCH,
+    )
+    gate_report = {EXPORT_TARGET_LANGUAGE_GATE_KEY: language_gate} if language_gate else {}
 
     nodes_by_key: dict[str, NodeExportInput] = {}
     for node in export_nodes:
@@ -250,6 +269,7 @@ def reconstruct_xliff_document(
                 "trans_units_rewritten": 0,
                 "protected_units_untouched": protected_units,
                 "source_texts_unchanged": True,
+                **gate_report,
             },
         )
 
@@ -331,6 +351,7 @@ def reconstruct_xliff_document(
                     "",
                 )
             ),
+            **gate_report,
         },
     )
 

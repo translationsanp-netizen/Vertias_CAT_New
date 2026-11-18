@@ -362,6 +362,7 @@ def create_app(
                     "sdlxliff",
                     "mqxliff",
                     "mxliff",
+                    "txlf",
                     "xliff2",
                     "xliff21",
                     "xliff22",

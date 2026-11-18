@@ -451,11 +451,15 @@ def test_sdlxliff_no_op_export_is_byte_identical_for_every_shape(
         "States.sdlxliff": state_variants_sdlxliff(),
         "Inline.sdlxliff": inline_codes_sdlxliff(),
         "Meta.sdlxliff": protected_and_metadata_sdlxliff(),
+        # The declaration must agree with the project target (see
+        # `test_sdlxliff_target_language_mismatch_is_not_exported` for the refusing case);
+        # the byte-identical zero-change guarantee itself is unchanged.
         "Rtl.sdlxliff": rtl_sdlxliff("ps-AF"),
     }
     for name, payload in payloads.items():
         with TestClient(app) as client:
-            project_id = _create_project(client, f"Noop {name}")
+            target_locale = "ps-AF" if name == "Rtl.sdlxliff" else "fa-AF"
+            project_id = _create_project(client, f"Noop {name}", target_locale=target_locale)
             doc = _upload(client, project_id, payload, name)
             report = _export(client, doc["id"])
             assert report["export_format"] == "sdlxliff", name
@@ -675,13 +679,30 @@ def test_sdlxliff_target_language_mismatch_is_not_imported(tmp_path: Path) -> No
         assert all((s["target_text"] or "") == "" for s in segments)
         assert all(s["current_revision_no"] == 0 for s in segments)
 
-        # The file's own (mismatched) translation is preserved verbatim on export.
-        report = _export(client, doc["id"])
-        assert report["validation"]["no_op_byte_identical"] is True
-        out = client.get(
-            f"/api/v1/artifacts/{report['export_artifact_id']}/download"
+        # The file's own (mismatched) translation is never rewritten — and because the skeleton
+        # would keep declaring `ps-AF`, the export is refused instead of shipping a
+        # `*_fa-AF.sdlxliff` whose own declaration contradicts it (platform-wide language gate).
+        refused = client.post(
+            f"/api/v1/documents/{doc['id']}/export",
+            json={"require_all_confirmed": False},
+        )
+        assert refused.status_code == 422, refused.text
+        body = refused.json()
+        assert body["error_code"] == "SDLXLIFF_TARGET_LANGUAGE_MISMATCH"
+        assert body["stage"] == "reconstruct_document"
+        assert body["diagnostics"]["declared_target_languages"][0]["declared"] == "ps-AF"
+        assert body["diagnostics"]["export_target_locale"] == "fa-AF"
+
+        # Nothing was delivered and the uploaded source bytes are untouched.
+        with Session(app.state.db_manager.engine) as db:
+            exports = db.scalars(
+                select(ExportDelivery).where(ExportDelivery.document_id == doc["id"])
+            ).all()
+            assert exports == []
+        uploaded = client.get(
+            f"/api/v1/artifacts/{doc['source_artifact_id']}/download"
         ).content
-        assert out == target_language_mismatch_sdlxliff()
+        assert uploaded == target_language_mismatch_sdlxliff()
 
 
 def test_sdlxliff_placeholder_mismatch_target_is_not_imported(tmp_path: Path) -> None:

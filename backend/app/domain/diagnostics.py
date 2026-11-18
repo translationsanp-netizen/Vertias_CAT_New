@@ -114,6 +114,10 @@ class DiagnosticErrorCode(StrEnum):
     # Post-v1 XLIFF interchange
     XLIFF_UNSUPPORTED_INLINE = "XLIFF_UNSUPPORTED_INLINE"
     XLIFF_NAMESPACE_MISMATCH = "XLIFF_NAMESPACE_MISMATCH"
+    # Export-side language integrity: a bilingual deliverable must never declare a target
+    # language other than the authoritative project/version target locale. Never raised on
+    # import (a mismatched upload stays importable for review; its shipped targets are skipped).
+    XLIFF_TARGET_LANGUAGE_MISMATCH = "XLIFF_TARGET_LANGUAGE_MISMATCH"
     # Post-v1 OASIS XLIFF 2.0 (dedicated 2.0 filter, never the 1.2 parser)
     XLIFF2_NAMESPACE_MISMATCH = "XLIFF2_NAMESPACE_MISMATCH"
     XLIFF2_VERSION_UNSUPPORTED = "XLIFF2_VERSION_UNSUPPORTED"
@@ -125,6 +129,8 @@ class DiagnosticErrorCode(StrEnum):
     XLIFF2_INVALID_REFERENCE = "XLIFF2_INVALID_REFERENCE"
     XLIFF2_INVALID_TARGET_ORDER = "XLIFF2_INVALID_TARGET_ORDER"
     XLIFF2_LIMIT_EXCEEDED = "XLIFF2_LIMIT_EXCEEDED"
+    # Export-side trgLang integrity (root `trgLang` must equal the project target locale).
+    XLIFF2_TARGET_LANGUAGE_MISMATCH = "XLIFF2_TARGET_LANGUAGE_MISMATCH"
     # Post-v1 OASIS XLIFF 2.1 (version-dispatched profile over the shared 2.x core engine).
     # XLIFF 2.1 reuses the 2.0 core namespace *and* the 2.0 core schema, so these codes
     # exist precisely because a namespace declaration cannot decide the version and the
@@ -140,6 +146,7 @@ class DiagnosticErrorCode(StrEnum):
     XLIFF21_DUPLICATE_XML_ID = "XLIFF21_DUPLICATE_XML_ID"
     XLIFF21_CHANGE_TRACKING_INVALID = "XLIFF21_CHANGE_TRACKING_INVALID"
     XLIFF21_LIMIT_EXCEEDED = "XLIFF21_LIMIT_EXCEEDED"
+    XLIFF21_TARGET_LANGUAGE_MISMATCH = "XLIFF21_TARGET_LANGUAGE_MISMATCH"
     # OASIS XLIFF 2.2 (Committee Specification, 13 March 2025) specialist workflow.
     # Unlike 2.1, 2.2 moves the core namespace to `urn:oasis:names:tc:xliff:document:2.2`,
     # adds the Plural/Gender/Select module (`urn:oasis:names:tc:xliff:pgs:1.0`) and removes
@@ -158,6 +165,7 @@ class DiagnosticErrorCode(StrEnum):
     XLIFF22_ITS_INVALID = "XLIFF22_ITS_INVALID"
     XLIFF22_DUPLICATE_ID = "XLIFF22_DUPLICATE_ID"
     XLIFF22_LIMIT_EXCEEDED = "XLIFF22_LIMIT_EXCEEDED"
+    XLIFF22_TARGET_LANGUAGE_MISMATCH = "XLIFF22_TARGET_LANGUAGE_MISMATCH"
     # Post-v1 YAML localization interchange
     YAML_MALFORMED = "YAML_MALFORMED"
     YAML_DUPLICATE_KEY = "YAML_DUPLICATE_KEY"
@@ -171,6 +179,9 @@ class DiagnosticErrorCode(StrEnum):
     PO_DUPLICATE_MESSAGE = "PO_DUPLICATE_MESSAGE"
     PO_UNSUPPORTED_STRUCTURE = "PO_UNSUPPORTED_STRUCTURE"
     PO_LIMIT_EXCEEDED = "PO_LIMIT_EXCEEDED"
+    # Export-side `Language:` header integrity (a PO must not receive translations in a
+    # language other than the one its header declares).
+    PO_TARGET_LANGUAGE_MISMATCH = "PO_TARGET_LANGUAGE_MISMATCH"
     # Post-v1 .NET RESX specialist workflow
     RESX_MALFORMED = "RESX_MALFORMED"
     RESX_DUPLICATE_KEY = "RESX_DUPLICATE_KEY"
@@ -232,6 +243,8 @@ class DiagnosticErrorCode(StrEnum):
     MQXLIFF_MISSING_UNIT_ID = "MQXLIFF_MISSING_UNIT_ID"
     MQXLIFF_UNKNOWN_STATE = "MQXLIFF_UNKNOWN_STATE"
     MQXLIFF_LIMIT_EXCEEDED = "MQXLIFF_LIMIT_EXCEEDED"
+    # Export-side `<file target-language>` integrity (memoQ reloads the file under it).
+    MQXLIFF_TARGET_LANGUAGE_MISMATCH = "MQXLIFF_TARGET_LANGUAGE_MISMATCH"
     # Post-v1 Phrase/Memsource MXLIFF bilingual specialist workflow
     MXLIFF_DIALECT_UNRECOGNIZED = "MXLIFF_DIALECT_UNRECOGNIZED"
     MXLIFF_PACKAGE_UNSUPPORTED = "MXLIFF_PACKAGE_UNSUPPORTED"
