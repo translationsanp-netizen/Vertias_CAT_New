@@ -20,7 +20,12 @@ dependencies = [
   "rapidfuzz>=3.9.0,<4.0.0",
   "psycopg[binary]>=3.1.18,<4.0.0",
   "cryptography>=42.0.0,<47.0.0",
-  "pypdf>=5.0.0,<8.0.0",
+  # pypdf 7.1.1 moved inline-image parsing away from ContentStream._read_inline_image
+  # and changed its return contract. The strict PDF guard overrides that method to
+  # reject heuristic EI recovery; 7.1.1 bypasses the override and breaks guarded
+  # inline-image parsing. Keep the audited parser seam until a separately reviewed
+  # port to the new upstream API is implemented with adversarial regression tests.
+  "pypdf>=5.0.0,<7.1.1",
   "pdfplumber>=0.11.4,<1.0.0",
   "python-docx>=1.1.2,<2.0.0",
   "ruamel.yaml>=0.18.0,<0.19",
