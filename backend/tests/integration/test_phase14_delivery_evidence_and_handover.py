@@ -757,6 +757,143 @@ def _org_id(app: Any) -> str:
         return org.id
 
 
+# ── quality evidence provenance (Phase 14 correction) ─────────────────────
+def test_quality_gate_evidence_is_recorded_by_the_export_and_matches_the_row(
+    tmp_path: Path,
+) -> None:
+    """The lifecycle must persist *and* surface the same quality evidence.
+
+    `qa_errors_count` used to be written as a literal ``0``, which reads as "a quality check ran
+    and found nothing" but proves nothing of the kind. The exporter now records the gate's own
+    evaluation next to the counters, and the client-facing check is derived from that record.
+    """
+    client, ctx = _build_delivered_package(tmp_path)
+    try:
+        with Session(ctx["app"].state.db_manager.engine) as session:
+            rows = session.scalars(
+                select(ExportDelivery).where(ExportDelivery.project_id == ctx["project_id"])
+            ).all()
+            assert rows
+            for row in rows:
+                gate = row.validation_json.get("qa_gate")
+                assert isinstance(gate, dict), row.export_format
+                assert gate["executed"] is True
+                assert gate["source"] == "export_qa_gate"
+                assert isinstance(gate["evaluated_segments"], int) and gate["evaluated_segments"] >= 0
+                # The persisted counters are exactly what the gate evaluated — no literal.
+                assert row.qa_errors_count == gate["blocking_errors"]
+                assert row.qa_warnings_count == gate["advisory_warnings"]
+
+        evidence = client.get(
+            f"/api/v1/handover/deliveries/{ctx['package_id']}/evidence", headers=ctx["pm"]
+        ).json()
+        docx_block = _iteration_one_evidence(evidence)
+        quality = next(check for check in docx_block["checks"] if check["id"] == "quality_gate")
+        # Provenance is named, and the outcome follows the persisted counts.
+        assert quality["recorded_in"][0] == "qa_gate"
+        assert set(quality["recorded_in"]) <= {"qa_gate", "qa_errors_count", "qa_warnings_count"}
+        assert quality["observations"]["segments_evaluated"] > 0
+        if quality["status"] == "passed":
+            assert quality["observations"]["blocking_issues"] == 0
+            assert quality["observations"]["advisory_findings"] == 0
+        else:
+            assert quality["status"] in {"warning", "failed"}
+            assert quality["observations"]["blocking_issues"] > 0 or (
+                quality["observations"]["advisory_findings"] > 0
+            )
+        assert quality["status"] != "unavailable"
+
+        # The manifest carries the identical verdict for the same deliverable.
+        manifest = client.get(
+            f"/api/v1/delivery-packages/{ctx['package_id']}/manifest", headers=ctx["pm"]
+        ).json()
+        manifest_quality = next(
+            check
+            for check in manifest["documents"][0]["validation_evidence"]["checks"]
+            if check["id"] == "quality_gate"
+        )
+        assert manifest_quality == quality
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_quality_check_is_unavailable_when_the_gate_record_is_absent(tmp_path: Path) -> None:
+    """Rows written before the correction carry counters but no gate record.
+
+    Zero counters must not be upgraded to a passed quality check: the delivery has no record that
+    a quality evaluation happened, so the honest answer is "not recorded".
+    """
+    client, ctx = _build_delivered_package(tmp_path, db_name="phase14_legacy_quality.db")
+    try:
+        with Session(ctx["app"].state.db_manager.engine) as session:
+            rows = session.scalars(
+                select(ExportDelivery).where(ExportDelivery.project_id == ctx["project_id"])
+            ).all()
+            assert rows
+            for row in rows:
+                report = dict(row.validation_json)
+                report.pop("qa_gate", None)
+                row.validation_json = report
+                row.qa_errors_count = 0
+                row.qa_warnings_count = 0
+            session.commit()
+
+        evidence = client.get(
+            f"/api/v1/handover/deliveries/{ctx['package_id']}/evidence", headers=ctx["pm"]
+        ).json()
+        for document in evidence["documents"]:
+            block = document["evidence"]
+            quality = next(
+                check for check in block["checks"] if check["id"] == "quality_gate"
+            )
+            assert quality["status"] == "unavailable"
+            assert "recorded_in" not in quality
+            # No other check is affected: the correction is scoped to the quality claim.
+            assert quality["id"] not in {
+                check["id"] for check in block["checks"] if check["status"] == "passed"
+            }
+        # Nothing about the missing quality evidence can turn the package green on its own.
+        assert evidence["overall_status"] in {"unavailable", "skipped"} or (
+            evidence["summary"]["counts"]["failed"] == 0
+        )
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_a_recorded_quality_warning_survives_without_gate_provenance(tmp_path: Path) -> None:
+    """A genuinely recorded advisory finding is positive evidence and is never dropped."""
+    client, ctx = _build_delivered_package(tmp_path, db_name="phase14_quality_warning.db")
+    try:
+        with Session(ctx["app"].state.db_manager.engine) as session:
+            row = session.scalar(
+                select(ExportDelivery).where(
+                    ExportDelivery.project_id == ctx["project_id"],
+                    ExportDelivery.export_format != "xliff12",
+                )
+            )
+            assert row is not None
+            report = dict(row.validation_json)
+            report.pop("qa_gate", None)
+            row.validation_json = report
+            row.qa_errors_count = 0
+            row.qa_warnings_count = 2
+            session.commit()
+
+        evidence = client.get(
+            f"/api/v1/handover/deliveries/{ctx['package_id']}/evidence", headers=ctx["pm"]
+        ).json()
+        quality = next(
+            check
+            for check in _iteration_one_evidence(evidence)["checks"]
+            if check["id"] == "quality_gate"
+        )
+        assert quality["status"] == "warning"
+        assert quality["observations"]["advisory_findings"] == 2
+        assert quality["recorded_in"] == ["qa_errors_count", "qa_warnings_count"]
+    finally:
+        client.__exit__(None, None, None)
+
+
 def _user_id(app: Any, email: str) -> str:
     with Session(app.state.db_manager.engine) as session:
         user = session.scalar(select(User).where(User.email == email))

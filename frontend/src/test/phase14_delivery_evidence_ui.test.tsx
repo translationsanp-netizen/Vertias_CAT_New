@@ -245,6 +245,38 @@ describe("Phase 14 — Delivery verification evidence UI", () => {
     expect(within(panel).getAllByText("Verified").length).toBe(1);
   });
 
+  it("never renders an unrecorded quality check as verified", async () => {
+    // A delivery whose export stored no quality-gate record: the counters are zero, but that is
+    // not evidence that a quality check ran, so the UI must not show green.
+    mockEvidence(
+      payload(
+        block([
+          check("structure_validated", "passed", { label: "Export validation" }),
+          check("quality_gate", "unavailable", {
+            label: "Release quality gate",
+            category: "quality",
+            summary:
+              "The delivery stores no quality-gate record, so the recorded count of zero cannot be read as a passed quality check.",
+          }),
+        ])
+      )
+    );
+
+    render(<DeliveryEvidencePanel packageId="pkg-14" manifestSchemaVersion="1.1" />);
+
+    await screen.findByTestId("delivery-evidence-panel");
+    const passed = screen.getByTestId("evidence-check-structure_validated");
+    expect(within(passed).getByText("Verified")).toBeInTheDocument();
+
+    const notPerformed = screen.getByLabelText(/Checks not performed for charter_fa-AF.docx/i);
+    const quality = within(notPerformed).getByTestId("evidence-check-quality_gate");
+    expect(quality).toHaveAttribute("data-status", "unavailable");
+    expect(within(quality).getByText("Not recorded")).toBeInTheDocument();
+    expect(
+      within(quality).getByText(/no quality-gate record/i)
+    ).toBeInTheDocument();
+  });
+
   it("shows the pass state, manifest version, delivery timestamp and package check", async () => {
     mockEvidence(payload(block([check("structure_validated", "passed")])));
     render(<DeliveryEvidencePanel packageId="pkg-14" deliveredAt="2026-10-27T10:00:00Z" />);
