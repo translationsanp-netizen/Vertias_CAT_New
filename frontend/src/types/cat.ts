@@ -231,6 +231,7 @@ export type NativeDocumentFormat =
   | "pptx"
   | "html"
   | "xml"
+  | "android_resources"
   | "md"
   | "json"
   | "pdf"
@@ -268,6 +269,7 @@ export function resolveFormatExtension(
   if (cleanFmt === "pptx") return ".pptx";
   if (cleanFmt === "html") return lowerName.endsWith(".htm") ? ".htm" : ".html";
   if (cleanFmt === "xml") return ".xml";
+  if (cleanFmt === "android_resources") return ".xml";
   if (cleanFmt === "md") return lowerName.endsWith(".markdown") ? ".markdown" : ".md";
   if (cleanFmt === "json") return ".json";
   if (cleanFmt === "idml") return ".idml";
@@ -324,6 +326,8 @@ export function formatExportFormatLabel(format: string): string {
       return "Native HTML5 (.html)";
     case "xml":
       return "Native XML (.xml)";
+    case "android_resources":
+      return "Android Resources (.xml)";
     case "md":
       return "Native Markdown (.md)";
     case "json":

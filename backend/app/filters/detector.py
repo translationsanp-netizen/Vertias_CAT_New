@@ -82,6 +82,9 @@ SUPPORTED_DOCUMENT_FORMATS: tuple[str, ...] = (
     "po",
     "pot",
     "resx",
+    # Android `res/values` resource files keep the `.xml` extension and are distinguished
+    # from generic/localization XML by *structural evidence*, never by the extension.
+    "android_resources",
     "sdlxliff",
     "mqxliff",
     "mxliff",
@@ -106,6 +109,9 @@ FORMAT_MEDIA_TYPES: dict[str, str] = {
     "po": "text/x-gettext-translation; charset=utf-8",
     "pot": "text/x-gettext-translation-template; charset=utf-8",
     "resx": "application/x-dotnet-resx+xml; charset=utf-8",
+    # Android values files are plain XML; no registered media type exists for the
+    # resource-table shape, so the informative vendor type is used for deliveries.
+    "android_resources": "application/x-android-resources+xml; charset=utf-8",
     "sdlxliff": "application/x-sdlxliff+xml; charset=utf-8",
     # memoQ bilingual exports are OASIS XLIFF 1.2 documents with a vendor namespace; the
     # format key keeps them explicitly separate from plain XLIFF 1.2.
@@ -143,6 +149,7 @@ FORMAT_CANONICAL_EXTENSIONS: dict[str, str] = {
     "po": ".po",
     "pot": ".pot",
     "resx": ".resx",
+    "android_resources": ".xml",
     "sdlxliff": ".sdlxliff",
     "mqxliff": ".mqxliff",
     "mxliff": ".mxliff",
@@ -563,6 +570,47 @@ def _detect_mxliff_package(
         media_type=FORMAT_MEDIA_TYPES["mxliff"],
         canonical_extension=".mxliff",
     )
+
+
+def _looks_like_android_resources_root(raw: bytes) -> bool:
+    """Cheap, structural pre-check used only when the hardened parser already failed.
+
+    A document whose *root* element is ``<resources>`` is an attempted Android values file;
+    it is worth re-running through the Android loader so the caller receives the Android
+    typing (``ANDROID_MALFORMED``/``XML_DEPTH_EXCEEDED``) instead of a generic XML error.
+    """
+    payload = raw[3:] if raw.startswith(b"\xef\xbb\xbf") else raw
+    text = payload.lstrip()
+    if text.startswith(b"<?xml"):
+        declaration_end = text.find(b"?>")
+        if declaration_end == -1:
+            return False
+        text = text[declaration_end + 2 :].lstrip()
+    return text.startswith(b"<resources") and text[10:11] in {b" ", b"\t", b"\r", b"\n", b">", b"/"}
+
+
+def _android_typed_parse_failure(
+    raw: bytes, filename: str, settings: Settings, xml_exc: CatDomainError
+) -> CatDomainError:
+    """Re-type an XML parse failure through the Android loader when the root is Android."""
+    if not _looks_like_android_resources_root(raw):
+        return xml_exc
+    from app.filters.android_resources.document import load_android_document
+
+    try:
+        load_android_document(
+            raw,
+            filename,
+            max_bytes=settings.max_single_xml_bytes,
+            max_depth=settings.max_xml_depth,
+            max_resources=settings.max_android_resources,
+        )
+    except CatDomainError as android_exc:
+        if str(android_exc.code).startswith("ANDROID_") or (
+            android_exc.code == DiagnosticErrorCode.XML_DEPTH_EXCEEDED
+        ):
+            return android_exc
+    return xml_exc
 
 
 def detect_and_validate_document(
@@ -1269,12 +1317,60 @@ def detect_and_validate_document(
         check_html_dtd=(fmt == "html"),
     )
     if fmt == "xml":
-        safe_xml_fromstring(
-            raw[3:] if raw.startswith(b"\xef\xbb\xbf") else raw,
-            filename,
-            max_bytes=settings.max_single_xml_bytes,
-            max_depth=settings.max_xml_depth,
-        )
+        try:
+            xml_root = safe_xml_fromstring(
+                raw[3:] if raw.startswith(b"\xef\xbb\xbf") else raw,
+                filename,
+                max_bytes=settings.max_single_xml_bytes,
+                max_depth=settings.max_xml_depth,
+            )
+        except CatDomainError as xml_exc:
+            raise _android_typed_parse_failure(raw, filename, settings, xml_exc) from xml_exc
+        # `.xml` never decides the dialect on its own: an Android `res/values` document is
+        # recognised by its resource-table structure (see `android_resource_evidence`).
+        # Anything else keeps the existing generic/localization XML behaviour unchanged.
+        from app.filters.android_resources.document import android_resource_evidence
+
+        evidence = android_resource_evidence(xml_root)
+        if not evidence["is_android"] and evidence.get("android_intent"):
+            # Recognised as a *broken* Android values file: refuse with the Android typing
+            # rather than quietly importing it through the generic XML workflow.
+            raise CatDomainError(
+                DiagnosticErrorCode.ANDROID_MALFORMED,
+                (
+                    f"Android resource file '{filename}' declares tools:locale but has no "
+                    "resource with a valid Android resource name."
+                ),
+                stage=ProcessingStage.FORMAT_DETECT,
+                http_status=400,
+                recovery_hint=(
+                    "Give every <string>, <string-array> and <plurals> element a valid "
+                    "aapt2 resource name (lowercase a-z, 0-9 and underscore)."
+                ),
+                diagnostics={
+                    "filename": filename,
+                    "reason": str(evidence["android_intent"]),
+                },
+            )
+        if evidence["is_android"]:
+            return DetectedDocumentPackage(
+                detected_format="android_resources",
+                filter_id="android-resources-v1",
+                filter_version="1.0.0",
+                entry_names=[filename],
+                part_inventory=[
+                    {
+                        "part_name": filename,
+                        "size_bytes": len(raw),
+                        "compress_size": len(raw),
+                        "content_type": FORMAT_MEDIA_TYPES["android_resources"],
+                        "translatable": True,
+                    }
+                ],
+                package_warnings=[],
+                media_type=FORMAT_MEDIA_TYPES["android_resources"],
+                canonical_extension=FORMAT_CANONICAL_EXTENSIONS["android_resources"],
+            )
 
     filter_ids = {
         "html": "html-dom-v1",

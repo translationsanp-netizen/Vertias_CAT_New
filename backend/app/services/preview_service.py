@@ -283,6 +283,14 @@ def build_verified_document_preview(
             "from the SHA-256-verified RESX file. Typed/serialized resources are listed as "
             "preserved but are never treated as prose."
         ),
+        "android_resources": (
+            "Tier 1 — Verified Android Resource Preview: Renders Android resource identity "
+            "(type + name + product), plural quantity variants (zero/one/two/few/many/other), "
+            "string-array item positions, protected String.format placeholders (%1$s, %2$d, "
+            "%%), <xliff:g> payloads and inline markup from the SHA-256-verified values file. "
+            "translatable=\"false\" values and unsupported resource types are listed as "
+            "preserved — there is no page rendering because Android has no page geometry."
+        ),
         "idml": (
             "Tier 1 — Verified InDesign IDML Story Preview: Renders story/paragraph/character-style "
             "runs, hyperlink anchors, table cells, and protected fields from the SHA-256-verified "

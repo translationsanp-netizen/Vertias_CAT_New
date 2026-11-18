@@ -1357,6 +1357,7 @@ def export_document_native(
         "po": "export_document",
         "pot": "export_document",
         "resx": "export_document",
+        "android_resources": "export_document",
         "sdlxliff": "export_document",
         "mqxliff": "export_document",
         "mxliff": "export_document",

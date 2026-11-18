@@ -1028,6 +1028,7 @@ def test_non_regression_coexistence_with_phase2_formats_and_phase3_visual_previe
             "po",
             "pot",
             "resx",
+            "android_resources",
             "sdlxliff",
             "mqxliff",
             "mxliff",

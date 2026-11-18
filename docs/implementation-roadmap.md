@@ -360,6 +360,69 @@ never described as ratified.
   reproduced from the normative prose of Parts 1 and 2 plus the schema index. This is stated in
   `docs/xliff22-interchange-workflow.md` rather than presented as schema-validated.
 
+### Post-v1 Phase 11 — Android `res/values` localization resource workflow (`0027_android_resources_format` — IMPLEMENTED)
+
+A **dedicated Android string-resource filter** (`backend/app/filters/android_resources/`:
+`document.py`, `placeholders.py`, `splice.py`, `parser.py`, `exporter.py`). Android values files
+are typed resource tables (`R.string.*`), not prose: a generic XML round-trip would lose resource
+identity, merge plural quantity variants, offer `translatable="false"` secrets to translators and
+rewrite `%1$s` / `<xliff:g>` payloads as words. The generic XML filter is untouched and plain XML
+documents are never reclassified.
+
+- **Detection by evidence, never by extension.** `.xml` is shared by every XML document. A
+  document is Android only when its root is `<resources>` (no foreign root namespace, no child in
+  a namespace Android does not use) **and** structural evidence exists: a `<string>`,
+  `<string-array>` or `<plurals>` child with a valid AAPT2 resource `name` (decisive), or
+  `tools:locale` plus a named child, or a three-or-more-entry AAPT2 resource table. A bare
+  `xmlns:android` declaration, a `<resources>` *child* of another root and a foreign-namespace
+  `<resources>` vocabulary (RDF/XML) are all counter-evidence and keep the generic XML workflow.
+  A `tools:locale` values file with unusable names is refused as `ANDROID_MALFORMED` rather than
+  silently demoted; a `<resources>`-rooted document that fails the hardened parse or depth guard
+  is re-typed through the Android loader so the caller still gets `ANDROID_MALFORMED` /
+  `XML_DEPTH_EXCEEDED`.
+- **Identity.** `android:string#<name>[|product=…]`,
+  `android:string-array#<name>[|product=…]|item=<n>`,
+  `android:plurals#<name>[|product=…]|quantity=<q>` — type + name + product + plural quantity +
+  array position, bounded (`name` ≤ 200, `product` ≤ 64, identity ≤ 480 characters). `product`
+  variants are distinct resources; array position is part of the identity because Android arrays
+  are positional. One node/segment per unit (`context_key` = the identity, so 101 % context
+  matches can never collide between plural variants); no sentence splitting, because a UI string
+  must carry its whole placeholder set.
+- **Plural semantics.** `zero/one/two/few/many/other` are **independent CAT segments** with
+  independent revisions/status — never merged, never flattened. Missing, duplicated or unknown
+  quantities are typed refusals; a `<plurals>` without `other` is accepted and reported
+  (`android.plurals_missing_other`) instead of being invented.
+- **Value protection.** `java.util.Formatter` grammar (`%[index$][flags][width][.precision]
+  conversion`, `%t<suffix>`, `%%`) is tokenised into `<phN/>`; positional reordering is allowed
+  (token multiset, not order), removal/duplication/editing/invention is refused, malformed payloads
+  are refused at import with an actionable hint, and `formatted="false"` keeps literal `%` as
+  prose. `<xliff:g>` is one atomic token keyed by its exact source bytes (so `id`/`example` can
+  never drift); the documented inline styling elements become paired `<gN>` tags with exact
+  open/close byte blueprints; comments inside a value become atomic `<xN/>` tokens.
+- **Preservation & verification.** Byte-identical zero-change export (BOM preserved). Changed
+  export splices only authorized value spans — comments, namespaces, attribute quoting/order,
+  unknown resource elements, `<style>` bodies, `tools:` metadata, XML declaration, CRLF and the
+  trailing newline keep their bytes — then rescans/reparses the deliverable and verifies resource
+  inventory, identity sequence, attributes, untouched bytes, placeholders and determinism, plus
+  the import-time value digest (source skeleton tampering is refused). Protection is enforced at
+  the exporter boundary: a `translatable="false"` resource can never receive prose.
+- **Security.** Hardened XML boundary (DTD/XXE/entity/depth/size), UTF-8-only encoding gate,
+  duplicate-identity and duplicate-quantity rejection, `max_android_resources` (default 100 000),
+  and nine typed `ANDROID_*` diagnostics. A refused import leaves no document, node, segment or
+  queued job (only the terminal `failed_final` ingest audit record).
+- **Integration.** Delivery format `android_resources` via `0027_android_resources_format` (only
+  `ck_deliveries_format` changes; the job type stays the generic `export_document`, so
+  `ck_jobs_type` is untouched), health/capability metadata, frontend mapping (`.xml` deliverable,
+  "Android resource" label), and Tier-1-only structural preview in the backend **and** sidecar
+  (`supported=False`, `fidelity_tier=null`, no fabricated page rendering — Android resources have
+  no page geometry).
+- **Honest scope.** Single `.xml` file per upload: no `values-xx/` tree discovery, no `.aab`/`.apk`
+  inspection, no AAPT2 compilation or `R.*` reference resolution. Resource types the workflow does
+  not translate (`dimen`, `color`, `bool`, `integer`, `fraction`, `drawable`, `style`, `attr`,
+  `declare-styleable`, `<item type>`, `<array>`, `<integer-array>`, `<public>`, `<overlayable>`,
+  `<skip>`, `<eat-comment>`, foreign-namespace elements) are preserved byte-for-byte and reported,
+  never flattened into prose (`docs/android-resource-workflow.md`).
+
 ### Post-v1 Phase 8 — Wordfast TXLF specialist workflow (`0024_txlf_format` — IMPLEMENTED)
 
 Dedicated Wordfast bilingual filter (`backend/app/filters/txlf/`: `dialect.py`, `segments.py`,

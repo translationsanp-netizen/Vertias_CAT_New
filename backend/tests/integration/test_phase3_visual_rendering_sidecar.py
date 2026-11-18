@@ -186,6 +186,7 @@ def test_capability_matrix_parity_between_backend_and_sidecar() -> None:
         "po",
         "pot",
         "resx",
+        "android_resources",
         "sdlxliff",
         "mqxliff",
         "mxliff",

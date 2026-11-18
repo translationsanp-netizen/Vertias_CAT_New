@@ -70,8 +70,8 @@ jobs:
       # reported result instead of being buried in the aggregate run. It covers the
       # 0020 -> 0021 -> 0022 -> 0023 -> 0024 upgrades, the
       # `sdlxliff`/`xliff2`/`mqxliff`/`mxliff`/`txlf` delivery constraints, and all downgrade
-      # guards (0026 = `0026_xliff22_format`, the current head).
-      - name: PostgreSQL 16 migration chain (0001 -> 0026_xliff22_format)
+      # guards (0027 = `0027_android_resources_format`, the current head).
+      - name: PostgreSQL 16 migration chain (0001 -> 0027_android_resources_format)
         run: |
           cd backend
           ./.venv/bin/pytest -v tests/postgres/test_postgresql16_security_and_migrations.py \
@@ -79,9 +79,9 @@ jobs:
           cd ..
           python3 scripts/verify_pg16_migrations.py /tmp/pg16-migrations.xml
 
-      - name: Verify reversible migration chain (0026_xliff22_format head)
+      - name: Verify reversible migration chain (0027_android_resources_format head)
         env:
-          EXPECTED_HEAD: "0026_xliff22_format"
+          EXPECTED_HEAD: "0027_android_resources_format"
         run: ./scripts/verify_migrations.sh
 
   frontend-mt-gateway:

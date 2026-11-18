@@ -105,6 +105,15 @@ describe("Multi-Format Workspace, Preview, and Export UI", () => {
     expect(formatExportFormatLabel("po")).toBe("GNU gettext Catalog (.po)");
     expect(formatExportFormatLabel("pot")).toBe("Gettext Template (.pot)");
     expect(formatExportFormatLabel("resx")).toBe(".NET RESX Resources (.resx)");
+    // Android res/values files keep the .xml extension but are their own specialist
+    // resource workflow: the label and extension must not alias generic XML.
+    expect(SUPPORTED_SOURCE_ACCEPT).toContain(".xml");
+    expect(resolveFormatExtension("android_resources")).toBe(".xml");
+    expect(resolveFormatExtension(null, "strings.xml")).toBe(".xml");
+    expect(formatExportFormatLabel("android_resources")).toBe("Android Resources (.xml)");
+    expect(formatExportFormatLabel("android_resources")).not.toBe(
+      formatExportFormatLabel("xml")
+    );
     expect(SUPPORTED_SOURCE_ACCEPT).toContain(".sdlxliff");
     expect(resolveFormatExtension("sdlxliff")).toBe(".sdlxliff");
     expect(resolveFormatExtension(null, "sample.sdlxliff")).toBe(".sdlxliff");
