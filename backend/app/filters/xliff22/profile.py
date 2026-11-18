@@ -386,6 +386,7 @@ PROFILE_22 = Xliff2xProfile(
     validate_root=dialect22.validate_root,
     validate_document=validate_document,
     requires_target_language_for_export=True,
+    target_language_error_code=DiagnosticErrorCode.XLIFF22_TARGET_LANGUAGE_MISMATCH,
     stats_initializer=init_stats,
     warnings_provider=extra_warnings,
     capability=CAPABILITY_22,

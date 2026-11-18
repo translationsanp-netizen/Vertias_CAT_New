@@ -13,6 +13,7 @@ from typing import Any
 
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.domain.identifiers import (
+    canonicalize_bcp47,
     compute_context_hash,
     compute_natural_key,
     compute_source_hash,
@@ -445,10 +446,112 @@ def has_any_translated_segment(node_input: NodeExportInput) -> bool:
     return any(rev_no > 0 and bool(tgt.strip()) for _, rev_no, _, tgt in node_input.segments)
 
 
+#: Formats whose uploaded skeleton declares a target language dispatch the gate through this
+#: shared helper, so every bilingual deliverable is validated by exactly one implementation.
+EXPORT_TARGET_LANGUAGE_GATE_KEY = "target_language_gate"
+
+
+def assert_export_target_language_matches(
+    declared: list[tuple[str, str | None]],
+    *,
+    target_locale: str,
+    filename: str,
+    format_label: str,
+    error_code: DiagnosticErrorCode,
+    attribute_label: str = "target-language",
+) -> dict[str, Any] | None:
+    """Fail closed when a bilingual skeleton declares a *different* target language.
+
+    A bilingual deliverable (XLIFF 1.2, OASIS XLIFF 2.x, SDLXLIFF, MQXLIFF, gettext PO) carries
+    its language pair *inside the file*, and every downstream tool (Trados Studio, memoQ, Phrase,
+    Wordfast, gettext) trusts that declaration instead of sniffing the text. Writing
+    project-target translations into a file that still declares another language therefore ships
+    a deliverable the receiver imports under the wrong language: the translations look valid and
+    are silently unusable. This gate refuses that write instead of rewriting the declaration —
+    our exporters never edit language attributes, so a contradiction can only be resolved by the
+    operator (re-create the bilingual file for this project's target locale, or correct the
+    project target locale).
+
+    ``declared`` is ``[(part_label, raw_declared_value_or_None)]`` read from the untouched
+    skeleton. Values are compared **canonically** against the authoritative export target locale,
+    which is exactly the comparison the corresponding importers use to decide whether shipped
+    targets may be carried over, so the file that imported with
+    ``*.target_language_mismatch_ignored`` is precisely the file this gate refuses to export.
+
+    A missing declaration is **not** a contradiction and is left alone (XLIFF 1.2, SDLXLIFF and
+    gettext all permit an absent declaration, and inventing one would be a false claim); the
+    stricter MXLIFF/TXLF filters keep their own mandatory-declaration gates unchanged.
+
+    Returns a compact report for ``validation_report`` (or ``None`` when the document declares no
+    target language at all, in which case nothing can be contradicted).
+    """
+    if not (target_locale or "").strip():
+        # No authoritative target locale: nothing to compare against, never invent one.
+        return None
+
+    authoritative = canonicalize_bcp47(str(target_locale))
+    seen: list[dict[str, str]] = []
+    mismatched: list[dict[str, str]] = []
+    for part, raw_value in declared:
+        if raw_value is None or not str(raw_value).strip():
+            continue
+        canonical = canonicalize_bcp47(str(raw_value))
+        entry = {"part": str(part), "declared": str(raw_value), "canonical": canonical}
+        seen.append(entry)
+        if canonical != authoritative:
+            mismatched.append(entry)
+
+    if not seen:
+        return None
+
+    if mismatched:
+        first = mismatched[0]
+        extra = (
+            f" ({len(mismatched)} of {len(seen)} declaration(s) disagree)"
+            if len(mismatched) > 1
+            else ""
+        )
+        raise CatDomainError(
+            error_code,
+            (
+                f"Cannot export '{filename}': {attribute_label} '{first['declared']}' on "
+                f"'{first['part']}' does not match the project/version target locale "
+                f"'{authoritative}'{extra}. Writing translations into this deliverable would "
+                f"ship a {format_label} file that the receiving tool imports under the wrong "
+                "language; the export was refused."
+            ),
+            stage=ProcessingStage.RECONSTRUCT_DOCUMENT,
+            http_status=422,
+            recovery_hint=(
+                "Re-create the bilingual file for this project's target locale "
+                f"'{authoritative}', or correct the project target locale, then export again. "
+                "Language declarations are never rewritten by the exporter."
+            ),
+            diagnostics={
+                "format": format_label,
+                "filename": filename,
+                "reason": "declared_target_language_mismatch",
+                "export_target_locale": authoritative,
+                "attribute": attribute_label,
+                "declared_target_languages": seen,
+                "mismatched_parts": [entry["part"] for entry in mismatched],
+            },
+        )
+
+    return {
+        "result": "match",
+        "export_target_locale": authoritative,
+        "declarations_checked": len(seen),
+        "declared_target_languages": seen,
+    }
+
+
 __all__ = [
+    "EXPORT_TARGET_LANGUAGE_GATE_KEY",
     "DocumentExportSummary",
     "NodeExportInput",
     "UNIVERSAL_PLACEHOLDER_RE",
+    "assert_export_target_language_matches",
     "build_segment_tag_specs",
     "build_segments_for_tagged_block",
     "finalize_parsed_document",

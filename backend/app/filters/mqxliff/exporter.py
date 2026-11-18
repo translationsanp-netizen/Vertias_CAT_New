@@ -28,7 +28,12 @@ from lxml import etree
 
 from app.config import Settings
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
-from app.filters.base import DocumentExportSummary, NodeExportInput
+from app.filters.base import (
+    EXPORT_TARGET_LANGUAGE_GATE_KEY,
+    DocumentExportSummary,
+    NodeExportInput,
+    assert_export_target_language_matches,
+)
 from app.filters.detector import FORMAT_MEDIA_TYPES
 from app.filters.mqxliff.dialect import (
     effective_translate,
@@ -139,9 +144,25 @@ def reconstruct_mqxliff_document(
     target_locale: str,
     settings: Settings,
 ) -> DocumentExportSummary:
-    _ = target_locale
     raw = source_path.read_bytes()
     root, had_bom = _parse_source(raw, filename, settings)
+
+    # Export-side language integrity: memoQ reloads the delivered file under its own declared
+    # `<file target-language>`, so a skeleton that declares another language is refused before
+    # any unit is rewritten (zero-change path included).
+    gate_seen_files: set[str] = set()
+    language_gate = assert_export_target_language_matches(
+        [
+            (str(file_key(el, index, gate_seen_files)), el.get("target-language"))
+            for index, el in enumerate(iter_files(root))
+        ],
+        target_locale=target_locale,
+        filename=filename,
+        format_label="memoQ MQXLIFF",
+        error_code=DiagnosticErrorCode.MQXLIFF_TARGET_LANGUAGE_MISMATCH,
+    )
+    gate_report = {EXPORT_TARGET_LANGUAGE_GATE_KEY: language_gate} if language_gate else {}
+
     inventory_before = _unit_inventory(root)
     mq_before = mq_inventory(root)
 
@@ -246,6 +267,7 @@ def reconstruct_mqxliff_document(
                 "preserved_metadata_verified": True,
                 "reparse_ok": True,
                 "deterministic_reserialization": True,
+                **gate_report,
             },
         )
 
@@ -503,6 +525,7 @@ def reconstruct_mqxliff_document(
             "mq_attributes_preserved": mq_after["attributes"],
             "reparse_ok": True,
             "deterministic_reserialization": True,
+            **gate_report,
         },
     )
 

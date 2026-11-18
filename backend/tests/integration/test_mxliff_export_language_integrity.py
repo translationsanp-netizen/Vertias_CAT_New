@@ -784,37 +784,123 @@ def test_api_export_matching_language_succeeds_and_records_the_gate(tmp_path: Pa
         assert validation["languages"][0]["target_language"] == "it-it"
 
 
-# ── 8. other dialects are untouched by the MXLIFF gate ───────────────────
+# ── 8. the language gate is platform-wide, not MXLIFF-only ───────────────
+
+
+#: ``(detected_format, export_format, payload, filename, declared, error_code)``.
+#: Every bilingual filter that keeps a target-language declaration in the skeleton must refuse
+#: to write translations into a file that declares another language. Before the format-ecosystem
+#: consolidation audit this was MXLIFF/TXLF-only, so XLIFF 1.2/2.x, SDLXLIFF and memoQ exported
+#: ``*_fa-AF.*`` artifacts whose own declaration said something else.
+LANGUAGE_GATE_CASES = [
+    (
+        "xliff",
+        "xliff12",
+        basic_xliff(),
+        "basic.xlf",
+        "fa-AF",
+        DiagnosticErrorCode.XLIFF_TARGET_LANGUAGE_MISMATCH,
+    ),
+    (
+        "mqxliff",
+        "mqxliff",
+        basic_mqxliff(),
+        "basic.mqxliff",
+        # memoQ fixtures declare the lowercase form; the raw value is what the gate reports.
+        "it-it",
+        DiagnosticErrorCode.MQXLIFF_TARGET_LANGUAGE_MISMATCH,
+    ),
+    (
+        "sdlxliff",
+        "sdlxliff",
+        basic_sdlxliff(),
+        "basic.sdlxliff",
+        "fa-AF",
+        DiagnosticErrorCode.SDLXLIFF_TARGET_LANGUAGE_MISMATCH,
+    ),
+    (
+        "xliff2",
+        "xliff2",
+        basic_xliff2(),
+        "basic2.xlf",
+        "fa-AF",
+        DiagnosticErrorCode.XLIFF2_TARGET_LANGUAGE_MISMATCH,
+    ),
+]
 
 
 @pytest.mark.parametrize(
-    ("fmt", "expected_format", "payload", "filename"),
-    [
-        ("xliff", "xliff12", basic_xliff(), "basic.xlf"),
-        ("mqxliff", "mqxliff", basic_mqxliff(), "basic.mqxliff"),
-        ("sdlxliff", "sdlxliff", basic_sdlxliff(), "basic.sdlxliff"),
-        ("xliff2", "xliff2", basic_xliff2(), "basic2.xlf"),
-    ],
-    ids=["xliff12", "mqxliff", "sdlxliff", "xliff2"],
+    ("fmt", "expected_format", "payload", "filename", "declared", "error_code"),
+    LANGUAGE_GATE_CASES,
+    ids=[case[0] for case in LANGUAGE_GATE_CASES],
 )
-def test_other_dialect_exports_are_unaffected_by_the_mxliff_language_gate(
+def test_every_bilingual_dialect_refuses_a_contradicting_declaration(
     tmp_path: Path,
     settings: Settings,
     fmt: str,
     expected_format: str,
-    payload: str,
+    payload: str | bytes,
     filename: str,
+    declared: str,
+    error_code: DiagnosticErrorCode,
 ) -> None:
-    """The gate lives in the MXLIFF filter; no other dialect's export behaviour changes."""
+    """A declaration that disagrees with the export locale is a typed refusal, even with no edits.
+
+    The refusal is raised before the skeleton is modified, so the uploaded artifact cannot have
+    been rewritten, and the diagnostic names the part and both language tags.
+    """
+    _ = expected_format
+    path = _write(tmp_path, payload, filename)
+    with pytest.raises(CatDomainError) as excinfo:
+        reconstruct_document_package(
+            path,
+            [],
+            detected_format=fmt,
+            filename=filename,
+            # Deliberately a locale no fixture declares.
+            target_locale="de-DE",
+            settings=settings,
+        )
+    err = excinfo.value
+    assert err.code == error_code
+    assert err.http_status == 422
+    assert err.diagnostics["reason"] == "declared_target_language_mismatch"
+    assert err.diagnostics["export_target_locale"] == "de-DE"
+    assert err.diagnostics["declared_target_languages"][0]["declared"] == declared
+    raw = payload.encode("utf-8") if isinstance(payload, str) else payload
+    assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize(
+    ("fmt", "expected_format", "payload", "filename", "declared", "_error_code"),
+    LANGUAGE_GATE_CASES,
+    ids=[case[0] for case in LANGUAGE_GATE_CASES],
+)
+def test_bilingual_dialects_with_a_matching_declaration_still_export_byte_identical_no_op(
+    tmp_path: Path,
+    settings: Settings,
+    fmt: str,
+    expected_format: str,
+    payload: str | bytes,
+    filename: str,
+    declared: str,
+    _error_code: DiagnosticErrorCode,
+) -> None:
+    """Positive control: an agreeing declaration keeps the byte-identical zero-change export."""
     path = _write(tmp_path, payload, filename)
     summary = reconstruct_document_package(
         path,
         [],
         detected_format=fmt,
         filename=filename,
-        # Deliberately a locale no fixture declares: other filters must behave exactly as before.
-        target_locale="de-DE",
+        target_locale=declared,
         settings=settings,
     )
     assert summary.export_format == expected_format
-    assert "target_language_validated" not in summary.validation_report
+    assert summary.validation_report["no_op_byte_identical"] is True
+    raw = payload.encode("utf-8") if isinstance(payload, str) else payload
+    assert summary.output_bytes == raw
+    gate = summary.validation_report["target_language_gate"]
+    assert gate["result"] == "match"
+    assert gate["export_target_locale"] == canonicalize_bcp47(declared)
+    assert gate["declarations_checked"] >= 1
