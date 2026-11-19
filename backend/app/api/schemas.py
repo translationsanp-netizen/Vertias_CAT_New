@@ -433,3 +433,148 @@ class WorkflowSlaPolicyUpdateRequest(BaseModel):
     warning_threshold_pct: int | None = Field(default=None, ge=1, le=99)
     description: str | None = Field(default=None, max_length=2000)
     is_active: bool | None = None
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Phase 18 — business calendars, SLA escalation governance, worker operations
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+class BusinessCalendarIntervalPayload(BaseModel):
+    """One working window, expressed in *local* minutes of the calendar's timezone."""
+
+    # Deliberately not length-constrained to "HH:MM": a malformed value must reach the calendar
+    # validator so the operator gets a BUSINESS_CALENDAR_INVALID diagnostic instead of a generic
+    # pydantic body error.
+    start: str = Field(default="", max_length=8, description="HH:MM local time, e.g. 09:00")
+    end: str = Field(default="", max_length=8, description="HH:MM local time, e.g. 17:30")
+
+
+class BusinessCalendarWeekdayPayload(BaseModel):
+    intervals: list[BusinessCalendarIntervalPayload] = Field(default_factory=list)
+
+
+class BusinessCalendarExceptionPayload(BaseModel):
+    date: str = Field(default="", max_length=32, description="YYYY-MM-DD local date")
+    intervals: list[BusinessCalendarIntervalPayload] = Field(default_factory=list)
+    name: str = Field(default="", max_length=120)
+    is_working: bool = Field(
+        default=True,
+        description=(
+            "true = a working-day exception with the given intervals (an empty list means "
+            "closed); false = an explicitly non-working day."
+        ),
+    )
+
+
+class BusinessCalendarDefinitionPayload(BaseModel):
+    """A calendar version's full definition (weekday hours + holidays + exceptions)."""
+
+    timezone: str = Field(min_length=1, max_length=64, description="IANA timezone, e.g. Asia/Kabul")
+    weekdays: dict[str, BusinessCalendarWeekdayPayload] = Field(
+        default_factory=dict,
+        description="Map of 'mon'..'sun' to its working intervals.",
+    )
+    holidays: list[str] = Field(default_factory=list, description="YYYY-MM-DD dates")
+    exceptions: list[BusinessCalendarExceptionPayload] = Field(default_factory=list)
+
+
+class BusinessCalendarCreateRequest(BaseModel):
+    calendar_key: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=4000)
+    definition: BusinessCalendarDefinitionPayload | None = None
+    publish: bool = False
+    make_default: bool = False
+    use_reference_calendar: bool = False
+    change_note: str = Field(default="", max_length=2000)
+
+
+class BusinessCalendarUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=4000)
+    expected_revision: int | None = Field(default=None, ge=1)
+
+
+class BusinessCalendarVersionCreateRequest(BaseModel):
+    definition: BusinessCalendarDefinitionPayload | None = None
+    change_note: str = Field(default="", max_length=2000)
+    publish: bool = False
+
+
+class BusinessCalendarVersionUpdateRequest(BaseModel):
+    definition: BusinessCalendarDefinitionPayload | None = None
+    change_note: str | None = Field(default=None, max_length=2000)
+
+
+class BusinessCalendarStateRequest(BaseModel):
+    state: str = Field(pattern="^(active|archived)$")
+    reason: str = Field(default="", max_length=2000)
+
+
+class BusinessCalendarDuplicateRequest(BaseModel):
+    calendar_key: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=120)
+
+
+class BusinessCalendarAssignmentRequest(BaseModel):
+    template_id: str = Field(min_length=1, max_length=64)
+    calendar_version_id: str | None = Field(default=None, max_length=64)
+    reason: str = Field(default="", max_length=2000)
+
+
+class BusinessCalendarAssignmentClearRequest(BaseModel):
+    template_id: str = Field(min_length=1, max_length=64)
+    reason: str = Field(min_length=10, max_length=2000)
+
+
+class EscalationRulePayload(BaseModel):
+    trigger: str = Field(min_length=1, max_length=32)
+    level: int = Field(ge=1, le=10)
+    severity: str = Field(default="warning", min_length=1, max_length=16)
+    recipient_strategy: str = Field(min_length=1, max_length=32)
+    offset_minutes: int = Field(default=0, ge=0, le=525_600)
+    roles: list[str] = Field(default_factory=list)
+    user_ids: list[str] = Field(default_factory=list)
+    is_active: bool = True
+    label: str = Field(default="", max_length=120)
+
+
+class EscalationPolicyDefinitionPayload(BaseModel):
+    rules: list[EscalationRulePayload] = Field(default_factory=list)
+    notes: str = Field(default="", max_length=4000)
+
+
+class EscalationPolicyCreateRequest(BaseModel):
+    policy_key: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=4000)
+    definition: EscalationPolicyDefinitionPayload | None = None
+    publish: bool = False
+    make_default: bool = False
+    use_reference_policy: bool = False
+    change_note: str = Field(default="", max_length=2000)
+
+
+class EscalationPolicyVersionCreateRequest(BaseModel):
+    definition: EscalationPolicyDefinitionPayload | None = None
+    change_note: str = Field(default="", max_length=2000)
+    publish: bool = False
+
+
+class EscalationPolicyStateRequest(BaseModel):
+    state: str = Field(pattern="^(active|archived)$")
+    reason: str = Field(default="", max_length=2000)
+
+
+class EscalationAcknowledgementRequest(BaseModel):
+    note: str = Field(default="", max_length=2000)
+
+
+class EscalationResolutionRequest(BaseModel):
+    note: str = Field(min_length=3, max_length=2000)
+
+
+class SlaDeadlineRecalculationRequest(BaseModel):
+    reason: str = Field(min_length=10, max_length=2000)
+    calendar_version_id: str | None = Field(default=None, max_length=64)

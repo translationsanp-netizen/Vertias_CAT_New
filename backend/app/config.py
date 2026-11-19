@@ -273,6 +273,14 @@ class Settings(BaseSettings):
     password_reset_cleanup_batch_size: int = 200
     password_reset_blocked_audit_interval_seconds: int = 60
 
+    # Phase 18 SLA evaluation worker (run-once CLI; the database is the queue — no broker, no loop)
+    sla_worker_batch_size: int = 100
+    sla_worker_max_attempts: int = 5
+    sla_worker_lease_seconds: int = 300
+    sla_worker_retry_base_seconds: int = 60
+    sla_worker_retry_max_seconds: int = 3600
+    sla_worker_next_interval_seconds: int = 300
+
     # Reset email delivery abstraction & durable outbox ("auto" -> "dev_safe_log" in dev, "disabled" fail-closed in hardened envs)
     password_reset_delivery_backend: str = "auto"  # "auto" | "disabled" | "dev_safe_log" | "memory_test" | "smtp"
     password_reset_url_template: str = "http://localhost:5173/reset-password?token={token}"
@@ -757,6 +765,10 @@ class Settings(BaseSettings):
                 5,
                 3_600,
             ),
+            ("TMU_CAT_SLA_WORKER_BATCH_SIZE", self.sla_worker_batch_size, 1, 1_000),
+            ("TMU_CAT_SLA_WORKER_MAX_ATTEMPTS", self.sla_worker_max_attempts, 1, 10),
+            ("TMU_CAT_SLA_WORKER_LEASE_SECONDS", self.sla_worker_lease_seconds, 30, 86_400),
+            ("TMU_CAT_SLA_WORKER_NEXT_INTERVAL_SECONDS", self.sla_worker_next_interval_seconds, 30, 86_400),
         )
         for env_name, val, min_val, max_val in bounds:
             if type(val) is bool or not isinstance(val, int) or val < min_val or val > max_val:

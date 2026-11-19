@@ -5,7 +5,8 @@
 neither `TMU_CAT_TEST_POSTGRES_URL` nor `pgserver` is available. A green step that only
 skipped its tests would be a false claim of migration evidence, so this checker reads the
 JUnit XML produced by the run and fails on any skip, failure, empty run, or a missing
-migration-0020/0021/0022/0023/0024/0025/0026/0027/0028/0029/0030 test case.
+migration-0020/0021/0022/0023/0024/0025/0026/0027/0028/0029/0030/0031 or Phase 18
+test case.
 
 Usage: verify_pg16_migrations.py <junit.xml> [required-test-substring ...]
 """
@@ -27,6 +28,10 @@ DEFAULT_REQUIRED = (
     "test_pg16_migration_0028_apple_localization_constraint_and_downgrade_guard",
     "test_pg16_migration_0029_delivery_attestation_kind_fk_and_downgrade_guard",
     "test_pg16_migration_0030_workflow_orchestration_constraints_and_downgrade_guard",
+    "test_pg16_migration_0031_upgrade_downgrade_and_fail_closed_guard",
+    "test_pg16_database_constraints_reject_duplicate_identity_and_bad_state",
+    "test_pg16_concurrent_workers_are_disjoint_and_never_double_escalate",
+    "test_pg16_tenant_isolation_of_calendars_and_escalations",
 )
 
 
@@ -65,8 +70,9 @@ def main(argv: list[str]) -> int:
         "0020_sdlxliff_format, 0021_xliff2_format, 0022_mqxliff_format, "
         "0023_mxliff_format, 0024_txlf_format, 0025_xliff21_format, "
         "0026_xliff22_format, 0027_android_resources_format, "
-        "0028_apple_localization_format .. 0030_workflow_orchestration migration evidence: "
-        "present, executed and passing."
+        "0028_apple_localization_format .. 0031_sla_automation migration evidence "
+        "(including the Phase 18 downgrade guard, constraint, concurrency and tenant-isolation "
+        "checks): present, executed and passing."
     )
     return 0
 

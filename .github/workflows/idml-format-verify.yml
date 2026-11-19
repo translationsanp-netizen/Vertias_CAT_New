@@ -44,7 +44,7 @@ jobs:
           cd backend && ./.venv/bin/pytest -q \
             tests/integration/test_phase3_visual_rendering_sidecar.py
 
-      - name: Verify reversible migration chain (0030_workflow_orchestration head)
+      - name: Verify reversible migration chain (0031_sla_automation head)
         env:
-          EXPECTED_HEAD: "0030_workflow_orchestration"
+          EXPECTED_HEAD: "0031_sla_automation"
         run: ./scripts/verify_migrations.sh

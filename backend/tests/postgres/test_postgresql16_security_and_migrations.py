@@ -1,6 +1,6 @@
 """Live PostgreSQL 16 Security, Authorization, Transaction, and Migration Suite (P0-A §6).
 
-Executes real SQL queries, Alembic migrations (`0001..0030`, head `0030_workflow_orchestration`),
+Executes real SQL queries, Alembic migrations (`0001..0031`, head `0031_sla_automation`),
 PostgreSQL CHECK / FK constraints, `SELECT ... FOR UPDATE` row-locking / rollback semantics,
 RBAC enforcement, correlated `EXISTS` assignment-isolation subqueries, cross-tenant FK /
 notification scoping, and `review-action` watermark invalidation + delivery immutability
@@ -164,12 +164,12 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     pg16_admin_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify Alembic 0001..0030 (head `0030_workflow_orchestration`) upgrade -> downgrade
+    """Verify Alembic 0001..0031 (head `0031_sla_automation`) upgrade -> downgrade
     base -> upgrade head and native PG16 constraints."""
     pg_url = _create_isolated_pg_database(pg16_admin_url, "p0a_mig")
     cfg = _alembic_cfg(pg_url, monkeypatch)
 
-    # 1. Forward upgrade base -> head (0030_workflow_orchestration)
+    # 1. Forward upgrade base -> head (0031_sla_automation)
     command.upgrade(cfg, "head")
 
     engine = create_engine(pg_url, future=True)
@@ -180,10 +180,10 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0030_workflow_orchestration"
+            assert rev == "0031_sla_automation"
 
             tables = set(inspect(conn).get_table_names())
-            assert len(tables - {"alembic_version"}) == 54
+            assert len(tables - {"alembic_version"}) == 65
             assert {
                 "organisations",
                 "users",
@@ -272,8 +272,8 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0030_workflow_orchestration"
-            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 54
+            assert rev2 == "0031_sla_automation"
+            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 65
     finally:
         engine3.dispose()
 
