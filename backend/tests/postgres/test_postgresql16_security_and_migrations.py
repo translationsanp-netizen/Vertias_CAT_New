@@ -1,6 +1,6 @@
 """Live PostgreSQL 16 Security, Authorization, Transaction, and Migration Suite (P0-A §6).
 
-Executes real SQL queries, Alembic migrations (`0001..0029`, head `0029_delivery_attestation`),
+Executes real SQL queries, Alembic migrations (`0001..0030`, head `0030_workflow_orchestration`),
 PostgreSQL CHECK / FK constraints, `SELECT ... FOR UPDATE` row-locking / rollback semantics,
 RBAC enforcement, correlated `EXISTS` assignment-isolation subqueries, cross-tenant FK /
 notification scoping, and `review-action` watermark invalidation + delivery immutability
@@ -164,12 +164,12 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     pg16_admin_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify Alembic 0001..0029 (head `0029_delivery_attestation`) upgrade -> downgrade
+    """Verify Alembic 0001..0030 (head `0030_workflow_orchestration`) upgrade -> downgrade
     base -> upgrade head and native PG16 constraints."""
     pg_url = _create_isolated_pg_database(pg16_admin_url, "p0a_mig")
     cfg = _alembic_cfg(pg_url, monkeypatch)
 
-    # 1. Forward upgrade base -> head (0029_delivery_attestation)
+    # 1. Forward upgrade base -> head (0030_workflow_orchestration)
     command.upgrade(cfg, "head")
 
     engine = create_engine(pg_url, future=True)
@@ -180,10 +180,10 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0029_delivery_attestation"
+            assert rev == "0030_workflow_orchestration"
 
             tables = set(inspect(conn).get_table_names())
-            assert len(tables - {"alembic_version"}) == 46
+            assert len(tables - {"alembic_version"}) == 54
             assert {
                 "organisations",
                 "users",
@@ -272,8 +272,8 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0029_delivery_attestation"
-            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 46
+            assert rev2 == "0030_workflow_orchestration"
+            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 54
     finally:
         engine3.dispose()
 
@@ -5615,5 +5615,253 @@ def test_pg16_migration_0029_delivery_attestation_kind_fk_and_downgrade_guard(
             )
             assert "'delivery_attestation'" in _kind_def(conn)
             assert "attestation_artifact_id" in _columns(conn, "delivery_packages")
+    finally:
+        engine.dispose()
+
+
+def test_pg16_migration_0030_workflow_orchestration_constraints_and_downgrade_guard(
+    pg16_admin_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """0030 on live PG16: eight new tables, their CHECK/unique constraints, the partial unique
+    index that keeps one live workflow per project, and the fail-closed downgrade guard.
+
+    Proves on a real PostgreSQL 16 server that:
+
+    1. at `0029_delivery_attestation` none of the eight workflow tables exist;
+    2. `0030_workflow_orchestration` creates exactly those eight tables without touching an
+       existing one (the pre-0030 table set is a strict subset), and the native CHECK constraints
+       reject an unknown transition kind, an unknown instance status and a zero SLA target;
+    3. the partial unique index enforces **one live instance per project** in the database, while
+       still allowing a second instance once the first is completed (partial index, not a plain
+       unique constraint);
+    4. downgrading `0030 -> 0029` with any instance or published version present fails closed and
+       mutates nothing;
+    5. with those rows removed the downgrade drops all eight tables, and re-upgrading restores
+       them (the chain stays reversible).
+    """
+    from app.db.models import Organisation as OrganisationModel
+    from app.db.models import Project as ProjectModel
+    from app.db.models import User as UserModel
+    from app.db.models import WorkflowInstance as WorkflowInstanceModel
+    from app.db.models import WorkflowTemplate as WorkflowTemplateModel
+    from app.db.models import WorkflowTemplateVersion as WorkflowTemplateVersionModel
+    from app.db.models import WorkflowTransition as WorkflowTransitionModel
+
+    workflow_tables = {
+        "workflow_sla_policies",
+        "workflow_templates",
+        "workflow_template_versions",
+        "workflow_stage_definitions",
+        "workflow_instances",
+        "workflow_stage_executions",
+        "workflow_transitions",
+        "workflow_assignment_history",
+    }
+
+    pg_url = _create_isolated_pg_database(pg16_admin_url, "mig0030")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+
+    command.upgrade(cfg, "0029_delivery_attestation")
+    engine = create_engine(pg_url, future=True)
+    try:
+        with engine.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0029_delivery_attestation"
+            )
+            pre_tables = set(inspect(conn).get_table_names()) - {"alembic_version"}
+        assert pre_tables.isdisjoint(workflow_tables), pre_tables & workflow_tables
+
+        # 2. Apply 0030 and inspect the resulting schema.
+        command.upgrade(cfg, "0030_workflow_orchestration")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0030_workflow_orchestration"
+            )
+            post_tables = set(inspect(conn).get_table_names()) - {"alembic_version"}
+            assert pre_tables.issubset(post_tables)
+            assert workflow_tables.issubset(post_tables)
+            assert len(post_tables - pre_tables) == 8
+            assert len(post_tables) == 54
+            index_def = str(
+                conn.execute(
+                    text(
+                        "SELECT indexdef FROM pg_indexes WHERE indexname = "
+                        "'uq_wf_instance_live_project'"
+                    )
+                ).scalar_one()
+            )
+        assert "UNIQUE INDEX" in index_def, index_def
+        # The predicate (not a plain unique constraint) is what allows a new run after completion.
+        assert "WHERE" in index_def, index_def
+        for live_status in ("'active'", "'paused'", "'blocked'"):
+            assert live_status in index_def, (live_status, index_def)
+
+        with Session(engine) as session:
+            org = OrganisationModel(name="PG16 0030 Org", slug=f"pg16-0030-{uuid.uuid4().hex[:8]}")
+            session.add(org)
+            session.flush()
+            pm = UserModel(
+                organisation_id=org.id,
+                email=f"pm-{uuid.uuid4().hex[:8]}@pg16.local",
+                display_name="PG16 0030 PM",
+                role="pm",
+                password_hash="x",
+                is_active=True,
+            )
+            session.add(pm)
+            session.flush()
+            project = ProjectModel(
+                organisation_id=org.id,
+                name="PG16 0030 Project",
+                source_locale="en-US",
+                target_locale="fa-AF",
+                project_manager_id=pm.id,
+            )
+            session.add(project)
+            session.flush()
+            template = WorkflowTemplateModel(
+                organisation_id=org.id,
+                template_key="pg16-starter",
+                name="PG16 starter",
+                created_by=pm.id,
+            )
+            session.add(template)
+            session.flush()
+            version = WorkflowTemplateVersionModel(
+                organisation_id=org.id,
+                template_id=template.id,
+                version_number=1,
+                status="published",
+                definition_json=[],
+                definition_sha256="0" * 64,
+                stage_count=1,
+                created_by=pm.id,
+                published_by=pm.id,
+            )
+            session.add(version)
+            session.commit()
+            org_id, project_id, template_id, version_id = (
+                org.id,
+                project.id,
+                template.id,
+                version.id,
+            )
+
+        def _new_instance(status: str) -> WorkflowInstanceModel:
+            return WorkflowInstanceModel(
+                organisation_id=org_id,
+                project_id=project_id,
+                template_id=template_id,
+                template_version_id=version_id,
+                template_version_number=1,
+                definition_sha256="0" * 64,
+                status=status,
+                current_stage_key="preparation",
+            )
+
+        # 3. One live instance per project, enforced by the partial unique index.
+        with Session(engine) as session:
+            live = _new_instance("active")
+            session.add(live)
+            session.commit()
+            live_id = live.id
+        with pytest.raises(IntegrityError), Session(engine) as session:
+            session.add(_new_instance("paused"))
+            session.commit()
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT count(*) FROM workflow_instances WHERE project_id = :p"),
+                    {"p": project_id},
+                ).scalar_one()
+                == 1
+            )
+
+        # Native CHECK constraints reject values the application would never send.
+        with pytest.raises(IntegrityError), Session(engine) as session:
+            session.execute(
+                text("UPDATE workflow_instances SET status = 'sleeping' WHERE id = :id"),
+                {"id": live_id},
+            )
+            session.commit()
+        with pytest.raises(IntegrityError), Session(engine) as session:
+            session.add(
+                WorkflowTransitionModel(
+                    organisation_id=org_id,
+                    instance_id=live_id,
+                    kind="teleport",
+                    instance_revision_before=0,
+                    instance_revision_after=1,
+                )
+            )
+            session.commit()
+        with pytest.raises(IntegrityError), Session(engine) as session:
+            session.execute(
+                text(
+                    "INSERT INTO workflow_sla_policies "
+                    "(id, organisation_id, policy_key, name, target_minutes, warning_threshold_pct, "
+                    "description, is_active, created_at, updated_at) VALUES "
+                    "(:id, :org, 'zero-target', 'Zero', 0, 75, '', true, now(), now())"
+                ),
+                {"id": str(uuid.uuid4()), "org": org_id},
+            )
+            session.commit()
+
+        # A finished instance frees the project for a new run (partial, not plain, unique).
+        with Session(engine) as session:
+            session.execute(
+                text("UPDATE workflow_instances SET status = 'completed' WHERE id = :id"),
+                {"id": live_id},
+            )
+            session.commit()
+            session.add(_new_instance("active"))
+            session.commit()
+
+        # 4. Downgrade must fail closed while any instance exists, and mutate nothing.
+        with pytest.raises(RuntimeError, match="Refusing to downgrade migration 0030"):
+            command.downgrade(cfg, "0029_delivery_attestation")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0030_workflow_orchestration"
+            )
+            assert workflow_tables.issubset(set(inspect(conn).get_table_names()))
+            assert (
+                conn.execute(text("SELECT count(*) FROM workflow_instances")).scalar_one() == 2
+            )
+
+        # 5. With the history removed, the downgrade drops exactly the eight new tables.
+        with Session(engine) as session:
+            session.execute(text("DELETE FROM workflow_assignment_history"))
+            session.execute(text("DELETE FROM workflow_transitions"))
+            session.execute(text("DELETE FROM workflow_stage_executions"))
+            session.execute(text("DELETE FROM workflow_instances"))
+            # Published versions are guarded too: removing the definition history is the operator's
+            # explicit decision, never a side effect of running a migration.
+            session.execute(text("DELETE FROM workflow_stage_definitions"))
+            session.execute(text("DELETE FROM workflow_template_versions"))
+            session.execute(text("DELETE FROM workflow_templates"))
+            session.commit()
+        command.downgrade(cfg, "0029_delivery_attestation")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0029_delivery_attestation"
+            )
+            narrowed = set(inspect(conn).get_table_names()) - {"alembic_version"}
+        assert narrowed.isdisjoint(workflow_tables)
+        assert pre_tables.issubset(narrowed)
+
+        command.upgrade(cfg, "0030_workflow_orchestration")
+        with engine.connect() as conn:
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0030_workflow_orchestration"
+            )
+            assert workflow_tables.issubset(set(inspect(conn).get_table_names()))
     finally:
         engine.dispose()

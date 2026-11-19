@@ -25,6 +25,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, deferred, mapped_column, relationship
 
@@ -2045,3 +2046,380 @@ class PdfDocumentPage(Base):
 
 
 
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Phase 17 — enterprise workflow orchestration
+#
+# Eight tables, each with a single responsibility. No parallel assignment,
+# approval, notification or lifecycle system is introduced:
+#   * assignments point at existing `users` and stay inside one organisation;
+#   * approvals remain `document_review_decisions` (a workflow stage *reads* that
+#     evidence as a completion criterion, it never mints an approval);
+#   * notifications remain `notifications`, audit remains `audit_events`;
+#   * document lifecycle remains `source_file_versions.workflow_status`.
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+class WorkflowSlaPolicy(Base):
+    """Organisation-scoped, named SLA target used as an authoring convenience.
+
+    A published stage definition stores the *resolved snapshot* of the target it was authored with,
+    so editing a policy can never retroactively change the SLA of a historical execution.
+    """
+
+    __tablename__ = "workflow_sla_policies"
+    __table_args__ = (
+        UniqueConstraint("organisation_id", "policy_key", name="uq_wf_sla_org_key"),
+        CheckConstraint(
+            "target_minutes > 0 AND target_minutes <= 525600", name="ck_wf_sla_target_range"
+        ),
+        CheckConstraint(
+            "warning_threshold_pct >= 1 AND warning_threshold_pct <= 99",
+            name="ck_wf_sla_warning_range",
+        ),
+        Index("ix_wf_sla_org", "organisation_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    policy_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    target_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
+    warning_threshold_pct: Mapped[int] = mapped_column(Integer, nullable=False, default=75)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_by: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class WorkflowTemplate(Base):
+    """A reusable, organisation-scoped production process (container for immutable versions)."""
+
+    __tablename__ = "workflow_templates"
+    __table_args__ = (
+        UniqueConstraint("organisation_id", "template_key", name="uq_wf_template_org_key"),
+        CheckConstraint(
+            "state IN ('active','archived')", name="ck_wf_template_state"
+        ),
+        Index("ix_wf_template_org_state", "organisation_id", "state", "updated_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    template_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class WorkflowTemplateVersion(Base):
+    """One immutable-once-published definition of a template.
+
+    ``definition_json`` is the canonical, reproducible snapshot and ``definition_sha256`` its digest;
+    ``workflow_stage_definitions`` is the queryable projection of the same snapshot. The service
+    verifies both agree at publish time, so they cannot drift.
+    """
+
+    __tablename__ = "workflow_template_versions"
+    __table_args__ = (
+        UniqueConstraint("template_id", "version_number", name="uq_wf_version_number"),
+        CheckConstraint("version_number >= 1", name="ck_wf_version_number_positive"),
+        CheckConstraint("status IN ('draft','published','archived')", name="ck_wf_version_status"),
+        CheckConstraint(
+            "stage_count >= 1 AND stage_count <= 50", name="ck_wf_version_stage_count"
+        ),
+        Index("ix_wf_version_template_status", "template_id", "status", "version_number"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    template_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workflow_templates.id", ondelete="CASCADE"), nullable=False
+    )
+    version_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="draft")
+    definition_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    definition_sha256: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    stage_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    change_note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    validation_problems_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    created_by: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    published_by: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class WorkflowStageDefinition(Base):
+    """Queryable projection of one stage of a template version (never edited once published)."""
+
+    __tablename__ = "workflow_stage_definitions"
+    __table_args__ = (
+        UniqueConstraint("template_version_id", "stage_key", name="uq_wf_stage_version_key"),
+        UniqueConstraint("template_version_id", "sequence", name="uq_wf_stage_version_seq"),
+        CheckConstraint("sequence >= 1", name="ck_wf_stage_sequence_positive"),
+        CheckConstraint(
+            "completion_criteria IN ('manual','all_segments_translated','all_segments_reviewed',"
+            "'no_blocking_qa','documents_approved','delivery_released')",
+            name="ck_wf_stage_criteria",
+        ),
+        CheckConstraint(
+            "stage_type IN ('preparation','translation','review','qa','approval','handover','custom')",
+            name="ck_wf_stage_type",
+        ),
+        CheckConstraint(
+            "sla_target_minutes IS NULL OR (sla_target_minutes > 0 AND sla_target_minutes <= 525600)",
+            name="ck_wf_stage_sla_range",
+        ),
+        Index("ix_wf_stage_version_seq", "template_version_id", "sequence"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    template_version_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workflow_template_versions.id", ondelete="CASCADE"), nullable=False
+    )
+    stage_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    stage_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    responsible_roles_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    predecessor_keys_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    skip_authorized_roles_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    completion_criteria: Mapped[str] = mapped_column(String(32), nullable=False, default="manual")
+    is_mandatory: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    allow_skip: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    sla_target_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sla_warning_pct: Mapped[int] = mapped_column(Integer, nullable=False, default=75)
+    rework_target_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    instructions: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class WorkflowInstance(Base):
+    """A project executing one immutable template version.
+
+    ``revision`` is the optimistic-concurrency token: every state-changing operation must present the
+    revision it read, and the guarded UPDATE fails when another actor advanced first.
+    """
+
+    __tablename__ = "workflow_instances"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('active','paused','blocked','completed','cancelled')",
+            name="ck_wf_instance_status",
+        ),
+        CheckConstraint("revision >= 1", name="ck_wf_instance_revision_positive"),
+        CheckConstraint("rework_count >= 0", name="ck_wf_instance_rework_nonneg"),
+        CheckConstraint("paused_total_seconds >= 0", name="ck_wf_instance_paused_nonneg"),
+        Index("ix_wf_instance_org_status", "organisation_id", "status", "updated_at"),
+        Index("ix_wf_instance_project", "project_id", "created_at"),
+        # At most one live instance per project: two concurrent "start workflow" calls cannot both
+        # win. Partial unique indexes are supported by both SQLite and PostgreSQL 16.
+        Index(
+            "uq_wf_instance_live_project",
+            "project_id",
+            unique=True,
+            sqlite_where=text("status IN ('active','paused','blocked')"),
+            postgresql_where=text("status IN ('active','paused','blocked')"),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    template_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workflow_templates.id", ondelete="RESTRICT"), nullable=False
+    )
+    template_version_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workflow_template_versions.id", ondelete="RESTRICT"), nullable=False
+    )
+    # Snapshot of the published version identity, so history is readable even if a template is
+    # archived later.
+    template_version_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    definition_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    current_stage_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    rework_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    paused_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    blocked_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    cancelled_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    paused_total_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class WorkflowStageExecution(Base):
+    """One attempt at one stage of one instance (``attempt`` increments on every rework return)."""
+
+    __tablename__ = "workflow_stage_executions"
+    __table_args__ = (
+        UniqueConstraint("instance_id", "stage_key", "attempt", name="uq_wf_execution_attempt"),
+        CheckConstraint("attempt >= 1", name="ck_wf_execution_attempt_positive"),
+        CheckConstraint(
+            "status IN ('pending','active','completed','skipped','returned')",
+            name="ck_wf_execution_status",
+        ),
+        CheckConstraint("paused_seconds >= 0", name="ck_wf_execution_paused_nonneg"),
+        CheckConstraint("override_count >= 0", name="ck_wf_execution_override_nonneg"),
+        Index("ix_wf_execution_instance", "instance_id", "stage_key", "attempt"),
+        Index("ix_wf_execution_assignee", "organisation_id", "assignee_id", "status"),
+        Index("ix_wf_execution_due", "organisation_id", "status", "due_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    instance_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workflow_instances.id", ondelete="CASCADE"), nullable=False
+    )
+    stage_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    stage_sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    assignee_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    assigned_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    entered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    sla_target_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sla_warning_pct: Mapped[int] = mapped_column(Integer, nullable=False, default=75)
+    paused_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    override_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    skipped_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    skip_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    returned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    returned_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    return_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class WorkflowTransition(Base):
+    """Append-only provenance for every state change of a workflow instance or its stages.
+
+    Nothing in the platform updates or deletes these rows: `workflow.audit` exists to answer "who
+    moved this, when, and why" for a run that may be years old.
+    """
+
+    __tablename__ = "workflow_transitions"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('advance','return','skip','pause','resume','block','cancel','assign',"
+            "'reassign','unassign','sod_override','sla_override')",
+            name="ck_wf_transition_kind",
+        ),
+        Index("ix_wf_transition_instance", "instance_id", "created_at"),
+        Index("ix_wf_transition_org_created", "organisation_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    instance_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workflow_instances.id", ondelete="CASCADE"), nullable=False
+    )
+    stage_execution_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("workflow_stage_executions.id", ondelete="SET NULL"), nullable=True
+    )
+    kind: Mapped[str] = mapped_column(String(24), nullable=False)
+    from_stage_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    to_stage_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    from_status: Mapped[str] = mapped_column(String(24), nullable=False, default="")
+    to_status: Mapped[str] = mapped_column(String(24), nullable=False, default="")
+    actor_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    actor_role: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    instance_revision_before: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    instance_revision_after: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class WorkflowAssignmentHistory(Base):
+    """Append-only assignment/reassignment trail, with the required reason for every change."""
+
+    __tablename__ = "workflow_assignment_history"
+    __table_args__ = (
+        CheckConstraint(
+            "action IN ('assign','reassign','unassign')", name="ck_wf_assignment_action"
+        ),
+        Index("ix_wf_assignment_instance", "instance_id", "created_at"),
+        Index("ix_wf_assignment_org_created", "organisation_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    instance_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workflow_instances.id", ondelete="CASCADE"), nullable=False
+    )
+    stage_execution_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workflow_stage_executions.id", ondelete="CASCADE"), nullable=False
+    )
+    stage_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    action: Mapped[str] = mapped_column(String(16), nullable=False)
+    previous_assignee_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    assignee_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    actor_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)

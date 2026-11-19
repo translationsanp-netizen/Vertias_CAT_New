@@ -44,7 +44,7 @@ jobs:
           cd backend && ./.venv/bin/pytest -q \
             tests/integration/test_phase3_visual_rendering_sidecar.py
 
-      - name: Verify reversible migration chain (0029_delivery_attestation head)
+      - name: Verify reversible migration chain (0030_workflow_orchestration head)
         env:
-          EXPECTED_HEAD: "0029_delivery_attestation"
+          EXPECTED_HEAD: "0030_workflow_orchestration"
         run: ./scripts/verify_migrations.sh
