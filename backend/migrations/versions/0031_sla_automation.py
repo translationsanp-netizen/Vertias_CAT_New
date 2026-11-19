@@ -593,6 +593,14 @@ def upgrade() -> None:
         "workflow_stage_executions",
         sa.Column("sla_warning_at", sa.DateTime(timezone=True), nullable=True),
     )
+    # Business-time pause credit, accumulated at resume (and at block/cancel) from the *pinned*
+    # calendar version. NULL means "no business pause credit recorded", which is exactly right for
+    # every wall-clock attempt and for every pre-existing row. The wall-clock Phase 17 total stays in
+    # the untouched ``paused_seconds`` column; the two are never mixed (see the review correction).
+    op.add_column(
+        "workflow_stage_executions",
+        sa.Column("sla_paused_business_seconds", sa.Integer(), nullable=True),
+    )
 
 
 def downgrade() -> None:
@@ -670,3 +678,4 @@ def downgrade() -> None:
     op.drop_column("workflow_stage_executions", "sla_calendar_version_id")
     op.drop_column("workflow_stage_executions", "sla_calendar_id")
     op.drop_column("workflow_stage_executions", "sla_mode")
+    op.drop_column("workflow_stage_executions", "sla_paused_business_seconds")

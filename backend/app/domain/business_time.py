@@ -31,6 +31,25 @@ Overnight intervals are rejected at validation time (see
 ``docs/phase18-business-calendars-and-escalations.md``): a window that would wrap midnight must be
 expressed as two windows on adjacent weekdays, which keeps every window inside one local date and
 makes the DST behaviour above unambiguous.
+
+Pause-credit policy (documented, deliberate)
+--------------------------------------------
+A paused workflow is not being worked on, so paused time must not consume SLA budget — but "paused
+time" means different things in the two modes, and conflating them is a correctness bug:
+
+* **Wall clock** keeps the Phase 17 arithmetic untouched: stored ``paused_seconds`` (a wall-clock
+  total accumulated at resume) is subtracted from real elapsed time.
+* **Business hours** credits only the part of a pause that overlaps actual working windows of the
+  pinned calendar, and extends the **business-time budget** by that amount:
+  ``deadline = add_business_minutes(entered_at, target_minutes + credited_business_minutes)``.
+  Pause seconds are never added to a UTC timestamp: adding an hour to a 17:00 deadline would place it
+  at 18:00, which is outside working hours and is not what a stopped clock means.
+* Weekend, holiday and out-of-hours portions of a pause therefore contribute **zero** credit, and a
+  stage entered on Friday that is paused over the weekend keeps its Monday deadline.
+* An **ongoing** pause is credited up to the evaluation instant (``pause_started_at``), so a worker
+  run during a pause can never raise a spurious warning or overdue escalation.
+* Multiple pause/resume cycles accumulate; the accumulated business credit is persisted on the stage
+  attempt at resume (and at block/cancel, so blocked time keeps counting, exactly as in Phase 17).
 """
 
 from __future__ import annotations
@@ -552,7 +571,23 @@ def _as_utc(value: datetime) -> datetime:
 
 @dataclass(frozen=True)
 class SlaInputs:
-    """Everything needed to decide one stage attempt's SLA state — all of it snapshotted."""
+    """Everything needed to decide one stage attempt's SLA state — all of it snapshotted.
+
+    Pause accounting is mode-specific and deliberately *not* interchangeable:
+
+    ``paused_seconds``
+        The Phase 17 field: wall-clock seconds of **completed** pauses, summed at resume. It is the
+        only pause input the wall-clock mode uses, and it is never re-labelled as business time.
+    ``paused_business_seconds``
+        The Phase 18 field: working-time seconds of **completed** pauses, measured against the same
+        pinned calendar version that produced the deadline. Business-hours mode uses this and only
+        this — subtracting wall-clock seconds from a business-time budget would credit a weekend
+        pause as if it were working time.
+    ``pause_started_at``
+        Set only while the instance is **paused right now**. The current (incomplete) pause interval
+        is credited up to ``completed_at or now``, so an evaluation taken mid-pause never counts
+        paused time as elapsed.
+    """
 
     entered_at: datetime | None
     completed_at: datetime | None
@@ -566,6 +601,43 @@ class SlaInputs:
     calendar_id: str | None = None
     calendar_version_id: str | None = None
     calendar_sha256: str | None = None
+    paused_business_seconds: int = 0
+    pause_started_at: datetime | None = None
+
+
+def pause_intervals_credit(
+    inputs: SlaInputs,
+    *,
+    calendar: CalendarDefinition | None,
+    effective_end: datetime,
+) -> dict[str, float]:
+    """The pause credit of one evaluation, split into completed and ongoing parts.
+
+    A pause is only ever credited for the overlap it actually has with the monitored interval
+    (``entered_at`` … ``completed_at or now``). Business seconds are measured with
+    :func:`business_seconds_between` against the *pinned* calendar, so a pause across a weekend, a
+    holiday or a closed evening contributes exactly zero working time — which is the whole point of
+    business-hours accounting.
+    """
+    entered_at = _as_utc(inputs.entered_at) if inputs.entered_at is not None else None
+    completed_wall = float(max(0, int(inputs.paused_seconds or 0)))
+    completed_business = float(max(0, int(inputs.paused_business_seconds or 0)))
+    ongoing_wall = 0.0
+    ongoing_business = 0.0
+    started_at = _as_utc(inputs.pause_started_at) if inputs.pause_started_at is not None else None
+    if started_at is not None and effective_end > started_at:
+        start = started_at if entered_at is None or started_at >= entered_at else entered_at
+        if effective_end > start:
+            ongoing_wall = (effective_end - start).total_seconds()
+            if calendar is not None:
+                ongoing_business = business_seconds_between(calendar, start, effective_end)
+    return {
+        "completed_wall_clock_seconds": completed_wall,
+        "completed_business_seconds": completed_business,
+        "ongoing_wall_clock_seconds": ongoing_wall,
+        "ongoing_business_seconds": ongoing_business,
+        "started_at": started_at,
+    }
 
 
 def _wall_clock_state(
@@ -588,7 +660,20 @@ def _wall_clock_state(
 
 
 def evaluate_sla(inputs: SlaInputs) -> dict[str, Any]:
-    """One explainable SLA evaluation. Pure: same inputs ⇒ same output, on any machine."""
+    """One explainable SLA evaluation. Pure: same inputs ⇒ same output, on any machine.
+
+    Pause accounting (the Phase 18 correction):
+
+    * **wall clock** keeps the Phase 17 formula exactly: elapsed = (end − entered) − paused_seconds,
+      with the stored wall-clock total. The only addition is that an *ongoing* pause is credited up
+      to the evaluation instant, so a paused workflow is never reported overdue for time it is not
+      being worked on.
+    * **business hours** credits only the working-time overlap of a pause, measured against the
+      pinned calendar, and moves the deadline by extending the *business-time budget*:
+      ``deadline = add_business_minutes(entered, target + credited_business_minutes)``. Pause seconds
+      are never added to a UTC timestamp, and a pause over a weekend, holiday or closed evening
+      contributes nothing.
+    """
     now = _as_utc(inputs.now)
     entered_at = _as_utc(inputs.entered_at) if inputs.entered_at is not None else None
     completed_at = _as_utc(inputs.completed_at) if inputs.completed_at is not None else None
@@ -601,6 +686,21 @@ def evaluate_sla(inputs: SlaInputs) -> dict[str, Any]:
         if inputs.due_at is None and inputs.target_minutes is None:
             mode = SLA_MODE_WALL_CLOCK
             degrade_reason = None
+
+    business_calendar = (
+        inputs.calendar
+        if mode == SLA_MODE_BUSINESS_HOURS and inputs.calendar is not None
+        else None
+    )
+    effective_end = completed_at or now
+    credit = pause_intervals_credit(
+        inputs, calendar=business_calendar, effective_end=effective_end
+    )
+    is_paused = credit["started_at"] is not None and completed_at is None
+    completed_wall = round(credit["completed_wall_clock_seconds"])
+    completed_business = round(credit["completed_business_seconds"])
+    ongoing_wall = credit["ongoing_wall_clock_seconds"]
+    ongoing_business = credit["ongoing_business_seconds"]
 
     calendar_meta: dict[str, Any] | None = None
     if inputs.calendar is not None:
@@ -618,6 +718,40 @@ def evaluate_sla(inputs: SlaInputs) -> dict[str, Any]:
             "timezone": None,
         }
 
+    business_applied = business_calendar is not None and entered_at is not None
+    credited_business_seconds = completed_business + ongoing_business if business_applied else 0.0
+    credited_wall_seconds = completed_wall + ongoing_wall
+    credited_seconds = (
+        credited_business_seconds if business_applied else credited_wall_seconds
+    )
+    pause_payload: dict[str, Any] = {
+        "is_paused": bool(is_paused),
+        "started_at": _iso(credit["started_at"]),
+        "mode": "business_seconds" if business_applied else "wall_clock_seconds",
+        "completed_wall_clock_seconds": completed_wall,
+        "completed_business_seconds": completed_business if business_applied else 0,
+        "ongoing_wall_clock_seconds": round(ongoing_wall),
+        "ongoing_business_seconds": round(ongoing_business) if business_applied else 0,
+        "credited_seconds": round(credited_seconds),
+        "credited_business_minutes": (
+            round(credited_business_seconds / 60.0, 3) if business_applied else None
+        ),
+        "calendar_version_id": inputs.calendar_version_id if business_applied else None,
+        "applied_to": "elapsed_and_deadline",
+        "explain": (
+            (
+                f"{round(credited_business_seconds / 60.0, 1)} business minutes of paused working "
+                f"time credited ({completed_business // 60} completed, "
+                f"{round(ongoing_business) // 60} from the open pause)."
+            )
+            if business_applied
+            else (
+                f"{round(credited_wall_seconds)} wall-clock seconds of paused time credited "
+                f"({completed_wall} completed, {round(ongoing_wall)} from the open pause)."
+            )
+        ),
+    }
+
     base: dict[str, Any] = {
         "mode": mode,
         "requested_mode": inputs.mode,
@@ -625,8 +759,11 @@ def evaluate_sla(inputs: SlaInputs) -> dict[str, Any]:
         "degraded_reason": degrade_reason,
         "target_minutes": inputs.target_minutes,
         "warning_pct": inputs.warning_pct,
-        "paused_adjustment_seconds": int(inputs.paused_seconds or 0),
-        "paused_adjustment_mode": "wall_clock_seconds",
+        "paused_adjustment_seconds": completed_wall,
+        "paused_adjustment_mode": (
+            "business_seconds" if business_applied else "wall_clock_seconds"
+        ),
+        "pause_credit": pause_payload,
         "calendar": calendar_meta,
         "evaluated_at": now.isoformat(),
     }
@@ -649,71 +786,77 @@ def evaluate_sla(inputs: SlaInputs) -> dict[str, Any]:
 
     budget_seconds = float(inputs.target_minutes) * 60.0
 
-    if mode == SLA_MODE_BUSINESS_HOURS and inputs.calendar is not None:
-        calendar = inputs.calendar
-        effective_end = completed_at or now
+    if mode == SLA_MODE_BUSINESS_HOURS and business_calendar is not None:
+        calendar = business_calendar
         gross_business_seconds = business_seconds_between(calendar, entered_at, effective_end)
-        elapsed_seconds = max(0.0, gross_business_seconds - float(inputs.paused_seconds or 0))
-        due_at = add_business_minutes(calendar, entered_at, inputs.target_minutes)
-        if due_at is not None:
-            due_at = due_at + timedelta(seconds=int(inputs.paused_seconds or 0))
-        else:
+        elapsed_business_seconds = max(0.0, gross_business_seconds - credited_business_seconds)
+        credit_minutes = credited_business_seconds / 60.0
+        due_at = add_business_minutes(calendar, entered_at, inputs.target_minutes + credit_minutes)
+        if due_at is None:
             due_at = inputs.due_at
             degrade_reason = "deadline_horizon_exhausted"
         warning_at = add_business_minutes(
-            calendar, entered_at, inputs.target_minutes * (inputs.warning_pct / 100.0)
+            calendar,
+            entered_at,
+            inputs.target_minutes * (inputs.warning_pct / 100.0) + credit_minutes,
         )
-        if warning_at is not None:
-            warning_at = warning_at + timedelta(seconds=int(inputs.paused_seconds or 0))
         if completed_at is not None:
-            state = SLA_MET if elapsed_seconds <= budget_seconds else SLA_MISSED
-        elif elapsed_seconds >= budget_seconds:
+            state = SLA_MET if elapsed_business_seconds <= budget_seconds else SLA_MISSED
+        elif elapsed_business_seconds >= budget_seconds:
             state = SLA_OVERDUE
-        elif budget_seconds > 0 and (elapsed_seconds / budget_seconds) * 100.0 >= inputs.warning_pct:
+        elif (
+            budget_seconds > 0
+            and (elapsed_business_seconds / budget_seconds) * 100.0 >= inputs.warning_pct
+        ):
             state = SLA_WARNING
         else:
             state = SLA_ON_TRACK
-        remaining_business_minutes = max(0.0, (budget_seconds - elapsed_seconds) / 60.0)
-        overdue_business_minutes = max(0.0, (elapsed_seconds - budget_seconds) / 60.0)
-        elapsed_business_minutes = elapsed_seconds / 60.0
-        wall_elapsed = max(
-            0.0, (effective_end - entered_at).total_seconds() - float(inputs.paused_seconds or 0)
+        remaining_business_minutes = max(
+            0.0, (budget_seconds - elapsed_business_seconds) / 60.0
         )
+        overdue_business_minutes = max(0.0, (elapsed_business_seconds - budget_seconds) / 60.0)
+        wall_elapsed = max(0.0, (effective_end - entered_at).total_seconds() - credited_wall_seconds)
         base.update(
             {
                 "state": state,
                 "degraded": degrade_reason is not None,
                 "degraded_reason": degrade_reason,
                 "elapsed_seconds": int(wall_elapsed),
-                "elapsed_business_minutes": round(elapsed_business_minutes, 3),
+                "elapsed_business_minutes": round(elapsed_business_seconds / 60.0, 3),
                 "remaining_business_minutes": round(remaining_business_minutes, 3),
                 "budget_business_minutes": round(budget_seconds / 60.0, 3),
                 "overdue_business_minutes": round(overdue_business_minutes, 3),
                 "due_at": _iso(due_at),
                 "warning_at": _iso(warning_at),
                 "explain": (
-                    f"{round(elapsed_business_minutes, 1)} of {inputs.target_minutes} business "
-                    f"minutes used in calendar {calendar.timezone}"
-                    f" (paused {int(inputs.paused_seconds or 0)}s credited)."
+                    f"{round(elapsed_business_seconds / 60.0, 1)} of {inputs.target_minutes} "
+                    f"business minutes used in calendar {calendar.timezone} "
+                    f"({round(credit_minutes, 1)} business minutes credited for pauses; "
+                    f"deadline extended by the same amount)."
                 ),
             }
         )
         return base
 
-    # ── wall clock (Phase 17 behaviour, including the degraded business-hours fallback) ──
+    # ── wall clock (Phase 17 formula) and the degraded business-hours fallback ──
+    total_credit_seconds = round(credited_wall_seconds)
     if mode == SLA_MODE_BUSINESS_HOURS and inputs.due_at is not None:
-        effective_end = completed_at or now
+        # The pinned calendar could not be loaded: report the degradation and keep the snapshotted
+        # due date authoritative, still honouring an ongoing pause so a paused stage never flips to
+        # overdue while it is legitimately stopped.
+        comparison_now = now - timedelta(seconds=ongoing_wall)
         if completed_at is not None:
             state = SLA_MET if completed_at <= inputs.due_at else SLA_MISSED
+        elif comparison_now > inputs.due_at:
+            state = SLA_OVERDUE
+        elif inputs.due_at - comparison_now <= timedelta(
+            seconds=budget_seconds * (100 - inputs.warning_pct) / 100.0
+        ):
+            state = SLA_WARNING
         else:
-            state = SLA_OVERDUE if now > inputs.due_at else (
-                SLA_WARNING
-                if inputs.due_at - now
-                <= timedelta(seconds=budget_seconds * (100 - inputs.warning_pct) / 100.0)
-                else SLA_ON_TRACK
-            )
+            state = SLA_ON_TRACK
         wall_elapsed = max(
-            0.0, (effective_end - entered_at).total_seconds() - float(inputs.paused_seconds or 0)
+            0.0, (effective_end - entered_at).total_seconds() - credited_wall_seconds
         )
     else:
         state, wall_elapsed = _wall_clock_state(
@@ -721,17 +864,16 @@ def evaluate_sla(inputs: SlaInputs) -> dict[str, Any]:
             completed_at=completed_at,
             target_minutes=inputs.target_minutes,
             warning_pct=inputs.warning_pct,
-            paused_seconds=int(inputs.paused_seconds or 0),
+            paused_seconds=total_credit_seconds,
             now=now,
         )
     due = inputs.due_at or (
-        entered_at
-        + timedelta(minutes=inputs.target_minutes)
-        + timedelta(seconds=int(inputs.paused_seconds or 0))
+        entered_at + timedelta(minutes=inputs.target_minutes)
+        + timedelta(seconds=total_credit_seconds)
     )
     warning_at = entered_at + timedelta(
         minutes=inputs.target_minutes * (inputs.warning_pct / 100.0)
-    ) + timedelta(seconds=int(inputs.paused_seconds or 0))
+    ) + timedelta(seconds=total_credit_seconds)
     base.update(
         {
             "state": state,
@@ -748,7 +890,7 @@ def evaluate_sla(inputs: SlaInputs) -> dict[str, Any]:
             "warning_at": _iso(warning_at),
             "explain": (
                 f"{round(wall_elapsed / 60.0, 1)} of {inputs.target_minutes} wall-clock minutes "
-                f"used (paused {int(inputs.paused_seconds or 0)}s credited)."
+                f"used ({total_credit_seconds}s of paused time credited)."
             ),
         }
     )
@@ -783,5 +925,6 @@ __all__ = [
     "calendar_sha256",
     "canonical_calendar_payload",
     "evaluate_sla",
+    "pause_intervals_credit",
     "working_windows_for_date",
 ]

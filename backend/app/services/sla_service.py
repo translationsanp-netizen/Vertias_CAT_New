@@ -43,6 +43,7 @@ from app.domain.business_time import (
     CalendarDefinitionError,
     SlaInputs,
     add_business_minutes,
+    business_seconds_between,
     calendar_sha256,
     evaluate_sla,
 )
@@ -113,6 +114,11 @@ def _require_manager(actor: ActorContext, action: str) -> None:
 # ══════════════════════════════════════════════════════════════════════════════
 # Calendar resolution and snapshotting
 # ══════════════════════════════════════════════════════════════════════════════
+
+
+#: Workflow instance status that opens a pause interval. Blocked time is *not* excluded: Phase 17
+#: counts it toward the SLA, and blocking a paused run finalises its pause credit first.
+INSTANCE_STATUS_PAUSED = "paused"
 
 
 def load_calendar_definition(version: BusinessCalendarVersion | None) -> CalendarDefinition | None:
@@ -233,6 +239,26 @@ def _pinned_calendar(
 # ══════════════════════════════════════════════════════════════════════════════
 
 
+def _instance_pause_state(
+    session: Session, execution: WorkflowStageExecution, instance: WorkflowInstance | None
+) -> tuple[datetime | None, str]:
+    """The *open* pause interval of the owning instance, if it is paused right now.
+
+    Only an instance in ``paused`` status contributes an open interval. ``blocked`` deliberately does
+    not: Phase 17 counts blocked time toward the SLA, and a paused workflow that is blocked finalises
+    its pause credit at the moment of the block (see :func:`finalize_open_pause`).
+    """
+    row = instance
+    if row is None and execution.instance_id:
+        row = session.get(WorkflowInstance, execution.instance_id)
+    if row is None or row.status != INSTANCE_STATUS_PAUSED:
+        return None, ""
+    started = ensure_utc(row.paused_at)
+    if started is None:
+        return None, ""
+    return started, row.status
+
+
 def evaluate_execution(
     session: Session,
     *,
@@ -240,8 +266,14 @@ def evaluate_execution(
     stage_target_minutes: int | None,
     stage_warning_pct: int,
     now: datetime | None = None,
+    instance: WorkflowInstance | None = None,
 ) -> dict[str, Any]:
-    """Explainable SLA evaluation for one stage attempt (business or wall clock)."""
+    """Explainable SLA evaluation for one stage attempt (business or wall clock).
+
+    ``instance`` supplies the *live* pause state. A paused workflow's current pause interval is
+    credited up to ``now``, so a dashboard read, an instance view, a task list entry or a worker run
+    taken during a pause never counts paused time as consumed SLA budget.
+    """
     now = ensure_utc(now or _now())
     target = execution.sla_target_minutes if execution.sla_target_minutes is not None else (
         stage_target_minutes
@@ -253,6 +285,7 @@ def evaluate_execution(
     )
     mode = execution.sla_mode or SLA_MODE_WALL_CLOCK
     calendar, version = _pinned_calendar(session, execution)
+    pause_started_at, _status = _instance_pause_state(session, execution, instance)
     inputs = SlaInputs(
         entered_at=ensure_utc(execution.entered_at),
         completed_at=ensure_utc(execution.completed_at),
@@ -266,6 +299,8 @@ def evaluate_execution(
         calendar_id=execution.sla_calendar_id,
         calendar_version_id=execution.sla_calendar_version_id,
         calendar_sha256=execution.sla_calendar_sha256,
+        paused_business_seconds=int(execution.sla_paused_business_seconds or 0),
+        pause_started_at=pause_started_at,
     )
     payload = evaluate_sla(inputs)
     payload["timezone"] = execution.sla_timezone or (
@@ -273,7 +308,61 @@ def evaluate_execution(
     )
     payload["calendar_version_number"] = version.version_number if version is not None else None
     payload["is_business_hours"] = payload["mode"] == SLA_MODE_BUSINESS_HOURS
+    payload["sla_paused_business_seconds"] = int(execution.sla_paused_business_seconds or 0)
     return payload
+
+
+def pause_business_credit(
+    session: Session,
+    *,
+    execution: WorkflowStageExecution,
+    started_at: datetime | None,
+    ended_at: datetime | None,
+) -> int:
+    """Working seconds inside one closed pause interval, using the *pinned* calendar version.
+
+    Returns ``0`` for a wall-clock attempt (its Phase 17 ``paused_seconds`` remains the only credit),
+    for a stage with no pinned calendar, or for an interval that lies entirely outside working hours.
+    The result is never written by this function; callers accumulate it once per closed pause.
+    """
+    if execution.sla_mode != SLA_MODE_BUSINESS_HOURS:
+        return 0
+    started = ensure_utc(started_at)
+    ended = ensure_utc(ended_at)
+    if started is None or ended is None or ended <= started:
+        return 0
+    calendar, _version = _pinned_calendar(session, execution)
+    if calendar is None:
+        # The pinned version could not be read. Do not invent a credit: the evaluation reports the
+        # degradation instead and falls back to wall-clock pause accounting.
+        return 0
+    return round(business_seconds_between(calendar, started, ended))
+
+
+def accumulate_pause_credit(
+    session: Session,
+    *,
+    execution: WorkflowStageExecution | None,
+    started_at: datetime | None,
+    ended_at: datetime | None,
+) -> int:
+    """Persist one closed pause interval's business credit exactly once, on the attempt.
+
+    Called at resume, and at block/cancel while paused, *in the same transaction* that clears
+    ``instance.paused_at``. Because clearing ``paused_at`` is what makes a second call impossible, the
+    credit cannot be double-counted; multiple pause/resume cycles simply accumulate.
+    """
+    if execution is None:
+        return 0
+    credited = pause_business_credit(
+        session, execution=execution, started_at=started_at, ended_at=ended_at
+    )
+    if credited <= 0:
+        return 0
+    execution.sla_paused_business_seconds = int(
+        execution.sla_paused_business_seconds or 0
+    ) + int(credited)
+    return credited
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -951,6 +1040,7 @@ def evaluate_and_escalate(
         stage_target_minutes=stage_target_minutes,
         stage_warning_pct=stage_warning_pct,
         now=now,
+        instance=instance,
     )
     created: list[SlaEscalationEvent] = []
     policy, policy_version = default_escalation_policy(
@@ -1654,6 +1744,7 @@ def evaluation_history(
             execution=execution,
             stage_target_minutes=stage_target,
             stage_warning_pct=stage_warning,
+            instance=instance,
         )
         items.append(
             {
@@ -1800,6 +1891,7 @@ def due_stages_without_recent_run(
 
 
 __all__ = [
+    "accumulate_pause_credit",
     "acknowledge_escalation",
     "create_escalation_policy",
     "create_escalation_version",
@@ -1812,6 +1904,7 @@ __all__ = [
     "list_escalation_policies",
     "list_escalations",
     "load_calendar_definition",
+    "pause_business_credit",
     "publish_escalation_version",
     "recalculate_deadline",
     "recent_runs",
