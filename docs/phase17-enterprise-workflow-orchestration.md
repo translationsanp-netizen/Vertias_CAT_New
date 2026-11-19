@@ -137,12 +137,12 @@ v2 therefore cannot change what a live v1 run means.
 | --- | --- | --- | --- |
 | `advance` | the stage assignee; or a holder of a declared responsible role when the stage is unassigned | instance active; all declared predecessors completed/skipped; completion criterion satisfied; separation of duties respected | attempt completed, next stage entered (attempt 1), or instance completed |
 | `return` | the stage assignee (or eligible role when unassigned) | target stage exists, is earlier, and a written reason is present | current attempt `returned`, target re-entered with `attempt+1`, `rework_count+1` |
-| `skip` | role in the stage's `skip_authorized_roles` | `allow_skip`, written reason | attempt `skipped`, next stage entered, audit + transition |
+| `skip` | role in the stage's `skip_authorized_roles` | `allow_skip`, a stage type that is not a control, the declared evidence already satisfied, written reason | attempt `skipped`, next stage entered, audit + transition carrying the evidence snapshot |
 | `pause` | PM/admin | instance active, written reason | clock stops (delta recorded on the active execution) |
 | `resume` | PM/admin | instance paused or blocked | clock restarts; `paused_total_seconds` includes the pause |
 | `block` | PM/admin | instance active or paused, written reason | visibility state; **clock keeps running** |
 | `cancel` | PM/admin | not terminal, written reason | terminal; open attempt closed as `returned` with the reason preserved |
-| `assign` / `reassign` / `unassign` | PM/admin | eligible role for the stage; reason required for reassign/unassign | assignment history row + notification + audit |
+| `assign` / `reassign` / `unassign` | PM/admin | eligible role for the stage; **mandatory** `expected_revision`; reason required for reassign/unassign | assignment history row + notification + audit, all after the concurrency guard |
 
 Refusals are typed, not generic:
 
@@ -155,6 +155,7 @@ Refusals are typed, not generic:
 | `WORKFLOW_SOD_VIOLATION` | 409 | the actor authored the work under review |
 | `WORKFLOW_CONCURRENCY_CONFLICT` | 409 | the caller's revision is stale (`retryable: true`) |
 | `WORKFLOW_SKIP_NOT_AUTHORIZED` | 403/409 | the stage is not skippable, or the role may not skip it |
+| `WORKFLOW_SKIP_BLOCKED` | 409/422 | a control stage (review/QA/approval) can never be skipped, or the stage's evidence is unmet |
 | `WORKFLOW_ASSIGNMENT_INVALID` | 404/422 | the assignee is not an active member with an eligible role |
 | `WORKFLOW_OVERRIDE_REASON_REQUIRED` | 422 | a reason/justification is missing or too short |
 | `WORKFLOW_VERSION_IMMUTABLE` | 409 | editing or re-publishing a published/archived version |
@@ -162,12 +163,33 @@ Refusals are typed, not generic:
 | `WORKFLOW_TEMPLATE_INVALID` | 422 | definition rejected, with every problem listed |
 | `WORKFLOW_TEMPLATE_IN_USE` | 409 | archiving a template with a live run |
 
-### 5.1 Concurrency
+### 5.1 What may be skipped (and what never may)
 
-Every mutation carries `expected_revision`. The service performs
+A skip is a **process shortcut, never a way to produce gate evidence**. Two independent rules apply,
+one at publication time and one at execution time:
+
+| Rule | Enforced where | Effect |
+| --- | --- | --- |
+| `review`, `qa`, `approval` stage types are never skippable | `validate_workflow_definition` (publish) **and** `_apply_skip` (runtime) | a definition that marks one skippable is rejected with every problem listed; a stored definition that predates the rule is still refused at execution with `409 WORKFLOW_SKIP_BLOCKED` |
+| `preparation`, `translation`, `handover`, `custom` stages may declare `allow_skip` + `skip_authorized_roles` | publication validation | ordinary process steps can be waived by the declared role |
+| a stage carrying an evidence criterion (`all_segments_translated`, `all_segments_reviewed`, `no_blocking_qa`, `documents_approved`, `delivery_released`) may only be skipped once that evidence already exists | `_apply_skip` | unmet evidence → `422 WORKFLOW_SKIP_BLOCKED` with the criterion, the refusal reasons and the evidence snapshot; nothing moves and no skip row is written |
+| every skip needs a written reason | `_clean_reason(reason, field="skip reason")` | missing/short reason → `422 WORKFLOW_OVERRIDE_REASON_REQUIRED` |
+
+The consequence is deliberate: the independent-review, QA, approval and delivery gates cannot be
+skipped away, and a skip on an evidence-bearing stage is only a *bookkeeping* shortcut over work that
+has already happened elsewhere. A skip is recorded as a `skip` transition whose metadata carries the
+`stage_type`, the `completion_criteria` and (when evidence was required) the evidence snapshot, plus
+an audit event.
+
+### 5.2 Concurrency
+
+Every mutation — transition **and** assignment — carries a mandatory `expected_revision`. The service performs
 `UPDATE workflow_instances SET revision = revision + 1, … WHERE id = ? AND revision = ?` and treats
 `rowcount == 0` as a conflict. Because the guard runs **before** the dependent writes, a losing
-request writes nothing: no stray execution, no stray history row. The API returns
+request writes nothing: no stray execution, no assignment history row, no transition, no
+notification and no audit event. Assignment validation (eligible role, separation of duties,
+reason) happens first and is read-only, so a stale revision is refused even when the request would
+otherwise have been accepted. The API returns
 `409 WORKFLOW_CONCURRENCY_CONFLICT` with `{expected_revision, current_revision}`, and the UI offers
 "Load the latest state" rather than silently retrying.
 
@@ -215,6 +237,14 @@ testable without a clock mock.
   Both increment the execution's `override_count`, write a `sod_override` transition with the
   justification, and write `workflow.sod_override` to `audit_events`. A PM cannot self-authorize
   either.
+* **An override is recorded only when the action under way actually violates the rule.** The
+  assignment path evaluates *this* assignee against the authors of the content being reviewed; the
+  flag alone proves nothing. A cumulative `override_count` from an earlier operation is never read as
+  evidence that the current assignment is an exception, so an ordinary reassignment, unassignment or
+  independent-reviewer assignment that passes the flag produces only the ordinary assignment records.
+  The audit event and the `sod_override` transition therefore always describe the action that
+  actually happened: who was assigned, what they were assigned to, the written justification and the
+  revision it moved from/to.
 * QA, approval and delivery remain authoritative: completing a workflow stage never bypasses
   `EXPORT_BLOCKED_BY_QA`, the review decision endpoint or the delivery transition rules.
 
@@ -245,7 +275,7 @@ All endpoints are under `/api/v1/workflows`, authenticated, tenant-scoped, and p
 | GET | `/instances/{id}` | full instance (stages, executions, gate evidence) |
 | GET | `/instances/{id}/history` | transitions + assignments, ordered, with reasons |
 | POST | `/instances/{id}/transition` | validated state change |
-| POST | `/instances/{id}/assignment` | assign / reassign / unassign with reason |
+| POST | `/instances/{id}/assignment` | assign / reassign / unassign with reason and a **required** `expected_revision` |
 
 Database/model assets: `backend/app/domain/workflow_definition.py` (pure rules),
 `backend/app/services/workflow_service.py` (orchestration), `backend/app/api/workflow_routes.py`
@@ -368,3 +398,98 @@ this sandbox, so only the check-run conclusions reported by the GitHub API are c
 * No production deployment, no staging database write, no Render/Cloudflare/Vercel configuration
   change, and no live TMU/ANP or legacy VeritasCAT access was performed. Automatic ephemeral PR
   previews (Cloudflare Pages / Vercel) are third-party checks, not staging or production.
+
+---
+
+## 15. Post-review corrections (targeted review of `942fe2d`)
+
+Three defects were found in review of the first implementation head. Each is fixed at the layer that
+owns the property, not at the call site, and each is pinned by regression tests that fail against the
+previous code.
+
+### 15.1 Assignment is now a guarded workflow mutation (P1)
+
+**Defect.** `WorkflowAssignmentRequest.expected_revision` was optional and `assign_stage()` applied
+the compare-and-set only when it was supplied. Two operators could therefore assign the same stage
+from the same read: the second write silently overwrote the first, and both left history rows.
+
+**Fix.**
+
+* `expected_revision: int = Field(ge=1)` — **mandatory** in the schema (a missing or non-positive
+  value is a `422` request error, not an unguarded write), and a required service parameter.
+* `_guarded_revision_bump()` now runs on **every** assignment, reassignment and unassignment, after
+  read-only validation and **before** any write. The SoD audit row, the assignment history row, the
+  transition row, the notification and the assignment audit event are all created after the guard.
+* A stale revision returns `409 WORKFLOW_CONCURRENCY_CONFLICT` with
+  `{expected_revision, current_revision}` and `retryable: true`; the database is untouched.
+* The frontend sends the revision it is displaying (`instance.revision`) and does not optimistically
+  update the view when the server refuses.
+
+**Tests.** `test_assignment_requires_expected_revision_and_writes_nothing_without_it`,
+`test_stale_assignment_revision_is_refused_with_no_side_effects` (asserts the exact row counts of
+assignment history, transitions, audit events and notifications are unchanged),
+`test_competing_assignment_mutations_only_the_first_wins` (two requests from one revision: one wins,
+one 409, exactly one set of rows), plus two UI cases (the request body carries the loaded revision; a
+409 surfaces the conflict and offers a reload without pretending the write landed).
+
+### 15.2 A skip can no longer bypass an authoritative gate (P1)
+
+**Defect.** `_apply_skip()` checked `allow_skip` and `skip_authorized_roles` and nothing else, so an
+"authorized" skip could step over a review, QA, approval or delivery stage whose evidence was unmet.
+
+**Fix (rules in §5.1).**
+
+* `PROTECTED_STAGE_TYPES = {review, qa, approval}` can never declare `allow_skip`; publication
+  rejects such a definition (`WORKFLOW_TEMPLATE_INVALID`, every problem listed).
+* The same rule is enforced at execution time, so a definition published before the rule (or edited
+  out of band) is still refused with `409 WORKFLOW_SKIP_BLOCKED`.
+* A skippable stage carrying an evidence criterion is only skippable once that evidence already
+  exists; otherwise `422 WORKFLOW_SKIP_BLOCKED` with `completion_criteria`, `reasons` and the
+  evidence snapshot. The transition and audit event record the evidence that justified the skip.
+
+**Tests.** `test_authoritative_control_stages_are_never_skippable` and
+`test_evidence_completion_criteria_are_the_gated_ones` (domain),
+`test_a_definition_may_not_mark_a_control_stage_skippable`,
+`test_skip_refuses_a_stored_definition_that_marks_a_control_stage_skippable` (legacy-row defence),
+`test_skip_cannot_bypass_unmet_evidence_criteria` (all four gated criteria refused with no state
+change), `test_skip_is_allowed_when_the_declared_evidence_is_already_satisfied` (legitimate skips
+still work and carry the evidence snapshot), plus a UI case that disables the skip button while the
+gate is unmet and re-enables it once satisfied. The pre-existing authorized-skip test still passes
+unchanged.
+
+### 15.3 Separation-of-duties overrides have honest provenance (P2)
+
+**Defect.** The assignment path decided whether to record an override from
+`override_count > 0` *after* incrementing it, i.e. from cumulative state rather than from the
+assignment being made. Two consequences: the **first** real violation recorded *no* override
+provenance at all (count was still `0` when the condition was evaluated), and later ordinary
+assignments that merely passed the flag were stamped as independence exceptions.
+
+**Fix.** The assignment path now computes `sod_override_applied` from *this* assignee against *this*
+stage's authors. Only then does it increment `override_count`, write the `workflow.sod_override` audit
+event (now carrying `previous_assignee_id`, `assignee_id`, `stage_key` and `instance_revision`) and
+write the `sod_override` transition — with a real `before`/`after` revision range instead of a
+no-op range. Passing the flag on a non-violating assignment, unassignment or independent-reviewer
+change produces only the ordinary assignment records.
+
+**Test.** `test_sod_override_is_recorded_only_for_the_assignment_that_violates_it` walks all three
+steps and asserts one audit event, one override transition, an unchanged `override_count`, and that
+the recorded reason/assignee belong to the action that actually violated the rule. Verified as a real
+regression: with the previous inference restored, the test fails (`0 override transitions recorded
+for the actual violation`).
+
+### 15.4 Evidence for this commit
+
+| Check | Result |
+| --- | --- |
+| `pytest backend/tests/unit/test_workflow_definition.py -o addopts="" -q` | **57 passed** |
+| `pytest backend/tests/integration/test_phase17_workflow_orchestration.py -o addopts="" -q` | **36 passed** |
+| both Phase 17 files together | **93 passed** |
+| `cd frontend && npx tsc --noEmit` | clean |
+| `cd frontend && npx vitest run` | **17 files passed / 1 skipped, 98 tests passed / 3 skipped** (16 Phase 17 UI cases) |
+| `cd frontend && npm run build` | ✓ |
+| `bash scripts/verify_migrations.sh` | **PASSED** (`head=0030_workflow_orchestration`) — schema unchanged by these corrections |
+| PostgreSQL 16 (`tests/postgres`) | see the PR evidence comment for the run on the final head |
+
+Full-suite totals and the CI conclusions for the exact head are recorded in the PR evidence comment
+rather than inferred here.

@@ -146,3 +146,9 @@ Each decision below records context, alternatives evaluated, evidence from *The 
 - **Consequences:** historical runs remain reproducible (digest-pinned versions), the review/QA/delivery
   gates stay authoritative, and the migration is purely additive with a downgrade that fails closed
   rather than destroying workflow history.
+- **Post-review amendments (same phase):** (1) stage assignment is a workflow mutation like any other,
+  so its `expected_revision` is mandatory and the compare-and-set runs before any dependent write;
+  (2) `review`/`qa`/`approval` stages can never be skippable, and an evidence-bearing stage may only
+  be skipped once its evidence already exists — a skip is a process shortcut, never a gate result;
+  (3) a separation-of-duties override is recorded only for the assignment that actually violates the
+  rule, never inferred from a cumulative counter.
