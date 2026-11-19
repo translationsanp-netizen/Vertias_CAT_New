@@ -43,6 +43,19 @@ import {
   ProjectDetail,
   ProjectResourceBindings,
   ProjectSummary,
+  WorkflowDashboardResponse,
+  WorkflowEligibleAssignee,
+  WorkflowHistoryResponse,
+  WorkflowInstanceDto,
+  WorkflowMyTasksResponse,
+  WorkflowProjectResponse,
+  WorkflowSlaPolicyDto,
+  WorkflowStageInput,
+  WorkflowTemplateDetailResponse,
+  WorkflowTemplateListResponse,
+  WorkflowTemplateSummary,
+  WorkflowTemplateVersionSummary,
+  WorkflowTransitionAction,
   QaFindingDto,
   QaOverviewResponse,
   QaProfileSettings,
@@ -2239,4 +2252,226 @@ export const api = {
       `/api/v1/reports/deliveries${suffix ? `?${suffix}` : ""}`
     );
   },
+
+  /* ── Phase 17: Enterprise Workflow Orchestration ─────────────────────────── */
+
+  listWorkflowTemplates: (params?: {
+    include_archived?: boolean;
+    page?: number;
+    page_size?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.include_archived) qs.set("include_archived", "true");
+    qs.set("page", String(params?.page ?? 1));
+    qs.set("page_size", String(params?.page_size ?? 50));
+    return requestJson<WorkflowTemplateListResponse>(
+      `/api/v1/workflows/templates?${qs.toString()}`
+    );
+  },
+
+  getWorkflowTemplate: (templateId: string) =>
+    requestJson<WorkflowTemplateDetailResponse>(
+      `/api/v1/workflows/templates/${encodeURIComponent(templateId)}`
+    ),
+
+  createWorkflowTemplate: (payload: {
+    template_key: string;
+    name: string;
+    description?: string;
+    is_default?: boolean;
+    stages?: WorkflowStageInput[];
+    use_starter_template?: boolean;
+    change_note?: string;
+    publish?: boolean;
+  }) =>
+    requestJson<{ template: WorkflowTemplateSummary; version: WorkflowTemplateVersionSummary }>(
+      "/api/v1/workflows/templates",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  updateWorkflowTemplate: (
+    templateId: string,
+    payload: { name?: string; description?: string; is_default?: boolean }
+  ) =>
+    requestJson<WorkflowTemplateSummary>(
+      `/api/v1/workflows/templates/${encodeURIComponent(templateId)}`,
+      { method: "PATCH", body: JSON.stringify(payload) }
+    ),
+
+  setWorkflowTemplateState: (
+    templateId: string,
+    payload: { archived: boolean; reason?: string }
+  ) =>
+    requestJson<WorkflowTemplateSummary>(
+      `/api/v1/workflows/templates/${encodeURIComponent(templateId)}/state`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  duplicateWorkflowTemplate: (
+    templateId: string,
+    payload: { template_key: string; name: string }
+  ) =>
+    requestJson<{ template: WorkflowTemplateSummary; version: WorkflowTemplateVersionSummary }>(
+      `/api/v1/workflows/templates/${encodeURIComponent(templateId)}/duplicate`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  createWorkflowVersion: (
+    templateId: string,
+    payload: {
+      stages?: WorkflowStageInput[];
+      change_note?: string;
+      clone_from_version_id?: string;
+      publish?: boolean;
+    }
+  ) =>
+    requestJson<{ template: WorkflowTemplateSummary; version: WorkflowTemplateVersionSummary }>(
+      `/api/v1/workflows/templates/${encodeURIComponent(templateId)}/versions`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  getWorkflowVersion: (versionId: string) =>
+    requestJson<WorkflowTemplateVersionSummary>(
+      `/api/v1/workflows/versions/${encodeURIComponent(versionId)}`
+    ),
+
+  updateWorkflowVersion: (
+    versionId: string,
+    payload: { stages?: WorkflowStageInput[]; change_note?: string }
+  ) =>
+    requestJson<WorkflowTemplateVersionSummary>(
+      `/api/v1/workflows/versions/${encodeURIComponent(versionId)}`,
+      { method: "PATCH", body: JSON.stringify(payload) }
+    ),
+
+  publishWorkflowVersion: (versionId: string, changeNote = "") =>
+    requestJson<WorkflowTemplateVersionSummary>(
+      `/api/v1/workflows/versions/${encodeURIComponent(versionId)}/publish`,
+      { method: "POST", body: JSON.stringify({ change_note: changeNote }) }
+    ),
+
+  listWorkflowSlaPolicies: (includeInactive = false) =>
+    requestJson<{ items: WorkflowSlaPolicyDto[] }>(
+      `/api/v1/workflows/sla-policies?include_inactive=${includeInactive ? "true" : "false"}`
+    ),
+
+  createWorkflowSlaPolicy: (payload: {
+    policy_key: string;
+    name: string;
+    target_minutes: number;
+    warning_threshold_pct?: number;
+    description?: string;
+  }) =>
+    requestJson<WorkflowSlaPolicyDto>("/api/v1/workflows/sla-policies", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateWorkflowSlaPolicy: (
+    policyId: string,
+    payload: {
+      name?: string;
+      target_minutes?: number;
+      warning_threshold_pct?: number;
+      description?: string;
+      is_active?: boolean;
+    }
+  ) =>
+    requestJson<WorkflowSlaPolicyDto>(
+      `/api/v1/workflows/sla-policies/${encodeURIComponent(policyId)}`,
+      { method: "PATCH", body: JSON.stringify(payload) }
+    ),
+
+  listWorkflowEligibleAssignees: (roles?: string[]) => {
+    const qs = roles && roles.length ? `?roles=${encodeURIComponent(roles.join(","))}` : "";
+    return requestJson<{ items: WorkflowEligibleAssignee[] }>(
+      `/api/v1/workflows/eligible-assignees${qs}`
+    );
+  },
+
+  getMyWorkflowTasks: (params?: { include_completed?: boolean; page_size?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.include_completed) qs.set("include_completed", "true");
+    qs.set("page_size", String(params?.page_size ?? 50));
+    return requestJson<WorkflowMyTasksResponse>(`/api/v1/workflows/my-tasks?${qs.toString()}`);
+  },
+
+  getWorkflowDashboard: (params?: {
+    scope?: string;
+    project_id?: string;
+    stage_key?: string;
+    assignee_id?: string;
+    template_id?: string;
+    page?: number;
+    page_size?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    qs.set("scope", params?.scope || "all");
+    if (params?.project_id) qs.set("project_id", params.project_id);
+    if (params?.stage_key) qs.set("stage_key", params.stage_key);
+    if (params?.assignee_id) qs.set("assignee_id", params.assignee_id);
+    if (params?.template_id) qs.set("template_id", params.template_id);
+    qs.set("page", String(params?.page ?? 1));
+    qs.set("page_size", String(params?.page_size ?? 25));
+    return requestJson<WorkflowDashboardResponse>(
+      `/api/v1/workflows/dashboard?${qs.toString()}`
+    );
+  },
+
+  getProjectWorkflow: (projectId: string) =>
+    requestJson<WorkflowProjectResponse>(
+      `/api/v1/workflows/projects/${encodeURIComponent(projectId)}`
+    ),
+
+  configureProjectWorkflow: (
+    projectId: string,
+    payload: { template_version_id: string; start?: boolean; reason?: string }
+  ) =>
+    requestJson<WorkflowInstanceDto>(
+      `/api/v1/workflows/projects/${encodeURIComponent(projectId)}/configure`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  getWorkflowInstance: (instanceId: string) =>
+    requestJson<WorkflowInstanceDto>(
+      `/api/v1/workflows/instances/${encodeURIComponent(instanceId)}`
+    ),
+
+  getWorkflowInstanceHistory: (instanceId: string, page = 1, pageSize = 100) =>
+    requestJson<WorkflowHistoryResponse>(
+      `/api/v1/workflows/instances/${encodeURIComponent(instanceId)}/history` +
+        `?page=${page}&page_size=${pageSize}`
+    ),
+
+  transitionWorkflowInstance: (
+    instanceId: string,
+    payload: {
+      action: WorkflowTransitionAction;
+      expected_revision: number;
+      reason?: string;
+      target_stage_key?: string;
+      override_separation_of_duties?: boolean;
+      override_reason?: string;
+      due_at?: string;
+    }
+  ) =>
+    requestJson<WorkflowInstanceDto>(
+      `/api/v1/workflows/instances/${encodeURIComponent(instanceId)}/transition`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  assignWorkflowStage: (
+    instanceId: string,
+    payload: {
+      assignee_id: string | null;
+      stage_key?: string;
+      reason?: string;
+      expected_revision?: number;
+      override_separation_of_duties?: boolean;
+    }
+  ) =>
+    requestJson<WorkflowInstanceDto>(
+      `/api/v1/workflows/instances/${encodeURIComponent(instanceId)}/assignment`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
 };

@@ -25,6 +25,12 @@ import {
   ProjectsListView,
 } from "./components/ProjectsAndWorkspace";
 import { ReviewerWorkspaceView } from "./components/ReviewerWorkspaceView";
+import {
+  ProjectWorkflowView,
+  WorkflowInstanceView,
+  WorkflowOperationsView,
+  WorkflowTemplatesView,
+} from "./components/WorkflowOrchestrationViews";
 import { matchPath, RouterProvider, useRouter } from "./router";
 
 const ProtectedWorkspaceShell: React.FC = () => {
@@ -46,6 +52,8 @@ const ProtectedWorkspaceShell: React.FC = () => {
     pathname
   );
   const projectDetailMatch = matchPath("/projects/:projectId", pathname);
+  const projectWorkflowMatch = matchPath("/projects/:projectId/workflow", pathname);
+  const workflowInstanceMatch = matchPath("/workflows/instances/:instanceId", pathname);
 
   let breadcrumbs: Array<{ label: string; to?: string }> = [
     currentRole === "client"
@@ -139,6 +147,51 @@ const ProtectedWorkspaceShell: React.FC = () => {
         projectId={previewMatch.projectId}
         documentId={previewMatch.documentId}
       />
+    );
+  } else if (projectWorkflowMatch) {
+    breadcrumbs = [
+      { label: "Projects", to: "/projects" },
+      { label: "Project Workspace", to: `/projects/${projectWorkflowMatch.projectId}` },
+      { label: "Project Workflow" },
+    ];
+    content = (
+      <RequireAuth allowedRoles={["admin", "pm", "reviewer", "translator"]}>
+        <ProjectWorkflowView
+          projectId={projectWorkflowMatch.projectId}
+          currentRole={currentRole}
+        />
+      </RequireAuth>
+    );
+  } else if (workflowInstanceMatch) {
+    breadcrumbs = [
+      { label: "Workspace", to: "/dashboard" },
+      { label: "Workflow Operations", to: "/workflows" },
+      { label: "Workflow Instance" },
+    ];
+    content = (
+      <RequireAuth allowedRoles={["admin", "pm", "reviewer", "translator"]}>
+        <WorkflowInstanceView
+          instanceId={workflowInstanceMatch.instanceId}
+          currentRole={currentRole}
+        />
+      </RequireAuth>
+    );
+  } else if (pathname === "/workflows/templates") {
+    breadcrumbs = [
+      { label: "Workflow Operations", to: "/workflows" },
+      { label: "Process Templates" },
+    ];
+    content = (
+      <RequireAuth allowedRoles={["admin", "pm"]}>
+        <WorkflowTemplatesView currentRole={currentRole} />
+      </RequireAuth>
+    );
+  } else if (pathname === "/workflows") {
+    breadcrumbs = [{ label: "Governance", to: "/workflows" }, { label: "Workflow Operations" }];
+    content = (
+      <RequireAuth allowedRoles={["admin", "pm"]}>
+        <WorkflowOperationsView currentRole={currentRole} />
+      </RequireAuth>
     );
   } else if (projectDetailMatch) {
     breadcrumbs = [

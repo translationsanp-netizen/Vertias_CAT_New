@@ -2116,3 +2116,363 @@ export interface ProjectMtConfigDto {
   default_provider: string;
   available_providers: string[];
 }
+
+/* ── Phase 17: Enterprise Workflow Orchestration ──────────────────────────── */
+
+export type WorkflowStageType =
+  | "preparation"
+  | "translation"
+  | "review"
+  | "qa"
+  | "approval"
+  | "handover"
+  | "custom";
+
+export type WorkflowCompletionCriterion =
+  | "manual"
+  | "all_segments_translated"
+  | "all_segments_reviewed"
+  | "no_blocking_qa"
+  | "documents_approved"
+  | "delivery_released";
+
+export type WorkflowInstanceStatus =
+  | "active"
+  | "paused"
+  | "blocked"
+  | "completed"
+  | "cancelled";
+
+export type WorkflowExecutionStatus =
+  | "pending"
+  | "active"
+  | "completed"
+  | "skipped"
+  | "returned"
+  | "not_started";
+
+export type WorkflowSlaState =
+  | "on_track"
+  | "warning"
+  | "overdue"
+  | "met"
+  | "missed"
+  | "not_applicable";
+
+export type WorkflowTransitionAction =
+  | "advance"
+  | "return"
+  | "skip"
+  | "pause"
+  | "resume"
+  | "block"
+  | "cancel";
+
+export interface WorkflowStageDefinitionDto {
+  stage_key: string;
+  display_name: string;
+  stage_type: WorkflowStageType;
+  sequence: number;
+  completion_criteria: WorkflowCompletionCriterion;
+  completion_criteria_label?: string;
+  is_mandatory: boolean;
+  allow_skip: boolean;
+  responsible_roles: string[];
+  predecessor_keys: string[];
+  rework_target_key?: string | null;
+  sla_target_minutes?: number | null;
+  instructions?: string;
+  skip_authorized_roles?: string[];
+  sla_warning_pct?: number;
+}
+
+export interface WorkflowTemplateSummary {
+  id: string;
+  template_key: string;
+  name: string;
+  description: string;
+  state: "active" | "archived";
+  is_default: boolean;
+  archived_at?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  version_count: number;
+  draft_version_count: number;
+  published_version_count: number;
+  latest_published_version_id?: string | null;
+  latest_published_version_number?: number | null;
+  latest_version_id?: string | null;
+  latest_version_status?: "draft" | "published" | "archived" | null;
+  live_instance_count: number;
+  total_instance_count: number;
+}
+
+export interface WorkflowTemplateVersionSummary {
+  id: string;
+  template_id: string;
+  version_number: number;
+  status: "draft" | "published" | "archived";
+  stage_count: number;
+  definition_sha256: string;
+  change_note: string;
+  validation_problems: string[];
+  published_at?: string | null;
+  published_by_id?: string | null;
+  archived_at?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  definition?: WorkflowStageDefinitionDto[];
+}
+
+export interface WorkflowSlaPolicyDto {
+  id: string;
+  policy_key: string;
+  name: string;
+  target_minutes: number;
+  warning_threshold_pct: number;
+  description: string;
+  is_active: boolean;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface WorkflowTemplateListResponse {
+  items: WorkflowTemplateSummary[];
+  pagination: PaginationDto;
+}
+
+export interface WorkflowTemplateDetailResponse {
+  template: WorkflowTemplateSummary;
+  versions: WorkflowTemplateVersionSummary[];
+  sla_policies: WorkflowSlaPolicyDto[];
+}
+
+export interface WorkflowExecutionDto {
+  id: string;
+  stage_key: string;
+  stage_sequence: number;
+  attempt: number;
+  status: WorkflowExecutionStatus;
+  display_name: string;
+  stage_type: WorkflowStageType;
+  responsible_roles: string[];
+  completion_criteria: WorkflowCompletionCriterion;
+  is_mandatory: boolean;
+  allow_skip: boolean;
+  instructions: string;
+  assignee_id?: string | null;
+  assignee_name?: string | null;
+  assigned_by_id?: string | null;
+  entered_at?: string | null;
+  completed_at?: string | null;
+  completed_by_id?: string | null;
+  completed_by_name?: string | null;
+  due_at?: string | null;
+  sla_target_minutes?: number | null;
+  sla_warning_pct: number;
+  sla_state: WorkflowSlaState;
+  elapsed_seconds: number;
+  paused_seconds: number;
+  override_count: number;
+  skipped_by_id?: string | null;
+  skip_reason: string;
+  returned_at?: string | null;
+  return_reason: string;
+}
+
+export interface WorkflowCompletionGate {
+  criterion: WorkflowCompletionCriterion | null;
+  satisfied: boolean;
+  reasons: string[];
+  evidence: Record<string, number>;
+}
+
+export interface WorkflowInstanceDto {
+  id: string;
+  project_id: string;
+  project_name?: string | null;
+  template_id: string;
+  template_name?: string | null;
+  template_key?: string | null;
+  template_version_id: string;
+  template_version_number: number;
+  definition_sha256: string;
+  status: WorkflowInstanceStatus;
+  current_stage_key: string;
+  current_stage: WorkflowExecutionDto & { status: WorkflowExecutionStatus };
+  revision: number;
+  rework_count: number;
+  paused_reason: string;
+  blocked_reason: string;
+  cancelled_reason: string;
+  paused_at?: string | null;
+  paused_total_seconds: number;
+  started_at?: string | null;
+  due_at?: string | null;
+  completed_at?: string | null;
+  cancelled_at?: string | null;
+  is_live: boolean;
+  stages: WorkflowStageDefinitionDto[];
+  executions: WorkflowExecutionDto[];
+  completion_gate: WorkflowCompletionGate;
+  predecessors: Array<{ stage_key: string; satisfied: boolean }>;
+  updated_at?: string | null;
+}
+
+export interface WorkflowProjectResponse {
+  project_id: string;
+  project_name: string;
+  project_status: string;
+  live_instance: WorkflowInstanceDto | null;
+  history: Array<{
+    id: string;
+    status: WorkflowInstanceStatus;
+    template_version_number: number;
+    current_stage_key: string;
+    started_at?: string | null;
+    completed_at?: string | null;
+    cancelled_at?: string | null;
+    rework_count: number;
+  }>;
+}
+
+export interface WorkflowHistoryEntry {
+  kind: "transition" | "assignment";
+  id: string;
+  action: string;
+  stage_key?: string | null;
+  from_stage_key?: string | null;
+  to_stage_key?: string | null;
+  from_status?: string;
+  to_status?: string;
+  previous_assignee_id?: string | null;
+  previous_assignee_name?: string | null;
+  assignee_id?: string | null;
+  assignee_name?: string | null;
+  actor_id?: string | null;
+  actor_name?: string;
+  actor_role?: string;
+  reason: string;
+  revision_before?: number;
+  revision_after?: number;
+  created_at?: string | null;
+}
+
+export interface WorkflowHistoryResponse {
+  instance_id: string;
+  items: WorkflowHistoryEntry[];
+  pagination: PaginationDto;
+}
+
+export interface WorkflowDashboardItem {
+  instance_id: string;
+  project_id: string;
+  project_name?: string | null;
+  template_name?: string | null;
+  template_version_number: number;
+  status: WorkflowInstanceStatus;
+  stage_key: string;
+  stage_name: string;
+  stage_type: WorkflowStageType;
+  stage_status: WorkflowExecutionStatus;
+  assignee_id?: string | null;
+  assignee_name?: string | null;
+  is_unassigned: boolean;
+  sla_state: WorkflowSlaState;
+  due_at?: string | null;
+  entered_at?: string | null;
+  elapsed_seconds: number;
+  rework_count: number;
+  blocked_reason: string;
+  paused_reason: string;
+  revision: number;
+  updated_at?: string | null;
+}
+
+export interface WorkflowDashboardResponse {
+  generated_at?: string | null;
+  scope: string;
+  kpis: {
+    live_instance_count: number;
+    active_count: number;
+    paused_count: number;
+    blocked_count: number;
+    overdue_count: number;
+    warning_count: number;
+    unassigned_count: number;
+    rework_total: number;
+    completed_stage_count: number;
+  };
+  by_status: Record<string, number>;
+  by_stage: Record<string, number>;
+  by_stage_type: Record<string, number>;
+  items: WorkflowDashboardItem[];
+  workload: Array<{
+    assignee_id?: string | null;
+    assignee_name: string;
+    active_count: number;
+    overdue_count: number;
+    warning_count: number;
+  }>;
+  stage_throughput: Array<{
+    stage_key: string;
+    completed_count: number;
+    total_elapsed_seconds: number;
+    missed_count: number;
+    average_elapsed_seconds: number;
+  }>;
+  throughput_window_days: number;
+  truncated: boolean;
+  pagination: PaginationDto;
+  limitations: string[];
+}
+
+export interface WorkflowMyTasksResponse {
+  items: Array<{
+    instance_id: string;
+    project_id: string;
+    project_name?: string | null;
+    stage_key: string;
+    stage_name: string;
+    stage_type: WorkflowStageType;
+    execution_status: WorkflowExecutionStatus;
+    instance_status: WorkflowInstanceStatus;
+    can_advance_roles: string[];
+    sla_state: WorkflowSlaState;
+    due_at?: string | null;
+    revision: number;
+    updated_at?: string | null;
+  }>;
+  pagination: PaginationDto;
+}
+
+export interface WorkflowEligibleAssignee {
+  id: string;
+  display_name: string;
+  role: string;
+}
+
+export interface WorkflowStageInput {
+  stage_key: string;
+  display_name: string;
+  stage_type: WorkflowStageType;
+  sequence: number;
+  responsible_roles: string[];
+  predecessor_keys?: string[];
+  completion_criteria?: WorkflowCompletionCriterion;
+  is_mandatory?: boolean;
+  allow_skip?: boolean;
+  skip_authorized_roles?: string[];
+  sla_target_minutes?: number | null;
+  sla_warning_pct?: number;
+  rework_target_key?: string | null;
+  instructions?: string;
+}
+
+/** Shared pagination envelope used by Phase 17 list endpoints. */
+export interface PaginationDto {
+  page: number;
+  page_size: number;
+  total: number;
+  total_pages: number;
+}
