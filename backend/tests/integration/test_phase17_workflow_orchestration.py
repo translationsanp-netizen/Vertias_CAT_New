@@ -37,14 +37,17 @@ from app.db.models import (
     Project,
     SourceFileVersion,
     User,
+    WorkflowAssignmentHistory,
     WorkflowInstance,
     WorkflowStageExecution,
+    WorkflowTemplateVersion,
+    WorkflowTransition,
 )
 from app.main import create_app
 from app.security.auth import hash_password
 from docx import Document as PythonDocx
 from fastapi.testclient import TestClient
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 PASSWORD = "WorkflowPhase17!2026"
@@ -1062,7 +1065,11 @@ def test_assignment_requires_an_eligible_role_and_a_reason_to_reassign(
     ineligible = client.post(
         f"/api/v1/workflows/instances/{instance['id']}/assignment",
         headers=pm,
-        json={"assignee_id": reviewer_id, "reason": "Reassigning the translation stage"},
+        json={
+            "assignee_id": reviewer_id,
+            "reason": "Reassigning the translation stage",
+            "expected_revision": instance["revision"],
+        },
     )
     assert ineligible.status_code == 422, ineligible.text
     assert _error_code(ineligible) == "WORKFLOW_ASSIGNMENT_INVALID"
@@ -1070,7 +1077,11 @@ def test_assignment_requires_an_eligible_role_and_a_reason_to_reassign(
     client_role = client.post(
         f"/api/v1/workflows/instances/{instance['id']}/assignment",
         headers=pm,
-        json={"assignee_id": client_user_id, "reason": "Reassigning the translation stage"},
+        json={
+            "assignee_id": client_user_id,
+            "reason": "Reassigning the translation stage",
+            "expected_revision": instance["revision"],
+        },
     )
     assert client_role.status_code in (404, 422), client_role.text
     assert _error_code(client_role) == "WORKFLOW_ASSIGNMENT_INVALID"
@@ -1078,7 +1089,10 @@ def test_assignment_requires_an_eligible_role_and_a_reason_to_reassign(
     without_reason = client.post(
         f"/api/v1/workflows/instances/{instance['id']}/assignment",
         headers=pm,
-        json={"assignee_id": env["settings"].default_reviewer_id},
+        json={
+            "assignee_id": env["settings"].default_reviewer_id,
+            "expected_revision": instance["revision"],
+        },
     )
     # The reviewer may hold the review stage but not the translation stage: role check fires first.
     assert without_reason.status_code == 422
@@ -1091,7 +1105,7 @@ def test_assignment_requires_an_eligible_role_and_a_reason_to_reassign(
     no_reason_reassign = client.post(
         f"/api/v1/workflows/instances/{instance['id']}/assignment",
         headers=pm,
-        json={"assignee_id": reviewer_id},
+        json={"assignee_id": reviewer_id, "expected_revision": advanced.json()["revision"]},
     )
     assert no_reason_reassign.status_code == 422, no_reason_reassign.text
     assert _error_code(no_reason_reassign) == "WORKFLOW_OVERRIDE_REASON_REQUIRED"
@@ -1099,7 +1113,11 @@ def test_assignment_requires_an_eligible_role_and_a_reason_to_reassign(
     reassigned = client.post(
         f"/api/v1/workflows/instances/{instance['id']}/assignment",
         headers=pm,
-        json={"assignee_id": reviewer_id, "reason": "Reviewer availability changed this week"},
+        json={
+            "assignee_id": reviewer_id,
+            "reason": "Reviewer availability changed this week",
+            "expected_revision": advanced.json()["revision"],
+        },
     )
     assert reassigned.status_code == 200, reassigned.text
     review_stage = reassigned.json()["current_stage"]
@@ -1116,7 +1134,11 @@ def test_assignment_requires_an_eligible_role_and_a_reason_to_reassign(
     unassigned = client.post(
         f"/api/v1/workflows/instances/{instance['id']}/assignment",
         headers=pm,
-        json={"assignee_id": None, "reason": "Reviewer went on unplanned leave"},
+        json={
+            "assignee_id": None,
+            "reason": "Reviewer went on unplanned leave",
+            "expected_revision": reassigned.json()["revision"],
+        },
     )
     assert unassigned.status_code == 200, unassigned.text
     assert unassigned.json()["current_stage"]["assignee_id"] is None
@@ -1159,7 +1181,11 @@ def test_separation_of_duties_blocks_self_review_and_admin_override_is_audited(
     violation = client.post(
         f"/api/v1/workflows/instances/{instance['id']}/assignment",
         headers=pm,
-        json={"assignee_id": translator_id, "reason": "Only translator available today"},
+        json={
+            "assignee_id": translator_id,
+            "reason": "Only translator available today",
+            "expected_revision": advanced.json()["revision"],
+        },
     )
     assert violation.status_code == 409, violation.text
     assert _error_code(violation) == "WORKFLOW_SOD_VIOLATION"
@@ -1170,6 +1196,7 @@ def test_separation_of_duties_blocks_self_review_and_admin_override_is_audited(
         json={
             "assignee_id": translator_id,
             "reason": "PM cannot self-authorize an independence override",
+            "expected_revision": advanced.json()["revision"],
             "override_separation_of_duties": True,
         },
     )
@@ -1181,6 +1208,7 @@ def test_separation_of_duties_blocks_self_review_and_admin_override_is_audited(
         json={
             "assignee_id": translator_id,
             "reason": "Single-linguist emergency cover approved by the client",
+            "expected_revision": advanced.json()["revision"],
             "override_separation_of_duties": True,
         },
     )
@@ -1322,18 +1350,24 @@ def test_operations_dashboard_aggregates_filters_and_paginates_without_content(
         project_ids.append(project_id)
         instance = _configure(client, pm, project_id, version_id)
         if index == 0:
-            # Leave the first project unassigned and blocked to exercise the filters.
-            client.post(
+            # Leave the first project unassigned and blocked to exercise the filters. Assignment is
+            # now revision-guarded, so the follow-up transition must use the revision it returned.
+            cleared = client.post(
                 f"/api/v1/workflows/instances/{instance['id']}/assignment",
                 headers=pm,
-                json={"assignee_id": None, "reason": "Awaiting freelancer onboarding"},
+                json={
+                    "assignee_id": None,
+                    "reason": "Awaiting freelancer onboarding",
+                    "expected_revision": instance["revision"],
+                },
             )
+            assert cleared.status_code == 200, cleared.text
             blocked = _actions(
                 client,
                 pm,
                 instance["id"],
                 "block",
-                instance["revision"],
+                cleared.json()["revision"],
                 reason="Client has not supplied the reference glossary",
             )
             assert blocked.status_code == 200, blocked.text
@@ -1472,7 +1506,11 @@ def test_tenant_and_client_isolation(env: dict[str, Any]) -> None:
     assignment = client.post(
         f"/api/v1/workflows/instances/{instance['id']}/assignment",
         headers=other_pm,
-        json={"assignee_id": None, "reason": "cross tenant attempt"},
+        json={
+            "assignee_id": None,
+            "reason": "cross tenant attempt",
+            "expected_revision": instance["revision"],
+        },
     )
     assert assignment.status_code == 404
 
@@ -1611,3 +1649,522 @@ def test_source_document_lifecycle_is_never_rewritten_by_a_workflow(env: dict[st
     with Session(app.state.db_manager.engine) as session:
         project = session.get(Project, project_id)
     assert project is not None and project.status != "archived"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Targeted review corrections for PR #57
+#
+# Three defects were found in review and are pinned by the tests below:
+#   1. stage assignment was an unguarded workflow mutation (no revision required);
+#   2. an authorized skip could bypass an unmet review/QA/approval/delivery evidence gate;
+#   3. assignment recorded a separation-of-duties override by inference from a cumulative
+#      ``override_count`` rather than from the assignment actually being made.
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def _assignment(
+    client: TestClient, headers: dict[str, str], instance_id: str, **body: Any
+) -> Any:
+    return client.post(
+        f"/api/v1/workflows/instances/{instance_id}/assignment", headers=headers, json=body
+    )
+
+
+def _mutation_footprint(app: Any) -> dict[str, int]:
+    """Counts every row an assignment mutation could create, so "nothing was written" is provable."""
+    with Session(app.state.db_manager.engine) as session:
+        return {
+            "assignment_history": int(
+                session.scalar(select(func.count()).select_from(WorkflowAssignmentHistory)) or 0
+            ),
+            "transitions": int(
+                session.scalar(select(func.count()).select_from(WorkflowTransition)) or 0
+            ),
+            "audit_events": int(
+                session.scalar(select(func.count()).select_from(AuditEvent)) or 0
+            ),
+            "notifications": int(
+                session.scalar(select(func.count()).select_from(Notification)) or 0
+            ),
+        }
+
+
+def test_assignment_requires_expected_revision_and_writes_nothing_without_it(
+    env: dict[str, Any],
+) -> None:
+    client, pm, app = env["client"], env["pm"], env["app"]
+    _, version_id = _template(
+        client,
+        pm,
+        stages=[_stage("preparation", 1, stage_type="preparation", roles=["pm"])],
+    )
+    project_id = _project(client, env["settings"], pm, "Phase 17 assignment revision required")
+    instance = _configure(client, pm, project_id, version_id)
+    before = _mutation_footprint(app)
+
+    missing = _assignment(client, pm, instance["id"], reason="No revision supplied")
+    assert missing.status_code == 422, missing.text
+
+    unchanged = client.get(f"/api/v1/workflows/instances/{instance['id']}", headers=pm).json()
+    assert unchanged["revision"] == instance["revision"]
+    assert _mutation_footprint(app) == before
+
+    # A zero/negative revision is a malformed request, not "whatever the server has".
+    for bad in (0, -3):
+        malformed = _assignment(
+            client, pm, instance["id"], expected_revision=bad, reason="Bad revision"
+        )
+        assert malformed.status_code == 422, malformed.text
+    assert _mutation_footprint(app) == before
+
+
+def test_stale_assignment_revision_is_refused_with_no_side_effects(env: dict[str, Any]) -> None:
+    client, pm, app = env["client"], env["pm"], env["app"]
+    _, version_id = _template(
+        client,
+        pm,
+        stages=[
+            _stage("translation", 1, stage_type="translation", roles=["translator", "pm"]),
+            _stage("handover", 2, stage_type="handover", roles=["pm"],
+                   predecessors=["translation"]),
+        ],
+    )
+    project_id = _project(client, env["settings"], pm, "Phase 17 stale assignment")
+    instance = _configure(client, pm, project_id, version_id)
+    revision = instance["revision"]
+
+    first = _assignment(
+        client,
+        pm,
+        instance["id"],
+        assignee_id=env["settings"].default_translator_id,
+        reason="Assign the translation to the staff translator",
+        expected_revision=revision,
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["revision"] == revision + 1
+    after_success = _mutation_footprint(app)
+
+    # The stale request is otherwise *valid* (an eligible unassign with a written reason), so the
+    # only thing that can refuse it is the concurrency guard.
+    stale = _assignment(
+        client,
+        pm,
+        instance["id"],
+        assignee_id=None,
+        reason="This action is based on the revision I read earlier",
+        expected_revision=revision,
+    )
+    assert stale.status_code == 409, stale.text
+    assert _error_code(stale) == "WORKFLOW_CONCURRENCY_CONFLICT"
+    assert stale.json()["diagnostics"]["expected_revision"] == revision
+    assert stale.json()["diagnostics"]["current_revision"] == revision + 1
+    assert stale.json()["retryable"] is True
+
+    # The refused call wrote no assignment history, transition, audit event or notification.
+    assert _mutation_footprint(app) == after_success
+    current = client.get(f"/api/v1/workflows/instances/{instance['id']}", headers=pm).json()
+    assert current["revision"] == revision + 1
+    assert current["current_stage"]["assignee_id"] == env["settings"].default_translator_id
+
+
+def test_competing_assignment_mutations_only_the_first_wins(env: dict[str, Any]) -> None:
+    client, pm, app = env["client"], env["pm"], env["app"]
+    _, version_id = _template(
+        client,
+        pm,
+        stages=[_stage("translation", 1, stage_type="translation", roles=["translator", "pm"])],
+    )
+    project_id = _project(client, env["settings"], pm, "Phase 17 competing assignment")
+    instance = _configure(client, pm, project_id, version_id)
+    revision = instance["revision"]
+    before = _mutation_footprint(app)
+
+    winner = _assignment(
+        client,
+        pm,
+        instance["id"],
+        assignee_id=env["settings"].default_translator_id,
+        expected_revision=revision,
+        reason="First operator assigns the translator",
+    )
+    assert winner.status_code == 200, winner.text
+    loser = _assignment(
+        client,
+        pm,
+        instance["id"],
+        assignee_id=None,
+        expected_revision=revision,
+        reason="Second operator unassigns from the same stale read",
+    )
+    assert loser.status_code == 409, loser.text
+    assert _error_code(loser) == "WORKFLOW_CONCURRENCY_CONFLICT"
+
+    # Exactly one history row, one assignment transition, one audit event and one notification.
+    after = _mutation_footprint(app)
+    assert after["assignment_history"] - before["assignment_history"] == 1
+    assert after["transitions"] - before["transitions"] == 1
+    assert after["audit_events"] - before["audit_events"] == 1
+    assert after["notifications"] - before["notifications"] == 1
+
+    current = client.get(f"/api/v1/workflows/instances/{instance['id']}", headers=pm).json()
+    assert current["current_stage"]["assignee_id"] == env["settings"].default_translator_id
+    history = client.get(
+        f"/api/v1/workflows/instances/{instance['id']}/history", headers=pm
+    ).json()["items"]
+    assignments = [
+        item
+        for item in history
+        if item["kind"] == "assignment" and item["action"] in {"assign", "reassign", "unassign"}
+    ]
+    # One assignment came from starting the workflow; exactly one more from the winning request.
+    assert [item["reason"] for item in assignments if "First operator" in item["reason"]] == [
+        "First operator assigns the translator"
+    ]
+    assert not [item for item in assignments if "Second operator" in item["reason"]]
+
+
+def test_a_definition_may_not_mark_a_control_stage_skippable(env: dict[str, Any]) -> None:
+    client, pm = env["client"], env["pm"]
+    for stage_type in ("review", "qa", "approval"):
+        res = client.post(
+            "/api/v1/workflows/templates",
+            headers=pm,
+            json={
+                "template_key": f"skip-control-{stage_type}-{uuid.uuid4().hex[:8]}",
+                "name": f"Skip a {stage_type} control",
+                "publish": True,
+                "stages": [
+                    _stage("preparation", 1, stage_type="preparation", roles=["pm"]),
+                    _stage(
+                        "control",
+                        2,
+                        stage_type=stage_type,
+                        roles=["reviewer", "pm"],
+                        predecessors=["preparation"],
+                        allow_skip=True,
+                        skip_roles=["admin"],
+                    ),
+                ],
+            },
+        )
+        assert res.status_code == 422, (stage_type, res.text)
+        assert _error_code(res) == "WORKFLOW_TEMPLATE_INVALID"
+        assert "authoritative control" in res.text, (stage_type, res.text)
+
+
+def test_skip_refuses_a_stored_definition_that_marks_a_control_stage_skippable(
+    env: dict[str, Any],
+) -> None:
+    """Defence in depth: publication blocks it, and the engine still refuses at execution time.
+
+    A definition can predate the publication rule (or arrive out of band), so the runtime gate is
+    tested by rewriting the stored definition, exactly as a legacy row would look.
+    """
+    client, pm, admin, app = env["client"], env["pm"], env["admin"], env["app"]
+    _, version_id = _template(
+        client,
+        pm,
+        stages=[
+            _stage("translation", 1, stage_type="translation", roles=["translator"]),
+            _stage("review", 2, stage_type="review", roles=["reviewer", "admin"],
+                   predecessors=["translation"]),
+        ],
+    )
+    project_id = _project(client, env["settings"], pm, "Phase 17 legacy skippable control")
+    instance = _configure(client, pm, project_id, version_id)
+
+    # Rewrite the stored definition the way an out-of-band edit (or a version published before this
+    # rule existed) would leave it: the review control now claims to be skippable.
+    with Session(app.state.db_manager.engine) as session:
+        version = session.get(WorkflowTemplateVersion, version_id)
+        assert version is not None
+        definition = list(version.definition_json or [])
+        mutated = False
+        for stage in definition:
+            if stage.get("stage_key") == "review":
+                stage["allow_skip"] = True
+                stage["skip_authorized_roles"] = ["admin"]
+                mutated = True
+        assert mutated
+        session.execute(
+            update(WorkflowTemplateVersion)
+            .where(WorkflowTemplateVersion.id == version_id)
+            .values(definition_json=definition)
+        )
+        session.commit()
+    with Session(app.state.db_manager.engine) as session:
+        stored = session.get(WorkflowTemplateVersion, version_id)
+        assert stored is not None
+        review_stage = next(
+            stage for stage in stored.definition_json if stage["stage_key"] == "review"
+        )
+        assert review_stage["allow_skip"] is True
+
+    advanced = _advance(client, env["translator"], instance["id"], instance["revision"])
+    assert advanced.status_code == 200, advanced.text
+    assert advanced.json()["current_stage_key"] == "review"
+    assert advanced.json()["current_stage"]["allow_skip"] is True
+
+    refused = _actions(
+        client,
+        admin,
+        instance["id"],
+        "skip",
+        advanced.json()["revision"],
+        reason="Skipping the review because the deadline is close",
+    )
+    assert refused.status_code == 409, refused.text
+    assert _error_code(refused) == "WORKFLOW_SKIP_BLOCKED"
+    assert refused.json()["diagnostics"]["protected_stage_types"] == [
+        "approval",
+        "qa",
+        "review",
+    ]
+
+    current = client.get(f"/api/v1/workflows/instances/{instance['id']}", headers=admin).json()
+    assert current["current_stage_key"] == "review"
+    assert all(execution["status"] != "skipped" for execution in current["executions"])
+
+
+def test_skip_cannot_bypass_unmet_evidence_criteria(env: dict[str, Any]) -> None:
+    """An authorized skip never manufactures review, QA, approval or delivery evidence."""
+    client, pm, admin = env["client"], env["pm"], env["admin"]
+    for criterion in (
+        "all_segments_translated",
+        "all_segments_reviewed",
+        "documents_approved",
+        "delivery_released",
+    ):
+        _, version_id = _template(
+            client,
+            pm,
+            stages=[
+                _stage("preparation", 1, stage_type="preparation", roles=["pm"]),
+                _stage(
+                    "gated_step",
+                    2,
+                    stage_type="custom",
+                    roles=["pm"],
+                    criteria=criterion,
+                    predecessors=["preparation"],
+                    allow_skip=True,
+                    skip_roles=["admin"],
+                ),
+            ],
+        )
+        project_id = _project(
+            client, env["settings"], pm, f"Phase 17 skip evidence {criterion}"
+        )
+        instance = _configure(client, pm, project_id, version_id)
+        advanced = _advance(client, pm, instance["id"], instance["revision"])
+        assert advanced.status_code == 200, advanced.text
+        revision = advanced.json()["revision"]
+
+        refused = _actions(
+            client,
+            admin,
+            instance["id"],
+            "skip",
+            revision,
+            reason="Client asked us to move straight to the next stage",
+        )
+        assert refused.status_code == 422, (criterion, refused.text)
+        assert _error_code(refused) == "WORKFLOW_SKIP_BLOCKED"
+        payload = refused.json()
+        assert payload["diagnostics"]["completion_criteria"] == criterion
+        assert payload["diagnostics"]["reasons"]
+
+        # Nothing moved: same stage, same revision, no skipped attempt, no skip transition.
+        detail = client.get(f"/api/v1/workflows/instances/{instance['id']}", headers=admin).json()
+        assert detail["current_stage_key"] == "gated_step"
+        assert detail["revision"] == revision
+        assert all(execution["status"] != "skipped" for execution in detail["executions"])
+        history = client.get(
+            f"/api/v1/workflows/instances/{instance['id']}/history", headers=admin
+        ).json()["items"]
+        assert all(item["action"] != "skip" for item in history)
+
+
+def test_skip_is_allowed_when_the_declared_evidence_is_already_satisfied(
+    env: dict[str, Any],
+) -> None:
+    """The rule is "no bypass", not "no skips": satisfied evidence leaves nothing to bypass."""
+    client, pm, admin = env["client"], env["pm"], env["admin"]
+    _, version_id = _template(
+        client,
+        pm,
+        stages=[
+            _stage("preparation", 1, stage_type="preparation", roles=["pm"]),
+            _stage(
+                "optional_qa_check",
+                2,
+                stage_type="custom",
+                roles=["pm"],
+                # Nothing blocking exists on this project, so this evidence is genuinely satisfied.
+                criteria="no_blocking_qa",
+                predecessors=["preparation"],
+                allow_skip=True,
+                skip_roles=["admin"],
+            ),
+            _stage("handover", 3, stage_type="handover", roles=["pm"],
+                   predecessors=["optional_qa_check"]),
+        ],
+    )
+    project_id = _project(client, env["settings"], pm, "Phase 17 satisfied evidence skip")
+    instance = _configure(client, pm, project_id, version_id)
+    advanced = _advance(client, pm, instance["id"], instance["revision"])
+    assert advanced.status_code == 200, advanced.text
+
+    skipped = _actions(
+        client,
+        admin,
+        instance["id"],
+        "skip",
+        advanced.json()["revision"],
+        reason="Client waived the optional QA review in writing",
+    )
+    assert skipped.status_code == 200, skipped.text
+    body = skipped.json()
+    assert body["current_stage_key"] == "handover"
+    skipped_executions = [e for e in body["executions"] if e["status"] == "skipped"]
+    assert len(skipped_executions) == 1
+    assert skipped_executions[0]["skip_reason"].startswith("Client waived")
+
+    with Session(env["app"].state.db_manager.engine) as session:
+        transition = session.scalars(
+            select(WorkflowTransition).where(
+                WorkflowTransition.instance_id == instance["id"],
+                WorkflowTransition.kind == "skip",
+            )
+        ).one()
+    assert transition.metadata_json["completion_criteria"] == "no_blocking_qa"
+    # The evidence snapshot that justified the skip is part of the immutable record.
+    assert transition.metadata_json["evidence"]["blocking_qa_segments"] == 0
+
+
+def test_sod_override_is_recorded_only_for_the_assignment_that_violates_it(
+    env: dict[str, Any],
+) -> None:
+    """A cumulative ``override_count`` never implies an override for a later assignment."""
+    client, pm, admin, translator, app = (
+        env["client"],
+        env["pm"],
+        env["admin"],
+        env["translator"],
+        env["app"],
+    )
+    with Session(app.state.db_manager.engine) as session:
+        translator_id = session.scalar(
+            select(User.id).where(User.email == "translator@tmu.local")
+        )
+    assert translator_id
+
+    _, version_id = _template(
+        client,
+        pm,
+        stages=[
+            _stage("translation", 1, stage_type="translation", roles=["translator"]),
+            _stage("review", 2, stage_type="review", roles=["translator", "reviewer", "pm"],
+                   predecessors=["translation"], rework_target="translation"),
+        ],
+    )
+    project_id = _project(client, env["settings"], pm, "Phase 17 sod provenance")
+    instance = _configure(client, pm, project_id, version_id)
+    advanced = _advance(client, translator, instance["id"], instance["revision"])
+    assert advanced.status_code == 200, advanced.text
+
+    # 1. Real violation: the author is put on their own review stage with an audited override.
+    override = _assignment(
+        client,
+        admin,
+        instance["id"],
+        assignee_id=translator_id,
+        reason="Single-linguist emergency cover approved by the client",
+        expected_revision=advanced.json()["revision"],
+        override_separation_of_duties=True,
+    )
+    assert override.status_code == 200, override.text
+    first = override.json()
+    assert first["current_stage"]["override_count"] == 1
+
+    def _override_transitions() -> list[dict[str, Any]]:
+        items = client.get(
+            f"/api/v1/workflows/instances/{instance['id']}/history", headers=pm
+        ).json()["items"]
+        return [item for item in items if item["action"] == "sod_override"]
+
+    assert len(_override_transitions()) == 1
+
+    # 2. No violation: an independent reviewer, still with the flag set and a fresh reason.
+    #    This must be an ordinary reassignment - not a second independence exception.
+    independent = _assignment(
+        client,
+        admin,
+        instance["id"],
+        assignee_id=env["settings"].default_reviewer_id,
+        reason="Independent reviewer takes over the review stage",
+        expected_revision=first["revision"],
+        override_separation_of_duties=True,
+    )
+    assert independent.status_code == 200, independent.text
+    second = independent.json()
+    assert second["current_stage"]["assignee_id"] == env["settings"].default_reviewer_id
+    assert second["current_stage"]["override_count"] == 1, (
+        "an override must not be inferred for an assignment that violates nothing"
+    )
+    assert len(_override_transitions()) == 1
+
+    # 3. Unassignment with the flag set is likewise not an override.
+    cleared = _assignment(
+        client,
+        admin,
+        instance["id"],
+        assignee_id=None,
+        reason="Reviewer went on unplanned leave",
+        expected_revision=second["revision"],
+        override_separation_of_duties=True,
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["current_stage"]["override_count"] == 1
+    assert len(_override_transitions()) == 1
+
+    with Session(app.state.db_manager.engine) as session:
+        stage_execution_id = session.scalar(
+            select(WorkflowStageExecution.id).where(
+                WorkflowStageExecution.instance_id == instance["id"],
+                WorkflowStageExecution.stage_key == "review",
+            )
+        )
+        audits = session.scalars(
+            select(AuditEvent)
+            .where(
+                AuditEvent.action == "workflow.sod_override",
+                AuditEvent.entity_id == stage_execution_id,
+            )
+            .order_by(AuditEvent.created_at)
+        ).all()
+        override_rows = [
+            row
+            for row in session.scalars(
+                select(WorkflowTransition)
+                .where(WorkflowTransition.instance_id == instance["id"])
+                .order_by(WorkflowTransition.created_at)
+            ).all()
+            if row.kind == "sod_override"
+        ]
+
+    # Exactly one override exists, and it describes the assignment it actually authorised: the
+    # author, the written justification for that action, and the assignment it replaced.
+    assert stage_execution_id
+    assert len(audits) == 1, [row.summary for row in audits]
+    audit = audits[0]
+    assert audit.metadata_json["assignee_id"] == translator_id
+    assert audit.metadata_json["reason"].startswith("Single-linguist emergency")
+    assert "independent reviewer" not in str(audit.metadata_json)
+    assert audit.metadata_json["stage_key"] == "review"
+    assert len(override_rows) == 1
+    assert override_rows[0].reason.startswith("Single-linguist emergency")
+    assert override_rows[0].metadata_json["assignee_id"] == translator_id
+    # The transition records a real revision movement, not a no-op range.
+    assert override_rows[0].instance_revision_before < override_rows[0].instance_revision_after

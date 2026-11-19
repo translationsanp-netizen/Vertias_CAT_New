@@ -1332,6 +1332,8 @@ export const WorkflowInstanceView: React.FC<{
       const updated = await api.assignWorkflowStage(instanceId, {
         assignee_id: assigneeId || null,
         reason,
+        // The revision the operator is looking at: a stale value is a 409, never a silent overwrite.
+        expected_revision: instance.revision,
       });
       setInstance(updated);
       setNotice("Assignment updated.");
@@ -1344,6 +1346,22 @@ export const WorkflowInstanceView: React.FC<{
       setBusy(false);
     }
   };
+
+  // The server decides whether a skip is permitted; the UI mirrors that decision so an operator is
+  // never invited to attempt a skip that would trade away review, QA, approval or delivery evidence.
+  const evidenceCriterion =
+    instance?.current_stage.completion_criteria &&
+    instance.current_stage.completion_criteria !== "manual";
+  const skipBlocked = Boolean(
+    instance &&
+      instance.current_stage.allow_skip &&
+      evidenceCriterion &&
+      !instance.completion_gate.satisfied
+  );
+  const skipBlockedReason = skipBlocked
+    ? "This stage's completion evidence is unmet, so it cannot be skipped. " +
+      (instance?.completion_gate.reasons.join(" ") || "")
+    : "";
 
   const terminal = instance
     ? ["completed", "cancelled"].includes(instance.status)
@@ -1602,7 +1620,8 @@ export const WorkflowInstanceView: React.FC<{
                   <button
                     type="button"
                     className="btn"
-                    disabled={busy || !canAct || !instance.current_stage.allow_skip}
+                    disabled={busy || !canAct || !instance.current_stage.allow_skip || skipBlocked}
+                    title={skipBlockedReason || undefined}
                     onClick={() => void act("skip")}
                   >
                     <SkipForward size={16} aria-hidden="true" /> Skip stage

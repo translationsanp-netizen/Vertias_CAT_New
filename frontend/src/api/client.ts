@@ -2466,7 +2466,8 @@ export const api = {
       assignee_id: string | null;
       stage_key?: string;
       reason?: string;
-      expected_revision?: number;
+      /** Required: assignment is revision-guarded like any other workflow mutation. */
+      expected_revision: number;
       override_separation_of_duties?: boolean;
     }
   ) =>
