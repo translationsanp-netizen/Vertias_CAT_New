@@ -794,7 +794,17 @@ system was created; `source_file_versions.workflow_status`, the review decision 
 and the delivery gate are untouched and remain authoritative.
 
 **Integration.** One purely additive migration (eight tables, nothing modified, fail-closed
-downgrade), no new runtime dependency, no new infrastructure. Executed: 55 domain unit cases,
-26 end-to-end integration cases, 13 frontend cases, SQLite `base → 0030 → base → 0030`, and a live
-PostgreSQL 16 0030 case (constraints, partial unique index, downgrade guard). Report:
+downgrade), no new runtime dependency, no new infrastructure. Executed: 57 domain unit cases,
+36 end-to-end integration cases, 16 frontend cases, SQLite `base → 0030 → base → 0030`, and a live
+PostgreSQL 16 0030 case (constraints, partial unique index, downgrade guard).
+
+**Review corrections.** A targeted review of the first implementation head found three defects, all
+fixed and pinned by regression tests that fail against the previous code: stage assignment was an
+*unguarded* workflow mutation (`expected_revision` now mandatory, compare-and-set applied before every
+write, so a stale revision is a 409 that writes no history, transition, notification or audit row); an
+authorized skip could step over an unmet review/QA/approval/delivery gate (control stage types can
+never be skippable, and an evidence-bearing stage may only be skipped once its evidence exists); and
+assignment inferred a separation-of-duties override from a cumulative `override_count` (it now records
+one only for the assignment that actually violates the rule — previously the *first* real violation
+recorded none). Report: §15 of
 [`docs/phase17-enterprise-workflow-orchestration.md`](phase17-enterprise-workflow-orchestration.md).
