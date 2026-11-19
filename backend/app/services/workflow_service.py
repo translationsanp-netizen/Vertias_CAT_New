@@ -1995,6 +1995,15 @@ def _record_transition(
     return transition
 
 
+#: Phase 19 delivery categories for the notification kinds this module emits.
+_NOTIFICATION_CATEGORY_BY_KIND: dict[str, str] = {
+    "workflow_stage_entered": "workflow_assignment",
+    "workflow_stage_assigned": "workflow_assignment",
+    "workflow_stage_reassigned": "workflow_reassignment",
+    "workflow_completed": "workflow_returned",
+}
+
+
 def _notify_stage_owner(
     session: Session,
     *,
@@ -2003,10 +2012,15 @@ def _notify_stage_owner(
     recipient_id: str | None,
     actor: ActorContext,
     kind: str = "workflow_stage_entered",
+    execution_id: str | None = None,
 ) -> None:
     if not recipient_id or recipient_id == actor.user_id:
         return
     project = session.get(Project, instance.project_id)
+    # Phase 19 — an explicit delivery category (so assignment and reassignment can be preferred
+    # separately) plus a stable idempotency key derived from the stage attempt, the recipient and the
+    # event kind: replaying the same transition cannot enqueue a second delivery.
+    category = _NOTIFICATION_CATEGORY_BY_KIND.get(kind, "workflow_assignment")
     emit_org_notification(
         session,
         organisation_id=instance.organisation_id,
@@ -2015,6 +2029,13 @@ def _notify_stage_owner(
         title=f"Workflow stage: {stage.display_name}",
         body=f"'{project.name if project else 'Project'}' is now at '{stage.display_name}'.",
         link_path=f"/workflows/instances/{instance.id}",
+        category=category,
+        # The key identifies *this attempt of this stage*: re-entering the same stage later creates a
+        # new execution and therefore a legitimately new delivery, while replaying the same transition
+        # cannot enqueue a second one.
+        idempotency_key=(
+            f"workflow-notify:{execution_id or instance.id}:{stage.stage_key}:{kind}:{recipient_id}"
+        ),
     )
 
 
@@ -2091,6 +2112,7 @@ def _enter_stage(
                 stage=stage,
                 recipient_id=auto.id,
                 actor=actor,
+                execution_id=execution.id,
             )
     return execution
 
@@ -3189,7 +3211,14 @@ def assign_stage(
         stage=stage,
         recipient_id=assignee_id,
         actor=actor,
-        kind="workflow_stage_assigned",
+        execution_id=execution.id,
+        # A second and later assignment of the same stage attempt is a *reassignment*: the recipient
+        # can prefer one without the other, and the retention/keying stays distinct.
+        kind=(
+            "workflow_stage_assigned"
+            if action == TRANSITION_ASSIGN
+            else "workflow_stage_reassigned"
+        ),
     )
     record_audit_event(
         session,

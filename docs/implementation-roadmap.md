@@ -913,3 +913,73 @@ it. Lateness is bounded by the invocation interval and recorded per escalation a
 `detection_lag_seconds`. Reports:
 [`docs/phase18-sla-automation-architecture.md`](phase18-sla-automation-architecture.md) and
 [`docs/phase18-business-calendars-and-escalations.md`](phase18-business-calendars-and-escalations.md).
+
+### Post-v1 Phase 19 — Enterprise Notification Delivery, Durable Outbox & Operational Automation (IMPLEMENTED, migration `0032_notification_delivery`)
+
+**Status:** implemented on the workspace branch, pull request **open — not merged, not deployed**.
+**Base:** `main` @ `2bda46f417294cd2ebb1e34909f09b117920907f` (Phase 18 merged).
+**Report:** [`docs/phase19-notification-delivery-implementation-report.md`](phase19-notification-delivery-implementation-report.md).
+
+**What was added.** A durable, transactional notification outbox in the existing database, extending the
+existing in-app notification rather than duplicating it. `emit_org_notification()` now inserts one
+delivery row per `(notification, channel)` **inside the caller's transaction**, so a committed
+notification can never lose its delivery intent and a rollback leaves neither. Email joins in-app as a
+typed channel: `pending → processing → delivered | retryable_failed → failed | suppressed`, with an
+append-only attempt history, stable idempotency keys enforced by two database unique constraints,
+durable leases (PostgreSQL 16 `FOR UPDATE SKIP LOCKED`, SQLite compare-and-set `UPDATE`), bounded
+exponential backoff with deterministic jitter, a per-delivery attempt budget, and terminal failure that
+never silently drops a message.
+
+**Delivery is honest.** A delivery is recorded `delivered` only when the SMTP server accepted it during
+an attempt. Queueing, leasing and retrying never imply delivery. With no provider configured the worker
+**defers** rows: no attempt is consumed, nothing is marked sent, and the run summary says `deferred`.
+
+**Email provider abstraction.** `smtp` (TLS or STARTTLS, explicit connection/operation timeouts, never
+disabling certificate validation), `dev_log`, `memory_test` (both refused in hardened environments) and
+`disabled` (fail-closed). Auth, transient, permanent-recipient, sender, TLS-unsupported and
+connection failures are classified into eight sanitised error classes. Versioned, reproducible,
+localisation-ready templates render metadata only and refuse any context carrying translation content.
+No credential, address or body is ever stored, returned or logged.
+
+**Preferences (org-safe).** Per user within an organisation, applied at *delivery time*, defaults
+in-app on / email off / immediate, per-category overrides, optional digest (urgent alerts are never
+digested), mandatory `security` notifications unsuppressable in both the API and the resolver, every
+change audited with before/after state.
+
+**Run-once workers, no scheduler.** `python -m app.workers.notification_delivery --once`,
+`python -m app.workers.sla_scheduler --once` (Phase 18) and
+`python -m app.workers.operational_cycle --once` which runs SLA evaluation **then** delivery under a
+compare-and-set lock row, so an escalation raised in a cycle is deliverable in that same cycle. Exit
+codes `0/1/2/3`, bounded batches, sanitised structured summaries, no always-on loop in `lifespan`, no
+change to `render.yaml`.
+
+**API + UI.** `GET /api/v1/notifications/{catalogue,preferences,deliveries,{id}}`,
+`GET|PUT /api/v1/notifications/preferences`, and the administrative
+`GET /api/v1/notifications/operations/{deliveries,deliveries/{id}/attempts,health,topology}` plus
+`POST …/operations/deliveries/{id}/retry`. Literal paths are registered before the dynamic id segment.
+The Phase 17 `GET /api/v1/notifications` keeps its path, order, 40-row bound and existing keys, gaining
+`category`, `category_label` and per-channel `deliveries`. Frontend: a notification centre with delivery
+state, a preferences screen with locked mandatory categories, and an administrative delivery-operations
+console showing pending/delivered/retrying/terminal states, attempt history, and truthful
+installed-versus-invoked worker status — all keyboard-accessible, with empty and error states.
+
+**Migration.** One additive migration: five tables (`notification_deliveries`,
+`notification_delivery_attempts`, `notification_preferences`, `notification_delivery_runs`,
+`operational_job_locks`), one nullable `notifications.category` column and delivery indexes. No backfill,
+no rewritten row, no fabricated delivery for history. Downgrade fails closed while any delivery,
+attempt, preference, run or lock row exists. SQLite `base → 0032 → base → 0032` and live PostgreSQL 16
+upgrade/downgrade/fail-closed are both verified in CI.
+
+**Non-goals honoured.** No Redis, Celery, RabbitMQ, Kafka or broker; no always-on worker; no scheduler
+assumption; no `render.yaml`, Cloudflare or deployment change; no SMS/push/webhook channel; no
+per-tenant SMTP; no user-suppressible security notification; no claim that SMTP works before an
+authorised operator configures and tests a real provider.
+
+**Operational limitation, stated in the UI and the docs.** The platform provides no scheduler. Queued
+email is delivered only when an operator or an external scheduler invokes one of the run-once commands;
+in-app notifications are unaffected and appear immediately. Diagnostics:
+[`docs/phase19-notification-delivery-architecture.md`](phase19-notification-delivery-architecture.md),
+[`docs/phase19-notification-operations.md`](phase19-notification-operations.md),
+[`docs/phase19-worker-invocation.md`](phase19-worker-invocation.md),
+[`docs/phase19-notification-environment.md`](phase19-notification-environment.md),
+[`docs/phase19-notification-security-privacy.md`](phase19-notification-security-privacy.md).

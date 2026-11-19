@@ -44,7 +44,7 @@ jobs:
           cd backend && ./.venv/bin/pytest -q \
             tests/integration/test_phase3_visual_rendering_sidecar.py
 
-      - name: Verify reversible migration chain (0031_sla_automation head)
+      - name: Verify reversible migration chain (0032_notification_delivery head)
         env:
-          EXPECTED_HEAD: "0031_sla_automation"
+          EXPECTED_HEAD: "0032_notification_delivery"
         run: ./scripts/verify_migrations.sh

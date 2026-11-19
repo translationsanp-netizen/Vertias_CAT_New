@@ -1501,6 +1501,10 @@ class Notification(Base):
     body: Mapped[str] = mapped_column(Text, nullable=False, default="")
     link_path: Mapped[str] = mapped_column(String(512), nullable=False, default="/dashboard")
     is_read: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    #: Phase 19 — delivery category (`workflow_assignment`, `sla_overdue`, …). ``NULL`` on every
+    #: pre-Phase-19 row means "derive it from :attr:`kind`", so an existing notification keeps exactly
+    #: the meaning it had (see ``app.domain.notification_channels``).
+    category: Mapped[str | None] = mapped_column(String(48), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
@@ -2914,3 +2918,250 @@ class SlaEscalationEvent(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Phase 19 — durable notification delivery outbox, attempt history, preferences
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+class NotificationDelivery(Base):
+    """Durable delivery intent for one `(notification, channel)` pair.
+
+    The row is created in the **same transaction** as the in-app notification, so a committed
+    notification can never lose its intended delivery and a rollback can never leave an orphan. It is
+    a delivery ledger entry, not a second notification: the notification itself still lives exactly
+    once in :class:`Notification`.
+
+    ``in_app`` deliveries are complete the moment the notification is committed (the notification row
+    *is* the in-app delivery); an attempt history row records that fact. ``email`` deliveries start
+    ``pending`` and are moved by the run-once worker only.
+
+    No credential, token or recipient address is ever stored here: the transport configuration lives
+    in the process environment and the address is resolved from :class:`User` at delivery time, which
+    also makes recipient substitution structurally impossible (the row binds a user id, not an
+    address).
+    """
+
+    __tablename__ = "notification_deliveries"
+    __table_args__ = (
+        UniqueConstraint("notification_id", "channel", name="uq_notification_delivery_channel"),
+        UniqueConstraint(
+            "organisation_id", "idempotency_key", name="uq_notification_delivery_idempotency"
+        ),
+        CheckConstraint(
+            "channel IN ('in_app','email')", name="ck_notification_delivery_channel"
+        ),
+        CheckConstraint(
+            "status IN ('pending','processing','delivered','retryable_failed','failed','suppressed')",
+            name="ck_notification_delivery_status",
+        ),
+        CheckConstraint("attempt_count >= 0", name="ck_notification_delivery_attempts_nonneg"),
+        CheckConstraint("max_attempts >= 0", name="ck_notification_delivery_max_attempts"),
+        CheckConstraint(
+            "template_version >= 1", name="ck_notification_delivery_template_version"
+        ),
+        Index("ix_notification_delivery_due", "status", "next_attempt_at"),
+        Index(
+            "ix_notification_delivery_org_due",
+            "organisation_id",
+            "status",
+            "next_attempt_at",
+        ),
+        Index("ix_notification_delivery_expiry", "status", "lease_expires_at"),
+        Index(
+            "ix_notification_delivery_recipient",
+            "organisation_id",
+            "recipient_user_id",
+            "channel",
+        ),
+        Index("ix_notification_delivery_notification", "notification_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    notification_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("notifications.id", ondelete="CASCADE"), nullable=False
+    )
+    recipient_user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    channel: Mapped[str] = mapped_column(String(16), nullable=False)
+    category: Mapped[str] = mapped_column(String(48), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    #: Stable key that makes enqueueing idempotent: `(organisation_id, idempotency_key)` is unique, so
+    #: replaying the same originating event cannot create a second delivery.
+    idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    #: Which versioned, reproducible template renders this delivery. Stored (not looked up later) so a
+    #: later template edit cannot change what an already-queued message says.
+    template_key: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    template_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    #: ``0`` means "use the deployment policy" (``TMU_CAT_NOTIFICATION_DELIVERY_MAX_ATTEMPTS``). An
+    #: authorised administrative retry raises this above ``attempt_count`` to grant a fresh budget
+    #: instead of resetting the immutable attempt counter.
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    lease_owner: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    #: Sanitised exception **class name only** — never a message, SMTP response or recipient address.
+    last_error_class: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    last_error_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    provider_message_id: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    suppressed_reason: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class NotificationDeliveryAttempt(Base):
+    """Immutable, append-only record of one delivery attempt.
+
+    Never updated or deleted by the application: the service only inserts. ``(delivery_id,
+    attempt_number)`` is unique, so a replayed attempt cannot be double counted. The row records the
+    sanitised outcome, never the message body, the recipient address or any transport credential.
+    """
+
+    __tablename__ = "notification_delivery_attempts"
+    __table_args__ = (
+        UniqueConstraint("delivery_id", "attempt_number", name="uq_notification_attempt_number"),
+        CheckConstraint("attempt_number >= 1", name="ck_notification_attempt_number"),
+        CheckConstraint(
+            "outcome IN ('accepted','retryable_failure','terminal_failure','suppressed')",
+            name="ck_notification_attempt_outcome",
+        ),
+        Index("ix_notification_attempt_delivery", "delivery_id"),
+        Index("ix_notification_attempt_org_created", "organisation_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    delivery_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("notification_deliveries.id", ondelete="CASCADE"), nullable=False
+    )
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    channel: Mapped[str] = mapped_column(String(16), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    error_class: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    provider_name: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    provider_message_id: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    retry_delay_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class NotificationPreference(Base):
+    """Per-user delivery preferences, organisation-scoped and applied at delivery time.
+
+    Mandatory categories (security/administrative) are *not* stored as overrides and cannot be
+    disabled: :func:`app.services.notification_service.update_preferences` refuses such a request and
+    the effective-preferences resolver ignores any legacy row that tries.
+    """
+
+    __tablename__ = "notification_preferences"
+    __table_args__ = (
+        UniqueConstraint("organisation_id", "user_id", name="uq_notification_preference_user"),
+        CheckConstraint(
+            "email_frequency IN ('immediate','daily_digest')",
+            name="ck_notification_preference_frequency",
+        ),
+        CheckConstraint(
+            "digest_window_seconds BETWEEN 900 AND 604800",
+            name="ck_notification_preference_digest_window",
+        ),
+        Index("ix_notification_preference_user", "user_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    in_app_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    email_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    #: ``{"<category>": {"in_app": bool, "email": bool}}`` — validated against the fixed catalogue.
+    category_overrides_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    email_frequency: Mapped[str] = mapped_column(String(16), nullable=False, default="immediate")
+    #: Only read for ``daily_digest``: how long a non-urgent email is held before it is batched.
+    digest_window_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=86400
+    )
+    updated_by_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class NotificationDeliveryRun(Base):
+    """One truthful row per run-once delivery invocation (worker health, never inferred)."""
+
+    __tablename__ = "notification_delivery_runs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('running','succeeded','failed')", name="ck_notification_run_status"
+        ),
+        Index("ix_notification_run_started", "started_at"),
+        Index("ix_notification_run_org_started", "organisation_id", "started_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    worker_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    mode: Mapped[str] = mapped_column(String(32), nullable=False, default="once")
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="running")
+    #: Which transport the process actually resolved — reported so "installed" is never confused with
+    #: "configured" or "invoked".
+    transport_backend: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    email_configured: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    batch_size: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    claimed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    delivered: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    suppressed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    deferred: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    retried: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    failed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    skipped: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    error_class: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class OperationalJobLock(Base):
+    """Compare-and-set lock row that keeps two operational cycles from overlapping.
+
+    ``INSERT … ON CONFLICT (lock_key) DO UPDATE … WHERE expires_at <= now RETURNING lock_key`` is a
+    single atomic statement on both SQLite and PostgreSQL 16, so it needs no broker and no advisory
+    lock peculiarities: the row is only handed out when the previous holder's lease has expired.
+    """
+
+    __tablename__ = "operational_job_locks"
+    __table_args__ = (CheckConstraint("expires_at >= acquired_at", name="ck_operational_job_lock_window"),)
+
+    lock_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner: Mapped[str] = mapped_column(String(64), nullable=False)
+    note: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    acquired_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

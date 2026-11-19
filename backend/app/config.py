@@ -281,6 +281,32 @@ class Settings(BaseSettings):
     sla_worker_retry_max_seconds: int = 3600
     sla_worker_next_interval_seconds: int = 300
 
+    # Phase 19 — enterprise notification delivery (durable outbox + run-once worker).
+    # "auto" -> "disabled" in hardening envs (fail closed) and "dev_log" elsewhere: a queueing system
+    # must never pretend it delivered mail just because a developer machine has no provider.
+    email_backend: str = "auto"  # "auto" | "disabled" | "dev_log" | "memory_test" | "smtp"
+    email_smtp_host: str = ""
+    email_smtp_port: int = 587
+    email_smtp_username: str = ""
+    email_smtp_password: str = ""  # secret: environment-only, never persisted or logged
+    email_smtp_from_address: str = ""
+    email_smtp_from_name: str = "TMU VeritasCAT"
+    email_smtp_use_tls: bool = False  # implicit TLS (SMTP_SSL, usually port 465)
+    email_smtp_use_starttls: bool = True  # explicit STARTTLS (usually port 587)
+    email_smtp_timeout_seconds: int = 10
+    # Public origin used to build the authenticated deep link inside an email. A relative path would
+    # be unusable outside the browser session, so an email with no base URL is refused rather than sent
+    # with a dead link.
+    public_app_base_url: str = ""
+    notification_delivery_batch_size: int = 100
+    notification_delivery_max_attempts: int = 5
+    notification_delivery_lease_seconds: int = 120
+    notification_delivery_retry_base_seconds: int = 60
+    notification_delivery_retry_max_seconds: int = 3600
+    notification_delivery_jitter_ratio: float = 0.25
+    notification_digest_window_seconds: int = 86400
+    operational_cycle_lock_seconds: int = 900
+
     # Reset email delivery abstraction & durable outbox ("auto" -> "dev_safe_log" in dev, "disabled" fail-closed in hardened envs)
     password_reset_delivery_backend: str = "auto"  # "auto" | "disabled" | "dev_safe_log" | "memory_test" | "smtp"
     password_reset_url_template: str = "http://localhost:5173/reset-password?token={token}"
@@ -669,6 +695,72 @@ class Settings(BaseSettings):
             return "disabled" if self.is_hardened_environment() else "dev_safe_log"
         return raw
 
+    def effective_email_backend(self) -> str:
+        """Resolve ``auto`` honestly: fail closed in hardened environments, dev sink otherwise."""
+        raw = self.email_backend.strip().lower()
+        if raw == "auto":
+            return "disabled" if self.is_hardened_environment() else "dev_log"
+        return raw
+
+    def email_link_base(self) -> str:
+        """Trimmed public origin used to build authenticated links (``""`` when unset)."""
+        return self.public_app_base_url.strip().rstrip("/")
+
+    def validate_notification_delivery_configuration(self) -> None:
+        """Reject unsafe, inverted or nonsensical Phase 19 delivery settings at startup."""
+        backend = self.email_backend.strip().lower()
+        if backend not in {"auto", "disabled", "dev_log", "memory_test", "smtp"}:
+            raise ValueError(
+                "Unsupported TMU_CAT_EMAIL_BACKEND="
+                f"{self.email_backend!r}: expected auto, disabled, dev_log, memory_test or smtp."
+            )
+        bounds: tuple[tuple[str, int, int, int], ...] = (
+            ("TMU_CAT_EMAIL_SMTP_PORT", self.email_smtp_port, 1, 65_535),
+            ("TMU_CAT_EMAIL_SMTP_TIMEOUT_SECONDS", self.email_smtp_timeout_seconds, 1, 120),
+            ("TMU_CAT_NOTIFICATION_DELIVERY_BATCH_SIZE", self.notification_delivery_batch_size, 1, 1_000),
+            ("TMU_CAT_NOTIFICATION_DELIVERY_MAX_ATTEMPTS", self.notification_delivery_max_attempts, 1, 20),
+            ("TMU_CAT_NOTIFICATION_DELIVERY_LEASE_SECONDS", self.notification_delivery_lease_seconds, 10, 86_400),
+            (
+                "TMU_CAT_NOTIFICATION_DELIVERY_RETRY_BASE_SECONDS",
+                self.notification_delivery_retry_base_seconds,
+                1,
+                3_600,
+            ),
+            (
+                "TMU_CAT_NOTIFICATION_DELIVERY_RETRY_MAX_SECONDS",
+                self.notification_delivery_retry_max_seconds,
+                1,
+                86_400,
+            ),
+            ("TMU_CAT_NOTIFICATION_DIGEST_WINDOW_SECONDS", self.notification_digest_window_seconds, 900, 604_800),
+            ("TMU_CAT_OPERATIONAL_CYCLE_LOCK_SECONDS", self.operational_cycle_lock_seconds, 30, 86_400),
+        )
+        for env_name, val, min_val, max_val in bounds:
+            if type(val) is bool or not isinstance(val, int) or val < min_val or val > max_val:
+                raise ValueError(
+                    f"Invalid {env_name}={val!r}: must be an integer between {min_val} and {max_val}."
+                )
+        if self.notification_delivery_retry_max_seconds < self.notification_delivery_retry_base_seconds:
+            raise ValueError(
+                "TMU_CAT_NOTIFICATION_DELIVERY_RETRY_MAX_SECONDS cannot be lower than "
+                "TMU_CAT_NOTIFICATION_DELIVERY_RETRY_BASE_SECONDS."
+            )
+        if not 0.0 <= float(self.notification_delivery_jitter_ratio) <= 1.0:
+            raise ValueError(
+                "TMU_CAT_NOTIFICATION_DELIVERY_JITTER_RATIO must be between 0.0 and 1.0."
+            )
+        if self.email_smtp_use_tls and self.email_smtp_use_starttls:
+            raise ValueError(
+                "TMU_CAT_EMAIL_SMTP_USE_TLS (implicit TLS) and TMU_CAT_EMAIL_SMTP_USE_STARTTLS "
+                "(explicit STARTTLS) are mutually exclusive; choose one."
+            )
+        base = self.email_link_base()
+        if base and not (base.startswith("https://") or base.startswith("http://")):
+            raise ValueError(
+                "TMU_CAT_PUBLIC_APP_BASE_URL must be an absolute http(s) origin, for example "
+                "https://cat.example.org."
+            )
+
     def validate_password_reset_configuration(self) -> None:
         """Eagerly reject unsafe, negative, inverted, or weak WP-3 password-reset settings."""
         bounds: tuple[tuple[str, int, int, int], ...] = (
@@ -1048,6 +1140,7 @@ class Settings(BaseSettings):
         self.validate_password_reset_configuration()
         self.validate_mfa_configuration()
         self.validate_delivery_attestation_configuration()
+        self.validate_notification_delivery_configuration()
         return self
 
     def validate_deployment_security(self) -> None:
@@ -1069,6 +1162,7 @@ class Settings(BaseSettings):
         self.validate_password_reset_configuration()
         self.validate_mfa_configuration()
         self.validate_delivery_attestation_configuration()
+        self.validate_notification_delivery_configuration()
 
         # Validate all configured trusted proxy CIDRs eagerly at startup in every environment.
         trusted_networks = self.parsed_trusted_proxy_networks()

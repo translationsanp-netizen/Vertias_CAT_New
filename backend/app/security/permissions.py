@@ -44,7 +44,10 @@ from app.db.models import (
 )
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode, ProcessingStage
 from app.domain.identifiers import locales_compatible
+from app.domain.notification_channels import CATEGORY_BY_KEY as NOTIFICATION_CATEGORY_BY_KEY
+from app.domain.notification_channels import category_for_kind
 from app.security.auth import ActorContext, require_roles
+from app.services.notification_outbox import enqueue_notification_deliveries
 
 ROLE_PLATFORM_ADMIN = "platform_admin"
 ROLE_ORG_ADMIN = "admin"
@@ -700,8 +703,21 @@ def emit_org_notification(
     body: str,
     link_path: str,
     allow_client_recipient: bool = False,
+    category: str | None = None,
+    idempotency_key: str | None = None,
+    allow_email: bool | None = None,
 ) -> Notification | None:
-    """Persist an in-app notification ONLY if `recipient_user_id` is an active member of `organisation_id`."""
+    """Persist an in-app notification ONLY if `recipient_user_id` is an active member of `organisation_id`.
+
+    Phase 19 adds the durable delivery ledger: the notification row, its ``in_app``/``email`` delivery
+    records and the first in-app attempt are all added to the **caller's** session, so they commit or
+    roll back as one unit with the domain change that produced them. Nothing here sends anything — the
+    email intent is queued and can only be attempted by the run-once delivery worker.
+
+    ``category`` is stored on the notification when supplied (``NULL`` means "derive it from ``kind``",
+    which is what every pre-Phase-19 row means). ``idempotency_key`` lets a caller enqueue from a
+    replayable event without creating a second delivery.
+    """
     clean_uid = (recipient_user_id or "").strip()
     if not clean_uid:
         return None
@@ -710,6 +726,13 @@ def emit_org_notification(
         return None
     if not allow_client_recipient and recipient.role == ROLE_CLIENT:
         return None
+    # Store the *resolved* category on every new row (an explicit category wins; otherwise it is the
+    # documented mapping of the legacy ``kind``). Pre-Phase-19 rows keep ``NULL`` and are resolved from
+    # ``kind`` on read, so nothing is backfilled and no historical meaning is invented.
+    explicit_category = (
+        category.strip() if category and category.strip() in NOTIFICATION_CATEGORY_BY_KEY else None
+    )
+    resolved_category = explicit_category or category_for_kind(kind)
     notif = Notification(
         organisation_id=organisation_id,
         recipient_user_id=recipient.id,
@@ -717,6 +740,18 @@ def emit_org_notification(
         title=title,
         body=body,
         link_path=link_path,
+        category=resolved_category,
     )
     session.add(notif)
+    # Flush inside the same transaction so the ledger rows can reference a real notification id; a
+    # failure here rolls the notification back with it, so no orphan delivery can ever exist.
+    session.flush()
+    enqueue_notification_deliveries(
+        session,
+        notification=notif,
+        recipient=recipient,
+        category=category,
+        idempotency_key=idempotency_key,
+        allow_email=allow_email,
+    )
     return notif

@@ -1167,6 +1167,16 @@ def evaluate_and_escalate(
     return evaluation, created
 
 
+#: Which preference category a Phase 18 trigger notification belongs to. ``warning`` and ``overdue``
+#: are distinct because an operator may reasonably want one without the other; an extension is part of
+#: the escalation ladder.
+_ESCALATION_CATEGORY_BY_TRIGGER: dict[str, str] = {
+    "warning": "sla_warning",
+    "overdue": "sla_overdue",
+    "overdue_extension": "escalation",
+}
+
+
 def _notify_escalation(
     session: Session,
     *,
@@ -1179,10 +1189,19 @@ def _notify_escalation(
     evaluation: dict[str, Any],
     now: datetime,
 ) -> str | None:
-    """One in-app notification per eligible recipient. Never contains translation content."""
+    """One in-app notification per eligible recipient. Never contains translation content.
+
+    Phase 19 supplies an explicit delivery *category* (so a user can choose ``sla_warning`` separately
+    from ``escalation``) and a stable *idempotency key* built from the same identity that makes the
+    escalation row unique. Replaying the same evaluation therefore cannot enqueue a second delivery.
+    """
     first_id: str | None = None
     state_label = evaluation.get("state") or "unknown"
-    for recipient_id in recipients:
+    category = _ESCALATION_CATEGORY_BY_TRIGGER.get(rule.trigger, "escalation")
+    # A recipient strategy can legitimately resolve the same person twice (an admin who is also the
+    # project manager). One alert per person: the delivery ledger keys on the event, so a duplicate
+    # would be rejected as a duplicate enqueue anyway, and a manager does not need two emails.
+    for recipient_id in dict.fromkeys(recipients):
         notification = emit_org_notification(
             session,
             organisation_id=instance.organisation_id,
@@ -1195,6 +1214,11 @@ def _notify_escalation(
                 "This alert notifies only; it does not change the workflow."
             ),
             link_path=f"/workflows/instances/{instance.id}",
+            category=category,
+            idempotency_key=(
+                f"escalation:{execution.id}:{event.policy_version_id}:"
+                f"{event.trigger}:{event.level}:{recipient_id}"
+            ),
         )
         if notification is not None and first_id is None:
             first_id = notification.id
@@ -1319,6 +1343,46 @@ def _escalation_or_404(
     return row
 
 
+def _notify_escalation_update(
+    session: Session,
+    *,
+    event: SlaEscalationEvent,
+    actor: ActorContext,
+    state: str,
+    note: str,
+    now: datetime,
+) -> int:
+    """Tell the escalation's original internal recipients that it changed state.
+
+    Only the recipients recorded on the escalation are notified (they were resolved from the pinned
+    policy version and are internal members by construction), never the acting manager, and never a
+    client. The idempotency key includes the new state, so acknowledging twice cannot enqueue twice.
+    """
+    notified = 0
+    for recipient_id in event.recipients_json or []:
+        if str(recipient_id) == actor.user_id:
+            continue
+        notification = emit_org_notification(
+            session,
+            organisation_id=event.organisation_id,
+            recipient_user_id=str(recipient_id),
+            kind="sla_escalation_update",
+            title=f"Escalation {state}: level {event.level} ({event.severity})",
+            body=(
+                f"The escalation for stage '{event.stage_key}' is now {state}."
+                + (f" Note: {note.strip()[:200]}" if note.strip() else "")
+            ),
+            link_path=f"/workflows/instances/{event.instance_id}",
+            category="escalation_update",
+            idempotency_key=(
+                f"escalation-update:{event.id}:{state}:{recipient_id}"
+            ),
+        )
+        if notification is not None:
+            notified += 1
+    return notified
+
+
 def acknowledge_escalation(
     session: Session,
     *,
@@ -1352,6 +1416,14 @@ def acknowledge_escalation(
             entity_id=row.id,
             summary=f"Escalation level {row.level} acknowledged for stage '{row.stage_key}'.",
             metadata={"note": row.acknowledgement_note, "trigger": row.trigger},
+        )
+        _notify_escalation_update(
+            session,
+            event=row,
+            actor=actor,
+            state="acknowledged",
+            note=row.acknowledgement_note,
+            now=now,
         )
         session.commit()
     return _escalation_payload(row, projects={}, names={})
@@ -1387,6 +1459,14 @@ def resolve_escalation(
         entity_id=row.id,
         summary=f"Escalation level {row.level} resolved for stage '{row.stage_key}'.",
         metadata={"note": row.resolution_note, "trigger": row.trigger},
+    )
+    _notify_escalation_update(
+        session,
+        event=row,
+        actor=actor,
+        state="resolved",
+        note=row.resolution_note,
+        now=now,
     )
     session.commit()
     return _escalation_payload(row, projects={}, names={})

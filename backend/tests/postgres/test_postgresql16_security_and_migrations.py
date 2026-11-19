@@ -1,6 +1,6 @@
 """Live PostgreSQL 16 Security, Authorization, Transaction, and Migration Suite (P0-A §6).
 
-Executes real SQL queries, Alembic migrations (`0001..0031`, head `0031_sla_automation`),
+Executes real SQL queries, Alembic migrations (`0001..0032`, head `0032_notification_delivery`),
 PostgreSQL CHECK / FK constraints, `SELECT ... FOR UPDATE` row-locking / rollback semantics,
 RBAC enforcement, correlated `EXISTS` assignment-isolation subqueries, cross-tenant FK /
 notification scoping, and `review-action` watermark invalidation + delivery immutability
@@ -164,12 +164,12 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     pg16_admin_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify Alembic 0001..0031 (head `0031_sla_automation`) upgrade -> downgrade
+    """Verify Alembic 0001..0032 (head `0032_notification_delivery`) upgrade -> downgrade
     base -> upgrade head and native PG16 constraints."""
     pg_url = _create_isolated_pg_database(pg16_admin_url, "p0a_mig")
     cfg = _alembic_cfg(pg_url, monkeypatch)
 
-    # 1. Forward upgrade base -> head (0031_sla_automation)
+    # 1. Forward upgrade base -> head (0032_notification_delivery)
     command.upgrade(cfg, "head")
 
     engine = create_engine(pg_url, future=True)
@@ -180,10 +180,18 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0031_sla_automation"
+            assert rev == "0032_notification_delivery"
 
             tables = set(inspect(conn).get_table_names())
-            assert len(tables - {"alembic_version"}) == 65
+            # 65 tables at 0031 plus the five Phase 19 delivery tables.
+            assert len(tables - {"alembic_version"}) == 70
+            assert {
+                "notification_deliveries",
+                "notification_delivery_attempts",
+                "notification_preferences",
+                "notification_delivery_runs",
+                "operational_job_locks",
+            }.issubset(tables)
             assert {
                 "organisations",
                 "users",
@@ -272,8 +280,8 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0031_sla_automation"
-            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 65
+            assert rev2 == "0032_notification_delivery"
+            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 70
     finally:
         engine3.dispose()
 
@@ -3356,6 +3364,17 @@ def test_pg16_migration_0013_multiformat_constraints_and_native_pipeline(
                 db.commit()
             assert "ck_deliveries_format" in str(exc_deliv.value)
             db.rollback()
+
+        # Phase 19 adds a *later* fail-closed guard: once real delivery history exists, the schema
+        # cannot be walked back past 0032 at all, because the ledger is the evidence of what was sent.
+        # Prove that guard here, then archive the delivery rows explicitly (exactly what the operator
+        # message instructs) so the pre-existing 0013 guard can still be exercised below.
+        with pytest.raises(RuntimeError, match="Refusing to downgrade migration 0032_notification_delivery"):
+            command.downgrade(cfg, "0031_sla_automation")
+        with Session(app.state.db_manager.engine) as db:
+            db.execute(text("DELETE FROM notification_delivery_attempts"))
+            db.execute(text("DELETE FROM notification_deliveries"))
+            db.commit()
 
         # Verify PostgreSQL 16 migration 0013 downgrade fails closed and never rewrites history to docx
         with pytest.raises(RuntimeError, match="Refusing to downgrade migration 0013_multiformat_document_pipeline"):
