@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Database,
   FolderKanban,
+  GitBranch,
   LayoutDashboard,
   LogOut,
   PackageCheck,
@@ -149,7 +150,10 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
               : []),
             { label: "Projects", path: "/projects", icon: FolderKanban },
             ...(canAccessAdmin
-              ? [{ label: "Deliveries", path: "/deliveries", icon: PackageCheck }]
+              ? [
+                  { label: "Workflows", path: "/workflows", icon: GitBranch },
+                  { label: "Deliveries", path: "/deliveries", icon: PackageCheck },
+                ]
               : []),
           ],
         },
