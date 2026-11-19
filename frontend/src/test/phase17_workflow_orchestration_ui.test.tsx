@@ -793,3 +793,151 @@ describe("Phase 17 workflow instance progression", () => {
     expect(screen.getByText("Availability changed")).toBeInTheDocument();
   });
 });
+
+describe("Phase 17 review corrections: guarded assignment and gate-preserving skip", () => {
+  it("submits the revision it loaded when changing an assignment", async () => {
+    const user = userEvent.setup();
+    const assignmentBodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/history")) return jsonResponse(historyPayload);
+      if (url.includes("/assignment") && init?.method === "POST") {
+        assignmentBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return jsonResponse(instancePayload({ revision: 4 }));
+      }
+      if (url.includes("/eligible-assignees")) {
+        return jsonResponse({
+          items: [{ id: "u-tr", display_name: "Tara Translator", role: "translator" }],
+        });
+      }
+      if (url.includes("/api/v1/workflows/instances/inst-1")) {
+        return jsonResponse(instancePayload());
+      }
+      return jsonResponse({}, 404);
+    }) as unknown as typeof fetch;
+
+    render(
+      <RouterProvider>
+        <WorkflowInstanceView instanceId="inst-1" currentRole="pm" />
+      </RouterProvider>
+    );
+    await screen.findByText("Charter translation");
+
+    await user.selectOptions(screen.getByLabelText("Assignee"), "u-tr");
+    await user.type(screen.getByLabelText(/Reason \(required/), "Availability changed");
+    await user.click(screen.getByRole("button", { name: /Update assignment/i }));
+
+    await waitFor(() => expect(assignmentBodies.length).toBe(1));
+    // The revision the operator was looking at is sent, so the server can refuse a stale write.
+    expect(assignmentBodies[0]).toMatchObject({
+      assignee_id: "u-tr",
+      expected_revision: 3,
+      reason: "Availability changed",
+    });
+    expect(await screen.findByText("Assignment updated.")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText("Revision 4")).toBeInTheDocument());
+  });
+
+  it("reports a stale assignment as a concurrency conflict and writes nothing client-side", async () => {
+    const user = userEvent.setup();
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/history")) return jsonResponse(historyPayload);
+      if (url.includes("/assignment") && init?.method === "POST") {
+        return errorResponse(
+          409,
+          "WORKFLOW_CONCURRENCY_CONFLICT",
+          "This workflow was changed by someone else while you were acting on it.",
+          { expected_revision: 3, current_revision: 4 }
+        );
+      }
+      if (url.includes("/eligible-assignees")) {
+        return jsonResponse({
+          items: [{ id: "u-tr", display_name: "Tara Translator", role: "translator" }],
+        });
+      }
+      if (url.includes("/api/v1/workflows/instances/inst-1")) {
+        return jsonResponse(instancePayload());
+      }
+      return jsonResponse({}, 404);
+    }) as unknown as typeof fetch;
+
+    render(
+      <RouterProvider>
+        <WorkflowInstanceView instanceId="inst-1" currentRole="pm" />
+      </RouterProvider>
+    );
+    await screen.findByText("Charter translation");
+
+    await user.type(screen.getByLabelText(/Reason \(required/), "Availability changed");
+    await user.click(screen.getByRole("button", { name: /Update assignment/i }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("changed by someone else");
+    expect(
+      within(alert).getByRole("button", { name: /Load the latest state/i })
+    ).toBeInTheDocument();
+    // The stale view is not optimistically updated to pretend the write landed.
+    expect(screen.getByText("Revision 3")).toBeInTheDocument();
+  });
+
+  it("does not offer a skip that would bypass unmet completion evidence", async () => {
+    const base = instancePayload();
+    const skippable = instancePayload({
+      current_stage: {
+        ...base.current_stage,
+        allow_skip: true,
+        completion_criteria: "all_segments_reviewed",
+      },
+      completion_gate: {
+        criterion: "all_segments_reviewed",
+        satisfied: false,
+        reasons: ["3 of 12 segment(s) are not reviewed yet."],
+        evidence: { total_segments: 12, reviewed_segments: 9 },
+      },
+    });
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/history")) return jsonResponse(historyPayload);
+      if (url.includes("/eligible-assignees")) return jsonResponse({ items: [] });
+      if (url.includes("/api/v1/workflows/instances/inst-1")) return jsonResponse(skippable);
+      return jsonResponse({}, 404);
+    }) as unknown as typeof fetch;
+
+    render(
+      <RouterProvider>
+        <WorkflowInstanceView instanceId="inst-1" currentRole="pm" />
+      </RouterProvider>
+    );
+    await screen.findByText("Charter translation");
+
+    const skip = screen.getByRole("button", { name: /Skip stage/i });
+    expect(skip).toBeDisabled();
+    expect(skip.getAttribute("title") || "").toMatch(/completion evidence is unmet/i);
+
+    // Legitimate skips stay available: once the evidence is satisfied the button is offered again.
+    cleanup();
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/history")) return jsonResponse(historyPayload);
+      if (url.includes("/eligible-assignees")) return jsonResponse({ items: [] });
+      if (url.includes("/api/v1/workflows/instances/inst-1")) {
+        return jsonResponse({
+          ...skippable,
+          completion_gate: { ...skippable.completion_gate, satisfied: true, reasons: [] },
+        });
+      }
+      return jsonResponse({}, 404);
+    }) as unknown as typeof fetch;
+
+    render(
+      <RouterProvider>
+        <WorkflowInstanceView instanceId="inst-1" currentRole="pm" />
+      </RouterProvider>
+    );
+    await screen.findByText("Charter translation");
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Skip stage/i })).toBeEnabled()
+    );
+  });
+});

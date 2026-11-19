@@ -19,11 +19,14 @@ from app.domain.workflow_definition import (
     CRITERION_LABELS,
     CRITERION_MANUAL,
     CRITERION_NO_BLOCKING_QA,
+    EVIDENCE_COMPLETION_CRITERIA,
     EXECUTION_STATUSES,
     INSTANCE_STATUSES,
     LIVE_INSTANCE_STATUSES,
     MAX_STAGES,
+    PROTECTED_STAGE_TYPES,
     REVIEW_LIKE_STAGE_TYPES,
+    SKIPPABLE_STAGE_TYPES,
     SLA_MET,
     SLA_MISSED,
     SLA_NOT_APPLICABLE,
@@ -191,6 +194,83 @@ def test_skippable_stage_requires_an_authorized_role() -> None:
             ),
         ]
     )
+
+
+def test_authoritative_control_stages_are_never_skippable() -> None:
+    """A skip is a process shortcut; it must never be able to stand in for a control.
+
+    Review, QA and approval are the platform's independent-review, QA and approval gates. Allowing a
+    definition to mark one skippable would let an "authorized" operator bypass exactly the control the
+    gate exists to provide, so publication refuses it.
+    """
+    assert PROTECTED_STAGE_TYPES == {"review", "qa", "approval"}
+    assert SKIPPABLE_STAGE_TYPES == {"preparation", "translation", "handover", "custom"}
+    assert PROTECTED_STAGE_TYPES | SKIPPABLE_STAGE_TYPES == STAGE_TYPES
+    assert not (PROTECTED_STAGE_TYPES & SKIPPABLE_STAGE_TYPES)
+
+    for stage_type in sorted(PROTECTED_STAGE_TYPES):
+        with pytest.raises(WorkflowDefinitionError) as exc:
+            validate_definition(
+                [
+                    _stage(
+                        stage_key="prep",
+                        display_name="Prep",
+                        stage_type="preparation",
+                        sequence=1,
+                    ),
+                    _stage(
+                        stage_key="control",
+                        display_name="Control",
+                        stage_type=stage_type,
+                        sequence=2,
+                        responsible_roles=("reviewer", "pm"),
+                        predecessor_keys=("prep",),
+                        allow_skip=True,
+                        skip_authorized_roles=("admin",),
+                    ),
+                ]
+            )
+        assert any("authoritative control" in problem for problem in exc.value.problems), (
+            stage_type,
+            exc.value.problems,
+        )
+
+    # An ordinary (non-control) stage may still be skippable. The first stage never may be, because
+    # nothing would have run, so each definition starts with an unskippable preparation stage.
+    for stage_type in sorted(SKIPPABLE_STAGE_TYPES):
+        validate_definition(
+            [
+                _stage(
+                    stage_key="prep",
+                    display_name="Prep",
+                    stage_type="preparation",
+                    sequence=1,
+                    responsible_roles=("pm",),
+                ),
+                _stage(
+                    stage_key="optional_step",
+                    display_name="Optional step",
+                    stage_type=stage_type,
+                    sequence=2,
+                    responsible_roles=("pm",),
+                    predecessor_keys=("prep",),
+                    allow_skip=True,
+                    skip_authorized_roles=("pm",),
+                ),
+            ]
+        )
+
+
+def test_evidence_completion_criteria_are_the_gated_ones() -> None:
+    """Exactly the criteria that read another subsystem's gate are "evidence" criteria."""
+    assert EVIDENCE_COMPLETION_CRITERIA == {
+        "all_segments_translated",
+        "all_segments_reviewed",
+        "no_blocking_qa",
+        "documents_approved",
+        "delivery_released",
+    }
+    assert CRITERION_MANUAL not in EVIDENCE_COMPLETION_CRITERIA
 
 
 # ── Validation: rejections ──────────────────────────────────────────────────
