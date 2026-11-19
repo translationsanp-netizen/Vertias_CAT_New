@@ -114,3 +114,35 @@ Each decision below records context, alternatives evaluated, evidence from *The 
   2. Guarantee **100% byte-for-byte identity** on zero-change exports across all 7 formats, de-alias `sharedStrings.xml` per cell `(sheet, cell_ref)` while preserving `<f>` formulas untouched in `.xlsx`, coalesce shattered proofing runs while preserving `<p:sldIdLst>` slide order and media in `.pptx`, preserve `<script>`/`<style>`/`translate="no"` and reconstruct inline + attribute translations via `inline_uid` in `.html`/`.xml`, perform exact line-offset surgery preserving fenced code blocks byte-for-byte in `.md`, and preserve key order, primitive types, indentation, ARB `@meta`, and UTF-8 BOM in `.json`.
   3. Apply format-native RTL metadata (`<sheetView rightToLeft="1">` in `.xlsx`, `<a:pPr rtl="1">` in `.pptx`, `lang`/`dir="rtl"` in `.html`, `xml:lang` in `.xml`, and `@@locale` in `.json`) when exporting to RTL target locales (`fa-AF`, `prs-AF`, `ps-AF`, `ar`).
   4. Extend `processing_jobs.ck_jobs_type` and `export_deliveries.ck_deliveries_format` via reversible Alembic migration `0013_multiformat_document_pipeline` verified on both SQLite and PostgreSQL 16.2.
+
+---
+
+## ADR-012: Workflow configuration is versioned data, and workflow state never writes another subsystem's state
+
+- **Status:** Accepted (`2026-11-27`, Migration `0030_workflow_orchestration`)
+- **Context:** Phase 17 required configurable production processes without inventing a second
+  assignment/approval/notification/audit/lifecycle system. Two temptations were rejected: (a) storing
+  stages in `projects.status`, which is a six-value lifecycle enum written by project management, and
+  (b) letting a workflow stage advance `source_file_versions.workflow_status` or mint approvals, which
+  would make two writers of the review/QA/delivery gates.
+- **Decision:**
+  1. A process is **data**: an org-scoped template with immutable published versions (canonical JSON +
+     SHA-256), never executable code. Publishing validates the whole definition and lists every problem.
+  2. Execution is a separate, additive set of tables that *reads* the existing approval/QA/delivery
+     evidence as a completion criterion and refuses to complete a stage when it is missing. It never
+     writes `source_file_versions`, `document_review_decisions`, `qa_findings` or `delivery_packages`.
+  3. Assignment reuses `validate_org_user_assignment`; notifications and audit reuse the existing
+     services; document lifecycle stays owned by the review/QA/delivery code paths.
+  4. Every mutation is optimistic-concurrency guarded (`revision`), and one live instance per project is
+     enforced by a partial unique index valid on both SQLite and PostgreSQL 16.
+  5. Reassignment, return, skip, pause, block, cancel and both administrator overrides require a written
+     reason and produce a typed transition plus an audit event.
+- **Alternatives considered:** (1) *Add stage columns to `projects`* — rejected: cannot express
+  per-project ordered stages, versions, attempts or rework edges, and would couple project management to
+  workflow semantics. (2) *A generic JSON "state machine" table with a background worker for SLAs* —
+  rejected for this phase: no scheduler/broker may be added, so nothing could be honestly claimed as
+  automated; SLA state is computed on read instead. (3) *Business-calendar SLA arithmetic* — rejected:
+  unsupportable without per-tenant calendars that do not exist.
+- **Consequences:** historical runs remain reproducible (digest-pinned versions), the review/QA/delivery
+  gates stay authoritative, and the migration is purely additive with a downgrade that fails closed
+  rather than destroying workflow history.
