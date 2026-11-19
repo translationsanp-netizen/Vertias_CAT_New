@@ -227,8 +227,9 @@ The worker runs without a user session, so it must never become a privilege-esca
 
 ## 13. Consequences
 
-* One new domain module, one migration, five service modules (calendar, escalation policy, SLA
-  evaluation, SLA worker, recalculation), one router, one CLI, plus frontend surfaces.
+* Two new domain modules (`business_time`, `escalation_policy`), one migration, three new service
+  modules (`calendar_service`, `sla_service` — evaluation, escalation, recalculation and history —
+  and `sla_worker`), one router, one run-once CLI, plus the frontend consoles.
 * Phase 17's SLA numbers remain reproducible for every existing execution, and the tests assert the
   equivalence explicitly rather than assuming it.
 * The honest operational story ("alerts need a scheduled invocation; the platform does not provide
