@@ -5,17 +5,17 @@
 #
 # The chain is asserted against the *expected head revision* so a stale step name or a
 # migration that silently stops short can never be reported as verified. The live
-# PostgreSQL 16 equivalent (including the 0020/0021/0022/0023/0024/0025/0026/0027/0028 downgrade guards) is
+# PostgreSQL 16 equivalent (including the 0020/0021/0022/0023/0024/0025/0026/0027/0028/0029/0030 downgrade guards) is
 # `backend/tests/postgres/test_postgresql16_security_and_migrations.py`, which the
-# "PostgreSQL 16 migration chain (0001 -> 0029_delivery_attestation)" CI step runs and
+# "PostgreSQL 16 migration chain (0001 -> 0030_workflow_orchestration)" CI step runs and
 # `scripts/verify_pg16_migrations.py` re-checks from its JUnit report (that checker requires
-# the 0020/0021/0022/0023/0024/0025/0026/0027/0028 migration tests to be present, executed and passing).
-# Head here is 0029_delivery_attestation (Ed25519 signed delivery evidence; 0029 adds an
-# artifact kind and a nullable FK, no table).
+# the 0020/0021/0022/0023/0024/0025/0026/0027/0028/0029/0030 migration tests to be present, executed and passing).
+# Head here is 0030_workflow_orchestration (Phase 17 workflow templates, executions, transitions,
+# assignment history and SLA policies; 0030 adds eight tables and modifies none).
 # ==============================================================================
 set -euo pipefail
 
-EXPECTED_HEAD="${EXPECTED_HEAD:-0029_delivery_attestation}"
+EXPECTED_HEAD="${EXPECTED_HEAD:-0030_workflow_orchestration}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_MIG_DIR="$(mktemp -d -t tmu-cat-mig-check-XXXXXX)"
