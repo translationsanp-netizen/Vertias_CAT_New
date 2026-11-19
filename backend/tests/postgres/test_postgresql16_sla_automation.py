@@ -10,6 +10,8 @@ What only a real PostgreSQL 16 server can prove (and SQLite cannot):
   tenant-scoped uniqueness of calendar and policy keys);
 * two workers claiming concurrently are disjoint — ``SELECT … FOR UPDATE SKIP LOCKED`` — so the same
   stage attempt is never evaluated twice in parallel;
+* two workers *discovering* concurrently race on the same new stages without failing, produce exactly
+  one lease per attempt, and report truthful discovery counts (conflict-safe insert + RETURNING);
 * a concurrent duplicate escalation insert loses the race on the unique constraint and becomes a
   no-op instead of a second alert;
 * cross-tenant rows are unreachable through the service layer even on PostgreSQL.
@@ -683,3 +685,116 @@ def test_pg16_tenant_isolation_of_calendars_and_escalations(pg_env: dict[str, An
         # …and the listing is empty for that tenant, because every query is org-scoped.
         listing = calendar_service.list_calendars(session, actor=actor)
         assert listing["pagination"]["total"] == 0
+
+
+def test_pg16_concurrent_discovery_creates_exactly_one_lease_per_stage(
+    pg_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two discovery workers racing for the same new stages: one lease each, no failed run.
+
+    This is the PostgreSQL 16 evidence for the review's P2-D: the old ``SELECT``-then-``INSERT`` check
+    would raise ``IntegrityError`` for the losing runner and abort its whole pass. The conflict-safe
+    insert makes the loser's write a silent no-op and keeps both discovery counts truthful.
+    """
+    targets = [
+        _live_execution(pg_env, name=f"Discovery race {index} {uuid.uuid4().hex[:6]}")
+        for index in range(3)
+    ]
+    target_ids = [item["execution_id"] for item in targets]
+    now = datetime.now(UTC)
+
+    # Start from "nothing discovered yet" for these attempts.
+    with Session(pg_env["engine"]) as session:
+        session.execute(
+            text("DELETE FROM sla_evaluation_leases WHERE stage_execution_id = ANY(:ids)"),
+            {"ids": target_ids},
+        )
+        session.commit()
+        before = session.execute(
+            text("SELECT count(*) FROM sla_evaluation_leases WHERE organisation_id = :org"),
+            {"org": pg_env["org_id"]},
+        ).scalar_one()
+
+    created: dict[str, int] = {}
+    errors: list[Exception] = []
+    barrier = threading.Barrier(2)
+
+    def _discover(worker: str) -> None:
+        try:
+            with Session(pg_env["engine"]) as session:
+                barrier.wait(timeout=20)
+                created[worker] = sla_worker.discover_leases(
+                    session, organisation_id=pg_env["org_id"], limit=50, now=now
+                )
+                session.commit()
+        except Exception as exc:  # noqa: BLE001 - surfaced through the assertion below
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=_discover, args=(f"disc-{index}",)) for index in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+
+    assert not errors, errors
+    assert set(created) == {"disc-0", "disc-1"}, created
+    assert all(isinstance(count, int) and count >= 0 for count in created.values()), created
+
+    with Session(pg_env["engine"]) as session:
+        after = session.execute(
+            text("SELECT count(*) FROM sla_evaluation_leases WHERE organisation_id = :org"),
+            {"org": pg_env["org_id"]},
+        ).scalar_one()
+        duplicates = session.execute(
+            text(
+                "SELECT stage_execution_id, count(*) FROM sla_evaluation_leases "
+                "GROUP BY stage_execution_id HAVING count(*) > 1"
+            )
+        ).all()
+        per_target = {
+            execution_id: session.execute(
+                text(
+                    "SELECT count(*) FROM sla_evaluation_leases "
+                    "WHERE stage_execution_id = :execution"
+                ),
+                {"execution": execution_id},
+            ).scalar_one()
+            for execution_id in target_ids
+        }
+    # Exactly one lease per stage attempt across the whole table, whoever won the race.
+    assert duplicates == [], duplicates
+    assert per_target == {execution_id: 1 for execution_id in target_ids}
+    # Both counts are truthful: together they account for every row actually created.
+    assert sum(created.values()) == after - before, (created, before, after)
+
+    # Deterministic replay of the losing side: a worker holding a stale candidate list must no-op.
+    stale = list(target_ids)
+    original_query = sla_worker._live_stage_query
+
+    def _stale_query(organisation_id: str | None, *, limit: int):
+        from app.db.models import WorkflowStageExecution
+
+        return original_query(organisation_id, limit=limit).where(
+            WorkflowStageExecution.id.in_(stale)
+        )
+
+    monkeypatch.setattr(sla_worker, "_live_stage_query", _stale_query)
+    with Session(pg_env["engine"]) as session:
+        replayed = sla_worker.discover_leases(
+            session, organisation_id=pg_env["org_id"], limit=50, now=now
+        )
+        session.commit()
+    assert replayed == 0
+    with Session(pg_env["engine"]) as session:
+        assert (
+            session.execute(
+                text(
+                    "SELECT count(*) FROM sla_evaluation_leases s "
+                    "WHERE s.stage_execution_id = ANY(:ids)"
+                ),
+                {"ids": target_ids},
+            ).scalar_one()
+            == len(target_ids)
+        )

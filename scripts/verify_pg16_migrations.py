@@ -31,6 +31,7 @@ DEFAULT_REQUIRED = (
     "test_pg16_migration_0031_upgrade_downgrade_and_fail_closed_guard",
     "test_pg16_database_constraints_reject_duplicate_identity_and_bad_state",
     "test_pg16_concurrent_workers_are_disjoint_and_never_double_escalate",
+    "test_pg16_concurrent_discovery_creates_exactly_one_lease_per_stage",
     "test_pg16_tenant_isolation_of_calendars_and_escalations",
 )
 
