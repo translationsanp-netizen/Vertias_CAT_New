@@ -321,3 +321,108 @@ class ProjectMtConfigRequest(BaseModel):
     model_id: str | None = Field(default=None, max_length=128)
     enabled: bool = True
 
+
+
+# ── Phase 17: enterprise workflow orchestration ─────────────────────────────
+
+
+class WorkflowStageDefinitionPayload(BaseModel):
+    """One stage of a workflow template. Mirrors `app.domain.workflow_definition.StageDefinition`."""
+
+    stage_key: str = Field(min_length=1, max_length=64)
+    display_name: str = Field(min_length=1, max_length=120)
+    stage_type: str = Field(default="custom", max_length=24)
+    sequence: int = Field(default=1, ge=1, le=50)
+    responsible_roles: list[str] = Field(default_factory=list, max_length=8)
+    predecessor_keys: list[str] = Field(default_factory=list, max_length=50)
+    completion_criteria: str = Field(default="manual", max_length=32)
+    is_mandatory: bool = True
+    allow_skip: bool = False
+    skip_authorized_roles: list[str] = Field(default_factory=list, max_length=8)
+    sla_target_minutes: int | None = Field(default=None, ge=1, le=525_600)
+    sla_warning_pct: int = Field(default=75, ge=1, le=99)
+    rework_target_key: str | None = Field(default=None, max_length=64)
+    instructions: str = Field(default="", max_length=2000)
+
+
+class WorkflowTemplateCreateRequest(BaseModel):
+    template_key: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=4000)
+    is_default: bool = False
+    stages: list[WorkflowStageDefinitionPayload] | None = None
+    use_starter_template: bool = False
+    change_note: str = Field(default="", max_length=2000)
+    publish: bool = False
+
+
+class WorkflowTemplateUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=4000)
+    is_default: bool | None = None
+
+
+class WorkflowTemplateStateRequest(BaseModel):
+    archived: bool
+    reason: str = Field(default="", max_length=1000)
+
+
+class WorkflowTemplateDuplicateRequest(BaseModel):
+    template_key: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=120)
+
+
+class WorkflowVersionCreateRequest(BaseModel):
+    stages: list[WorkflowStageDefinitionPayload] | None = None
+    change_note: str = Field(default="", max_length=2000)
+    clone_from_version_id: str | None = Field(default=None, max_length=36)
+    publish: bool = False
+
+
+class WorkflowVersionUpdateRequest(BaseModel):
+    stages: list[WorkflowStageDefinitionPayload] | None = None
+    change_note: str | None = Field(default=None, max_length=2000)
+
+
+class WorkflowPublishRequest(BaseModel):
+    change_note: str = Field(default="", max_length=2000)
+
+
+class WorkflowProjectConfigRequest(BaseModel):
+    template_version_id: str = Field(min_length=36, max_length=36)
+    start: bool = True
+    reason: str = Field(default="", max_length=2000)
+
+
+class WorkflowTransitionRequest(BaseModel):
+    action: str = Field(min_length=3, max_length=24)
+    expected_revision: int = Field(ge=1)
+    reason: str = Field(default="", max_length=2000)
+    target_stage_key: str | None = Field(default=None, max_length=64)
+    override_separation_of_duties: bool = False
+    override_reason: str | None = Field(default=None, max_length=2000)
+    due_at: str | None = Field(default=None, max_length=64)
+
+
+class WorkflowAssignmentRequest(BaseModel):
+    assignee_id: str | None = Field(default=None, max_length=36)
+    stage_key: str | None = Field(default=None, max_length=64)
+    reason: str = Field(default="", max_length=2000)
+    expected_revision: int | None = Field(default=None, ge=1)
+    override_separation_of_duties: bool = False
+
+
+class WorkflowSlaPolicyCreateRequest(BaseModel):
+    policy_key: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=120)
+    target_minutes: int = Field(ge=1, le=525_600)
+    warning_threshold_pct: int = Field(default=75, ge=1, le=99)
+    description: str = Field(default="", max_length=2000)
+
+
+class WorkflowSlaPolicyUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    target_minutes: int | None = Field(default=None, ge=1, le=525_600)
+    warning_threshold_pct: int | None = Field(default=None, ge=1, le=99)
+    description: str | None = Field(default=None, max_length=2000)
+    is_active: bool | None = None
