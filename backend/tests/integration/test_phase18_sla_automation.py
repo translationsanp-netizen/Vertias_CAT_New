@@ -1817,3 +1817,152 @@ def test_worker_never_escalates_for_time_that_is_paused(
     assert escalations == []
     assert notifications == []
     assert lease is not None and lease.last_sla_state in {"warning", "on_track"}
+
+
+# ── Lease discovery: starvation and concurrency (P1-C / P2-D) ────────────────
+
+
+def _live_lease_count(env: dict[str, Any], organisation_id: str) -> int:
+    with Session(env["engine"]) as session:
+        return int(
+            session.scalar(
+                select(func.count())
+                .select_from(SlaEvaluationLease)
+                .where(SlaEvaluationLease.organisation_id == organisation_id)
+            )
+            or 0
+        )
+
+
+def _start_many_business_stages(env: dict[str, Any], count: int) -> list[str]:
+    """Create `count` independent live stages, all monitorable by the worker."""
+    client, admin, settings = env["client"], env["admin"], env["settings"]
+    _clear_org_default_calendar(env["engine"], env["org_ids"]["pm@tmu.local"])
+    created = _create_calendar(
+        client, admin, definition=_calendar_definition(), key=f"batch-{uuid.uuid4().hex[:6]}"
+    )
+    execution_ids: list[str] = []
+    for index in range(count):
+        template_id, version = _template(
+            client, admin, stages=[_stage("preparation", 1, sla_minutes=600)]
+        )
+        client.post(
+            f"/api/v1/sla/calendars/{created['calendar']['id']}/assignments",
+            headers=admin,
+            json={"template_id": template_id, "reason": "Batch discovery test"},
+        )
+        project_id = _project(client, settings, env["pm"], f"Batch discovery {index}")
+        started = _start(client, env["pm"], project_id, version)
+        instance_id = started["instance"]["id"] if "instance" in started else started["id"]
+        execution_ids.append(_active_execution(client, env["pm"], instance_id)["id"])
+    return execution_ids
+
+
+def test_discovery_covers_more_stages_than_the_batch_size(env: dict[str, Any]) -> None:
+    """Five live stages with a batch size of two: three runs must discover every one of them."""
+    org_id = env["org_ids"]["pm@tmu.local"]
+    execution_ids = _start_many_business_stages(env, 5)
+    baseline = _live_lease_count(env, org_id)
+
+    discovered: list[int] = []
+    moment = datetime.now(UTC)
+    for index in range(4):
+        moment = moment + timedelta(seconds=30)
+        summary = _run_worker(
+            env, now=moment, organisation_id=org_id, batch_size=2
+        )
+        assert summary["status"] == "succeeded"
+        discovered.append(summary["discovered"])
+
+    # Every stage owns exactly one lease, and no run discovered more than the batch size.
+    assert _live_lease_count(env, org_id) - baseline == len(execution_ids)
+    assert sum(discovered) == len(execution_ids)
+    assert all(count <= 2 for count in discovered), discovered
+    # The first three runs made progress; the fourth had nothing left to discover (idempotent).
+    assert discovered[:3] == [2, 2, 1]
+    assert discovered[3] == 0
+
+    with Session(env["engine"]) as session:
+        for execution_id in execution_ids:
+            leases = session.scalars(
+                select(SlaEvaluationLease).where(
+                    SlaEvaluationLease.stage_execution_id == execution_id
+                )
+            ).all()
+            assert len(leases) == 1, execution_id
+
+
+def test_concurrent_discovery_of_the_same_stage_creates_one_lease(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two discovery workers that both selected the same new stage must not fail the run.
+
+    The second call is given the *stale* candidate list the first call saw — exactly what happens when
+    two processes read before either writes — and must report zero discoveries instead of raising.
+    """
+    org_id = env["org_ids"]["pm@tmu.local"]
+    execution_ids = _start_many_business_stages(env, 3)
+    baseline = _live_lease_count(env, org_id)
+    moment = datetime.now(UTC)
+
+    with env["session_factory"]() as first_worker:
+        seen = sla_worker._live_stage_query(org_id, limit=10).limit(10)
+        stale_rows = list(first_worker.scalars(seen).all())
+        assert {row.id for row in stale_rows} >= set(execution_ids)
+        created_first = sla_worker.discover_leases(
+            first_worker, organisation_id=org_id, limit=10, now=moment
+        )
+        first_worker.commit()
+
+    def _stale_query(organisation_id: str | None, *, limit: int):
+        return select(WorkflowStageExecution).where(
+            WorkflowStageExecution.id.in_([row.id for row in stale_rows])
+        )
+
+    monkeypatch.setattr(sla_worker, "_live_stage_query", _stale_query)
+    with env["session_factory"]() as second_worker:
+        created_second = sla_worker.discover_leases(
+            second_worker, organisation_id=org_id, limit=10, now=moment
+        )
+        second_worker.commit()
+
+    assert created_first >= len(execution_ids)
+    assert created_second == 0  # every insert hit the unique key and was a no-op
+    assert _live_lease_count(env, org_id) - baseline == created_first
+    with Session(env["engine"]) as session:
+        for execution_id in execution_ids:
+            assert (
+                session.scalar(
+                    select(func.count())
+                    .select_from(SlaEvaluationLease)
+                    .where(SlaEvaluationLease.stage_execution_id == execution_id)
+                )
+                == 1
+            )
+
+
+def test_closed_and_failed_leases_are_never_rediscovered(env: dict[str, Any]) -> None:
+    """A closed or terminally failed lease is still a lease: no second row, no re-monitoring."""
+    org_id = env["org_ids"]["pm@tmu.local"]
+    execution_ids = _start_many_business_stages(env, 2)
+    moment = datetime.now(UTC)
+    _run_worker(env, now=moment, organisation_id=org_id, batch_size=10)
+
+    with Session(env["engine"]) as session:
+        for execution_id in execution_ids:
+            lease = session.scalar(
+                select(SlaEvaluationLease).where(
+                    SlaEvaluationLease.stage_execution_id == execution_id
+                )
+            )
+            assert lease is not None
+            lease.status = "closed"
+            lease.terminal_reason = "test_closed"
+            lease.next_check_at = moment + timedelta(days=3650)
+        session.commit()
+    before = _live_lease_count(env, org_id)
+    summary = _run_worker(
+        env, now=moment + timedelta(minutes=5), organisation_id=org_id, batch_size=10
+    )
+    assert summary["discovered"] == 0
+    assert _live_lease_count(env, org_id) == before

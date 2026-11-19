@@ -37,7 +37,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import and_, func, or_, select, update
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.config import Settings
@@ -130,8 +130,26 @@ def _backoff_seconds(attempt: int) -> int:
 # ══════════════════════════════════════════════════════════════════════════════
 
 
+def _lease_exists_clause():
+    """``NOT EXISTS (lease for this stage attempt)`` as a correlated subquery.
+
+    Filtering in SQL — not after the ``LIMIT`` — is what prevents starvation: the page of candidates
+    is always "monitorable stages that have **no** lease yet". Applying ``LIMIT`` first and skipping
+    rows that already have leases would keep selecting the same oldest batch forever and later
+    attempts would never be monitored.
+    """
+    return ~(
+        select(SlaEvaluationLease.id)
+        .where(
+            SlaEvaluationLease.organisation_id == WorkflowStageExecution.organisation_id,
+            SlaEvaluationLease.stage_execution_id == WorkflowStageExecution.id,
+        )
+        .exists()
+    )
+
+
 def _live_stage_query(organisation_id: str | None, *, limit: int):
-    """Live stage attempts that carry an SLA target (the monitorable set)."""
+    """Live stage attempts that carry an SLA target and have no monitoring lease yet."""
     stmt = (
         select(WorkflowStageExecution)
         .join(WorkflowInstance, WorkflowInstance.id == WorkflowStageExecution.instance_id)
@@ -141,8 +159,12 @@ def _live_stage_query(organisation_id: str | None, *, limit: int):
             WorkflowStageExecution.entered_at.is_not(None),
             WorkflowStageExecution.sla_target_minutes.is_not(None),
             WorkflowInstance.status.in_(("active", "paused", "blocked")),
+            _lease_exists_clause(),
         )
-        .order_by(WorkflowStageExecution.entered_at.asc())
+        .order_by(
+            WorkflowStageExecution.entered_at.asc(),
+            WorkflowStageExecution.id.asc(),
+        )
         .limit(limit)
     )
     if organisation_id:
@@ -150,34 +172,70 @@ def _live_stage_query(organisation_id: str | None, *, limit: int):
     return stmt
 
 
+def _lease_insert(dialect: str, values: dict[str, Any]):
+    """Dialect-native ``INSERT … ON CONFLICT DO NOTHING`` for the lease row, or ``None``.
+
+    The unique key ``(organisation_id, stage_execution_id)`` already makes a duplicate lease
+    impossible; doing the insert conflict-safely means two discovery workers racing for the same new
+    stage produce one lease and **two truthful counts** instead of one whole run failing with an
+    ``IntegrityError``. A plain ``SELECT``-then-``INSERT`` check is deliberately not used: it is
+    correct only when nothing else writes concurrently.
+    """
+    conflict_columns = ["organisation_id", "stage_execution_id"]
+    if dialect == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert as dialect_insert
+    elif dialect == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as dialect_insert
+    else:  # pragma: no cover - only SQLite and PostgreSQL are supported targets
+        return None
+    # ``RETURNING id`` is what makes the count truthful: ``rowcount`` is ``-1`` for this statement on
+    # psycopg/PostgreSQL even when the row was inserted, while RETURNING yields the new id on insert
+    # and nothing on conflict (SQLite ≥ 3.35 and PostgreSQL both support it).
+    return (
+        dialect_insert(SlaEvaluationLease)
+        .values(**values)
+        .on_conflict_do_nothing(index_elements=conflict_columns)
+        .returning(SlaEvaluationLease.id)
+    )
+
+
 def discover_leases(
     session: Session, *, organisation_id: str | None, limit: int, now: datetime
 ) -> int:
-    """Create the monitoring lease for every monitorable stage attempt (idempotent)."""
+    """Create the monitoring lease for every monitorable stage attempt (idempotent, race-safe).
+
+    Returns the number of leases **this** call actually created, which is what the run summary
+    reports; a row another runner won is not counted twice. A closed or terminally failed lease is
+    still a lease row, so its stage attempt is never re-discovered and no second lease can appear.
+    """
     created = 0
+    dialect = session.get_bind().dialect.name
     executions = session.scalars(_live_stage_query(organisation_id, limit=limit)).all()
     for execution in executions:
-        exists = session.scalar(
-            select(SlaEvaluationLease.id).where(
-                SlaEvaluationLease.organisation_id == execution.organisation_id,
-                SlaEvaluationLease.stage_execution_id == execution.id,
-            )
-        )
-        if exists is not None:
+        values: dict[str, Any] = {
+            "organisation_id": execution.organisation_id,
+            "stage_execution_id": execution.id,
+            "instance_id": execution.instance_id,
+            "status": LEASE_STATUS_PENDING,
+            "attempt_count": 0,
+            "next_check_at": now,
+            "created_at": now,
+            "updated_at": now,
+        }
+        statement = _lease_insert(dialect, values)
+        if statement is not None:
+            if session.execute(statement).scalar() is not None:
+                created += 1
             continue
-        session.add(
-            SlaEvaluationLease(
-                organisation_id=execution.organisation_id,
-                stage_execution_id=execution.id,
-                instance_id=execution.instance_id,
-                status=LEASE_STATUS_PENDING,
-                attempt_count=0,
-                next_check_at=now,
-                created_at=now,
-                updated_at=now,
-            )
-        )
-        created += 1
+        # Portable fallback for an unexpected dialect: a savepoint keeps a lost race to this row.
+        savepoint = session.begin_nested()
+        try:
+            session.add(SlaEvaluationLease(**values))
+            session.flush()
+            savepoint.commit()
+            created += 1
+        except IntegrityError:
+            savepoint.rollback()
     if created:
         session.flush()
     return created
