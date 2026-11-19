@@ -833,8 +833,8 @@ open the dashboard.
   handled with `zoneinfo` (PEP 495 `fold=0` on ambiguity, no naive local arithmetic) and overnight
   wrapping intervals are rejected with a documented alternative rather than silently mis-summed. The
   evaluation returns an explain payload (mode, calendar version + digest, elapsed/remaining/overdue
-  business minutes, pause credit labelled as wall-clock seconds) so a disputed deadline can be
-  reconstructed.
+  business minutes, and a pause credit labelled with the unit it was measured in) so a disputed
+  deadline can be reconstructed.
 - **Durable, run-once scheduled evaluation.** `python -m app.workers.sla_scheduler --once` performs
   discover → claim → evaluate → escalate → summarise against `sla_evaluation_leases` with a TTL,
   attempt counter, backoff, sanitised error class and a visible terminal `failed` state. Claiming uses
@@ -866,13 +866,45 @@ open the dashboard.
 to `render.yaml`; no auto-advance/approve/skip; no cross-organisation calendar sharing; no change to
 Phase 17 transition, assignment, approval, QA or delivery semantics.
 
-**Integration.** One purely additive migration (eleven tables, six nullable columns, no backfill,
-downgrade that refuses to destroy calendar/evaluation/escalation history). Executed: 51 domain unit
-cases, 31 end-to-end integration cases, 11 frontend cases, SQLite `base → 0031 → base → 0031`, and four
+**Integration.** One purely additive migration (eleven tables, seven nullable columns, no backfill,
+downgrade that refuses to destroy calendar/evaluation/escalation history). Executed: 59 domain unit
+cases, 43 end-to-end integration cases, 14 frontend cases, SQLite `base → 0031 → base → 0031`, and five
 live PostgreSQL 16 cases (constraints and idempotency, concurrent disjoint claims with no double
-escalation, tenant isolation, upgrade/downgrade/fail-closed guard). Full suites re-run on the branch:
-backend 2047 passed / 1 skipped, frontend 109 passed / 3 skipped, `tsc --noEmit` clean, production
-build succeeds.
+escalation, concurrent *discovery* with exactly one lease per attempt, tenant isolation,
+upgrade/downgrade/fail-closed guard). Full suites re-run on the branch: backend 2068 passed / 1 skipped,
+frontend 112 passed / 3 skipped, `tsc --noEmit` clean, production build succeeds (743.21 kB js /
+25.00 kB css).
+
+**Review corrections (post-review head).** A targeted review of the first Phase 18 head found four
+defects; each fix is pinned by a regression test that fails against the previous code.
+
+1. **Business-hours pause accounting was wrong (P1-A).** Wall-clock `paused_seconds` was subtracted
+   from, and added to, *business* time, so a one-hour lunch pause moved an 8-business-hour deadline by
+   eight hours. The working portion of each pause is now measured against the pinned calendar version
+   (`business_seconds_between`), stored in the new nullable
+   `workflow_stage_executions.sla_paused_business_seconds`, and applied to the business-minute budget:
+   `due = add_business_minutes(entered, target + credit_minutes)`. The canonical case (Mon 09:00 start,
+   target 8 business hours, paused 12:00–13:00) is now **Tue 10:00**, not Mon 18:00. Phase 17
+   wall-clock arithmetic, and every stored deadline on a pre-existing execution, is unchanged; old rows
+   read `NULL` → zero credit rather than being recalculated.
+2. **An ongoing pause could escalate (P1-B).** Evaluation only saw the accumulated total, so a worker
+   run during a legitimate pause could warn or breach. The instance's `paused_since` is now passed
+   through the injected evaluation timestamp, credited up to `now` on the pinned calendar, and returned
+   as `pause_credit` with `completed_*`/`ongoing_*` seconds; dashboard, instance detail, task list and
+   worker share the one evaluation. Each closed pause is persisted exactly once on resume, and a stage
+   blocked *while paused* finalises the credit for the elapsed part then stops accruing — blocked time
+   still counts toward the SLA, as in Phase 17.
+3. **Lease discovery could starve later stages (P1-C).** The candidate page took the oldest active
+   executions and *then* dropped already-leased rows, so a fully-leased head blocked everything behind
+   it. `NOT EXISTS (live lease)` is now in SQL before `LIMIT`, ordered by `(entered_at, id)`; closed and
+   failed leases are terminal history and never re-monitored. Proven with batch size 2 over 5 live
+   stages: `discovered = [2, 2, 1, 0]` across four run-once invocations, exactly one lease per attempt.
+4. **Concurrent discovery could abort a run (P2-D).** Check-then-insert raced despite the unique
+   `(organisation_id, stage_execution_id)`. Inserts are now
+   `INSERT … ON CONFLICT DO NOTHING RETURNING id` on both dialects (psycopg reports `rowcount = -1`
+   for this statement, so `RETURNING` is the only truthful count). Verified on a live PostgreSQL 16
+   server with two threads behind a barrier: no exception either side, exactly one lease per monitorable
+   attempt, truthful per-runner counts.
 
 **Operational limitation, stated in the UI and in the docs.** The platform provides no scheduler. On the
 current hosting plan the worker must be invoked externally (Render Cron Job, platform scheduler, or an
