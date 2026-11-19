@@ -808,3 +808,76 @@ assignment inferred a separation-of-duties override from a cumulative `override_
 one only for the assignment that actually violates the rule — previously the *first* real violation
 recorded none). Report: §15 of
 [`docs/phase17-enterprise-workflow-orchestration.md`](phase17-enterprise-workflow-orchestration.md).
+
+### Post-v1 Phase 18 — SLA Automation, Business Calendars & Escalation Governance (IMPLEMENTED, migration `0031_sla_automation`)
+
+**Problem.** Phase 17 could tell you a stage was late, but only in *continuous* time: a deadline that
+landed at 02:00 on a Friday night, or inside a two-week national holiday, was already "overdue" before
+anyone could act on it. Countries with a Sunday–Thursday week, or a working Saturday, could not be
+expressed at all. And because SLA state was computed only when a page was loaded, nothing was ever
+*escalated* — a stage could breach its deadline and be discovered a week later by whoever happened to
+open the dashboard.
+
+**Implemented.**
+
+- **Versioned, org-scoped business calendars.** `business_calendars` + immutable published
+  `business_calendar_versions` (canonical JSON + SHA-256), with weekday intervals, multiple windows per
+  day, full-day holidays, date-specific working exceptions, and an IANA timezone *inside* the version.
+  Duplication, archive/restore, one org default, template assignment with a required reason, and audit
+  events for every lifecycle action. Validation returns **all** problems at once (bad timezone,
+  overlapping or wrapped intervals, malformed dates, duplicate holidays, empty calendar).
+- **Business-hours SLA that cannot rewrite history.** The mode, target, warning percentage, calendar
+  id, calendar *version*, definition digest and timezone are snapshotted at stage entry; evaluation
+  re-hydrates the pinned version, never "the current calendar". Existing executions keep
+  `sla_mode IS NULL` ⇒ wall clock, so Phase 17 numbers are unchanged and no backfill was needed. DST is
+  handled with `zoneinfo` (PEP 495 `fold=0` on ambiguity, no naive local arithmetic) and overnight
+  wrapping intervals are rejected with a documented alternative rather than silently mis-summed. The
+  evaluation returns an explain payload (mode, calendar version + digest, elapsed/remaining/overdue
+  business minutes, pause credit labelled as wall-clock seconds) so a disputed deadline can be
+  reconstructed.
+- **Durable, run-once scheduled evaluation.** `python -m app.workers.sla_scheduler --once` performs
+  discover → claim → evaluate → escalate → summarise against `sla_evaluation_leases` with a TTL,
+  attempt counter, backoff, sanitised error class and a visible terminal `failed` state. Claiming uses
+  `SELECT … FOR UPDATE SKIP LOCKED` on PostgreSQL 16 and a compare-and-set `UPDATE` on SQLite, so
+  concurrent invocations never overlap. Nothing is registered in the FastAPI lifespan and `--once`
+  is mandatory: a run-once command that is never invoked does nothing, and the UI says exactly that.
+- **Versioned, org-scoped escalation policies.** Triggers (`warning`, `overdue`, `overdue_extension`),
+  levels, severities, recipient strategies (assignee, project manager, org admins, explicit roles or
+  users) and per-rule offsets, validated as a whole policy. Recipients are resolved at fire time from
+  the pinned policy version, filtered to active internal members of the owning organisation, and
+  client accounts are refused at authoring, at resolution and at delivery.
+- **Notification and audit integrity by database constraint.** One escalation per
+  `(stage_execution_id, policy_version_id, trigger, level)` via a unique index plus dialect-aware
+  `ON CONFLICT DO NOTHING`; the escalation row, the in-app notifications and the audit event are
+  written in one transaction. Alerts carry stage/project labels and a link — never source text,
+  translations or confidential segment content.
+- **Governance boundaries preserved.** Escalation cannot advance, complete, approve, skip, assign,
+  unblock or deliver anything, and cannot bypass QA, approval, delivery approval or separation of
+  duties. The only operation that may move a live deadline is an administrator-only
+  `POST /api/v1/sla/stage-executions/{id}/recalculate`, which requires a written reason and stores the
+  before/after snapshot in the audit trail.
+- **Operator surface.** Dashboard KPIs for business-hours vs wall-clock stages, open and
+  unacknowledged escalations, severity ceiling, and an honest scheduler card ("never run" / "stalled"
+  with the literal invocation); an escalation console with worker health, filters, acknowledgement and
+  resolution plus policy authoring; and a calendar console with version history, publication, default,
+  archive and template assignment.
+
+**Non-goals honoured.** No Redis, broker, Celery or SaaS scheduler; no always-on service and no change
+to `render.yaml`; no auto-advance/approve/skip; no cross-organisation calendar sharing; no change to
+Phase 17 transition, assignment, approval, QA or delivery semantics.
+
+**Integration.** One purely additive migration (eleven tables, six nullable columns, no backfill,
+downgrade that refuses to destroy calendar/evaluation/escalation history). Executed: 51 domain unit
+cases, 31 end-to-end integration cases, 11 frontend cases, SQLite `base → 0031 → base → 0031`, and four
+live PostgreSQL 16 cases (constraints and idempotency, concurrent disjoint claims with no double
+escalation, tenant isolation, upgrade/downgrade/fail-closed guard). Full suites re-run on the branch:
+backend 2047 passed / 1 skipped, frontend 109 passed / 3 skipped, `tsc --noEmit` clean, production
+build succeeds.
+
+**Operational limitation, stated in the UI and in the docs.** The platform provides no scheduler. On the
+current hosting plan the worker must be invoked externally (Render Cron Job, platform scheduler, or an
+operator loop) for warnings and overdue alerts to exist at all; on-read SLA state is correct without
+it. Lateness is bounded by the invocation interval and recorded per escalation as
+`detection_lag_seconds`. Reports:
+[`docs/phase18-sla-automation-architecture.md`](phase18-sla-automation-architecture.md) and
+[`docs/phase18-business-calendars-and-escalations.md`](phase18-business-calendars-and-escalations.md).
