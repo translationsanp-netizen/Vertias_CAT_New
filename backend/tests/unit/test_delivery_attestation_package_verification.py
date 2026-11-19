@@ -462,10 +462,14 @@ def test_corrupted_member_bytes_are_caught_by_crc_in_the_single_pass(tmp_path: P
     assert "CRC-32" in result.messages[0]
 
 
-def test_archive_is_opened_in_a_single_decompression_pass(
+def test_verification_pass_opens_each_member_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Guard against reintroducing `ZipFile.testzip()` or any other extra pass."""
+    """Domain verification pass only — four signed members plus the embedded attestation, each opened exactly once.
+
+    The CLI's bootstrap mode adds one separate, bounded read of the attestation member
+    (see the I/O-profile cases below).
+    """
     key = generate_signing_key("onepass-authority")
     path, document = _package(tmp_path, key)
 
@@ -489,8 +493,8 @@ def test_archive_is_opened_in_a_single_decompression_pass(
 
     assert result.ok, result.messages
     assert calls["testzip"] == 0, "verification must not run a separate CRC pass"
-    # Four signed members (manifest, summary, deliverable, supporting file) plus the embedded
-    # attestation, each opened exactly once.
+    # Domain verification pass: four signed members plus the embedded attestation, each opened
+    # exactly once. CLI bootstrap performs one additional bounded attestation read.
     assert calls["open"] == 5
 
 
