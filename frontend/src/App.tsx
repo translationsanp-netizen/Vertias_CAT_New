@@ -31,6 +31,10 @@ import {
   WorkflowOperationsView,
   WorkflowTemplatesView,
 } from "./components/WorkflowOrchestrationViews";
+import {
+  BusinessCalendarsView,
+  SlaEscalationsView,
+} from "./components/SlaGovernanceViews";
 import { matchPath, RouterProvider, useRouter } from "./router";
 
 const ProtectedWorkspaceShell: React.FC = () => {
@@ -174,6 +178,26 @@ const ProtectedWorkspaceShell: React.FC = () => {
           instanceId={workflowInstanceMatch.instanceId}
           currentRole={currentRole}
         />
+      </RequireAuth>
+    );
+  } else if (pathname === "/workflows/calendars") {
+    breadcrumbs = [
+      { label: "Workflow Operations", to: "/workflows" },
+      { label: "Business Calendars" },
+    ];
+    content = (
+      <RequireAuth allowedRoles={["admin", "pm"]}>
+        <BusinessCalendarsView />
+      </RequireAuth>
+    );
+  } else if (pathname === "/workflows/escalations") {
+    breadcrumbs = [
+      { label: "Workflow Operations", to: "/workflows" },
+      { label: "SLA Escalations" },
+    ];
+    content = (
+      <RequireAuth allowedRoles={["admin", "pm"]}>
+        <SlaEscalationsView currentRole={currentRole} />
       </RequireAuth>
     );
   } else if (pathname === "/workflows/templates") {

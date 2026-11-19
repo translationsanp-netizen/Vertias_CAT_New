@@ -2278,6 +2278,14 @@ export interface WorkflowExecutionDto {
   skip_reason: string;
   returned_at?: string | null;
   return_reason: string;
+  /** Phase 18 — which clock the stage's SLA was measured on, frozen at stage entry. */
+  sla_mode?: SlaMode;
+  sla_timezone?: string | null;
+  sla_calendar_id?: string | null;
+  sla_calendar_version_id?: string | null;
+  sla_warning_at?: string | null;
+  /** Full explainable evaluation (business minutes, calendar version, pause credit, due/warning). */
+  sla_explanation?: SlaEvaluationDto | null;
 }
 
 export interface WorkflowCompletionGate {
@@ -2387,6 +2395,12 @@ export interface WorkflowDashboardItem {
   paused_reason: string;
   revision: number;
   updated_at?: string | null;
+  sla_mode?: SlaMode;
+  sla_timezone?: string | null;
+  sla_calendar_id?: string | null;
+  sla_warning_at?: string | null;
+  sla_elapsed_business_minutes?: number | null;
+  sla_remaining_business_minutes?: number | null;
 }
 
 export interface WorkflowDashboardResponse {
@@ -2402,7 +2416,12 @@ export interface WorkflowDashboardResponse {
     unassigned_count: number;
     rework_total: number;
     completed_stage_count: number;
+    business_hours_sla_count?: number;
+    wall_clock_sla_count?: number;
+    escalations_open?: number;
+    escalations_unacknowledged?: number;
   };
+  sla?: SlaDashboardSummaryDto;
   by_status: Record<string, number>;
   by_stage: Record<string, number>;
   by_stage_type: Record<string, number>;
@@ -2475,4 +2494,290 @@ export interface PaginationDto {
   page_size: number;
   total: number;
   total_pages: number;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   Phase 18 — business calendars, SLA evaluation, escalation governance
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/**
+ * Which clock a stage attempt's SLA is measured on. `wall_clock` is the Phase 17 behaviour and is
+ * what every historical execution keeps; `business_hours` only applies when a published calendar was
+ * resolved at stage entry.
+ */
+export type SlaMode = "wall_clock" | "business_hours";
+
+export type BusinessCalendarState = "active" | "archived";
+export type BusinessCalendarVersionStatus = "draft" | "published" | "archived";
+
+export interface BusinessCalendarIntervalInput {
+  start: string;
+  end: string;
+}
+
+export interface BusinessCalendarDefinitionInput {
+  timezone: string;
+  weekdays: Partial<
+    Record<"mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun", { intervals: BusinessCalendarIntervalInput[] }>
+  >;
+  holidays?: string[];
+  exceptions?: Array<{
+    date: string;
+    intervals: BusinessCalendarIntervalInput[];
+    name?: string;
+    is_working?: boolean;
+  }>;
+}
+
+/** What `CalendarDefinition.describe()` reports for a published version. */
+export interface BusinessCalendarSummaryDto {
+  timezone: string;
+  weekly_working_minutes: number;
+  working_weekdays: string[];
+  holiday_count: number;
+  working_exception_count: number;
+}
+
+export interface BusinessCalendarVersionDto {
+  id: string;
+  calendar_id: string;
+  version_number: number;
+  status: BusinessCalendarVersionStatus;
+  timezone: string;
+  definition_sha256: string;
+  change_note: string;
+  validation_problems: string[];
+  summary?: BusinessCalendarSummaryDto;
+  definition?: BusinessCalendarDefinitionInput | Record<string, unknown>;
+  published_at?: string | null;
+  published_by_id?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface BusinessCalendarAssignmentsDto {
+  template_id: string;
+  template_name?: string | null;
+  calendar_version_id: string;
+  calendar_version_number?: number | null;
+  reason?: string;
+  created_at?: string | null;
+}
+
+export interface BusinessCalendarDto {
+  id: string;
+  calendar_key: string;
+  name: string;
+  description: string;
+  state: BusinessCalendarState;
+  is_org_default: boolean;
+  revision: number;
+  current_published_version_id?: string | null;
+  timezone?: string | null;
+  published_version_number?: number | null;
+  draft_version_id?: string | null;
+  has_unpublished_changes: boolean;
+  summary?: BusinessCalendarSummaryDto;
+  versions?: BusinessCalendarVersionDto[];
+  assignments?: BusinessCalendarAssignmentsDto[];
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface BusinessCalendarListResponse {
+  items: BusinessCalendarDto[];
+  pagination: PaginationDto;
+}
+
+/** The explicit starter calendar: Monday-Friday 09:00-17:00 UTC, never applied implicitly. */
+export interface BusinessCalendarReferenceResponse {
+  reference_calendar: BusinessCalendarDefinitionInput;
+  note: string;
+}
+
+export interface SlaCalendarExplanationDto {
+  id?: string | null;
+  version_id?: string | null;
+  definition_sha256?: string | null;
+  timezone?: string | null;
+}
+
+export interface SlaEvaluationDto {
+  state: WorkflowSlaState;
+  mode: SlaMode;
+  requested_mode: SlaMode;
+  is_business_hours: boolean;
+  degraded: boolean;
+  degraded_reason?: string | null;
+  timezone?: string | null;
+  calendar_version_number?: number | null;
+  calendar?: SlaCalendarExplanationDto | null;
+  target_minutes?: number | null;
+  warning_pct: number;
+  budget_business_minutes?: number | null;
+  elapsed_business_minutes?: number | null;
+  remaining_business_minutes?: number | null;
+  overdue_business_minutes?: number | null;
+  elapsed_seconds: number;
+  paused_adjustment_seconds: number;
+  paused_adjustment_mode: string;
+  due_at?: string | null;
+  warning_at?: string | null;
+  evaluated_at: string;
+  explain: string;
+  [key: string]: unknown;
+}
+
+export type EscalationTrigger = "warning" | "overdue" | "overdue_extension";
+export type EscalationSeverity = "info" | "low" | "medium" | "high" | "critical";
+export type EscalationState = "open" | "acknowledged" | "resolved" | "suppressed";
+export type EscalationRecipientStrategy =
+  | "assignee"
+  | "project_manager"
+  | "org_admins"
+  | "roles"
+  | "users";
+
+export interface EscalationRuleInput {
+  trigger: EscalationTrigger;
+  level: number;
+  severity: EscalationSeverity;
+  recipient_strategy: EscalationRecipientStrategy;
+  offset_minutes?: number;
+  roles?: string[];
+  user_ids?: string[];
+  is_active?: boolean;
+  label?: string;
+}
+
+export interface EscalationPolicyDefinitionInput {
+  rules: EscalationRuleInput[];
+  notes?: string;
+}
+
+export interface EscalationPolicyVersionDto {
+  id: string;
+  policy_id: string;
+  version_number: number;
+  status: BusinessCalendarVersionStatus;
+  definition_sha256: string;
+  change_note: string;
+  validation_problems: string[];
+  definition: EscalationPolicyDefinitionInput;
+  published_at?: string | null;
+  created_at?: string | null;
+}
+
+export interface EscalationPolicyDto {
+  id: string;
+  policy_key: string;
+  name: string;
+  description: string;
+  state: BusinessCalendarState;
+  is_org_default: boolean;
+  revision: number;
+  current_published_version_id?: string | null;
+  published_version_number?: number | null;
+  draft_version_id?: string | null;
+  has_unpublished_changes: boolean;
+  rule_count?: number;
+  versions?: EscalationPolicyVersionDto[];
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface EscalationPolicyListResponse {
+  items: EscalationPolicyDto[];
+  pagination: PaginationDto;
+}
+
+export interface SlaEscalationRecipientDto {
+  user_id: string;
+  display_name: string;
+}
+
+export interface SlaEscalationDto {
+  id: string;
+  instance_id: string;
+  project_id: string;
+  project_name?: string | null;
+  stage_execution_id: string;
+  stage_key: string;
+  trigger: EscalationTrigger;
+  level: number;
+  severity: EscalationSeverity;
+  state: EscalationState;
+  recipient_strategy: EscalationRecipientStrategy;
+  recipients: SlaEscalationRecipientDto[];
+  policy_id: string;
+  policy_version_id: string;
+  calendar_version_id?: string | null;
+  snapshot: Record<string, unknown>;
+  detected_at: string;
+  threshold_at?: string | null;
+  detection_lag_seconds: number;
+  acknowledged_at?: string | null;
+  acknowledged_by_name?: string;
+  acknowledgement_note: string;
+  resolved_at?: string | null;
+  resolved_by_name?: string;
+  resolution_note: string;
+  created_at?: string | null;
+  evaluation_run_id?: string | null;
+  lease_attempt?: number | null;
+}
+
+export interface SlaEscalationListResponse {
+  items: SlaEscalationDto[];
+  pagination: PaginationDto;
+  counts_by_severity?: Record<string, number>;
+}
+
+export interface SlaWorkerRunDto {
+  id: string;
+  worker_id: string;
+  mode: string;
+  status: "running" | "succeeded" | "failed";
+  scanned: number;
+  discovered: number;
+  claimed: number;
+  processed: number;
+  skipped: number;
+  escalated: number;
+  retried: number;
+  failed: number;
+  closed: number;
+  error_class: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  duration_ms: number;
+}
+
+export interface SlaWorkerHealthDto {
+  scheduler_provided_by_platform: false;
+  invocation: string;
+  last_run?: SlaWorkerRunDto | null;
+  last_successful_run?: SlaWorkerRunDto | null;
+  has_ever_run: boolean;
+  failed_leases: number;
+  due_leases: number;
+  open_escalations: number;
+  limitations: string[];
+}
+
+export interface SlaDashboardSummaryDto {
+  escalations_by_severity: Record<string, number>;
+  escalations_open: number;
+  escalations_unacknowledged: number;
+  severity_ceiling?: EscalationSeverity | null;
+  scheduler: {
+    provided_by_platform: false;
+    invocation: string;
+    last_run_at?: string | null;
+    last_run_status: string;
+    last_successful_run_at?: string | null;
+    has_ever_run: boolean;
+    stalled: boolean;
+  };
+  limitations: string[];
 }

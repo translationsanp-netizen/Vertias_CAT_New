@@ -43,6 +43,21 @@ import {
   ProjectDetail,
   ProjectResourceBindings,
   ProjectSummary,
+  BusinessCalendarDto,
+  BusinessCalendarDefinitionInput,
+  BusinessCalendarListResponse,
+  BusinessCalendarReferenceResponse,
+  BusinessCalendarVersionDto,
+  EscalationPolicyDefinitionInput,
+  EscalationPolicyDto,
+  EscalationPolicyListResponse,
+  EscalationRuleInput,
+  SlaDashboardSummaryDto,
+  SlaEscalationDto,
+  SlaEscalationListResponse,
+  SlaMode,
+  SlaWorkerHealthDto,
+  SlaWorkerRunDto,
   WorkflowDashboardResponse,
   WorkflowEligibleAssignee,
   WorkflowHistoryResponse,
@@ -2475,4 +2490,261 @@ export const api = {
       `/api/v1/workflows/instances/${encodeURIComponent(instanceId)}/assignment`,
       { method: "POST", body: JSON.stringify(payload) }
     ),
+
+  /* ── Phase 18: business calendars, SLA evaluation, escalation governance ── */
+
+  listBusinessCalendars: (params?: {
+    include_archived?: boolean;
+    page?: number;
+    page_size?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.include_archived) qs.set("include_archived", "true");
+    qs.set("page", String(params?.page ?? 1));
+    qs.set("page_size", String(params?.page_size ?? 50));
+    return requestJson<BusinessCalendarListResponse>(
+      `/api/v1/sla/calendars?${qs.toString()}`
+    );
+  },
+
+  getBusinessCalendar: (calendarId: string) =>
+    requestJson<BusinessCalendarDto>(`/api/v1/sla/calendars/${encodeURIComponent(calendarId)}`),
+
+  getReferenceCalendar: () =>
+    requestJson<BusinessCalendarReferenceResponse>("/api/v1/sla/calendars/reference"),
+
+  createBusinessCalendar: (payload: {
+    calendar_key: string;
+    name: string;
+    description?: string;
+    definition?: BusinessCalendarDefinitionInput;
+    publish?: boolean;
+    make_default?: boolean;
+    use_reference_calendar?: boolean;
+    change_note?: string;
+  }) =>
+    requestJson<{ calendar: BusinessCalendarDto; version: BusinessCalendarVersionDto }>(
+      "/api/v1/sla/calendars",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  updateBusinessCalendar: (
+    calendarId: string,
+    payload: { name?: string; description?: string; expected_revision?: number }
+  ) =>
+    requestJson<BusinessCalendarDto>(`/api/v1/sla/calendars/${encodeURIComponent(calendarId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  setBusinessCalendarState: (
+    calendarId: string,
+    payload: { state: "active" | "archived"; reason?: string }
+  ) =>
+    requestJson<BusinessCalendarDto>(
+      `/api/v1/sla/calendars/${encodeURIComponent(calendarId)}/state`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  duplicateBusinessCalendar: (
+    calendarId: string,
+    payload: { calendar_key: string; name: string }
+  ) =>
+    requestJson<{ calendar: BusinessCalendarDto; version: BusinessCalendarVersionDto }>(
+      `/api/v1/sla/calendars/${encodeURIComponent(calendarId)}/duplicate`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  setDefaultBusinessCalendar: (calendarId: string) =>
+    requestJson<BusinessCalendarDto>(
+      `/api/v1/sla/calendars/${encodeURIComponent(calendarId)}/default`,
+      { method: "POST", body: JSON.stringify({}) }
+    ),
+
+  createBusinessCalendarVersion: (
+    calendarId: string,
+    payload: {
+      definition?: BusinessCalendarDefinitionInput;
+      change_note?: string;
+      publish?: boolean;
+    }
+  ) =>
+    requestJson<{ calendar: BusinessCalendarDto; version: BusinessCalendarVersionDto }>(
+      `/api/v1/sla/calendars/${encodeURIComponent(calendarId)}/versions`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  getBusinessCalendarVersion: (calendarId: string, versionId: string) =>
+    requestJson<BusinessCalendarVersionDto>(
+      `/api/v1/sla/calendars/${encodeURIComponent(calendarId)}/versions/${encodeURIComponent(versionId)}`
+    ),
+
+  updateBusinessCalendarVersion: (
+    calendarId: string,
+    versionId: string,
+    payload: { definition?: BusinessCalendarDefinitionInput; change_note?: string }
+  ) =>
+    requestJson<BusinessCalendarVersionDto>(
+      `/api/v1/sla/calendars/${encodeURIComponent(calendarId)}/versions/${encodeURIComponent(versionId)}`,
+      { method: "PATCH", body: JSON.stringify(payload) }
+    ),
+
+  publishBusinessCalendarVersion: (calendarId: string, versionId: string) =>
+    requestJson<BusinessCalendarVersionDto>(
+      `/api/v1/sla/calendars/${encodeURIComponent(calendarId)}/versions/${encodeURIComponent(versionId)}/publish`,
+      { method: "POST", body: JSON.stringify({}) }
+    ),
+
+  assignBusinessCalendar: (
+    calendarId: string,
+    payload: { template_id: string; calendar_version_id?: string | null; reason?: string }
+  ) =>
+    requestJson<{ template_id: string; calendar_id: string; calendar_version_id: string }>(
+      `/api/v1/sla/calendars/${encodeURIComponent(calendarId)}/assignments`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  clearBusinessCalendarAssignment: (calendarId: string, templateId: string, reason: string) =>
+    requestJson<{ template_id: string; calendar_id: string | null }>(
+      `/api/v1/sla/calendars/${encodeURIComponent(calendarId)}/assignments/clear`,
+      { method: "POST", body: JSON.stringify({ template_id: templateId, reason }) }
+    ),
+
+  listEscalationPolicies: (params?: { include_archived?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (params?.include_archived) qs.set("include_archived", "true");
+    qs.set("page", "1");
+    qs.set("page_size", "50");
+    return requestJson<EscalationPolicyListResponse>(
+      `/api/v1/sla/escalation-policies?${qs.toString()}`
+    );
+  },
+
+  getEscalationPolicy: (policyId: string) =>
+    requestJson<EscalationPolicyDto>(
+      `/api/v1/sla/escalation-policies/${encodeURIComponent(policyId)}`
+    ),
+
+  createEscalationPolicy: (payload: {
+    policy_key: string;
+    name: string;
+    description?: string;
+    definition?: EscalationPolicyDefinitionInput;
+    publish?: boolean;
+    make_default?: boolean;
+    use_reference_policy?: boolean;
+    change_note?: string;
+  }) =>
+    requestJson<{ policy: EscalationPolicyDto; version: unknown }>(
+      "/api/v1/sla/escalation-policies",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  createEscalationPolicyVersion: (
+    policyId: string,
+    payload: { definition?: EscalationPolicyDefinitionInput; change_note?: string; publish?: boolean }
+  ) =>
+    requestJson<{ policy: EscalationPolicyDto; version: unknown }>(
+      `/api/v1/sla/escalation-policies/${encodeURIComponent(policyId)}/versions`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  publishEscalationPolicyVersion: (policyId: string, versionId: string) =>
+    requestJson<unknown>(
+      `/api/v1/sla/escalation-policies/${encodeURIComponent(policyId)}/versions/${encodeURIComponent(versionId)}/publish`,
+      { method: "POST", body: JSON.stringify({}) }
+    ),
+
+  setEscalationPolicyState: (
+    policyId: string,
+    payload: { state: "active" | "archived"; reason?: string }
+  ) =>
+    requestJson<EscalationPolicyDto>(
+      `/api/v1/sla/escalation-policies/${encodeURIComponent(policyId)}/state`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  setDefaultEscalationPolicy: (policyId: string) =>
+    requestJson<EscalationPolicyDto>(
+      `/api/v1/sla/escalation-policies/${encodeURIComponent(policyId)}/default`,
+      { method: "POST", body: JSON.stringify({}) }
+    ),
+
+  listSlaEscalations: (params?: {
+    state?: string;
+    severity?: string;
+    project_id?: string;
+    instance_id?: string;
+    unacknowledged_only?: boolean;
+    page?: number;
+    page_size?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.state) qs.set("state", params.state);
+    if (params?.severity) qs.set("severity", params.severity);
+    if (params?.project_id) qs.set("project_id", params.project_id);
+    if (params?.instance_id) qs.set("instance_id", params.instance_id);
+    if (params?.unacknowledged_only) qs.set("unacknowledged_only", "true");
+    qs.set("page", String(params?.page ?? 1));
+    qs.set("page_size", String(params?.page_size ?? 25));
+    return requestJson<SlaEscalationListResponse>(`/api/v1/sla/escalations?${qs.toString()}`);
+  },
+
+  acknowledgeSlaEscalation: (escalationId: string, note = "") =>
+    requestJson<SlaEscalationDto>(
+      `/api/v1/sla/escalations/${encodeURIComponent(escalationId)}/acknowledge`,
+      { method: "POST", body: JSON.stringify({ note }) }
+    ),
+
+  resolveSlaEscalation: (escalationId: string, note: string) =>
+    requestJson<SlaEscalationDto>(
+      `/api/v1/sla/escalations/${encodeURIComponent(escalationId)}/resolve`,
+      { method: "POST", body: JSON.stringify({ note }) }
+    ),
+
+  listSlaEvaluations: (params?: {
+    instance_id?: string;
+    project_id?: string;
+    page?: number;
+    page_size?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.instance_id) qs.set("instance_id", params.instance_id);
+    if (params?.project_id) qs.set("project_id", params.project_id);
+    qs.set("page", String(params?.page ?? 1));
+    qs.set("page_size", String(params?.page_size ?? 25));
+    return requestJson<{ items: Array<Record<string, unknown>>; pagination: unknown }>(
+      `/api/v1/sla/evaluations?${qs.toString()}`
+    );
+  },
+
+  recalculateSlaDeadline: (
+    executionId: string,
+    payload: { reason: string; calendar_version_id?: string | null }
+  ) =>
+    requestJson<{
+      execution_id: string;
+      before: Record<string, unknown>;
+      after: Record<string, unknown>;
+      reason: string;
+    }>(`/api/v1/sla/stage-executions/${encodeURIComponent(executionId)}/recalculate`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getSlaWorkerHealth: () => requestJson<SlaWorkerHealthDto>("/api/v1/sla/worker/health"),
+
+  listSlaWorkerRuns: (params?: { page?: number; page_size?: number }) => {
+    const qs = new URLSearchParams();
+    qs.set("page", String(params?.page ?? 1));
+    qs.set("page_size", String(params?.page_size ?? 20));
+    return requestJson<{ items: SlaWorkerRunDto[]; pagination: unknown }>(
+      `/api/v1/sla/worker/runs?${qs.toString()}`
+    );
+  },
 };
+
+/** Re-exported so views can annotate derived values without importing the type module twice. */
+export type SlaModeValue = SlaMode;
+export type EscalationRuleDraft = EscalationRuleInput;
+export type SlaSummaryValue = SlaDashboardSummaryDto;

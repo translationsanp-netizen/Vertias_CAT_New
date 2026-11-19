@@ -22,6 +22,12 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { useRouter } from "../router";
+import {
+  formatBusinessMinutes,
+  severityBadgeClass,
+  severityLabel,
+  slaModeLabel,
+} from "./SlaGovernanceViews";
 import { ApiClientError } from "../types/cat";
 import type {
   WorkflowDashboardResponse,
@@ -291,7 +297,122 @@ export const WorkflowOperationsView: React.FC<{ currentRole?: string }> = () => 
           <div className="kpi-value">{kpis ? kpis.rework_total : "—"}</div>
           <div className="kpi-meta">Times work was sent back</div>
         </div>
+        <div className="kpi-card">
+          <div className="kpi-label">Business-hours stages</div>
+          <div className="kpi-value">{kpis ? (kpis.business_hours_sla_count ?? 0) : "—"}</div>
+          <div className="kpi-meta">
+            {kpis
+              ? `${kpis.wall_clock_sla_count ?? 0} measured in wall-clock time`
+              : "Loading"}
+          </div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-label">Open escalations</div>
+          <div className="kpi-value">{kpis ? (kpis.escalations_open ?? 0) : "—"}</div>
+          <div className="kpi-meta">
+            {kpis ? `${kpis.escalations_unacknowledged ?? 0} unacknowledged` : "Loading"}
+          </div>
+        </div>
       </div>
+
+      {data?.sla && (
+        <div className="card" data-testid="sla-operations-summary">
+          <div className="card-header">
+            <h2 className="card-title">SLA escalation and scheduler status</h2>
+            <div className="page-actions">
+              <button type="button" className="btn btn-xs" onClick={() => navigate("/workflows/escalations")}>
+                Escalation console
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={() => navigate("/workflows/calendars")}
+              >
+                Business calendars
+              </button>
+            </div>
+          </div>
+          <div className="card-body">
+            <div className="kpi-grid">
+              <div className="kpi-card">
+                <div className="kpi-label">Open escalations</div>
+                <div className="kpi-value">{data.sla.escalations_open}</div>
+                <div className="kpi-meta">
+                  {data.sla.escalations_unacknowledged} not yet acknowledged
+                </div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">Highest severity</div>
+                <div className="kpi-value">
+                  {data.sla.severity_ceiling ? (
+                    <span className={severityBadgeClass(data.sla.severity_ceiling)}>
+                      {severityLabel(data.sla.severity_ceiling)}
+                    </span>
+                  ) : (
+                    "None open"
+                  )}
+                </div>
+                <div className="kpi-meta">Across all live stages</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">Scheduler last run</div>
+                <div className="kpi-value">
+                  {data.sla.scheduler.has_ever_run
+                    ? data.sla.scheduler.last_run_status === "succeeded"
+                      ? "Succeeded"
+                      : data.sla.scheduler.last_run_status
+                    : "Never run"}
+                </div>
+                <div className="kpi-meta">
+                  {data.sla.scheduler.last_run_at
+                    ? new Date(data.sla.scheduler.last_run_at).toLocaleString()
+                    : "No invocation recorded"}
+                </div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">Scheduler</div>
+                <div className="kpi-value">
+                  {data.sla.scheduler.provided_by_platform ? "Platform" : "External"}
+                </div>
+                <div className="kpi-meta">
+                  {data.sla.scheduler.stalled
+                    ? "Stages are due but no recent run — escalations are not being raised"
+                    : "Invoked with the run-once command"}
+                </div>
+              </div>
+            </div>
+            {(!data.sla.scheduler.has_ever_run || data.sla.scheduler.stalled) && (
+              <div className="banner banner-warning" role="status">
+                {data.sla.scheduler.stalled
+                  ? "Stages have reached their warning or due threshold but the SLA worker has no recent successful run. Nothing has been escalated yet."
+                  : "The SLA worker has never run for this organisation. Deadlines are evaluated when pages load, but no escalation notification has been sent."}{" "}
+                Run <code>{data.sla.scheduler.invocation}</code> on a schedule to enable escalation.
+              </div>
+            )}
+            {Object.keys(data.sla.escalations_by_severity).length > 0 && (
+              <ul className="stacked-list">
+                {Object.entries(data.sla.escalations_by_severity)
+                  .sort((a, b) => b[1] - a[1])
+                  .map(([severity, count]) => (
+                    <li key={severity}>
+                      <span className={severityBadgeClass(severity)}>{severityLabel(severity)}</span>
+                      <span>
+                        {count} open escalation{count === 1 ? "" : "s"}
+                      </span>
+                    </li>
+                  ))}
+              </ul>
+            )}
+            <ul className="stacked-list">
+              {data.sla.limitations.map((limitation) => (
+                <li key={limitation}>
+                  <span>{limitation}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
 
       <div className="card">
         <div className="card-header">
@@ -378,7 +499,21 @@ export const WorkflowOperationsView: React.FC<{ currentRole?: string }> = () => 
                           {slaLabel(item.sla_state)}
                         </span>
                         <div className="kpi-meta">
-                          {item.due_at ? new Date(item.due_at).toLocaleString() : "—"}
+                          {item.due_at
+                            ? `${new Date(item.due_at).toLocaleString()}${
+                                item.sla_timezone ? ` (${item.sla_timezone})` : ""
+                              }`
+                            : "—"}
+                        </div>
+                        <div className="kpi-meta">
+                          {slaModeLabel(item.sla_mode)}
+                          {item.sla_mode === "business_hours" &&
+                          item.sla_remaining_business_minutes !== null &&
+                          item.sla_remaining_business_minutes !== undefined
+                            ? ` · ${formatBusinessMinutes(
+                                item.sla_remaining_business_minutes
+                              )} remaining`
+                            : ""}
                         </div>
                       </td>
                       <td>{formatDuration(item.elapsed_seconds)}</td>

@@ -2,7 +2,9 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   BarChart3,
   Bell,
+  BellRing,
   BookOpen,
+  CalendarClock,
   Briefcase,
   CheckCheck,
   ChevronLeft,
@@ -37,6 +39,8 @@ interface EnterpriseShellProps {
   noScrollViewport?: boolean;
   children: React.ReactNode;
 }
+
+const SLA_CONSOLE_PATHS = ["/workflows/escalations", "/workflows/calendars"];
 
 export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
   auth,
@@ -152,6 +156,8 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
             ...(canAccessAdmin
               ? [
                   { label: "Workflows", path: "/workflows", icon: GitBranch },
+                  { label: "SLA Escalations", path: "/workflows/escalations", icon: BellRing },
+                  { label: "Business Calendars", path: "/workflows/calendars", icon: CalendarClock },
                   { label: "Deliveries", path: "/deliveries", icon: PackageCheck },
                 ]
               : []),
@@ -185,6 +191,15 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
   const isNavActive = (targetPath: string) => {
     if (targetPath === "/projects") {
       return pathname === "/projects" || pathname.startsWith("/projects/");
+    }
+    if (targetPath === "/workflows") {
+      // The SLA child consoles have their own entries; keep the parent from lighting up too.
+      const isSlaChild = SLA_CONSOLE_PATHS.some(
+        (child) => pathname === child || pathname.startsWith(`${child}/`)
+      );
+      return (
+        (pathname === "/workflows" || pathname.startsWith("/workflows/")) && !isSlaChild
+      );
     }
     return pathname === targetPath || pathname.startsWith(`${targetPath}/`);
   };
