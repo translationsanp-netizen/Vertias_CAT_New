@@ -141,6 +141,7 @@ from app.security.permissions import (
 )
 from app.services.audit_service import record_audit_event
 from app.services.login_abuse_service import authenticate_with_login_abuse_protection
+from app.services import notification_service
 from app.services.document_service import (
     get_document_details,
     get_documents_details_batch,
@@ -1287,20 +1288,13 @@ def build_enterprise_router(
             .order_by(Notification.created_at.desc())
             .limit(40)
         ).all()
+        # Phase 19 only *adds* keys to this shape: ``category``/``category_label`` and the per-channel
+        # ``deliveries`` state come from the same builder the notification centre uses, so the two
+        # read paths cannot drift. Existing keys, ordering and the 40-row bound are unchanged, and the
+        # ordinary recipient view never includes sanitised provider error classes or lease internals.
         return {
             "unread_count": sum(1 for r in rows if not r.is_read),
-            "items": [
-                {
-                    "id": r.id,
-                    "kind": r.kind,
-                    "title": r.title,
-                    "body": r.body,
-                    "link_path": r.link_path,
-                    "is_read": r.is_read,
-                    "created_at": r.created_at.isoformat() if r.created_at else None,
-                }
-                for r in rows
-            ],
+            "items": notification_service.notification_items_payload(session, notifications=rows),
         }
 
     @router.post("/api/v1/notifications/{notification_id}/read")

@@ -32,7 +32,15 @@ import {
   MfaRecoveryRegenerateResponse,
   MfaStatusResponse,
   MfaStepUpResponse,
+  NotificationCatalogueResponse,
+  NotificationDeliveryAttempt,
+  NotificationDeliveryHealthResponse,
+  NotificationDeliveryOperationRow,
+  NotificationDeliveryOperationsResponse,
+  NotificationDeliveryTopologyResponse,
   NotificationItem,
+  NotificationPreferencesResponse,
+  NotificationPreferencesUpdatePayload,
   OrgMfaPolicyResponse,
   MtBatchResponse,
   MtProvidersResponse,
@@ -816,6 +824,82 @@ export const api = {
     requestJson<{ marked_read: number }>("/api/v1/notifications/read-all", {
       method: "POST",
     }),
+
+  /* Phase 19 — notification delivery, preferences and delivery operations */
+  getNotificationCatalogue: () =>
+    requestJson<NotificationCatalogueResponse>("/api/v1/notifications/catalogue"),
+
+  getNotificationPreferences: () =>
+    requestJson<NotificationPreferencesResponse>("/api/v1/notifications/preferences"),
+
+  updateNotificationPreferences: (payload: NotificationPreferencesUpdatePayload) =>
+    requestJson<NotificationPreferencesResponse>("/api/v1/notifications/preferences", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  getNotification: (id: string) =>
+    requestJson<NotificationItem>(`/api/v1/notifications/${encodeURIComponent(id)}`),
+
+  listMyDeliveries: (params?: {
+    channel?: string;
+    status?: string;
+    page?: number;
+    page_size?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.channel) qs.set("channel", params.channel);
+    if (params?.status) qs.set("status", params.status);
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.page_size) qs.set("page_size", String(params.page_size));
+    return requestJson<NotificationDeliveryOperationsResponse>(
+      `/api/v1/notifications/deliveries?${qs.toString()}`
+    );
+  },
+
+  listNotificationDeliveries: (params?: {
+    status?: string;
+    channel?: string;
+    category?: string;
+    page?: number;
+    page_size?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set("status", params.status);
+    if (params?.channel) qs.set("channel", params.channel);
+    if (params?.category) qs.set("category", params.category);
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.page_size) qs.set("page_size", String(params.page_size));
+    return requestJson<NotificationDeliveryOperationsResponse>(
+      `/api/v1/notifications/operations/deliveries?${qs.toString()}`
+    );
+  },
+
+  getNotificationDeliveryAttempts: (deliveryId: string) =>
+    requestJson<{
+      delivery: NotificationDeliveryOperationRow;
+      attempts: NotificationDeliveryAttempt[];
+    }>(
+      `/api/v1/notifications/operations/deliveries/${encodeURIComponent(deliveryId)}/attempts`
+    ),
+
+  retryNotificationDelivery: (deliveryId: string, reason: string) =>
+    requestJson<{
+      delivery: NotificationDeliveryOperationRow;
+      requeued: boolean;
+      granted_max_attempts: number;
+    }>(
+      `/api/v1/notifications/operations/deliveries/${encodeURIComponent(deliveryId)}/retry`,
+      { method: "POST", body: JSON.stringify({ reason }) }
+    ),
+
+  getNotificationDeliveryHealth: () =>
+    requestJson<NotificationDeliveryHealthResponse>("/api/v1/notifications/operations/health"),
+
+  getNotificationDeliveryTopology: () =>
+    requestJson<NotificationDeliveryTopologyResponse>(
+      "/api/v1/notifications/operations/topology"
+    ),
 
   /* Projects */
   listProjects: async (params?: {

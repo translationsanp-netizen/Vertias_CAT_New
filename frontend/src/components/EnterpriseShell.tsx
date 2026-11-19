@@ -153,6 +153,7 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
               ? [{ label: "Reviews", path: "/reviews", icon: CheckCheck }]
               : []),
             { label: "Projects", path: "/projects", icon: FolderKanban },
+            { label: "Notifications", path: "/notifications", icon: BellRing },
             ...(canAccessAdmin
               ? [
                   { label: "Workflows", path: "/workflows", icon: GitBranch },
@@ -182,6 +183,11 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
               ? [
                   { label: "Client Handover", path: "/handover", icon: Send },
                   { label: "Administration", path: "/admin", icon: ShieldCheck },
+                  {
+                    label: "Delivery Operations",
+                    path: "/admin/notification-delivery",
+                    icon: ShieldCheck,
+                  },
                 ]
               : []),
           ],
@@ -539,6 +545,17 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
                     }}
                   >
                     <strong style={{ fontSize: 12.5 }}>Notifications</strong>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => {
+                        setNotifOpen(false);
+                        navigate("/settings/notifications");
+                      }}
+                      data-testid="shell-notification-preferences"
+                    >
+                      Preferences
+                    </button>
                     {unreadCount > 0 && (
                       <button
                         type="button"
@@ -578,7 +595,29 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
                           if (n.link_path) navigate(n.link_path);
                         }}
                       >
-                        <div style={{ fontWeight: 600, fontSize: 12 }}>{n.title}</div>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                          <span className="badge" data-testid="shell-notification-category">
+                            {n.category_label || "Notification"}
+                          </span>
+                          {(() => {
+                            const email = (n.deliveries || []).find((d) => d.channel === "email");
+                            if (!email) return null;
+                            return (
+                              <span
+                                className="badge"
+                                data-testid="shell-notification-delivery"
+                                title={
+                                  email.channel === "email" && email.status === "pending"
+                                    ? "Queued: no email has been sent yet."
+                                    : undefined
+                                }
+                              >
+                                Email: {email.status_label || email.status}
+                              </span>
+                            );
+                          })()}
+                        </div>
+                        <div style={{ fontWeight: 600, fontSize: 12, marginTop: 4 }}>{n.title}</div>
                         <div
                           style={{
                             fontSize: 11.5,

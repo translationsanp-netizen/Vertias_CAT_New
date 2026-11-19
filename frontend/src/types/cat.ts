@@ -411,14 +411,184 @@ export function formatUserRoleLabel(role: UserRole | string): string {
   }
 }
 
+/* ── Phase 19: notification delivery (durable outbox) ────────────────────── */
+
+export type NotificationChannelKey = "in_app" | "email";
+
+export type NotificationDeliveryStatus =
+  | "pending"
+  | "processing"
+  | "delivered"
+  | "retryable_failed"
+  | "failed"
+  | "suppressed";
+
+export interface NotificationDeliveryState {
+  id: string;
+  notification_id: string;
+  channel: NotificationChannelKey;
+  channel_label: string;
+  category: string;
+  status: NotificationDeliveryStatus;
+  status_label: string;
+  delivered_at: string | null;
+  created_at: string | null;
+  /** Present only on the recipient's own detail view. */
+  attempts?: NotificationDeliveryAttempt[];
+}
+
+export interface NotificationDeliveryAttempt {
+  id?: string;
+  attempt_number: number;
+  channel: NotificationChannelKey;
+  outcome: string;
+  error_class: string;
+  retry_delay_seconds: number;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
 export interface NotificationItem {
   id: string;
   kind: string;
+  /** Phase 19: resolved delivery category (derived from `kind` for pre-Phase-19 rows). */
+  category?: string;
+  category_label?: string;
   title: string;
   body: string;
   link_path: string;
   is_read: boolean;
   created_at: string | null;
+  deliveries?: NotificationDeliveryState[];
+}
+
+export interface NotificationCategoryDto {
+  key: string;
+  label: string;
+  description: string;
+  mandatory: boolean;
+  urgent: boolean;
+  email_capable: boolean;
+}
+
+export interface NotificationChannelDto {
+  key: NotificationChannelKey;
+  label: string;
+}
+
+export interface NotificationCatalogueResponse {
+  channels: NotificationChannelDto[];
+  statuses: { key: NotificationDeliveryStatus; label: string }[];
+  categories: NotificationCategoryDto[];
+  mandatory_categories: string[];
+  urgent_categories: string[];
+  defaults: {
+    in_app_enabled: boolean;
+    email_enabled: boolean;
+    email_frequency: string;
+    digest_window_seconds: number;
+  };
+  templates: {
+    template_key: string;
+    version: number;
+    locales: string[];
+    latest: boolean;
+  }[];
+}
+
+/** Resolved per-category state shown by the preferences screen. */
+export interface NotificationPreferencesEffectiveState {
+  in_app: boolean;
+  email: boolean;
+}
+
+export interface NotificationPreferencesResponse {
+  in_app_enabled: boolean;
+  email_enabled: boolean;
+  email_frequency: string;
+  digest_window_seconds: number;
+  category_overrides: Record<string, { in_app?: boolean; email?: boolean }>;
+  is_default: boolean;
+  mandatory_categories: string[];
+  urgent_categories: string[];
+  effective: Record<string, NotificationPreferencesEffectiveState>;
+  updated_at: string | null;
+  notes: string[];
+}
+
+export interface NotificationPreferencesUpdatePayload {
+  in_app_enabled?: boolean;
+  email_enabled?: boolean;
+  email_frequency?: string;
+  digest_window_seconds?: number;
+  category_overrides?: Record<string, { in_app?: boolean; email?: boolean }>;
+  reason?: string;
+}
+
+export interface NotificationDeliveryOperationRow extends NotificationDeliveryState {
+  recipient_user_id?: string;
+  attempt_count?: number;
+  max_attempts?: number;
+  effective_max_attempts?: number;
+  next_attempt_at?: string | null;
+  last_error_class?: string;
+  last_error_at?: string | null;
+  suppressed_reason?: string;
+  provider_message_id?: string;
+  template_key?: string;
+  template_version?: number;
+  idempotency_key?: string;
+  lease_owner_active?: boolean;
+}
+
+export interface NotificationDeliveryOperationsResponse {
+  items: NotificationDeliveryOperationRow[];
+  pagination: { page: number; page_size: number; total: number; total_pages: number };
+  scope: string;
+}
+
+export interface NotificationDeliveryHealthResponse {
+  scheduler_provided_by_platform: false;
+  invocation: string;
+  orchestrated_invocation: string;
+  last_run: {
+    id: string;
+    worker_id: string;
+    status: string;
+    transport_backend: string;
+    email_configured: boolean;
+    claimed: number;
+    delivered: number;
+    suppressed: number;
+    deferred: number;
+    retried: number;
+    failed: number;
+    skipped: number;
+    error_class: string;
+    started_at: string | null;
+    finished_at: string | null;
+  } | null;
+  last_successful_run: NotificationDeliveryHealthResponse["last_run"];
+  has_ever_run: boolean;
+  email: {
+    backend: string;
+    configured: boolean;
+    available: boolean;
+    tls: boolean;
+    from_address_configured: boolean;
+    note: string;
+  };
+  counts: Record<string, number>;
+  limitations: string[];
+}
+
+export interface NotificationDeliveryTopologyResponse {
+  commands: { name: string; command: string; purpose: string }[];
+  ordering: string;
+  overlap_guard: string;
+  exit_codes: Record<string, string>;
+  scheduler_provided_by_platform: false;
+  installed_vs_invoked: string;
 }
 
 export interface ProjectSummary {

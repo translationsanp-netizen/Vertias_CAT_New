@@ -35,6 +35,11 @@ import {
   BusinessCalendarsView,
   SlaEscalationsView,
 } from "./components/SlaGovernanceViews";
+import {
+  NotificationCenterView,
+  NotificationDeliveryOperationsView,
+  NotificationPreferencesView,
+} from "./components/NotificationDeliveryViews";
 import { matchPath, RouterProvider, useRouter } from "./router";
 
 const ProtectedWorkspaceShell: React.FC = () => {
@@ -265,6 +270,37 @@ const ProtectedWorkspaceShell: React.FC = () => {
     content = (
       <RequireAuth allowedRoles={["admin", "pm"]}>
         <ReportsView />
+      </RequireAuth>
+    );
+  } else if (pathname === "/notifications") {
+    breadcrumbs = [
+      { label: "Workspace", to: "/dashboard" },
+      { label: "Notification Centre" },
+    ];
+    content = (
+      <RequireAuth allowedRoles={["admin", "pm", "reviewer", "translator"]}>
+        <NotificationCenterView />
+      </RequireAuth>
+    );
+  } else if (pathname === "/settings/notifications") {
+    breadcrumbs = [
+      { label: "Workspace", to: "/dashboard" },
+      { label: "Settings", to: "/settings" },
+      { label: "Notification Preferences" },
+    ];
+    content = (
+      <RequireAuth allowedRoles={["admin", "pm", "reviewer", "translator"]}>
+        <NotificationPreferencesView />
+      </RequireAuth>
+    );
+  } else if (pathname === "/admin/notification-delivery") {
+    breadcrumbs = [
+      { label: "Governance", to: "/admin" },
+      { label: "Notification Delivery Operations" },
+    ];
+    content = (
+      <RequireAuth allowedRoles={["admin", "pm"]}>
+        <NotificationDeliveryOperationsView currentRole={currentRole} />
       </RequireAuth>
     );
   } else if (pathname === "/admin" || pathname.startsWith("/admin/")) {

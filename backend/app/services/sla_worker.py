@@ -399,6 +399,8 @@ def process_lease(
     except (SQLAlchemyError, ValueError, RuntimeError) as exc:
         session.rollback()
         error_class = _sanitize_error(exc)
+        # Class name only: an SLA failure must never put a value, SQL fragment or tenant id in a log.
+        logger.warning("sla_worker.lease_failed lease_id=%s error_class=%s", lease_id, error_class)
         lease = session.get(SlaEvaluationLease, lease_id)
         if lease is None:
             return LeaseOutcome(kind="failed", error_class=error_class)

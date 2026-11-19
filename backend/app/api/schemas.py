@@ -578,3 +578,29 @@ class EscalationResolutionRequest(BaseModel):
 class SlaDeadlineRecalculationRequest(BaseModel):
     reason: str = Field(min_length=10, max_length=2000)
     calendar_version_id: str | None = Field(default=None, max_length=64)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Phase 19 — notification delivery preferences and operations
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+class NotificationPreferencesUpdateRequest(BaseModel):
+    """Sparse preference update: only the fields present are changed.
+
+    ``category_overrides`` is a mapping of category key to a partial set of channel booleans, e.g.
+    ``{"sla_warning": {"email": false}}``. Mandatory categories are refused by the service layer.
+    """
+
+    in_app_enabled: bool | None = None
+    email_enabled: bool | None = None
+    email_frequency: str | None = Field(default=None, max_length=16)
+    digest_window_seconds: int | None = Field(default=None, ge=900, le=604800)
+    category_overrides: dict[str, dict[str, bool]] | None = None
+    reason: str = Field(default="", max_length=500)
+
+
+class NotificationDeliveryRetryRequest(BaseModel):
+    """Administrative re-queue of a failed delivery. A written reason is mandatory."""
+
+    reason: str = Field(min_length=4, max_length=500)

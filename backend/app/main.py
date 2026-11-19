@@ -20,6 +20,7 @@ from starlette.background import BackgroundTask
 
 from app.api.enterprise_routes import build_enterprise_router, parse_iso_datetime
 from app.api.mt_routes import build_mt_router
+from app.api.notification_routes import build_notification_router
 from app.api.sla_routes import build_sla_router
 from app.api.workflow_routes import build_workflow_router
 from app.api.schemas import (
@@ -1698,6 +1699,18 @@ def create_app(
         build_sla_router(
             get_db=get_db,
             get_actor=get_actor,
+        )
+    )
+
+    # Phase 19 — notification centre, delivery preferences and delivery operations. Like Phase 18,
+    # deliberately *not* paired with a background loop: delivery is a run-once CLI
+    # (`python -m app.workers.notification_delivery --once`, optionally wrapped by
+    # `python -m app.workers.operational_cycle --once`) and nothing is registered in this lifespan.
+    app.include_router(
+        build_notification_router(
+            get_db=get_db,
+            get_actor=get_actor,
+            get_settings=lambda: settings,
         )
     )
 

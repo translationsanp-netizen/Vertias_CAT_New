@@ -5,18 +5,18 @@
 #
 # The chain is asserted against the *expected head revision* so a stale step name or a
 # migration that silently stops short can never be reported as verified. The live
-# PostgreSQL 16 equivalent (including the 0020/0021/0022/0023/0024/0025/0026/0027/0028/0029/0030/0031 downgrade guards) is
+# PostgreSQL 16 equivalent (including the 0020/0021/0022/0023/0024/0025/0026/0027/0028/0029/0030/0031/0032 downgrade guards) is
 # `backend/tests/postgres/test_postgresql16_security_and_migrations.py`, which the
-# "PostgreSQL 16 migration chain (0001 -> 0031_sla_automation)" CI step runs and
+# "PostgreSQL 16 migration chain (0001 -> 0032_notification_delivery)" CI step runs and
 # `scripts/verify_pg16_migrations.py` re-checks from its JUnit report (that checker requires
-# the 0020/0021/0022/0023/0024/0025/0026/0027/0028/0029/0030/0031 migration tests to be present, executed and passing).
-# Head here is 0031_sla_automation (Phase 18 business calendars, escalation policies, durable SLA
-# leases and escalation history; 0031 adds eleven tables and six nullable snapshot columns, and
-# modifies none of the existing values).
+# the 0020/0021/0022/0023/0024/0025/0026/0027/0028/0029/0030/0031/0032 migration tests to be present, executed and passing).
+# Head here is 0032_notification_delivery (Phase 19 durable notification delivery outbox, preferences
+# and delivery operations; 0032 adds five tables, one nullable `notifications.category` column and a
+# set of delivery indexes, and modifies none of the existing values).
 # ==============================================================================
 set -euo pipefail
 
-EXPECTED_HEAD="${EXPECTED_HEAD:-0031_sla_automation}"
+EXPECTED_HEAD="${EXPECTED_HEAD:-0032_notification_delivery}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_MIG_DIR="$(mktemp -d -t tmu-cat-mig-check-XXXXXX)"
