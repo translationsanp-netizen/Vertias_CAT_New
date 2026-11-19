@@ -293,7 +293,7 @@ the number of bytes **actually produced**, and crossing a limit aborts the read 
 (`BoundedReadError` → `malformed_package`) instead of trusting the directory entry that a hostile
 archive controls.
 
-### 6.6 Memory-bounded verification (bounded streaming, one decompression per member)
+### 6.6 Memory-bounded verification (bounded streaming, one decompression per signed member)
 
 Verification is designed to run on a recipient's laptop against multi-gigabyte deliveries:
 
@@ -305,7 +305,7 @@ Verification is designed to run on a recipient's laptop against multi-gigabyte d
 | One decompression **per signed member** | `ZipFile.testzip()` (which inflates the whole archive, then each member again) is gone. The CRC-32 stored in the archive is compared with the CRC computed during hashing, so corruption is still caught during the verification pass that computes the digest. The domain-verification regression test asserts `testzip` is never called and that its pass opens each member exactly once; the CLI's bootstrap mode adds one separate, bounded read of the embedded attestation (table below). |
 | Bounded attestation read | The embedded `delivery_attestation.json` is read through `_read_member_bytes_bounded` capped at `MAX_ATTESTATION_MEMBER_BYTES` = 8 MiB, so a "small" embedded member cannot be inflated into memory. The CLI applies the same 8 MiB cap (`_read_small_file`) to the detached attestation and trusted-key files. |
 
-#### What "single pass" does and does not mean
+#### What "single pass" means here — and what it does not
 
 The claim is **one decompression per signed member**, not one open of the archive. The domain
 verification pass opens each member exactly once. The CLI can open the ZIP twice, because the embedded
@@ -876,7 +876,7 @@ platform secret, and never commit the value.
 | `scripts/verify_delivery_attestation.py` | **new** — standalone verifier; path-based, 1 MiB chunked, 8 MiB cap on the small JSON inputs. |
 | `backend/tests/fixtures/attestation_keys.py` | **new** — ephemeral key helpers (no committed keys). |
 | `backend/tests/unit/test_delivery_attestation_crypto.py` | **new** — 52 cases. |
-| `backend/tests/unit/test_delivery_attestation_package_verification.py` | **new** (review correction) — 30 adversarial package-verification cases: missing embedded attestation, envelope alterations, bounds, single pass, plus the two CLI I/O-profile cases. |
+| `backend/tests/unit/test_delivery_attestation_package_verification.py` | **new** (review correction) — 30 adversarial package-verification cases: missing embedded attestation, envelope alterations, bounds, one decompression per signed member, plus the two CLI I/O-profile cases. |
 | `backend/tests/integration/test_phase16_signed_delivery_attestations.py` | **new** — 36 cases (33 + 3 review-correction cases). |
 | `backend/tests/postgres/test_postgresql16_security_and_migrations.py` | head updated to 0029; new 0029 PG16 case. |
 | `backend/tests/integration/test_phase14_delivery_evidence_and_handover.py` | one contract expectation extended by the new top-level member. |
