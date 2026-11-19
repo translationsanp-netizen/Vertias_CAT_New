@@ -62,7 +62,9 @@ from app.db.models import (
 from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode
 from app.domain.workflow_definition import (
     CRITERION_LABELS,
+    CRITERION_MANUAL,
     DEFAULT_OVERRIDE_ROLES,
+    EVIDENCE_COMPLETION_CRITERIA,
     EXECUTION_ACTIVE,
     EXECUTION_COMPLETED,
     EXECUTION_PENDING,
@@ -74,6 +76,7 @@ from app.domain.workflow_definition import (
     INSTANCE_COMPLETED,
     INSTANCE_PAUSED,
     LIVE_INSTANCE_STATUSES,
+    PROTECTED_STAGE_TYPES,
     REVIEW_LIKE_STAGE_TYPES,
     SLA_MET,
     SLA_MISSED,
@@ -2616,6 +2619,27 @@ def _apply_skip(
             f"Stage '{stage.display_name}' is mandatory and cannot be skipped.",
             http_status=409,
         )
+    # Defence in depth: a definition published before the type rule existed (or edited outside the
+    # API) must still not let anyone skip an independent-review, QA or approval control.
+    if stage.stage_type in PROTECTED_STAGE_TYPES:
+        raise CatDomainError(
+            DiagnosticErrorCode.WORKFLOW_SKIP_BLOCKED,
+            (
+                f"Stage '{stage.display_name}' is a {stage.stage_type} control stage and cannot be "
+                "skipped. Record the decision through the review, QA or approval workflow that owns "
+                "that gate."
+            ),
+            http_status=409,
+            recovery_hint=(
+                "Complete the control through the subsystem that owns it; a workflow skip never "
+                "substitutes for an independent review, QA resolution or approval."
+            ),
+            diagnostics={
+                "stage_key": stage.stage_key,
+                "stage_type": stage.stage_type,
+                "protected_stage_types": sorted(PROTECTED_STAGE_TYPES),
+            },
+        )
     authorized = set(stage.skip_authorized_roles or DEFAULT_OVERRIDE_ROLES)
     if actor.role not in authorized:
         raise CatDomainError(
@@ -2627,6 +2651,45 @@ def _apply_skip(
             http_status=403,
         )
     clean = _clean_reason(reason, field="skip reason")
+
+    # A skip is a process shortcut, never a way to produce gate evidence. When the stage carries an
+    # evidence-backed criterion (reviewed segments, blocking QA, document approval, delivery
+    # release), the skip is only permitted once that evidence already exists.
+    evidence = gather_project_evidence(
+        session, organisation_id=instance.organisation_id, project_id=instance.project_id
+    )
+    skip_evidence: dict[str, Any] | None = None
+    if stage.completion_criteria in EVIDENCE_COMPLETION_CRITERIA:
+        satisfied, refusal_reasons = evaluate_completion_criterion(
+            stage.completion_criteria, evidence
+        )
+        if not satisfied:
+            raise CatDomainError(
+                DiagnosticErrorCode.WORKFLOW_SKIP_BLOCKED,
+                (
+                    f"Stage '{stage.display_name}' cannot be skipped while its completion evidence "
+                    "is unmet: " + " ".join(refusal_reasons)
+                ),
+                http_status=422,
+                recovery_hint=(
+                    "Finish the outstanding work through the normal translation, review, QA or "
+                    "delivery workflow, then advance the stage instead of skipping it."
+                ),
+                diagnostics={
+                    "stage_key": stage.stage_key,
+                    "stage_type": stage.stage_type,
+                    "completion_criteria": stage.completion_criteria,
+                    "reasons": refusal_reasons,
+                    "evidence": evidence.to_dict(),
+                },
+            )
+        skip_evidence = evidence.to_dict()
+    elif stage.completion_criteria != CRITERION_MANUAL:  # pragma: no cover - defensive
+        raise CatDomainError(
+            DiagnosticErrorCode.WORKFLOW_SKIP_BLOCKED,
+            f"Unknown completion criterion {stage.completion_criteria!r} on a skippable stage.",
+            http_status=409,
+        )
 
     before = instance.revision
     execution.status = EXECUTION_SKIPPED
@@ -2661,7 +2724,12 @@ def _apply_skip(
         reason=clean,
         before=before,
         after=instance.revision,
-        metadata={"skipped_stage": stage.stage_key},
+        metadata={
+            "skipped_stage": stage.stage_key,
+            "stage_type": stage.stage_type,
+            "completion_criteria": stage.completion_criteria,
+            "evidence": skip_evidence,
+        },
         created_at=now,
     )
     if next_stage is not None:
@@ -2685,6 +2753,8 @@ def _apply_skip(
         summary=f"Skipped stage '{stage.display_name}' on '{project.name}' with authorization.",
         metadata={
             "stage_key": stage.stage_key,
+            "stage_type": stage.stage_type,
+            "completion_criteria": stage.completion_criteria,
             "reason": clean,
             "previous_stage": previous_stage.stage_key if previous_stage else None,
             "instance_revision": instance.revision,
@@ -2821,12 +2891,24 @@ def assign_stage(
     assignee_id: str | None,
     reason: str = "",
     stage_key: str | None = None,
-    expected_revision: int | None = None,
+    expected_revision: int,
     override_separation_of_duties: bool = False,
 ) -> dict[str, Any]:
-    """Assign, reassign or unassign the current (or a named) stage, with reason and audit trail."""
+    """Assign, reassign or unassign the current (or a named) stage, with reason and audit trail.
+
+    Assignment is a workflow mutation like any other: the caller must state the revision it read, and
+    the write is applied under a compare-and-set guard *before* any assignment history, transition,
+    notification or audit row is created. A stale revision therefore returns 409 with nothing written.
+    """
     instance = _instance_or_404(session, instance_id, actor)
     _require_manager(actor, "assign workflow stage work")
+    if expected_revision is None:  # pragma: no cover - the API schema already requires it
+        raise CatDomainError(
+            DiagnosticErrorCode.WORKFLOW_CONCURRENCY_CONFLICT,
+            "expected_revision is required to change a stage assignment.",
+            http_status=409,
+            recovery_hint="Reload the workflow and send the revision you are acting on.",
+        )
     if instance.status in {INSTANCE_COMPLETED, INSTANCE_CANCELLED}:
         raise CatDomainError(
             DiagnosticErrorCode.WORKFLOW_INSTANCE_TERMINAL,
@@ -2861,6 +2943,11 @@ def assign_stage(
         )
     execution = executions[0]
     previous_assignee = execution.assignee_id
+    #: True only when *this* assignment puts an author on a review/approval stage they authored and
+    #: an administrator has explicitly authorized the exception. A cumulative ``override_count`` left
+    #: by an earlier operation never implies an override for a later one.
+    sod_override_applied = False
+    sod_override_target: str | None = None
 
     if assignee_id:
         try:
@@ -2905,21 +2992,8 @@ def assign_stage(
                         http_status=403,
                     )
                 _clean_reason(reason, field="separation-of-duties override justification", minimum=10)
-                execution.override_count = int(execution.override_count or 0) + 1
-                record_audit_event(
-                    session,
-                    organisation_id=instance.organisation_id,
-                    project_id=instance.project_id,
-                    actor_id=actor.user_id,
-                    action="workflow.sod_override",
-                    entity_type="workflow_stage_execution",
-                    entity_id=execution.id,
-                    summary=(
-                        f"Separation-of-duties override: {user.display_name} assigned to review "
-                        f"their own content at '{stage.display_name}'."
-                    ),
-                    metadata={"reason": reason.strip()[:1000], "stage_key": stage.stage_key},
-                )
+                sod_override_applied = True
+                sod_override_target = user.id
 
     action = TRANSITION_UNASSIGN if not assignee_id else (
         TRANSITION_REASSIGN if previous_assignee else TRANSITION_ASSIGN
@@ -2927,25 +3001,38 @@ def assign_stage(
     if action in {TRANSITION_REASSIGN, TRANSITION_UNASSIGN} and previous_assignee:
         _clean_reason(reason, field="reassignment reason")
 
+    # Concurrency first: everything above is validation only, so a stale revision can be refused
+    # before this call writes a single history, transition, notification or audit row.
     before = instance.revision
-    if expected_revision is not None:
-        _guarded_revision_bump(
-            session,
-            instance=instance,
-            expected_revision=expected_revision,
-            values={"updated_at": _now()},
-        )
     now = _now()
-    # `override_separation_of_duties` is the caller's explicit acknowledgement; only then is the
-    # exception recorded as a transition of this instance.
-    sod_overridden = bool(
-        stage.stage_type in REVIEW_LIKE_STAGE_TYPES
-        and assignee_id
-        and override_separation_of_duties
-        and int(execution.override_count or 0) > 0
-        and reason.strip()
+    _guarded_revision_bump(
+        session,
+        instance=instance,
+        expected_revision=expected_revision,
+        values={"updated_at": now},
     )
-    if sod_overridden:
+    if sod_override_applied:
+        execution.override_count = int(execution.override_count or 0) + 1
+        record_audit_event(
+            session,
+            organisation_id=instance.organisation_id,
+            project_id=instance.project_id,
+            actor_id=actor.user_id,
+            action="workflow.sod_override",
+            entity_type="workflow_stage_execution",
+            entity_id=execution.id,
+            summary=(
+                f"Separation-of-duties override: {sod_override_target} assigned to review their own "
+                f"content at '{stage.display_name}'."
+            ),
+            metadata={
+                "reason": reason.strip()[:1000],
+                "stage_key": stage.stage_key,
+                "previous_assignee_id": previous_assignee,
+                "assignee_id": sod_override_target,
+                "instance_revision": instance.revision,
+            },
+        )
         # The independence exception is part of the instance's own provenance, not only the audit log.
         _record_transition(
             session,
@@ -2959,7 +3046,7 @@ def assign_stage(
             to_status=instance.status,
             reason=reason.strip()[:2000],
             before=before,
-            after=before,
+            after=instance.revision,
             metadata={"overrides": ["separation_of_duties"], "assignee_id": assignee_id},
             created_at=now,
         )

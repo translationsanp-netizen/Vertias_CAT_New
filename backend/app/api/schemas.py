@@ -405,10 +405,17 @@ class WorkflowTransitionRequest(BaseModel):
 
 
 class WorkflowAssignmentRequest(BaseModel):
+    """Stage assignment mutation.
+
+    ``expected_revision`` is mandatory: assignment changes the workflow, so it is guarded by the same
+    optimistic-concurrency contract as a transition. Omitting it is a request error (422), not an
+    unguarded write.
+    """
+
     assignee_id: str | None = Field(default=None, max_length=36)
     stage_key: str | None = Field(default=None, max_length=64)
     reason: str = Field(default="", max_length=2000)
-    expected_revision: int | None = Field(default=None, ge=1)
+    expected_revision: int = Field(ge=1)
     override_separation_of_duties: bool = False
 
 
