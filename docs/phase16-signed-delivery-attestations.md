@@ -1,7 +1,9 @@
 # Phase 16 — Cryptographically Signed Delivery Evidence & Independent Client Verification
 
-**Status:** implemented on branch `arena/92401d76-vertias-cat-new`, PR open for review — **not
-merged, not deployed**.
+**Status:** **merged into `main` on 2026-11-19** (PR #56, squash merge commit
+`7085a7607f8158915cb01a5a1ca9dba6889ad589`); **not deployed to staging or production**. The branch
+named below (`arena/92401d76-vertias-cat-new`) is the implementation branch this report was written
+on and is retained for provenance only.
 **Migration:** `0029_delivery_attestation` (one artifact kind + one nullable FK).
 **Dependencies:** none added — Ed25519 comes from the already-pinned `cryptography` package.
 **Contract changes:** the handover evidence response gains one additive top-level member

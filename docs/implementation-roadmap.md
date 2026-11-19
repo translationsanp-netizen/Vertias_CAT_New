@@ -749,3 +749,52 @@ member (exit 6 otherwise), embedded vs detached comparison covers the whole docu
 the signed bytes, and verification is memory-bounded (path input, 1 MiB chunks, one decompression
 pass). Report:
 [`docs/phase16-signed-delivery-attestations.md`](phase16-signed-delivery-attestations.md).
+
+### Post-v1 Phase 17 — Enterprise Workflow Orchestration, Configurable Process Templates & SLA Governance (IMPLEMENTED, migration `0030_workflow_orchestration`)
+
+**Problem.** Production process knowledge was hard-coded. The platform knew six document statuses and
+per-document assignment, so any organisation whose process differed (a second legal review, a
+terminology-preparation gate, a client sign-off stage) had to express it by misusing document status,
+and every process change silently changed the meaning of historical work. There was no stage owner,
+no stage deadline, no rework path inside a process, and no typed provenance for "who moved this to
+that stage, when, and why".
+
+**Implemented.**
+
+- **Versioned, org-scoped templates.** `workflow_templates` + immutable published
+  `workflow_template_versions` (canonical `definition_json` + `definition_sha256`) with a queryable
+  `workflow_stage_definitions` projection. Draft/published lifecycle, publish-time validation that
+  returns *every* problem, new-version, duplicate, archive (refused while a run is live), one default
+  per organisation. A published version can never be edited or re-published.
+- **Configurable stages, data not code.** Stage key/label/type/order, responsible roles, declared
+  predecessors, completion criteria (`manual`, `all_segments_translated`, `all_segments_reviewed`,
+  `no_blocking_qa`, `documents_approved`, `delivery_released`), mandatory/skippable + who may skip,
+  SLA target, rework target and instructions — validated by a pure domain module with strict rules
+  (role whitelist excluding `client`, contiguous sequences, backward-only edges, SLA bounds).
+- **Execution.** One project runs one immutable version; `workflow_instances` + per-attempt
+  `workflow_stage_executions` + append-only `workflow_transitions`, with a partial unique index that
+  allows exactly one live instance per project (SQLite and PostgreSQL 16 alike) and optimistic
+  concurrency (`revision`) on every mutation.
+- **Assignment & separation of duties.** Stage assignment reuses `validate_org_user_assignment`
+  (tenant + active + role) and the project's existing default translator/reviewer; every change is
+  recorded in `workflow_assignment_history` with a required reason. Review/approval stages refuse an
+  author (`WORKFLOW_SOD_VIOLATION`); the only escapes are two explicit, administrator-only, written
+  and audited overrides (`sod_override` transition + `workflow.sod_override` audit event).
+- **SLA governance.** Targets are snapshotted onto the execution at stage entry, warning/overdue/met/
+  missed are computed on read, pause time is subtracted, and blocked time is not. No scheduler, no
+  broker, no Redis, and no claim of automated escalation.
+- **Operations dashboard.** PM/admin view of live stages, unassigned/overdue/due-soon/blocked/paused
+  filters, workload counts, stage throughput for a stated window, pagination and an explicit
+  limitations note. No productivity ranking and no translation content.
+- **Notifications & audit.** Existing `emit_org_notification` / `record_audit_event` in the same
+  transaction as the state change; no silent transition, reassignment or override.
+
+**Non-goals honoured.** No parallel assignment, approval, notification, audit or document-lifecycle
+system was created; `source_file_versions.workflow_status`, the review decision endpoint, the QA gate
+and the delivery gate are untouched and remain authoritative.
+
+**Integration.** One purely additive migration (eight tables, nothing modified, fail-closed
+downgrade), no new runtime dependency, no new infrastructure. Executed: 55 domain unit cases,
+26 end-to-end integration cases, 13 frontend cases, SQLite `base → 0030 → base → 0030`, and a live
+PostgreSQL 16 0030 case (constraints, partial unique index, downgrade guard). Report:
+[`docs/phase17-enterprise-workflow-orchestration.md`](phase17-enterprise-workflow-orchestration.md).
