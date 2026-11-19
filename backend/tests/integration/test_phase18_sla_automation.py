@@ -36,6 +36,7 @@ from app.db.models import (
     BusinessCalendar,
     Notification,
     Organisation,
+    SlaEscalationEvent,
     SlaEvaluationLease,
     SlaEvaluationRun,
     User,
@@ -1411,3 +1412,408 @@ def test_workflow_instance_payload_exposes_business_time_metadata(env: dict[str,
     assert explanation["paused_adjustment_seconds"] == 0
     assert explanation["calendar"]["definition_sha256"]
     assert current["sla_state"] in {"overdue", "warning"}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Pause accounting (Phase 18 review correction P1-A / P1-B)
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# These tests drive the real pause/resume/block transitions through the API and read the real
+# evaluation payload. The workflow service's clock is frozen so "paused for two hours" is a fact
+# rather than a sleep. Freezing `app.services.workflow_service._now` is test instrumentation only: it
+# writes exactly the timestamps a real clock would have produced.
+
+
+def _freeze_workflow_clock(monkeypatch: pytest.MonkeyPatch, moment: datetime) -> None:
+    monkeypatch.setattr("app.services.workflow_service._now", lambda: moment)
+
+
+def _transition(
+    client: TestClient,
+    headers: dict[str, str],
+    instance_id: str,
+    action: str,
+    reason: str,
+) -> dict[str, Any]:
+    detail = client.get(f"/api/v1/workflows/instances/{instance_id}", headers=headers)
+    assert detail.status_code == 200, detail.text
+    res = client.post(
+        f"/api/v1/workflows/instances/{instance_id}/transition",
+        headers=headers,
+        json={"action": action, "expected_revision": detail.json()["revision"], "reason": reason},
+    )
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def _business_stage(
+    env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    name: str,
+    entered_at: datetime,
+    sla_minutes: int = 480,
+    warning_pct: int = 75,
+    holidays: list[str] | None = None,
+    start_hour: int = 9,
+) -> dict[str, Any]:
+    """Start a business-hours stage at a controlled instant with a pinned calendar."""
+    client, admin, settings = env["client"], env["admin"], env["settings"]
+    _clear_org_default_calendar(env["engine"], env["org_ids"]["pm@tmu.local"])
+    _freeze_workflow_clock(monkeypatch, entered_at)
+    created = _create_calendar(
+        client,
+        admin,
+        definition=_calendar_definition(holidays=holidays),
+        key=f"pause-{uuid.uuid4().hex[:6]}",
+    )
+    template_id, version = _template(
+        client,
+        admin,
+        stages=[
+            _stage("preparation", 1, sla_minutes=sla_minutes, warning_pct=warning_pct),
+            _stage("translation", 2, roles=["translator"], sla_minutes=None),
+        ],
+    )
+    assigned = client.post(
+        f"/api/v1/sla/calendars/{created['calendar']['id']}/assignments",
+        headers=admin,
+        json={"template_id": template_id, "reason": "Pause accounting test"},
+    )
+    assert assigned.status_code == 200, assigned.text
+    project_id = _project(client, settings, env["pm"], name)
+    started = _start(client, env["pm"], project_id, version)
+    instance_id = started["instance"]["id"] if "instance" in started else started["id"]
+    execution = _active_execution(client, env["pm"], instance_id)
+    assert execution["sla_mode"] == "business_hours"
+    assert execution["entered_at"] == entered_at.isoformat()
+    return {
+        "instance_id": instance_id,
+        "execution_id": execution["id"],
+        "calendar_id": created["calendar"]["id"],
+        "calendar_version_id": created["version"]["id"],
+        "project_id": project_id,
+    }
+
+
+def _current_execution(env: dict[str, Any], instance_id: str) -> dict[str, Any]:
+    detail = env["client"].get(
+        f"/api/v1/workflows/instances/{instance_id}", headers=env["pm"]
+    )
+    assert detail.status_code == 200, detail.text
+    return detail.json()["current_stage"]
+
+
+def _execution_row(env: dict[str, Any], execution_id: str) -> WorkflowStageExecution:
+    with Session(env["engine"]) as session:
+        row = session.get(WorkflowStageExecution, execution_id)
+        assert row is not None
+        session.expunge(row)
+        return row
+
+
+def test_business_pause_during_working_hours_moves_the_deadline_in_business_time(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The review's worked example, end to end: pause 12:00-13:00 => deadline Tuesday 10:00."""
+    stage = _business_stage(
+        env, monkeypatch, name="Pause in working hours", entered_at=datetime(2026, 11, 23, 9, tzinfo=UTC)
+    )
+    before = _current_execution(env, stage["instance_id"])
+    assert before["due_at"] == "2026-11-23T17:00:00+00:00"
+    assert before["sla_paused_business_seconds"] == 0
+
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 23, 12, tzinfo=UTC))
+    paused = _transition(env["client"], env["pm"], stage["instance_id"], "pause", "Client review pause")
+    assert paused["status"] == "paused"
+
+    # Mid-pause evaluation: the two hours of pause are credited, nothing is overdue.
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 23, 12, tzinfo=UTC))
+    mid = _current_execution(env, stage["instance_id"])
+    assert mid["sla_explanation"]["pause_credit"]["is_paused"] is True
+    assert mid["sla_state"] == "on_track"
+
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 23, 13, tzinfo=UTC))
+    resumed = _transition(env["client"], env["pm"], stage["instance_id"], "resume", "Client review done")
+    assert resumed["status"] == "active"
+    active = next(item for item in resumed["executions"] if item["status"] == "active")
+    # The wall-clock Phase 17 total and the business credit are separate, both correct.
+    assert active["paused_seconds"] == 3600
+    assert active["sla_paused_business_seconds"] == 3600
+
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 23, 14, tzinfo=UTC))
+    after = _current_execution(env, stage["instance_id"])
+    assert after["due_at"] == "2026-11-24T10:00:00+00:00"
+    assert after["sla_explanation"]["due_at"] == "2026-11-24T10:00:00+00:00"
+    assert after["sla_explanation"]["warning_at"] == "2026-11-23T16:00:00+00:00"
+    assert after["sla_explanation"]["elapsed_business_minutes"] == 240.0
+    credit = after["sla_explanation"]["pause_credit"]
+    assert credit["mode"] == "business_seconds"
+    assert credit["completed_business_seconds"] == 3600
+    assert credit["credited_business_minutes"] == 60.0
+    assert "business minutes" in credit["explain"]
+    assert after["sla_state"] == "on_track"
+
+
+def test_pause_spanning_a_weekend_credits_nothing(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stage = _business_stage(
+        env,
+        monkeypatch,
+        name="Weekend pause",
+        entered_at=datetime(2026, 11, 27, 9, tzinfo=UTC),  # Friday
+        sla_minutes=960,
+    )
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 27, 17, tzinfo=UTC))
+    _transition(env["client"], env["pm"], stage["instance_id"], "pause", "Weekend shutdown")
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 30, 9, tzinfo=UTC))
+    resumed = _transition(env["client"], env["pm"], stage["instance_id"], "resume", "Weekend over")
+    active = next(item for item in resumed["executions"] if item["status"] == "active")
+
+    # 64 wall-clock hours of pause, zero business seconds: the calendar is what decides.
+    assert active["paused_seconds"] == 64 * 3600
+    assert active["sla_paused_business_seconds"] == 0
+    assert active["due_at"] == "2026-11-30T17:00:00+00:00"
+
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 30, 10, tzinfo=UTC))
+    current = _current_execution(env, stage["instance_id"])
+    assert current["sla_explanation"]["elapsed_business_minutes"] == 540.0
+    assert current["sla_explanation"]["pause_credit"]["credited_business_minutes"] == 0.0
+    assert current["sla_state"] == "on_track"
+
+
+def test_pause_spanning_a_holiday_credits_only_working_time(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stage = _business_stage(
+        env,
+        monkeypatch,
+        name="Holiday pause",
+        entered_at=datetime(2026, 12, 24, 9, tzinfo=UTC),  # Thursday
+        holidays=["2026-12-25"],  # Friday is a declared holiday
+    )
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 12, 24, 16, tzinfo=UTC))
+    _transition(env["client"], env["pm"], stage["instance_id"], "pause", "Holiday break")
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 12, 28, 9, tzinfo=UTC))
+    resumed = _transition(env["client"], env["pm"], stage["instance_id"], "resume", "Back at work")
+    active = next(item for item in resumed["executions"] if item["status"] == "active")
+
+    # Thursday 16:00-17:00 only; the holiday Friday and the weekend contribute nothing.
+    assert active["paused_seconds"] == 89 * 3600
+    assert active["sla_paused_business_seconds"] == 3600
+    assert active["due_at"] == "2026-12-28T10:00:00+00:00"
+
+
+def test_multiple_pause_resume_cycles_accumulate_exactly_once(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stage = _business_stage(
+        env, monkeypatch, name="Multiple pauses", entered_at=datetime(2026, 11, 23, 9, tzinfo=UTC)
+    )
+    for pause_at, resume_at, expected in (
+        (datetime(2026, 11, 23, 10, tzinfo=UTC), datetime(2026, 11, 23, 10, 30, tzinfo=UTC), 1800),
+        (datetime(2026, 11, 23, 11, tzinfo=UTC), datetime(2026, 11, 23, 11, 45, tzinfo=UTC), 4500),
+    ):
+        _freeze_workflow_clock(monkeypatch, pause_at)
+        _transition(env["client"], env["pm"], stage["instance_id"], "pause", "Interruption")
+        _freeze_workflow_clock(monkeypatch, resume_at)
+        resumed = _transition(env["client"], env["pm"], stage["instance_id"], "resume", "Resolved")
+        active = next(item for item in resumed["executions"] if item["status"] == "active")
+        assert active["sla_paused_business_seconds"] == expected
+        assert active["paused_seconds"] == expected
+
+    # A third evaluation must not credit anything again.
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 23, 12, tzinfo=UTC))
+    row = _execution_row(env, stage["execution_id"])
+    assert row.sla_paused_business_seconds == 4500
+    current = _current_execution(env, stage["instance_id"])
+    assert current["sla_paused_business_seconds"] == 4500
+    assert current["sla_explanation"]["pause_credit"]["completed_business_seconds"] == 4500
+    # 3h of window time minus 1.25h credited = 1.75h elapsed of an 8h budget.
+    assert current["sla_explanation"]["elapsed_business_minutes"] == 105.0
+
+
+def test_ongoing_pause_is_credited_before_resume(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stage = _business_stage(
+        env, monkeypatch, name="Ongoing pause", entered_at=datetime(2026, 11, 23, 9, tzinfo=UTC)
+    )
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 23, 12, tzinfo=UTC))
+    _transition(env["client"], env["pm"], stage["instance_id"], "pause", "Waiting on the client")
+
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 23, 15, tzinfo=UTC))
+    current = _current_execution(env, stage["instance_id"])
+    credit = current["sla_explanation"]["pause_credit"]
+    assert credit["is_paused"] is True
+    assert credit["ongoing_business_seconds"] == 3 * 3600
+    assert credit["ongoing_wall_clock_seconds"] == 3 * 3600
+    assert current["sla_explanation"]["elapsed_business_minutes"] == 180.0
+    assert current["due_at"] == "2026-11-24T12:00:00+00:00"
+    assert current["sla_state"] == "on_track"
+
+    # Resume persists the completed interval once and the evaluation no longer double-counts it.
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 23, 15, tzinfo=UTC))
+    _transition(env["client"], env["pm"], stage["instance_id"], "resume", "Client answered")
+    after = _current_execution(env, stage["instance_id"])
+    assert after["sla_paused_business_seconds"] == 3 * 3600
+    assert after["sla_explanation"]["pause_credit"]["is_paused"] is False
+    assert after["sla_explanation"]["pause_credit"]["completed_business_seconds"] == 3 * 3600
+    assert after["sla_explanation"]["elapsed_business_minutes"] == 180.0
+    assert after["due_at"] == "2026-11-24T12:00:00+00:00"
+
+
+def test_ongoing_pause_across_closed_hours_credits_only_working_time(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stage = _business_stage(
+        env,
+        monkeypatch,
+        name="Overnight pause",
+        entered_at=datetime(2026, 11, 27, 9, tzinfo=UTC),  # Friday
+    )
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 27, 16, 30, tzinfo=UTC))
+    _transition(env["client"], env["pm"], stage["instance_id"], "pause", "End of week")
+
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 30, 10, tzinfo=UTC))
+    current = _current_execution(env, stage["instance_id"])
+    credit = current["sla_explanation"]["pause_credit"]
+    # Friday 16:30-17:00 (30 min) + Monday 09:00-10:00 (60 min).
+    assert credit["ongoing_business_seconds"] == 90 * 60
+    assert credit["ongoing_wall_clock_seconds"] == int(65.5 * 3600)  # Fri 16:30 -> Mon 10:00
+    assert current["sla_explanation"]["elapsed_business_minutes"] == 450.0
+    assert current["due_at"] == "2026-11-30T10:30:00+00:00"
+    assert current["sla_state"] == "warning"
+
+
+def test_completed_stage_with_prior_pauses_uses_business_credit(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Completing on Tuesday 09:30 after an hour's pause is 'met', not 'missed'."""
+    stage = _business_stage(
+        env, monkeypatch, name="Completed after pause", entered_at=datetime(2026, 11, 23, 9, tzinfo=UTC)
+    )
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 23, 12, tzinfo=UTC))
+    _transition(env["client"], env["pm"], stage["instance_id"], "pause", "Pause before completion")
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 23, 13, tzinfo=UTC))
+    _transition(env["client"], env["pm"], stage["instance_id"], "resume", "Resume to complete")
+
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 24, 9, 30, tzinfo=UTC))
+    completed = _transition(
+        env["client"], env["pm"], stage["instance_id"], "advance", "Preparation finished"
+    )
+    finished = next(item for item in completed["executions"] if item["stage_key"] == "preparation")
+    assert finished["status"] == "completed"
+    # Mon 480 + Tue 30 = 510 gross business minutes; minus the 60 credited = 450 of the 480 budget.
+    assert finished["sla_explanation"]["elapsed_business_minutes"] == 450.0
+    assert finished["sla_state"] == "met"
+    assert finished["sla_paused_business_seconds"] == 3600
+
+
+def test_paused_then_blocked_finalises_the_pause_and_counts_blocked_time(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Paused -> blocked closes the pause interval once; blocked time then counts (Phase 17 rule)."""
+    stage = _business_stage(
+        env, monkeypatch, name="Paused then blocked", entered_at=datetime(2026, 11, 23, 9, tzinfo=UTC)
+    )
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 23, 12, tzinfo=UTC))
+    _transition(env["client"], env["pm"], stage["instance_id"], "pause", "Waiting on the client")
+
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 23, 14, tzinfo=UTC))
+    blocked = _transition(
+        env["client"], env["pm"], stage["instance_id"], "block", "Client supplied nothing"
+    )
+    assert blocked["status"] == "blocked"
+    assert blocked["paused_at"] is None
+    assert blocked["paused_total_seconds"] == 2 * 3600
+    active = next(item for item in blocked["executions"] if item["status"] == "active")
+    assert active["paused_seconds"] == 2 * 3600
+    assert active["sla_paused_business_seconds"] == 2 * 3600
+
+    # Blocked time is NOT credited: at 17:00 seven hours of window elapsed, two of them paused.
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 23, 17, tzinfo=UTC))
+    current = _current_execution(env, stage["instance_id"])
+    assert current["sla_explanation"]["pause_credit"]["is_paused"] is False
+    assert current["sla_explanation"]["elapsed_business_minutes"] == 360.0
+    assert current["sla_state"] == "warning"  # 360/480 = 75%
+    assert _execution_row(env, stage["execution_id"]).sla_paused_business_seconds == 2 * 3600
+
+    # Resuming a blocked run credits nothing more (blocked time already counted).
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 23, 17, tzinfo=UTC))
+    resumed = _transition(env["client"], env["pm"], stage["instance_id"], "resume", "Client responded")
+    active = next(item for item in resumed["executions"] if item["status"] == "active")
+    assert active["sla_paused_business_seconds"] == 2 * 3600
+    assert active["paused_seconds"] == 2 * 3600
+    assert active["sla_explanation"]["elapsed_business_minutes"] == 360.0
+
+
+def test_worker_never_escalates_for_time_that_is_paused(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stage paused before its deadline must not produce a warning or overdue escalation."""
+    client, admin = env["client"], env["admin"]
+    policy = client.post(
+        "/api/v1/sla/escalation-policies",
+        headers=admin,
+        json={
+            "policy_key": f"pause-esc-{uuid.uuid4().hex[:8]}",
+            "name": "Overdue only",
+            "publish": True,
+            "make_default": True,
+            "definition": {
+                "rules": [
+                    {
+                        "trigger": "overdue",
+                        "level": 2,
+                        "severity": "high",
+                        "recipient_strategy": "project_manager",
+                        "offset_minutes": 0,
+                    }
+                ],
+                "notes": "Escalate only when a stage is genuinely overdue.",
+            },
+        },
+    )
+    assert policy.status_code == 201, policy.text
+
+    stage = _business_stage(
+        env, monkeypatch, name="Paused escalation guard", entered_at=datetime(2026, 11, 23, 9, tzinfo=UTC)
+    )
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 23, 15, tzinfo=UTC))
+    _transition(env["client"], env["pm"], stage["instance_id"], "pause", "Waiting on the client")
+
+    # Without the ongoing-pause credit this run would see 9 working hours used of an 8-hour budget.
+    evaluation_moment = datetime(2026, 11, 30, 10, tzinfo=UTC)
+    _freeze_workflow_clock(monkeypatch, evaluation_moment)
+    current = _current_execution(env, stage["instance_id"])
+    # Nine days of pause leave only the three hours worked before it: 360 of the 480 budget.
+    assert current["sla_explanation"]["elapsed_business_minutes"] == 360.0
+    assert current["sla_state"] in {"warning", "on_track"}
+    _freeze_workflow_clock(monkeypatch, datetime(2026, 11, 23, 15, tzinfo=UTC))
+
+    summary = _run_worker(env, now=evaluation_moment, organisation_id=env["org_ids"]["pm@tmu.local"])
+    assert summary["status"] == "succeeded"
+    assert summary["processed"] >= 1
+    with Session(env["engine"]) as session:
+        escalations = session.scalars(
+            select(SlaEscalationEvent).where(
+                SlaEscalationEvent.stage_execution_id == stage["execution_id"]
+            )
+        ).all()
+        notifications = session.scalars(
+            select(Notification).where(
+                Notification.kind == "sla_escalation",
+                Notification.link_path == f"/workflows/instances/{stage['instance_id']}",
+            )
+        ).all()
+        lease = session.scalar(
+            select(SlaEvaluationLease).where(
+                SlaEvaluationLease.stage_execution_id == stage["execution_id"]
+            )
+        )
+    # Other live stages in this shared database may legitimately escalate; this paused stage may not.
+    assert escalations == []
+    assert notifications == []
+    assert lease is not None and lease.last_sla_state in {"warning", "on_track"}

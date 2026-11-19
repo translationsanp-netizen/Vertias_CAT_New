@@ -356,7 +356,237 @@ def test_business_hours_mode_uses_calendar_and_reports_metadata() -> None:
     assert weekend["warning_at"] == "2026-11-27T17:00:00+00:00"
 
 
+# ── Pause accounting (Phase 18 review correction) ───────────────────────────
+
+
+def _business(**overrides: object) -> dict:
+    """Evaluation inputs in business-hours mode against the London office calendar."""
+    base: dict[str, object] = {
+        "mode": SLA_MODE_BUSINESS_HOURS,
+        "calendar": london_calendar(),
+    }
+    base.update(overrides)
+    return evaluate_sla(_inputs(**base))
+
+
+def test_business_pause_during_working_hours_extends_the_business_budget() -> None:
+    """The review's worked example: an 8h budget entered Mon 09:00, paused Mon 12:00–13:00.
+
+    The deadline must land on **Tuesday 10:00** — the pause consumed an hour of *working* time, so
+    the clock resumes with 5 business hours left at 13:00 — not on Monday 18:00 (which is what adding
+    the raw paused seconds to the UTC due timestamp produced).
+    """
+    result = _business(
+        entered_at=utc(2026, 11, 23, 9),  # Monday 09:00 London (GMT in November)
+        now=utc(2026, 11, 23, 14),
+        target_minutes=480,
+        warning_pct=75,
+        paused_seconds=3600,          # wall-clock total stored by Phase 17
+        paused_business_seconds=3600,  # working-time credit measured at resume
+    )
+    assert result["due_at"] == "2026-11-24T10:00:00+00:00"
+    # 75% of 480 = 360 business minutes, plus the 60 credited => 16:00 on Monday.
+    assert result["warning_at"] == "2026-11-23T16:00:00+00:00"
+    # 5 business hours (09:00-12:00 + 13:00-14:00 ... = 4h) elapsed, not 5h of window time.
+    assert result["elapsed_business_minutes"] == 240.0
+    assert result["elapsed_seconds"] == 4 * 3600  # wall clock minus the wall-clock pause
+    assert result["state"] == SLA_ON_TRACK
+    credit = result["pause_credit"]
+    assert credit["mode"] == "business_seconds"
+    assert credit["completed_business_seconds"] == 3600
+    assert credit["credited_business_minutes"] == 60.0
+    assert credit["completed_wall_clock_seconds"] == 3600
+    assert credit["applied_to"] == "elapsed_and_deadline"
+    assert "business minutes of paused working time credited" in credit["explain"]
+    assert result["paused_adjustment_mode"] == "business_seconds"
+
+
+def test_pause_spanning_a_weekend_credits_no_business_time() -> None:
+    """A Friday-evening to Monday-morning pause is 65 wall-clock hours and 0 business hours."""
+    result = _business(
+        entered_at=utc(2026, 11, 27, 9),  # Friday 09:00
+        now=utc(2026, 11, 30, 10),       # Monday 10:00
+        target_minutes=960,              # 16 business hours: Friday + Monday
+        paused_seconds=65 * 3600,
+        paused_business_seconds=0,       # measured against the calendar: nothing working
+    )
+    # The weekend pause does not move the deadline by a single minute.
+    assert result["due_at"] == "2026-11-30T17:00:00+00:00"
+    assert result["warning_at"] == "2026-11-30T13:00:00+00:00"
+    assert result["elapsed_business_minutes"] == 540.0  # Fri 09:00-17:00 (480) + Mon 09:00-10:00
+    assert result["state"] == SLA_ON_TRACK
+    assert result["pause_credit"]["credited_business_minutes"] == 0.0
+    assert result["pause_credit"]["completed_wall_clock_seconds"] == 65 * 3600
+
+
+def test_pause_spanning_a_holiday_credits_only_working_time() -> None:
+    """A Thursday-to-Friday pause over a declared holiday credits two working hours, not eight."""
+    cal = london_calendar(holidays=["2026-12-25"])
+    result = evaluate_sla(
+        _inputs(
+            mode=SLA_MODE_BUSINESS_HOURS,
+            calendar=cal,
+            entered_at=utc(2026, 12, 24, 9),  # Thursday
+            now=utc(2026, 12, 28, 9, 30),     # Monday morning after the holiday Friday
+            target_minutes=480,
+            warning_pct=75,
+            paused_seconds=24 * 3600,
+            paused_business_seconds=2 * 3600,  # computed with the pinned calendar
+        )
+    )
+    assert result["pause_credit"]["credited_business_minutes"] == 120.0
+    # 480 budget + 120 credit = 600 business minutes from Thu 09:00 => Mon 09:00 + 120 = Mon 11:00.
+    assert result["due_at"] == "2026-12-28T11:00:00+00:00"
+    assert result["warning_at"] == "2026-12-24T17:00:00+00:00"  # 360 + 120 credited minutes
+    # Thu 09:00-17:00 (480) + Mon 09:00-09:30 (30) = 510 gross, minus 120 credited = 390 of 480.
+    assert result["elapsed_business_minutes"] == 390.0
+    assert result["state"] == SLA_WARNING  # 390/480 = 81% >= the 75% warning threshold
+
+
+def test_multiple_pause_cycles_accumulate() -> None:
+    cal = london_calendar()
+    first = evaluate_sla(
+        _inputs(
+            mode=SLA_MODE_BUSINESS_HOURS,
+            calendar=cal,
+            entered_at=utc(2026, 11, 23, 9),
+            now=utc(2026, 11, 23, 15),
+            target_minutes=240,
+            paused_seconds=3600,
+            paused_business_seconds=3600,
+        )
+    )
+    assert first["elapsed_business_minutes"] == 300.0  # 6h window minus 1h credited
+    assert first["state"] == SLA_OVERDUE
+    assert first["overdue_business_minutes"] == 60.0
+
+    # Second and third cycles: 30 + 45 working minutes already accumulate on the attempt.
+    accumulated = 3600 + 1800 + 2700
+    second = evaluate_sla(
+        _inputs(
+            mode=SLA_MODE_BUSINESS_HOURS,
+            calendar=cal,
+            entered_at=utc(2026, 11, 23, 9),
+            now=utc(2026, 11, 23, 15),
+            target_minutes=480,
+            paused_seconds=3600 + 1800 + 2700,
+            paused_business_seconds=accumulated,
+        )
+    )
+    assert second["elapsed_business_minutes"] == 225.0  # 6h window minus 2.25h credited
+    assert second["state"] == SLA_ON_TRACK
+    assert second["due_at"] == "2026-11-24T11:15:00+00:00"  # 480 + 135 credited minutes
+    assert second["warning_at"] == "2026-11-24T09:15:00+00:00"
+    assert second["pause_credit"]["completed_business_seconds"] == accumulated
+
+
+def test_ongoing_pause_is_credited_before_resume() -> None:
+    """A worker run taken during a pause must not see the paused time as elapsed."""
+    paused_at = utc(2026, 11, 23, 9, 30)
+    result = evaluate_sla(
+        _inputs(
+            mode=SLA_MODE_BUSINESS_HOURS,
+            calendar=london_calendar(),
+            entered_at=utc(2026, 11, 23, 9),
+            now=utc(2026, 11, 23, 12),
+            target_minutes=480,
+            paused_seconds=0,
+            paused_business_seconds=0,
+            pause_started_at=paused_at,
+        )
+    )
+    # Only 09:00-09:30 counts; the two and a half hours since are paused.
+    assert result["elapsed_business_minutes"] == 30.0
+    assert result["state"] == SLA_ON_TRACK
+    assert result["due_at"] == "2026-11-24T11:30:00+00:00"  # 480 + 150 credited minutes
+    assert result["warning_at"] == "2026-11-24T09:30:00+00:00"  # 360 + 150 credited minutes
+    credit = result["pause_credit"]
+    assert credit["is_paused"] is True
+    assert credit["started_at"] == "2026-11-23T09:30:00+00:00"
+    assert credit["ongoing_business_seconds"] == 9000  # 2.5 working hours
+    assert credit["completed_business_seconds"] == 0
+
+
+def test_ongoing_pause_across_closed_hours_credits_only_working_time() -> None:
+    """Paused Friday 16:30 and evaluated Monday 10:00: only the working minutes are credited."""
+    result = evaluate_sla(
+        _inputs(
+            mode=SLA_MODE_BUSINESS_HOURS,
+            calendar=london_calendar(),
+            entered_at=utc(2026, 11, 27, 9),
+            now=utc(2026, 11, 30, 10),
+            target_minutes=480,
+            paused_seconds=0,
+            pause_started_at=utc(2026, 11, 27, 16, 30),
+        )
+    )
+    credit = result["pause_credit"]
+    # Friday 16:30-17:00 (30 min) + Monday 09:00-10:00 (60 min) = 90 working minutes.
+    assert credit["ongoing_business_seconds"] == 90 * 60
+    assert credit["ongoing_wall_clock_seconds"] > credit["ongoing_business_seconds"]
+    assert result["elapsed_business_minutes"] == 450.0  # Fri 09:00-16:30, nothing since
+    assert result["state"] == SLA_WARNING
+    assert result["due_at"] == "2026-11-30T10:30:00+00:00"
+    assert result["warning_at"] == "2026-11-27T16:30:00+00:00"
+
+
+def test_ongoing_pause_is_credited_in_wall_clock_mode_too() -> None:
+    """The fix is not business-hours-only: a paused workflow never accrues wall-clock SLA time."""
+    paused = evaluate_sla(
+        _inputs(
+            mode=SLA_MODE_WALL_CLOCK,
+            entered_at=utc(2026, 11, 23, 9),
+            now=utc(2026, 11, 23, 12),
+            target_minutes=120,
+            paused_seconds=0,
+            pause_started_at=utc(2026, 11, 23, 9, 30),
+        )
+    )
+    assert paused["elapsed_seconds"] == 1800
+    assert paused["state"] == SLA_ON_TRACK  # would be OVERDUE without the ongoing credit
+    assert paused["pause_credit"]["mode"] == "wall_clock_seconds"
+    assert paused["pause_credit"]["ongoing_wall_clock_seconds"] == 9000
+    assert paused["paused_adjustment_mode"] == "wall_clock_seconds"
+
+
+def test_completed_stage_uses_the_same_pause_credit() -> None:
+    """A finished attempt is judged on credited business time, not on raw window time."""
+    met = evaluate_sla(
+        _inputs(
+            mode=SLA_MODE_BUSINESS_HOURS,
+            calendar=london_calendar(),
+            entered_at=utc(2026, 11, 23, 9),
+            completed_at=utc(2026, 11, 24, 10),
+            now=utc(2026, 11, 24, 12),
+            target_minutes=480,
+            paused_seconds=5 * 3600,
+            paused_business_seconds=5 * 3600,
+        )
+    )
+    # 09:00 Mon -> 10:00 Tue is 9 working hours; 5 credited leaves 4 of the 8-hour budget.
+    assert met["elapsed_business_minutes"] == 240.0
+    assert met["state"] == SLA_MET
+    assert met["due_at"] == "2026-11-24T14:00:00+00:00"  # 480 + 300 credited minutes
+    assert met["warning_at"] == "2026-11-24T12:00:00+00:00"
+
+    missed = evaluate_sla(
+        _inputs(
+            mode=SLA_MODE_BUSINESS_HOURS,
+            calendar=london_calendar(),
+            entered_at=utc(2026, 11, 23, 9),
+            completed_at=utc(2026, 11, 25, 10),
+            now=utc(2026, 11, 25, 12),
+            target_minutes=480,
+            paused_seconds=0,
+            paused_business_seconds=0,
+        )
+    )
+    assert missed["state"] == SLA_MISSED
+    assert missed["elapsed_business_minutes"] == 1020.0  # Mon 480 + Tue 480 + Wed 60
+
+
 def test_business_hours_pause_credit_and_wall_clock_split() -> None:
+    """Wall-clock totals stay wall-clock; business credit is what moves a business deadline."""
     cal = london_calendar()
     result = evaluate_sla(
         _inputs(
@@ -366,6 +596,7 @@ def test_business_hours_pause_credit_and_wall_clock_split() -> None:
             now=utc(2026, 11, 23, 15),
             target_minutes=240,
             paused_seconds=3600,
+            paused_business_seconds=3600,
         )
     )
     assert result["paused_adjustment_seconds"] == 3600

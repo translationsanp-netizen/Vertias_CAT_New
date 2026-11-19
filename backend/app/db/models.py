@@ -2340,6 +2340,10 @@ class WorkflowStageExecution(Base):
     sla_calendar_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     sla_timezone: Mapped[str | None] = mapped_column(String(64), nullable=True)
     sla_warning_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Business-time pause credit accumulated at resume/block/cancel, measured against the pinned
+    # calendar version. Deliberately separate from ``paused_seconds`` (the Phase 17 wall-clock total):
+    # crediting wall-clock seconds against a business-time budget would count weekends as work.
+    sla_paused_business_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     skipped_by_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )

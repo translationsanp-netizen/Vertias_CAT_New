@@ -1323,6 +1323,7 @@ def _execution_payload(
     now: datetime,
     user_names: dict[str, str],
     session: Session | None = None,
+    instance: WorkflowInstance | None = None,
 ) -> dict[str, Any]:
     target = execution.sla_target_minutes if execution.sla_target_minutes is not None else (
         stage.sla_target_minutes if stage is not None else None
@@ -1360,6 +1361,7 @@ def _execution_payload(
             stage_target_minutes=target,
             stage_warning_pct=warning_pct,
             now=now,
+            instance=instance,
         )
         state = sla_explanation["state"]
         due = _parse_iso(sla_explanation["due_at"]) or due
@@ -1399,6 +1401,7 @@ def _execution_payload(
         "sla_timezone": execution.sla_timezone,
         "sla_calendar_id": execution.sla_calendar_id,
         "sla_calendar_version_id": execution.sla_calendar_version_id,
+        "sla_paused_business_seconds": int(execution.sla_paused_business_seconds or 0),
         "sla_warning_at": _iso(
             _parse_iso(sla_explanation["warning_at"]) if sla_explanation else execution.sla_warning_at
         ),
@@ -1482,6 +1485,7 @@ def instance_payload(
                 now=now,
                 user_names=user_names,
                 session=session,
+                instance=instance,
             )
             if active is not None
             else (
@@ -1534,6 +1538,7 @@ def instance_payload(
                 now=now,
                 user_names=user_names,
                 session=session,
+                instance=instance,
             )
             for execution in executions
         ],
@@ -2544,6 +2549,27 @@ def _apply_lifecycle_action(
         "cancel": TRANSITION_CANCEL,
     }[action]
 
+    def _finalize_open_pause() -> int:
+        """Close an open pause interval exactly once: wall-clock total + business-time credit.
+
+        Returns the wall-clock delta so the caller can persist ``paused_total_seconds`` and the
+        attempt's ``paused_seconds`` in the same revision bump that clears ``paused_at``. Clearing
+        ``paused_at`` is what makes a second finalisation impossible; the business credit is measured
+        against the *pinned* calendar version and stored separately
+        (``sla_paused_business_seconds``), never added to the wall-clock total.
+        """
+        paused_at_value = ensure_utc(instance.paused_at)
+        if instance.status != INSTANCE_PAUSED or paused_at_value is None:
+            return 0
+        delta = max(0, int((now - paused_at_value).total_seconds()))
+        sla_service.accumulate_pause_credit(
+            session, execution=execution, started_at=paused_at_value, ended_at=now
+        )
+        if execution is not None and delta:
+            execution.paused_seconds = int(execution.paused_seconds or 0) + delta
+            execution.updated_at = now
+        return delta
+
     if action == "pause":
         clean = _clean_reason(reason, field="pause reason")
         if instance.status != INSTANCE_ACTIVE:
@@ -2570,10 +2596,9 @@ def _apply_lifecycle_action(
                 f"Only a paused or blocked workflow can be resumed (current: {instance.status}).",
                 http_status=409,
             )
-        paused_delta = 0
-        paused_at = ensure_utc(instance.paused_at)
-        if instance.status == INSTANCE_PAUSED and paused_at is not None:
-            paused_delta = max(0, int((now - paused_at).total_seconds()))
+        # Only a *paused* interval is credited; resuming a blocked run credits nothing, because
+        # blocked time counts toward the SLA exactly as it did in Phase 17.
+        paused_delta = _finalize_open_pause() if instance.status == INSTANCE_PAUSED else 0
         _guarded_revision_bump(
             session,
             instance=instance,
@@ -2587,9 +2612,6 @@ def _apply_lifecycle_action(
                 "updated_at": now,
             },
         )
-        if execution is not None and paused_delta:
-            execution.paused_seconds = int(execution.paused_seconds or 0) + paused_delta
-            execution.updated_at = now
     elif action == "block":
         clean = _clean_reason(reason, field="blocked reason")
         if instance.status not in {INSTANCE_ACTIVE, INSTANCE_PAUSED}:
@@ -2598,6 +2620,9 @@ def _apply_lifecycle_action(
                 f"A {instance.status} workflow cannot be blocked.",
                 http_status=409,
             )
+        # Paused -> blocked: close the pause interval at the block instant. The blocked period then
+        # counts toward the SLA (Phase 17 rule: only paused time is credited, never blocked time).
+        paused_delta = _finalize_open_pause()
         _guarded_revision_bump(
             session,
             instance=instance,
@@ -2605,11 +2630,14 @@ def _apply_lifecycle_action(
             values={
                 "status": INSTANCE_BLOCKED,
                 "blocked_reason": clean,
+                "paused_at": None,
+                "paused_total_seconds": int(instance.paused_total_seconds or 0) + paused_delta,
                 "updated_at": now,
             },
         )
     else:  # cancel
         clean = _clean_reason(reason, field="cancellation reason")
+        paused_delta = _finalize_open_pause()
         _guarded_revision_bump(
             session,
             instance=instance,
@@ -2618,6 +2646,8 @@ def _apply_lifecycle_action(
                 "status": INSTANCE_CANCELLED,
                 "cancelled_reason": clean,
                 "cancelled_at": now,
+                "paused_at": None,
+                "paused_total_seconds": int(instance.paused_total_seconds or 0) + paused_delta,
                 "updated_at": now,
             },
         )
@@ -3238,6 +3268,22 @@ def my_stage_tasks(
         stages = _stage_map(_definition_stages(version)) if version is not None else {}
         stage = stages.get(execution.stage_key)
         project = projects.get(instance.project_id)
+        task_eval = sla_service.evaluate_execution(
+            session,
+            execution=execution,
+            stage_target_minutes=stage.sla_target_minutes if stage is not None else None,
+            stage_warning_pct=stage.sla_warning_pct if stage is not None else 75,
+            now=now,
+            instance=instance,
+        )
+        task_sla = {
+            "sla_state": task_eval["state"],
+            "sla_mode": task_eval["mode"],
+            "sla_timezone": task_eval.get("timezone"),
+            "sla_paused_business_seconds": task_eval["sla_paused_business_seconds"],
+            "sla_pause_credit": task_eval["pause_credit"],
+            "sla_due_at": task_eval["due_at"],
+        }
         items.append(
             {
                 "instance_id": instance.id,
@@ -3249,15 +3295,9 @@ def my_stage_tasks(
                 "execution_status": execution.status,
                 "instance_status": instance.status,
                 "can_advance_roles": list(stage.responsible_roles) if stage is not None else [],
-                "sla_state": compute_sla_state(
-                    entered_at=ensure_utc(execution.entered_at),
-                    completed_at=ensure_utc(execution.completed_at),
-                    target_minutes=execution.sla_target_minutes,
-                    warning_pct=execution.sla_warning_pct,
-                    paused_seconds=int(execution.paused_seconds or 0),
-                    now=now,
-                ),
-                "due_at": _iso(ensure_utc(execution.due_at)),
+                # One evaluation engine for every surface: business-hours aware and pause-aware.
+                **task_sla,
+                "due_at": _iso(_parse_iso(task_eval["due_at"]) or ensure_utc(execution.due_at)),
                 "revision": instance.revision,
                 "updated_at": _iso(ensure_utc(instance.updated_at)),
             }
@@ -3499,6 +3539,7 @@ def operations_dashboard(
                 stage_target_minutes=target,
                 stage_warning_pct=warning_pct,
                 now=now,
+                instance=instance,
             )
             sla_state = sla_eval["state"]
         else:
