@@ -20,6 +20,7 @@ from starlette.background import BackgroundTask
 
 from app.api.enterprise_routes import build_enterprise_router, parse_iso_datetime
 from app.api.mt_routes import build_mt_router
+from app.api.sla_routes import build_sla_router
 from app.api.workflow_routes import build_workflow_router
 from app.api.schemas import (
     CreateConceptRequest,
@@ -1685,6 +1686,16 @@ def create_app(
     # Phase 17 — enterprise workflow orchestration (templates, execution, assignment, SLA, dashboard)
     app.include_router(
         build_workflow_router(
+            get_db=get_db,
+            get_actor=get_actor,
+        )
+    )
+
+    # Phase 18 — business calendars, SLA evaluations, escalation governance and worker health.
+    # Deliberately *not* paired with a background loop: scheduled evaluation is a run-once CLI
+    # (`python -m app.workers.sla_scheduler --once`) and nothing is registered in this lifespan.
+    app.include_router(
+        build_sla_router(
             get_db=get_db,
             get_actor=get_actor,
         )

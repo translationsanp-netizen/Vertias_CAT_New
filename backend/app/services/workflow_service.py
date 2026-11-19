@@ -120,6 +120,7 @@ from app.security.permissions import (
     require_roles,
     validate_org_user_assignment,
 )
+from app.services import sla_service
 from app.services.audit_service import record_audit_event
 
 #: Upper bound on rows any single dashboard/history/throughput query materialises. Pagination is the
@@ -139,6 +140,16 @@ THROUGHPUT_WINDOW_DAYS = 90
 
 def _now() -> datetime:
     return utcnow()
+
+
+def _parse_iso(value: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp produced by the SLA engine (never raises)."""
+    if not value:
+        return None
+    try:
+        return ensure_utc(datetime.fromisoformat(str(value)))
+    except ValueError:
+        return None
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -1311,6 +1322,7 @@ def _execution_payload(
     stage: StageDefinition | None,
     now: datetime,
     user_names: dict[str, str],
+    session: Session | None = None,
 ) -> dict[str, Any]:
     target = execution.sla_target_minutes if execution.sla_target_minutes is not None else (
         stage.sla_target_minutes if stage is not None else None
@@ -1339,6 +1351,18 @@ def _execution_payload(
         due = sla_deadline(
             ensure_utc(execution.entered_at), target, int(execution.paused_seconds or 0)
         )
+    sla_explanation: dict[str, Any] | None = None
+    if session is not None:
+        # Business-hours aware, explainable evaluation against the *snapshotted* calendar version.
+        sla_explanation = sla_service.evaluate_execution(
+            session,
+            execution=execution,
+            stage_target_minutes=target,
+            stage_warning_pct=warning_pct,
+            now=now,
+        )
+        state = sla_explanation["state"]
+        due = _parse_iso(sla_explanation["due_at"]) or due
     return {
         "id": execution.id,
         "stage_key": execution.stage_key,
@@ -1370,6 +1394,15 @@ def _execution_payload(
         "skip_reason": execution.skip_reason,
         "returned_at": _iso(ensure_utc(execution.returned_at)),
         "return_reason": execution.return_reason,
+        # ── Phase 18 additive SLA explainability (absent-safe for older clients) ──
+        "sla_mode": execution.sla_mode or "wall_clock",
+        "sla_timezone": execution.sla_timezone,
+        "sla_calendar_id": execution.sla_calendar_id,
+        "sla_calendar_version_id": execution.sla_calendar_version_id,
+        "sla_warning_at": _iso(
+            _parse_iso(sla_explanation["warning_at"]) if sla_explanation else execution.sla_warning_at
+        ),
+        "sla_explanation": sla_explanation,
     }
 
 
@@ -1444,7 +1477,11 @@ def instance_payload(
         "current_stage_key": instance.current_stage_key,
         "current_stage": (
             _execution_payload(
-                active, stage=current_stage, now=now, user_names=user_names
+                active,
+                stage=current_stage,
+                now=now,
+                user_names=user_names,
+                session=session,
             )
             if active is not None
             else (
@@ -1496,6 +1533,7 @@ def instance_payload(
                 stage=stage_by_key.get(execution.stage_key),
                 now=now,
                 user_names=user_names,
+                session=session,
             )
             for execution in executions
         ],
@@ -1623,6 +1661,17 @@ def configure_project_workflow(
     session.add(instance)
     session.flush()
 
+    # The first attempt is created here rather than through `_enter_stage` (it also boots the
+    # instance), so the Phase 18 SLA snapshot must be taken here too. Both paths freeze the same
+    # inputs, and a pause-before-start keeps the deadline null exactly as Phase 17 did.
+    first_sla = sla_service.stage_sla_snapshot(
+        session,
+        organisation_id=actor.organisation_id,
+        template_id=template.id,
+        entered_at=now,
+        target_minutes=first.sla_target_minutes,
+        warning_pct=first.sla_warning_pct,
+    )
     execution = WorkflowStageExecution(
         organisation_id=actor.organisation_id,
         instance_id=instance.id,
@@ -1634,8 +1683,14 @@ def configure_project_workflow(
         sla_target_minutes=first.sla_target_minutes,
         sla_warning_pct=first.sla_warning_pct,
         due_at=(
-            sla_deadline(now, first.sla_target_minutes) if start and first.sla_target_minutes else None
+            first_sla["due_at"] if start else None
         ),
+        sla_mode=first_sla["sla_mode"] if start else None,
+        sla_calendar_id=first_sla["sla_calendar_id"] if start else None,
+        sla_calendar_version_id=first_sla["sla_calendar_version_id"] if start else None,
+        sla_calendar_sha256=first_sla["sla_calendar_sha256"] if start else None,
+        sla_timezone=first_sla["sla_timezone"] if start else None,
+        sla_warning_at=first_sla["sla_warning_at"] if start else None,
         created_at=now,
         updated_at=now,
     )
@@ -1969,6 +2024,17 @@ def _enter_stage(
     now: datetime,
     previous_assignee: str | None = None,
 ) -> WorkflowStageExecution:
+    # Phase 18: freeze every SLA input at entry. Without a published calendar this is exactly the
+    # Phase 17 wall-clock deadline; with one it is business-hours, and the pinned calendar version
+    # (id + digest) travels with the attempt so later calendar edits cannot move this deadline.
+    sla_snapshot = sla_service.stage_sla_snapshot(
+        session,
+        organisation_id=instance.organisation_id,
+        template_id=instance.template_id,
+        entered_at=now,
+        target_minutes=stage.sla_target_minutes,
+        warning_pct=stage.sla_warning_pct,
+    )
     execution = WorkflowStageExecution(
         organisation_id=instance.organisation_id,
         instance_id=instance.id,
@@ -1979,9 +2045,13 @@ def _enter_stage(
         entered_at=now,
         sla_target_minutes=stage.sla_target_minutes,
         sla_warning_pct=stage.sla_warning_pct,
-        due_at=(
-            sla_deadline(now, stage.sla_target_minutes) if stage.sla_target_minutes else None
-        ),
+        due_at=sla_snapshot["due_at"],
+        sla_mode=sla_snapshot["sla_mode"],
+        sla_calendar_id=sla_snapshot["sla_calendar_id"],
+        sla_calendar_version_id=sla_snapshot["sla_calendar_version_id"],
+        sla_calendar_sha256=sla_snapshot["sla_calendar_sha256"],
+        sla_timezone=sla_snapshot["sla_timezone"],
+        sla_warning_at=sla_snapshot["sla_warning_at"],
         created_at=now,
         updated_at=now,
     )
@@ -3420,14 +3490,27 @@ def operations_dashboard(
                 stage.sla_warning_pct if stage is not None else 75
             )
         )
-        sla_state = compute_sla_state(
-            entered_at=ensure_utc(execution.entered_at) if execution is not None else None,
-            completed_at=None,
-            target_minutes=target,
-            warning_pct=warning_pct,
-            paused_seconds=int(execution.paused_seconds or 0) if execution is not None else 0,
-            now=now,
-        )
+        if execution is not None:
+            # Business-hours aware when the attempt snapshotted a calendar; identical to Phase 17
+            # (wall clock) when it did not.
+            sla_eval = sla_service.evaluate_execution(
+                session,
+                execution=execution,
+                stage_target_minutes=target,
+                stage_warning_pct=warning_pct,
+                now=now,
+            )
+            sla_state = sla_eval["state"]
+        else:
+            sla_eval = None
+            sla_state = compute_sla_state(
+                entered_at=None,
+                completed_at=None,
+                target_minutes=target,
+                warning_pct=warning_pct,
+                paused_seconds=0,
+                now=now,
+            )
         item_assignee = execution.assignee_id if execution is not None else None
         if assignee_id and item_assignee != assignee_id:
             continue
@@ -3465,15 +3548,27 @@ def operations_dashboard(
                 "assignee_name": names.get(item_assignee or ""),
                 "is_unassigned": item_assignee is None,
                 "sla_state": sla_state,
+                "sla_mode": (sla_eval or {}).get("mode", "wall_clock"),
+                "sla_timezone": (sla_eval or {}).get("timezone"),
+                "sla_calendar_id": (execution.sla_calendar_id if execution is not None else None),
+                "sla_warning_at": (sla_eval or {}).get("warning_at"),
+                "sla_elapsed_business_minutes": (sla_eval or {}).get("elapsed_business_minutes"),
+                "sla_remaining_business_minutes": (sla_eval or {}).get(
+                    "remaining_business_minutes"
+                ),
                 "due_at": _iso(
-                    ensure_utc(execution.due_at)
-                    if execution is not None and execution.due_at is not None
+                    _parse_iso((sla_eval or {}).get("due_at"))
+                    if sla_eval is not None
                     else (
-                        sla_deadline(ensure_utc(execution.entered_at), target)
-                        if execution is not None
-                        and execution.entered_at is not None
-                        and target is not None
-                        else None
+                        ensure_utc(execution.due_at)
+                        if execution is not None and execution.due_at is not None
+                        else (
+                            sla_deadline(ensure_utc(execution.entered_at), target)
+                            if execution is not None
+                            and execution.entered_at is not None
+                            and target is not None
+                            else None
+                        )
                     )
                 ),
                 "entered_at": _iso(ensure_utc(execution.entered_at)) if execution else None,
@@ -3508,6 +3603,8 @@ def operations_dashboard(
         by_stage_type[item["stage_type"]] = by_stage_type.get(item["stage_type"], 0) + 1
     overdue = sum(1 for item in items if item["sla_state"] == SLA_OVERDUE)
     warning = sum(1 for item in items if item["sla_state"] == SLA_WARNING)
+    business_hours_count = sum(1 for item in items if item["sla_mode"] == "business_hours")
+    wall_clock_count = sum(1 for item in items if item["sla_mode"] != "business_hours")
     unassigned = sum(1 for item in items if item["is_unassigned"])
     rework_total = sum(int(item["rework_count"] or 0) for item in items)
     completed_sla = sum(
@@ -3587,8 +3684,15 @@ def operations_dashboard(
         for bucket in sorted(throughput.values(), key=lambda item: item["stage_key"])
     ]
 
+    sla_summary = sla_service.dashboard_sla_summary(
+        session, organisation_id=actor.organisation_id, now=now
+    )
     limitations = [
-        "SLA states are computed on read; no background escalation or scheduled task runs in this phase.",
+        (
+            "SLA states and business-time remaining minutes are computed on read and are always "
+            "current. Escalations are only raised when the run-once SLA command is invoked; this "
+            "platform does not run a scheduler."
+        ),
         (
             f"Stage throughput covers the last {THROUGHPUT_WINDOW_DAYS} days and at most "
             f"{MAX_THROUGHPUT_EXECUTIONS} completed stage executions."
@@ -3613,6 +3717,10 @@ def operations_dashboard(
             "unassigned_count": unassigned,
             "rework_total": rework_total,
             "completed_stage_count": completed_sla,
+            "business_hours_sla_count": business_hours_count,
+            "wall_clock_sla_count": wall_clock_count,
+            "escalations_open": sla_summary["escalations_open"],
+            "escalations_unacknowledged": sla_summary["escalations_unacknowledged"],
         },
         "by_status": by_status,
         "by_stage": by_stage,
@@ -3625,6 +3733,7 @@ def operations_dashboard(
         "stage_throughput": throughput_items,
         "throughput_window_days": THROUGHPUT_WINDOW_DAYS,
         "truncated": truncated,
+        "sla": sla_summary,
         "pagination": {
             "page": page,
             "page_size": page_size,

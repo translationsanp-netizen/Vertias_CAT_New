@@ -16,6 +16,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -2331,6 +2332,14 @@ class WorkflowStageExecution(Base):
     sla_warning_pct: Mapped[int] = mapped_column(Integer, nullable=False, default=75)
     paused_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     override_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Phase 18 SLA snapshot. All nullable: `NULL` means "wall clock", which is exactly the Phase 17
+    # semantics, so every pre-Phase-18 row keeps its original arithmetic without a backfill.
+    sla_mode: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    sla_calendar_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    sla_calendar_version_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    sla_calendar_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sla_timezone: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sla_warning_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     skipped_by_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
@@ -2423,3 +2432,481 @@ class WorkflowAssignmentHistory(Base):
     )
     reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Phase 18 — business calendars, escalation governance and durable SLA evaluation
+#
+# Every table below is organisation-scoped. None of them is written by a workflow transition: the
+# SLA layer *reads* workflow state and writes only SLA/notification/audit rows, so it can never move
+# a project forward, approve a document or bypass a gate.
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+class BusinessCalendar(Base):
+    """Org-scoped calendar container; the arithmetic lives in an immutable published *version*."""
+
+    __tablename__ = "business_calendars"
+    __table_args__ = (
+        UniqueConstraint("organisation_id", "calendar_key", name="uq_biz_calendar_org_key"),
+        CheckConstraint("state IN ('active','archived')", name="ck_biz_calendar_state"),
+        CheckConstraint("revision >= 1", name="ck_biz_calendar_revision"),
+        Index("ix_biz_calendar_org_state", "organisation_id", "state"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    calendar_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    is_org_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Deliberately a plain column rather than a foreign key: the calendar and its current version
+    # reference each other, and a cyclic FK would make deletion/teardown order-dependent for no gain.
+    # Referential integrity for the *version* is enforced by the version table's own FK to the
+    # calendar, and a published version is never deleted while a stage pins it (downgrade refuses).
+    current_published_version_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class BusinessCalendarVersion(Base):
+    """A calendar definition version. Immutable once published (enforced by the service layer)."""
+
+    __tablename__ = "business_calendar_versions"
+    __table_args__ = (
+        UniqueConstraint("calendar_id", "version_number", name="uq_biz_calendar_version_number"),
+        CheckConstraint("version_number >= 1", name="ck_biz_calendar_version_positive"),
+        CheckConstraint(
+            "status IN ('draft','published','archived')", name="ck_biz_calendar_version_status"
+        ),
+        Index("ix_biz_calendar_version_calendar", "calendar_id", "status"),
+        Index("ix_biz_calendar_version_org", "organisation_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    calendar_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("business_calendars.id", ondelete="CASCADE"), nullable=False
+    )
+    version_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="draft")
+    definition_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    definition_sha256: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="UTC")
+    change_note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    validation_problems_json: Mapped[list[Any]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    published_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class BusinessCalendarInterval(Base):
+    """Queryable projection of one working window of a calendar version (weekday local minutes)."""
+
+    __tablename__ = "business_calendar_intervals"
+    __table_args__ = (
+        UniqueConstraint(
+            "calendar_version_id", "weekday", "start_minute", name="uq_biz_calendar_interval"
+        ),
+        CheckConstraint("weekday >= 0 AND weekday <= 6", name="ck_biz_calendar_weekday"),
+        CheckConstraint(
+            "start_minute >= 0 AND end_minute <= 1440 AND end_minute > start_minute",
+            name="ck_biz_calendar_interval_range",
+        ),
+        Index("ix_biz_calendar_interval_version", "calendar_version_id", "weekday"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    calendar_version_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("business_calendar_versions.id", ondelete="CASCADE"), nullable=False
+    )
+    weekday: Mapped[int] = mapped_column(Integer, nullable=False)
+    start_minute: Mapped[int] = mapped_column(Integer, nullable=False)
+    end_minute: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class BusinessCalendarHoliday(Base):
+    """A full non-working local date for a calendar version."""
+
+    __tablename__ = "business_calendar_holidays"
+    __table_args__ = (
+        UniqueConstraint(
+            "calendar_version_id", "holiday_date", name="uq_biz_calendar_holiday_date"
+        ),
+        Index("ix_biz_calendar_holiday_version", "calendar_version_id", "holiday_date"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    calendar_version_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("business_calendar_versions.id", ondelete="CASCADE"), nullable=False
+    )
+    holiday_date: Mapped[datetime] = mapped_column(Date, nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+
+
+class BusinessCalendarWorkingException(Base):
+    """A date-specific working window that overrides the weekday pattern (e.g. a worked Saturday)."""
+
+    __tablename__ = "business_calendar_working_exceptions"
+    __table_args__ = (
+        UniqueConstraint(
+            "calendar_version_id",
+            "exception_date",
+            "start_minute",
+            name="uq_biz_calendar_exception_window",
+        ),
+        CheckConstraint(
+            "start_minute >= 0 AND end_minute <= 1440 AND end_minute > start_minute",
+            name="ck_biz_calendar_exception_range",
+        ),
+        Index("ix_biz_calendar_exception_version", "calendar_version_id", "exception_date"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    calendar_version_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("business_calendar_versions.id", ondelete="CASCADE"), nullable=False
+    )
+    exception_date: Mapped[datetime] = mapped_column(Date, nullable=False)
+    start_minute: Mapped[int] = mapped_column(Integer, nullable=False)
+    end_minute: Mapped[int] = mapped_column(Integer, nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+
+
+class WorkflowTemplateCalendar(Base):
+    """Binds a published calendar version to one workflow template (org default is the fallback)."""
+
+    __tablename__ = "workflow_template_calendars"
+    __table_args__ = (
+        UniqueConstraint("organisation_id", "template_id", name="uq_wf_template_calendar"),
+        Index("ix_wf_template_calendar_org", "organisation_id", "calendar_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    template_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workflow_templates.id", ondelete="CASCADE"), nullable=False
+    )
+    calendar_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("business_calendars.id", ondelete="CASCADE"), nullable=False
+    )
+    calendar_version_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("business_calendar_versions.id", ondelete="RESTRICT"), nullable=False
+    )
+    assigned_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class EscalationPolicy(Base):
+    """Org-scoped escalation policy container; rules live in an immutable published version."""
+
+    __tablename__ = "escalation_policies"
+    __table_args__ = (
+        UniqueConstraint("organisation_id", "policy_key", name="uq_escalation_policy_org_key"),
+        CheckConstraint("state IN ('active','archived')", name="ck_escalation_policy_state"),
+        CheckConstraint("revision >= 1", name="ck_escalation_policy_revision"),
+        Index("ix_escalation_policy_org_state", "organisation_id", "state"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    policy_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    is_org_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    current_published_version_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class EscalationPolicyVersion(Base):
+    """Immutable published escalation rules (canonical JSON + digest, like the workflow templates)."""
+
+    __tablename__ = "escalation_policy_versions"
+    __table_args__ = (
+        UniqueConstraint("policy_id", "version_number", name="uq_escalation_version_number"),
+        CheckConstraint("version_number >= 1", name="ck_escalation_version_positive"),
+        CheckConstraint(
+            "status IN ('draft','published','archived')", name="ck_escalation_version_status"
+        ),
+        Index("ix_escalation_version_policy", "policy_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    policy_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("escalation_policies.id", ondelete="CASCADE"), nullable=False
+    )
+    version_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="draft")
+    definition_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    definition_sha256: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    change_note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    validation_problems_json: Mapped[list[Any]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    published_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class SlaEvaluationRun(Base):
+    """One invocation of the run-once SLA scheduler (durable worker health + truthful counters)."""
+
+    __tablename__ = "sla_evaluation_runs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('running','succeeded','failed')", name="ck_sla_run_status"
+        ),
+        CheckConstraint(
+            "mode IN ('once','loop')", name="ck_sla_run_mode"
+        ),
+        Index("ix_sla_run_started", "started_at"),
+        Index("ix_sla_run_org_started", "organisation_id", "started_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    # NULL scope means "every organisation in this database" (the normal CLI invocation); a scoped
+    # run is what tests and per-tenant operations use.
+    organisation_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=True
+    )
+    worker_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False, default="once")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="running")
+    batch_size: Mapped[int] = mapped_column(Integer, nullable=False, default=100)
+    max_organisations: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    scanned: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    discovered: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    claimed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    processed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    skipped: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    escalated: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    retried: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    failed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    closed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    error_class: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class SlaEvaluationLease(Base):
+    """Durable per-stage monitoring lease: claim, attempt, backoff, terminal failure.
+
+    Durable because the row *is* the state machine: a killed process leaves a lease that expires and
+    becomes claimable again, with its attempt count and last error class intact.
+    """
+
+    __tablename__ = "sla_evaluation_leases"
+    __table_args__ = (
+        UniqueConstraint(
+            "organisation_id", "stage_execution_id", name="uq_sla_lease_stage_execution"
+        ),
+        CheckConstraint(
+            "status IN ('pending','claimed','idle','closed','failed')", name="ck_sla_lease_status"
+        ),
+        CheckConstraint("attempt_count >= 0", name="ck_sla_lease_attempt_nonneg"),
+        Index("ix_sla_lease_due", "status", "next_check_at"),
+        Index("ix_sla_lease_org_due", "organisation_id", "status", "next_check_at"),
+        Index("ix_sla_lease_expiry", "status", "lease_expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    stage_execution_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workflow_stage_executions.id", ondelete="CASCADE"), nullable=False
+    )
+    instance_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workflow_instances.id", ondelete="CASCADE"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    lease_owner: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    next_check_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    last_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_sla_state: Mapped[str] = mapped_column(String(24), nullable=False, default="")
+    last_error_class: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    last_error_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    terminal_reason: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class SlaEscalationEvent(Base):
+    """A governed escalation (or its acknowledgement/resolution) — append-only history.
+
+    The unique key is the idempotency guarantee: at most one event per
+    (stage execution, policy version, trigger, level), so repeated or concurrent worker runs cannot
+    duplicate an alert. Because the policy *version* is part of the key, publishing a new version can
+    legitimately escalate further, while editing a draft cannot re-alert.
+    """
+
+    __tablename__ = "sla_escalation_events"
+    __table_args__ = (
+        UniqueConstraint(
+            "stage_execution_id",
+            "policy_version_id",
+            "trigger",
+            "level",
+            name="uq_sla_escalation_identity",
+        ),
+        CheckConstraint(
+            "state IN ('open','acknowledged','resolved','suppressed')",
+            name="ck_sla_escalation_state",
+        ),
+        CheckConstraint("level >= 1", name="ck_sla_escalation_level"),
+        CheckConstraint(
+            "trigger IN ('warning','overdue','overdue_extension')", name="ck_sla_escalation_trigger"
+        ),
+        CheckConstraint(
+            "severity IN ('info','low','medium','high','critical')", name="ck_sla_escalation_severity"
+        ),
+        Index("ix_sla_escalation_org_open", "organisation_id", "state", "created_at"),
+        Index("ix_sla_escalation_stage", "stage_execution_id", "created_at"),
+        Index("ix_sla_escalation_org_severity", "organisation_id", "severity", "state"),
+        Index("ix_sla_escalation_run", "evaluation_run_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    instance_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workflow_instances.id", ondelete="CASCADE"), nullable=False
+    )
+    stage_execution_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workflow_stage_executions.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    stage_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    policy_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("escalation_policies.id", ondelete="CASCADE"), nullable=False
+    )
+    policy_version_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("escalation_policy_versions.id", ondelete="RESTRICT"), nullable=False
+    )
+    calendar_version_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    trigger: Mapped[str] = mapped_column(String(24), nullable=False)
+    level: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    severity: Mapped[str] = mapped_column(String(16), nullable=False, default="medium")
+    recipient_strategy: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    recipients_json: Mapped[list[Any]] = mapped_column(JSON, nullable=False, default=list)
+    snapshot_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    notification_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    #: Which scheduler invocation raised this alert, and which attempt of its lease it was — the
+    #: last link in the provenance chain (org → instance → stage → calendar version → policy version
+    #: → trigger → evaluation timestamp → worker run/attempt → result). NULL when raised outside the
+    #: run-once worker (for example a test or a manual recovery).
+    evaluation_run_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("sla_evaluation_runs.id", ondelete="SET NULL"), nullable=True
+    )
+    lease_attempt: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="open")
+    detected_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    threshold_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: How late the worker was when it noticed the threshold (bounded by the invocation interval).
+    detection_lag_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    acknowledged_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    acknowledged_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    acknowledgement_note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolved_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    resolution_note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
