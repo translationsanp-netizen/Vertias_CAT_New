@@ -61,6 +61,16 @@ REVIEW_LIKE_STAGE_TYPES: frozenset[str] = frozenset(
 #: Stage types that produce/consume translated content (the "author" side of separation of duties).
 AUTHORING_STAGE_TYPES: frozenset[str] = frozenset({STAGE_TYPE_TRANSLATION})
 
+#: Stage types that are themselves an authoritative control: independent review, QA resolution and
+#: final approval. Skipping one of these is exactly the bypass the platform must refuse, so a
+#: definition may not declare them skippable and the engine refuses at execution time as well.
+PROTECTED_STAGE_TYPES: frozenset[str] = frozenset(
+    {STAGE_TYPE_REVIEW, STAGE_TYPE_QA, STAGE_TYPE_APPROVAL}
+)
+#: Stage types that may declare ``allow_skip``. Preparation/custom/handover stages are ordinary
+#: process steps; the delivery gate they might carry is still enforced by the evidence rule below.
+SKIPPABLE_STAGE_TYPES: frozenset[str] = frozenset(STAGE_TYPES - PROTECTED_STAGE_TYPES)
+
 # ── Completion criteria ───────────────────────────────────────────────────────
 
 CRITERION_MANUAL = "manual"
@@ -79,6 +89,13 @@ COMPLETION_CRITERIA: frozenset[str] = frozenset(
         CRITERION_DOCUMENTS_APPROVED,
         CRITERION_DELIVERY_RELEASED,
     }
+)
+
+#: Criteria whose satisfaction lives outside the workflow (in the translation, review, QA, approval
+#: or delivery subsystems). A stage carrying one of these may only be skipped once that evidence
+#: already exists — a skip can never manufacture a gate result.
+EVIDENCE_COMPLETION_CRITERIA: frozenset[str] = frozenset(
+    COMPLETION_CRITERIA - {CRITERION_MANUAL}
 )
 
 #: Human-readable description shown in the UI so the criterion is never a mystery.
@@ -326,6 +343,12 @@ def validate_definition(stages: Sequence[StageDefinition]) -> None:
                 f"Stage {label!r}: instructions must be at most {MAX_INSTRUCTIONS} characters."
             )
         if stage.allow_skip:
+            if stage.stage_type in PROTECTED_STAGE_TYPES:
+                problems.append(
+                    f"Stage {label!r}: a {stage.stage_type} stage is an authoritative control and "
+                    "cannot be skippable; record the decision through the normal review, QA or "
+                    "approval workflow instead."
+                )
             if not stage.skip_authorized_roles:
                 problems.append(
                     f"Stage {label!r}: allow_skip requires at least one role in "
