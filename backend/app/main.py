@@ -20,6 +20,7 @@ from starlette.background import BackgroundTask
 
 from app.api.enterprise_routes import build_enterprise_router, parse_iso_datetime
 from app.api.mt_routes import build_mt_router
+from app.api.workflow_routes import build_workflow_router
 from app.api.schemas import (
     CreateConceptRequest,
     CreateProjectRequest,
@@ -1678,6 +1679,14 @@ def create_app(
             get_db=get_db,
             get_actor=get_actor,
             gateway=mt_gateway,
+        )
+    )
+
+    # Phase 17 — enterprise workflow orchestration (templates, execution, assignment, SLA, dashboard)
+    app.include_router(
+        build_workflow_router(
+            get_db=get_db,
+            get_actor=get_actor,
         )
     )
 
