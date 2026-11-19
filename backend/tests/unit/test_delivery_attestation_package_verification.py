@@ -544,7 +544,7 @@ def test_unexpected_member_still_reports_unexpected_member(tmp_path: Path) -> No
     assert result.exit_code == 7
 
 
-# ── The CLI's real I/O profile, per mode (the "single pass" claim, pinned) ────
+# ── The CLI's real I/O profile, per mode (read counts pinned per invocation) ──
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
