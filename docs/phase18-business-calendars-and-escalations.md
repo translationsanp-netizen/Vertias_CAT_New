@@ -179,11 +179,45 @@ expressible; it just has to be declared unambiguously.
 | Mode | Elapsed | Deadline | When |
 | --- | --- | --- | --- |
 | `wall_clock` (Phase 17) | `(end − entered) − paused_seconds` | `entered + target + paused` | Every existing execution (`sla_mode IS NULL`) and every stage with no published calendar |
-| `business_hours` | Business seconds inside the pinned calendar's windows, minus pause credit | `add_business_minutes(entered, target) + paused_seconds` | Only when a published calendar version is resolved at stage entry |
+| `business_hours` | Business seconds inside the pinned calendar's windows, minus the *working* part of the pauses | `add_business_minutes(entered, target + credited_business_minutes)` | Only when a published calendar version is resolved at stage entry |
 
-`paused_adjustment_mode` is reported as `wall_clock_seconds` in both modes, because Phase 17 stores a
-*wall-clock* pause total and nothing else. Re-deriving pause as business seconds would invent data;
-the credit is applied as-is and labelled honestly in the explain payload.
+### 4.1.1 Pause credit is measured in the mode's own unit
+
+The two modes cannot share one credit number, because the units are not interchangeable. Phase 17's
+wall-clock `paused_seconds` is a *duration on the wall clock*; a stage measured on a calendar needs the
+overlap of that duration with working windows. Review correction P1-A/P1-B therefore adds one nullable
+column, `workflow_stage_executions.sla_paused_business_seconds` (migration `0031_sla_automation`), and
+keeps the Phase 17 column untouched:
+
+| | `wall_clock` | `business_hours` |
+| --- | --- | --- |
+| Credit stored | `paused_seconds` | `sla_paused_business_seconds` (`NULL`/`0` for every pre-existing row) |
+| Credit unit | seconds | **working seconds** of the paused interval |
+| Applied how | subtracted from elapsed, added to the deadline as seconds | subtracted from elapsed business seconds, added to the **business-minute budget** |
+| `paused_adjustment_mode` | `wall_clock_seconds` | `business_seconds` |
+
+Worked examples (Mon–Fri 09:00–17:00, 8-business-hour target, stage entered Mon 09:00):
+
+| Pause | Wall clock | Business credit | Deadline |
+| --- | --- | --- | --- |
+| Mon 12:00 → Mon 13:00 (lunch) | 1 h | 1 h | **Tue 10:00** (not Mon 18:00) — warning Mon 16:00 |
+| Fri 17:00 → Mon 09:00 | 64 h | **0 h** | Mon 17:00 unchanged |
+| Thu 16:00 → Mon 09:00 with Friday a holiday | 89 h | 1 h | Mon 10:00 |
+| two pauses, 30 min + 45 min | 75 min | 75 min | cumulative, one credit each |
+
+Additional rules:
+
+* **Ongoing pauses are evaluated.** `evaluate_execution()` takes the instance's `paused_since` and adds
+  `business_seconds_between(pinned_version, paused_since, evaluated_at)`, so a stage that is
+  legitimately paused is never warned or escalated for that time — from the dashboard, the instance
+  detail, the task list and the worker alike (they share one evaluation).
+* **Each closed pause is persisted exactly once**, on resume, through `accumulate_pause_credit`; the
+  same helper closes the credit on `paused → blocked` / `paused → cancelled`.
+* **Blocked time still counts.** As in Phase 17, only `status = paused` accrues credit. A stage blocked
+  while paused finalises the credit for the elapsed part and then stops accruing.
+* **The pinned calendar version does the arithmetic**, so republishing a calendar cannot restate what a
+  past pause was worth. Historical wall-clock records are never reinterpreted: their column stays
+  `NULL` and their stored `due_at` is unchanged.
 
 ### 4.2 What is snapshotted at stage entry
 
@@ -210,7 +244,21 @@ Phase 17 rows need no backfill and behave byte-for-byte as before.
   "overdue_business_minutes": 0.0,
   "budget_business_minutes": 480.0,
   "paused_adjustment_seconds": 3600,
-  "paused_adjustment_mode": "wall_clock_seconds",
+  "paused_adjustment_mode": "business_seconds",
+  "sla_paused_business_seconds": 3600,
+  "pause_credit": {
+    "is_paused": false,
+    "mode": "business_seconds",
+    "completed_wall_clock_seconds": 43200,
+    "completed_business_seconds": 3600,
+    "ongoing_wall_clock_seconds": 0,
+    "ongoing_business_seconds": 0,
+    "credited_seconds": 3600,
+    "credited_business_minutes": 60,
+    "calendar_version_id": "...",
+    "applied_to": "elapsed_and_deadline",
+    "explain": "one hour of the pause overlapped working hours"
+  },
   "calendar": {"id": "...", "version_id": "...", "definition_sha256": "...", "timezone": "Asia/Kabul"},
   "due_at": "2026-11-30T12:30:00+00:00",
   "warning_at": "2026-11-29T09:15:00+00:00",
@@ -230,7 +278,7 @@ the UI never silently shows a wall-clock number as if it were business time.
 | --- | --- |
 | Is this measured in wall clock or working time? | `sla_mode` / the row's mode chip |
 | How much working time is left? | `remaining_business_minutes` (business hours only) |
-| Is time paused right now? | instance status `paused` + `paused_adjustment_seconds` (Phase 17 semantics: block time is **not** credited, pause time is) |
+| Is time paused right now? | instance status `paused` + `pause_credit.is_paused` / `ongoing_*_seconds` (Phase 17 semantics: block time **is** counted, pause time is credited — in working seconds on a calendar stage) |
 | Was the target met? | `met` / `missed` for completed attempts, `overdue` for live ones |
 
 ---
@@ -511,8 +559,11 @@ The concurrency, uniqueness, tenant-isolation, downgrade-guard and constraint te
 2. **Delivery is in-app only.** A "notification" is a row in `notifications`; there is no email, SMS,
    webhook or push transport. If one is added later, the escalation row is already the outbox record.
 3. **Overnight intervals are rejected** rather than modelled (§3.3).
-4. **Pause credit is wall-clock.** Phase 17 stores a wall-clock pause total; Phase 18 does not invent
-   business-second pause windows. The explain payload labels the credit's mode.
+4. **Business pause credit is forward-only.** Phase 17 stored only a wall-clock total and the
+   transitions, not an interval list, so the working-seconds credit cannot be re-derived for periods
+   before this correction. Those rows keep `sla_paused_business_seconds = NULL` (read as `0`) and their
+   stored deadlines. New pauses and pauses closed after this release are measured on the pinned
+   calendar version exactly.
 5. **`overdue_extension` has no upper bound on repeats.** A policy declares distinct `(trigger, level)`
    pairs, but Phase 18 does not chain an unbounded ladder of extensions; each declared level fires
    once per stage/policy-version/trigger.

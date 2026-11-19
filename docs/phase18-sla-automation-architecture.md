@@ -46,10 +46,56 @@ Two modes exist, snapshotted per stage attempt:
 | Mode | Formula | When used |
 | --- | --- | --- |
 | `wall_clock` | Phase 17 formula, unchanged | default, and **every** stage that has no published calendar |
-| `business_hours` | elapsed counted only inside calendar working windows; deadline = `add_business_minutes(entered, target) + paused_seconds` | only when a published calendar is resolved at stage entry |
+| `business_hours` | elapsed counted only inside calendar working windows; deadline = `add_business_minutes(entered, target + credited_business_minutes)`, where the credit is the *working* portion of the stage's pauses | only when a published calendar is resolved at stage entry |
 
 A stage's mode is decided **once**, at entry, and stored on the execution. Editing or republishing a
 calendar can never flip a running stage's mode.
+
+### 1.1 Pause accounting per mode (review correction P1-A / P1-B)
+
+Wall-clock and business-hours attempts credit pauses in **different units**, because the units are not
+interchangeable:
+
+| | `wall_clock` (Phase 17, unchanged) | `business_hours` |
+| --- | --- | --- |
+| Stored credit | `workflow_stage_executions.paused_seconds` (wall clock) | additionally `sla_paused_business_seconds` (working seconds) |
+| Elapsed | `(end − entered) − paused_seconds` | `business_seconds(entered → end) − sla_paused_business_seconds` |
+| Deadline | `entered + target + paused_seconds` | `add_business_minutes(entered, target + credit_minutes)` |
+| Warning threshold | `entered + warning_pct·target + paused_seconds` | `add_business_minutes(entered, warning_pct·target + credit_minutes)` |
+| Ongoing pause | instance `paused_since` is *not* credited (Phase 17 rule) | credited **to the evaluation instant** through the injected `now` |
+
+The credit is produced by `business_seconds_between(pinned_calendar_version, pause_start, pause_end)` —
+i.e. only the part of the interval that overlaps working windows. A pause from Friday 17:00 to Monday
+09:00 is 64 h of wall clock and **0** business seconds; a pause across a public holiday contributes
+nothing for that holiday. Pause seconds are therefore never added to a UTC timestamp: they extend the
+*business-minute budget* and are then applied with the calendar.
+
+Rules the implementation follows:
+
+1. **Phase 17 numbers stay bit-identical.** `sla_mode IS NULL` executions keep the wall-clock formula,
+   the wall-clock credit and their stored `due_at`. No historical row is rewritten: the new column is
+   nullable and older rows read as `0` business credit.
+2. **One credit per closed pause, written exactly once** on resume (`accumulate_pause_credit`); the
+   resume path and the `paused → blocked`/`paused → cancelled` paths all close through the same helper,
+   so a later resume cannot double-count.
+3. **The pinned calendar version does the math**, never the currently-published calendar: a republished
+   calendar cannot retroactively change what a past pause was worth.
+4. **An open pause is evaluated, not ignored.** `evaluate_execution()` receives the instance
+   `paused_since` and adds `business_seconds_between(calendar, paused_since, now)` to the credit, so a
+   worker run during a legitimate pause sees the stage as less elapsed, not more. The same evaluation
+   feeds the dashboard, instance detail, task list and worker, so all surfaces agree.
+5. **Blocked time still counts** (Phase 17 rule, unchanged): only `status = paused` pauses accrue
+   credit. A stage blocked *while paused* first finalises the pause credit for the elapsed part, then
+   stops accruing — time spent blocked is charged to the SLA.
+6. **The explanation says what happened.** `sla_explanation.pause_credit` reports
+   `mode`, `completed_*`/`ongoing_*` seconds, `credited_seconds`, `credited_business_minutes`,
+   `calendar_version_id` and `applied_to = "elapsed_and_deadline"`, and the stage payload also carries
+   the accumulated `sla_paused_business_seconds`. The UI renders that as "Pause credit N working time"
+   instead of the misleading wall-clock figure.
+
+Canonical check (Mon–Fri 09:00–17:00, 8-business-hour target, started Mon 09:00, paused Mon
+12:00–13:00): 60 minutes of the pause are working time, so the deadline moves to **Tue 10:00**, not
+Mon 18:00, and the warning threshold to **Mon 16:00**.
 
 ## 2. How are business calendars represented and versioned?
 
@@ -124,6 +170,36 @@ Two mechanisms, both database-level:
 
 A lease that expires (process killed mid-run) is re-claimable: `lease_expires_at <= now` makes it due
 again, and the attempt counter records what happened.
+
+### 5.1 Discovery is starvation-free and conflict-safe (review corrections P1-C / P2-D)
+
+Discovery is the step *before* claiming: it finds active stage attempts that have **no live lease yet**
+and inserts one. Two defects in the naive version are fixed here:
+
+* **Starvation.** The candidate query used to take the oldest `LIMIT` active executions and *then* drop
+  the ones that already had a lease. Once the oldest batch was fully leased, every later stage waited
+  behind them forever. The query now carries `NOT EXISTS (live lease for this attempt)` **inside SQL**,
+  before `LIMIT`, ordered by `(entered_at, id)` for a stable page. Repeated run-once invocations
+  therefore walk the whole active set, and a stage cannot be starved by older, already-leased work.
+* **Race on the same new stage.** Check-then-insert is not safe even though
+  `(organisation_id, stage_execution_id)` is unique: two runners both see "no lease", one insert wins
+  and the loser's `IntegrityError` aborts its whole run. Each insert is now
+  `INSERT … ON CONFLICT (organisation_id, stage_execution_id) DO NOTHING RETURNING id` on both
+  dialects, and the per-stage result counts only when `RETURNING` produced a row. Both runners keep
+  running, exactly one lease exists per monitorable attempt, and each summary reports the stages it
+  *actually* created (`rowcount` is `-1` for this statement on psycopg, so `RETURNING` is the only
+  truthful signal).
+
+"Live" means `status IN ('pending', 'leased')`; `closed` and `failed` leases are terminal history and
+are never re-monitored, so a completed attempt cannot be resurrected by discovery. All of it is
+org-scoped from `ActorContext`/the CLI's organisation argument, with the loop over organisations
+in the worker itself — one organisation's backlog cannot consume another's batch.
+
+Evidence: `backend/tests/integration/test_phase18_sla_automation.py` (batch size 2 over 5 live stages
+→ `discovered` = `[2, 2, 1, 0]`, one lease per execution, stale-candidate replay creates nothing) and
+`backend/tests/postgres/test_postgresql16_sla_automation.py`
+(`test_pg16_concurrent_discovery_creates_exactly_one_lease_per_stage` — two threads behind a barrier,
+no exception, exactly one lease per attempt, truthful counts).
 
 ## 6. How are failures retried and surfaced?
 
@@ -220,7 +296,8 @@ The worker runs without a user session, so it must never become a privilege-esca
 | Redis/Kafka/RabbitMQ, Celery | Forbidden by the directive and unnecessary: the database *is* the queue |
 | A scheduler thread in `lifespan` | Would duplicate work in every API process and misrepresent a run-once worker as a service |
 | Recomputing deadlines on read from the *current* calendar | Silently rewrites history; only snapshotted versions are used |
-| Storing pause credit as business seconds by re-deriving pause windows | Phase 17 stores a wall-clock total only; re-deriving would invent data. The credit is applied as wall-clock seconds and labelled as such in the explain payload |
+| Re-deriving historical pause windows from the wall-clock total | Phase 17 stores a wall-clock total and the transitions, not an interval list. Business credit is therefore **forward-only**: it is computed from the real pause/resume instants at resume time (and from `paused_since` while open). Older rows keep `sla_paused_business_seconds = NULL` → `0` credit, and their stored deadlines are never recomputed |
+| Adding pause seconds to a UTC timestamp in business-hours mode | Units are different; it is exactly the bug this correction fixes (a 1 h lunch pause would have moved an 8-business-hour deadline eight hours later instead of one working hour) |
 | Notifying `client` accounts of internal escalations | Explicit prohibition; enforced in resolution *and* by `emit_org_notification` |
 | Auto-advancing or auto-approving on SLA breach | Prohibited; escalation is informational |
 | A generic `processing_jobs` reuse | That table's semantics are document processing; SLA monitoring needs its own lease/attempt fields |

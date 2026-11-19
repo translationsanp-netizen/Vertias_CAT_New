@@ -38,6 +38,7 @@ import type {
   WorkflowInstanceDto,
   WorkflowMyTasksResponse,
   WorkflowProjectResponse,
+  SlaEvaluationDto,
   WorkflowSlaPolicyDto,
   WorkflowSlaState,
   WorkflowStageDefinitionDto,
@@ -1136,6 +1137,33 @@ const VersionEditor: React.FC<{
   </div>
 );
 
+/**
+ * Pause credit shown next to the stage SLA. Business-hours stages only credit the working-time overlap
+ * of a pause, so the raw wall-clock "paused" figure would overstate the extension — this renders the
+ * credit the evaluation actually applied, including an ongoing (not yet resumed) pause.
+ */
+export const PauseCreditMeta: React.FC<{ explanation?: SlaEvaluationDto | null }> = ({
+  explanation,
+}) => {
+  const credit = explanation?.pause_credit;
+  if (!credit || (!credit.is_paused && credit.credited_seconds <= 0)) {
+    return null;
+  }
+  const mode = credit.mode === "business_seconds" ? "working" : "wall-clock";
+  const ongoing = credit.is_paused
+    ? ` · paused now (${formatDuration(
+        credit.mode === "business_seconds"
+          ? credit.ongoing_business_seconds
+          : credit.ongoing_wall_clock_seconds
+      )} so far)`
+    : "";
+  return (
+    <div className="kpi-meta">
+      Pause credit {formatDuration(credit.credited_seconds)} {mode} time{ongoing}
+    </div>
+  );
+};
+
 /* ── Project workflow configuration ────────────────────────────────────────── */
 
 export const ProjectWorkflowView: React.FC<{
@@ -1579,6 +1607,7 @@ export const WorkflowInstanceView: React.FC<{
                   ? `Due ${new Date(instance.current_stage.due_at).toLocaleString()}`
                   : "No deadline set"}
               </div>
+              <PauseCreditMeta explanation={instance.current_stage.sla_explanation} />
             </div>
             <div className="kpi-card">
               <div className="kpi-label">Rework returns</div>

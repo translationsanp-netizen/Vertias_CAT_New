@@ -2284,6 +2284,8 @@ export interface WorkflowExecutionDto {
   sla_calendar_id?: string | null;
   sla_calendar_version_id?: string | null;
   sla_warning_at?: string | null;
+  /** Working seconds of completed pauses, accumulated against the pinned calendar version. */
+  sla_paused_business_seconds?: number;
   /** Full explainable evaluation (business minutes, calendar version, pause credit, due/warning). */
   sla_explanation?: SlaEvaluationDto | null;
 }
@@ -2602,6 +2604,28 @@ export interface SlaCalendarExplanationDto {
   timezone?: string | null;
 }
 
+/**
+ * Pause credit actually applied to one evaluation. `mode` says which unit the credit is measured in:
+ * business attempts credit only working-time overlap of a pause (weekends, holidays and closed hours
+ * contribute nothing) and extend the business-time budget; wall-clock attempts credit the Phase 17
+ * wall-clock total. `is_paused` is true while the instance is paused and `ongoing_*` covers the
+ * still-open interval up to `evaluated_at`.
+ */
+export interface SlaPauseCreditDto {
+  is_paused: boolean;
+  started_at?: string | null;
+  mode: "business_seconds" | "wall_clock_seconds";
+  completed_wall_clock_seconds: number;
+  completed_business_seconds: number;
+  ongoing_wall_clock_seconds: number;
+  ongoing_business_seconds: number;
+  credited_seconds: number;
+  credited_business_minutes?: number | null;
+  calendar_version_id?: string | null;
+  applied_to: string;
+  explain: string;
+}
+
 export interface SlaEvaluationDto {
   state: WorkflowSlaState;
   mode: SlaMode;
@@ -2621,6 +2645,8 @@ export interface SlaEvaluationDto {
   elapsed_seconds: number;
   paused_adjustment_seconds: number;
   paused_adjustment_mode: string;
+  pause_credit?: SlaPauseCreditDto | null;
+  sla_paused_business_seconds?: number;
   due_at?: string | null;
   warning_at?: string | null;
   evaluated_at: string;

@@ -15,7 +15,7 @@ import {
   slaModeDescription,
   slaModeLabel,
 } from "../components/SlaGovernanceViews";
-import { WorkflowOperationsView } from "../components/WorkflowOrchestrationViews";
+import { PauseCreditMeta, WorkflowOperationsView } from "../components/WorkflowOrchestrationViews";
 import { RouterProvider } from "../router";
 import type {
   BusinessCalendarListResponse,
@@ -641,5 +641,85 @@ describe("Phase 18 business calendar console", () => {
     expect(
       await screen.findByText(/Calendar 'Kabul office hours' created and published/i)
     ).toBeInTheDocument();
+  });
+});
+
+describe("Phase 18 review correction — pause credit presentation (P1-A / P1-B)", () => {
+  afterEach(() => cleanup());
+
+  it("shows the business-time credit actually applied, not the raw wall-clock pause", () => {
+    render(
+      <PauseCreditMeta
+        explanation={{
+          state: "warning",
+          mode: "business_hours",
+          requested_mode: "business_hours",
+          is_business_hours: true,
+          degraded: false,
+          warning_pct: 75,
+          elapsed_seconds: 14400,
+          paused_adjustment_seconds: 3600,
+          paused_adjustment_mode: "business_seconds",
+          evaluated_at: "2026-11-23T15:00:00Z",
+          explain: "evaluated on the pinned calendar version",
+          pause_credit: {
+            is_paused: false,
+            mode: "business_seconds",
+            completed_wall_clock_seconds: 3600,
+            completed_business_seconds: 3600,
+            ongoing_wall_clock_seconds: 0,
+            ongoing_business_seconds: 0,
+            credited_seconds: 3600,
+            credited_business_minutes: 60,
+            applied_to: "elapsed_and_deadline",
+            explain: "one hour of the pause overlapped working hours",
+          },
+        }}
+      />
+    );
+
+    expect(screen.getByText(/Pause credit 1h working time/i)).toBeInTheDocument();
+    // A weekend/closed-hours pause must never be presented as the whole wall-clock interval.
+    expect(screen.queryByText(/wall-clock time/)).not.toBeInTheDocument();
+  });
+
+  it("reports an ongoing pause with the credit accrued so far", () => {
+    render(
+      <PauseCreditMeta
+        explanation={{
+          state: "on_track",
+          mode: "business_hours",
+          requested_mode: "business_hours",
+          is_business_hours: true,
+          degraded: false,
+          warning_pct: 75,
+          elapsed_seconds: 10800,
+          paused_adjustment_seconds: 10800,
+          paused_adjustment_mode: "business_seconds",
+          evaluated_at: "2026-11-23T15:00:00Z",
+          explain: "ongoing pause credited up to the evaluation instant",
+          pause_credit: {
+            is_paused: true,
+            started_at: "2026-11-23T12:00:00Z",
+            mode: "business_seconds",
+            completed_wall_clock_seconds: 0,
+            completed_business_seconds: 0,
+            ongoing_wall_clock_seconds: 10800,
+            ongoing_business_seconds: 10800,
+            credited_seconds: 10800,
+            credited_business_minutes: 180,
+            applied_to: "elapsed_and_deadline",
+            explain: "the pause is still open at the evaluation instant",
+          },
+        }}
+      />
+    );
+
+    expect(screen.getByText(/Pause credit 3h working time · paused now \(3h so far\)/i)).toBeInTheDocument();
+  });
+
+  it("renders nothing when the stage carries no pause credit", () => {
+    const { container } = render(<PauseCreditMeta explanation={null} />);
+    expect(container).toBeEmptyDOMElement();
   });
 });
