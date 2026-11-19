@@ -485,11 +485,12 @@ for the actual violation`).
 | `pytest backend/tests/unit/test_workflow_definition.py -o addopts="" -q` | **57 passed** |
 | `pytest backend/tests/integration/test_phase17_workflow_orchestration.py -o addopts="" -q` | **36 passed** |
 | both Phase 17 files together | **93 passed** |
+| `pytest backend/tests -o addopts="" -q` (full suite, final tree) | **1961 passed, 1 skipped, 0 failed** in 472.94s (baseline `7085a76`: 1867 passed, 1 skipped) |
 | `cd frontend && npx tsc --noEmit` | clean |
 | `cd frontend && npx vitest run` | **17 files passed / 1 skipped, 98 tests passed / 3 skipped** (16 Phase 17 UI cases) |
 | `cd frontend && npm run build` | ✓ |
 | `bash scripts/verify_migrations.sh` | **PASSED** (`head=0030_workflow_orchestration`) — schema unchanged by these corrections |
-| PostgreSQL 16 (`tests/postgres`) | see the PR evidence comment for the run on the final head |
+| PostgreSQL 16 (`pytest backend/tests/postgres -o addopts="" -q`) | **24 passed** (includes the 0030 constraints, partial unique index and downgrade guard) |
 
-Full-suite totals and the CI conclusions for the exact head are recorded in the PR evidence comment
-rather than inferred here.
+CI conclusions for the exact head commit of this correction are cited in the PR evidence comment;
+job logs are not readable from this sandbox, so only check-run/job conclusions are asserted here.
