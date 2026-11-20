@@ -48,6 +48,13 @@ DEFAULT_REQUIRED = (
     "test_pg16_just_in_time_lease_covers_execution_and_renewal_is_owner_fenced",
     "test_pg16_recovery_leaves_alone_a_window_whose_worker_finishes_first",
     "test_pg16_concurrent_recovery_transitions_each_execution_exactly_once",
+    # Follow-up review: tick-lock renewal, dry-run non-mutation and global-vs-tenant exclusion.
+    "test_pg16_tick_lock_renewal_is_owner_fenced",
+    "test_pg16_a_renewed_tick_lock_keeps_a_concurrent_tick_out",
+    "test_pg16_a_dry_run_never_recovers_claims_or_touches_an_expired_execution",
+    "test_pg16_a_global_tick_defers_a_scope_a_tenant_tick_holds",
+    "test_pg16_a_tenant_tick_is_refused_for_a_scope_a_global_tick_holds",
+    "test_pg16_concurrent_global_and_tenant_ticks_never_duplicate_work_or_recovery",
 )
 
 

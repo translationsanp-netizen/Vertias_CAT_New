@@ -88,11 +88,16 @@ Read the fields in this order — each answers a different question:
 `configured: true` + `verified: false` is the normal, honest state of a declared-but-unprovisioned
 provider. It is not an error; it is the platform refusing to claim a worker exists.
 
-**A dry run is not a health check.** `--dry-run` takes the scope lock, plans the windows it would claim and
-claims none, so the heartbeat it writes carries `mode=dry_run`. Afterwards `has_ever_run` is `true`
+**A dry run is not a health check, and it changes nothing.** `--dry-run` plans the windows it would claim
+and claims none; it does not recover, requeue or abandon executions, write execution events, or run
+SLA/delivery work. The heartbeat it writes carries `mode=dry_run`, so afterwards `has_ever_run` is `true`
 (something genuinely ran) but `verified` stays `false`. Only a real tick — `mode=once` with
 `status=succeeded` — can verify the worker. If the console says "Not verified: only a dry run has been
 recorded", the scheduler has never done any work; go to §3.2.
+
+One honest caveat: a dry run holds the scope's gate key while it plans. That never corrupts anything, but a
+**concurrent global tick can report `skipped_locked`** because of it. A dry run is not free of side effects
+on *scheduling*; it is free of side effects on *data*.
 
 ### 3.2 Run one tick
 
@@ -190,7 +195,8 @@ remain. An abandoned window whose budget is spent stays terminal until an admini
 
 Recovery is deliberately conservative, so this status means the worker really did stop:
 
-* it runs **inside** the per-scope lock — a tick reporting `skipped_locked` did no recovery at all;
+* it runs **inside** the per-scope lock — a tick reporting `skipped_locked` did no recovery at all, and a
+  global tick skips any organisation whose own scope lock it could not take (`scopes_deferred`);
 * the transition is a single conditional `UPDATE` fenced on `status IN ('claimed','running') AND
   lease_expires_at <= now`, so a worker that finishes or renews a moment earlier is not abandoned, and two
   racing invocations produce exactly one transition and one event;
@@ -337,3 +343,26 @@ python3 scripts/verify_pg16_migrations.py /tmp/pg16-migrations.xml
 | `heartbeat.verified` | health | The only field that may be read as "the scheduler works" |
 | `heartbeat.has_operational_tick` | health | Whether a real (`non-dry-run`) tick has *ever* succeeded |
 | `executions_claimed` on a dry run | tick summary | Always `0`; planned windows are listed with `claimed=false`, `reason="dry_run"` |
+
+## 10. Scope locks: what a long tick and a deferred scope mean
+
+A tick holds a **leased** scope lock (`operational_job_locks`) and renews it every `lock_ttl / 3` for the
+whole run, plus immediately before every claim. You will see these fields in a tick summary:
+
+| Field | Meaning |
+| --- | --- |
+| `lock_key` | The scope this tick tried to hold (`scheduler:all` for a global tick, `scheduler:<org>` for a tenant tick) |
+| `lock_ttl_seconds` / `lock_renewal_seconds` | `operations_scheduler_lock_seconds` and how often it is renewed |
+| `tick_lock_renewals` | How many successful renewals. `> 0` on a long tick is normal and healthy |
+| `tick_lock_lost` | Keys ownership moved away from. **Non-empty = this tick was superseded** |
+| `lock_released` | Whether *this* tick released the key. `false` after a loss is correct — it must not touch the new owner's row |
+| `scopes_deferred` | (global ticks) organisations a tenant tick was working; deliberately left untouched |
+| `scope_lost` / `error_class=scope_lock_lost` | The tick stopped claiming mid-run. Its completed windows are real; the rest belong to the new owner |
+
+If you see `scope_lock_lost`, the tick did not fail because of bad data: something else took the scope (a
+stale lock expired while the process was stalled, or a lock was taken out of band). Check
+`tick_lock_renewals` and `tick_lock_lost`, confirm the newer invocation finished the scope, and only then
+investigate the windows that were left over.
+
+`scopes_deferred` on a global tick is **not** an error: it means a tenant tick held that organisation, which
+is the intended division of labour. The organisation's windows are handled by whoever holds its lock.

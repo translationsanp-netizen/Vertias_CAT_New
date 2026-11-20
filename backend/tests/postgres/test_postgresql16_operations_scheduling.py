@@ -23,6 +23,7 @@ from __future__ import annotations
 import os
 import tempfile
 import threading
+import time
 import uuid
 from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
@@ -35,6 +36,7 @@ from alembic import command
 from alembic.config import Config as AlembicConfig
 from app.config import Settings
 from app.db.models import (
+    OperationalJobLock,
     OperationsSchedule,
     OperationsScheduleEvent,
     Organisation,
@@ -44,7 +46,7 @@ from app.db.models import (
 )
 from app.domain import scheduling
 from app.security.auth import hash_password
-from app.services import schedule_service
+from app.services import operational_cycle, schedule_service
 from app.services.email_transport import InMemoryEmailTransport
 from sqlalchemy import create_engine, func, inspect, select, text
 from sqlalchemy.engine import make_url
@@ -944,3 +946,660 @@ def ensure_utc_from_db(value: datetime | None) -> datetime:
     """PostgreSQL returns aware datetimes; normalise defensively so the assertion is about the instant."""
     assert value is not None
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+# ── Follow-up review: tick-lock renewal, dry-run non-mutation, global-vs-tenant exclusion ──────
+
+SECOND_ORG_ID = "00000000-0000-4000-8000-0000000000b2"
+
+
+def _aware(value: datetime | None) -> datetime:
+    assert value is not None
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _seed_schedule_for(
+    session: Session, *, organisation_id: str, key: str, interval_minutes: int = 60
+) -> OperationsSchedule:
+    if organisation_id != ORG_ID and session.get(Organisation, organisation_id) is None:
+        session.add(
+            Organisation(id=organisation_id, name="PG16 Second Tenant", slug="pg16-second-tenant")
+        )
+        session.flush()
+    now = datetime.now(UTC)
+    row = OperationsSchedule(
+        organisation_id=organisation_id,
+        schedule_key=key,
+        name="PG16 scope schedule",
+        cadence="interval",
+        timezone="UTC",
+        interval_minutes=interval_minutes,
+        daily_at="06:00",
+        weekdays="",
+        anchor_at=now - timedelta(minutes=interval_minutes + 5),
+        enabled=True,
+        catch_up_policy="skip",
+        grace_seconds=0,
+        max_catchup_hours=24,
+        max_attempts=3,
+        retry_base_seconds=60,
+        retry_max_seconds=300,
+        version=1,
+        created_at=now,
+        updated_at=now,
+    )
+    session.add(row)
+    session.flush()
+    return row
+
+
+def _stale_running_execution(
+    session: Session,
+    schedule: OperationsSchedule,
+    *,
+    window_key: str,
+    now: datetime,
+    organisation_id: str = ORG_ID,
+) -> ScheduleExecution:
+    row = ScheduleExecution(
+        id=str(uuid.uuid4()),
+        organisation_id=organisation_id,
+        schedule_id=schedule.id,
+        schedule_version=1,
+        window_key=window_key,
+        window_start_at=now - timedelta(hours=2),
+        scheduled_for=now - timedelta(hours=2),
+        trigger=scheduling.TRIGGER_SCHEDULED,
+        status=scheduling.STATUS_RUNNING,
+        attempt_count=1,
+        max_attempts=3,
+        lease_owner="pg16-dead-worker",
+        lease_expires_at=now - timedelta(minutes=5),
+        started_at=now - timedelta(hours=1),
+        error_class="",
+        created_at=now,
+        updated_at=now,
+    )
+    session.add(row)
+    session.flush()
+    return row
+
+
+def _cycle_summary() -> dict[str, Any]:
+    return {
+        "status": "succeeded",
+        "exit_code": 0,
+        "error_class": "",
+        "steps": [
+            {"order": 1, "name": "sla_evaluation", "ran": True, "status": "succeeded"},
+            {"order": 2, "name": "notification_delivery", "ran": True, "status": "succeeded"},
+        ],
+        "sla": {"status": "succeeded", "error_class": "", "claimed": 0, "processed": 0},
+        "delivery": {"status": "succeeded", "error_class": "", "claimed": 0, "delivered": 0},
+    }
+
+
+def test_pg16_tick_lock_renewal_is_owner_fenced(
+    pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``renew_lock`` extends only the caller's own row — never a later owner's, never a released one."""
+    pg_url = _create_database(pg16_admin_url, "p20_renew")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    command.upgrade(cfg, "head")
+    engine = create_engine(pg_url, future=True)
+    try:
+        now = datetime.now(UTC)
+        key = schedule_service._lock_key(ORG_ID)
+        with Session(engine) as session:
+            assert operational_cycle.acquire_lock(
+                session, lock_key=key, owner="leader", now=now, ttl_seconds=30
+            )
+        original = _aware(
+            Session(engine).get(OperationalJobLock, key).expires_at  # type: ignore[union-attr]
+        )
+
+        # 1. The owner renews: the deadline moves, ownership does not.
+        with Session(engine) as session:
+            assert operational_cycle.renew_lock(
+                session, lock_key=key, owner="leader", now=now + timedelta(seconds=20), ttl_seconds=30
+            )
+        renewed = _aware(
+            Session(engine).get(OperationalJobLock, key).expires_at  # type: ignore[union-attr]
+        )
+        assert renewed == now + timedelta(seconds=50) > original
+
+        # 2. A different owner cannot renew it, and cannot take it while it is live.
+        with Session(engine) as session:
+            assert (
+                operational_cycle.renew_lock(
+                    session, lock_key=key, owner="stranger", now=now + timedelta(seconds=21),
+                    ttl_seconds=30,
+                )
+                is False
+            )
+        with Session(engine) as session:
+            assert (
+                operational_cycle.acquire_lock(
+                    session, lock_key=key, owner="stranger", now=now + timedelta(seconds=22),
+                    ttl_seconds=30,
+                )
+                is False
+            )
+        with Session(engine) as session:
+            assert operational_cycle.lock_status(session, lock_key=key, now=now + timedelta(seconds=23))[
+                "owner"
+            ] == "leader"
+
+        # 3. Once it expires, a later owner may take it — and the old owner is then a spectator.
+        takeover = now + timedelta(seconds=51)
+        with Session(engine) as session:
+            assert operational_cycle.acquire_lock(
+                session, lock_key=key, owner="later", now=takeover, ttl_seconds=600
+            )
+        later_deadline = _aware(
+            Session(engine).get(OperationalJobLock, key).expires_at  # type: ignore[union-attr]
+        )
+        with Session(engine) as session:
+            assert (
+                operational_cycle.renew_lock(
+                    session, lock_key=key, owner="leader", now=takeover + timedelta(seconds=1),
+                    ttl_seconds=600,
+                )
+                is False
+            )
+            assert (
+                operational_cycle.release_lock(
+                    session, lock_key=key, owner="leader", now=takeover + timedelta(seconds=2)
+                )
+                is False
+            )
+        with Session(engine) as session:
+            row = session.get(OperationalJobLock, key)
+        assert row is not None
+        assert row.owner == "later"
+        assert row.released_at is None
+        assert _aware(row.expires_at) == later_deadline
+
+        # 4. A released lock is not renewed back into existence.
+        with Session(engine) as session:
+            assert operational_cycle.release_lock(
+                session, lock_key=key, owner="later", now=takeover + timedelta(seconds=3)
+            )
+        with Session(engine) as session:
+            assert (
+                operational_cycle.renew_lock(
+                    session, lock_key=key, owner="later", now=takeover + timedelta(seconds=4),
+                    ttl_seconds=600,
+                )
+                is False
+            )
+    finally:
+        engine.dispose()
+
+
+def test_pg16_a_renewed_tick_lock_keeps_a_concurrent_tick_out(
+    pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tick that outlives its lock TTL still owns the scope, across two real PostgreSQL connections.
+
+    The virtual clock makes this deterministic: the fake cycle advances time 300 s into a 30 s lock, waits
+    until the lock row's deadline has *actually* moved past the original TTL, and only then lets a second
+    invocation try to enter. At t+300 s the original deadline is long gone, so the second invocation could
+    only be refused by a renewed lock — which is precisely what this asserts.
+    """
+    pg_url = _create_database(pg16_admin_url, "p20_ttl")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    command.upgrade(cfg, "head")
+    engine = create_engine(pg_url, future=True, pool_size=8, max_overflow=8)
+    try:
+        with Session(engine) as session:
+            schedule = _seed_schedule(session, key="pg16-renewed-lock")
+            session.commit()
+            schedule_id = schedule.id
+
+        settings = _settings().model_copy(update={"operations_scheduler_lock_seconds": 30})
+        t0 = datetime.now(UTC)
+        clock = [t0]
+        key = schedule_service._lock_key(ORG_ID)
+        original_deadline = t0 + timedelta(seconds=30)
+        late: list[dict[str, Any]] = []
+
+        def slow_cycle(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            clock[0] = t0 + timedelta(seconds=300)
+            deadline = None
+            for _ in range(400):  # up to ~40 s; in practice immediate
+                with Session(engine) as session:
+                    row = session.get(OperationalJobLock, key)
+                assert row is not None, "the tick must hold its scope lock while executing"
+                deadline = _aware(row.expires_at)
+                if deadline > original_deadline:
+                    break
+                time.sleep(0.05)
+            assert deadline is not None and deadline > original_deadline, (
+                "the tick lock was never renewed: a long tick would have lost its scope"
+            )
+            late.append(
+                schedule_service.run_tick(
+                    lambda: Session(engine),
+                    settings,
+                    worker_id="pg16-late-tick",
+                    now_fn=lambda: clock[0],
+                    transport=InMemoryEmailTransport(),
+                    organisation_id=ORG_ID,
+                )
+            )
+            return _cycle_summary()
+
+        monkeypatch.setattr(schedule_service.operational_cycle, "run_cycle", slow_cycle)
+        monkeypatch.setattr(schedule_service, "_tick_lock_renewal_seconds", lambda _ttl: 0.1)
+
+        summary = schedule_service.run_tick(
+            lambda: Session(engine),
+            settings,
+            worker_id="pg16-long-tick",
+            now_fn=lambda: clock[0],
+            transport=InMemoryEmailTransport(),
+            organisation_id=ORG_ID,
+        )
+
+        assert summary["status"] == "succeeded", summary
+        assert summary["lock_ttl_seconds"] == 30
+        assert summary["tick_lock_renewals"] >= 1
+        assert summary["tick_lock_lost"] == []
+        assert summary["executions_claimed"] == 1
+
+        assert len(late) == 1
+        assert late[0]["status"] == "skipped_locked"
+        assert late[0]["lock_acquired"] is False
+        assert late[0]["executions_claimed"] == 0
+
+        # Exactly one execution row, and the original TTL really had passed.
+        with Session(engine) as session:
+            rows = session.scalars(
+                select(ScheduleExecution).where(ScheduleExecution.schedule_id == schedule_id)
+            ).all()
+        assert len(rows) == 1
+        assert rows[0].status == scheduling.STATUS_SUCCEEDED
+        assert original_deadline <= clock[0]
+
+        # And after release the next invocation is allowed in normally.
+        clock[0] = clock[0] + timedelta(seconds=1)
+        after = schedule_service.run_tick(
+            lambda: Session(engine),
+            settings,
+            worker_id="pg16-after",
+            now_fn=lambda: clock[0],
+            transport=InMemoryEmailTransport(),
+            organisation_id=ORG_ID,
+        )
+        assert after["lock_acquired"] is True
+        assert after["executions_claimed"] == 0  # nothing due; never a second row
+    finally:
+        engine.dispose()
+
+
+def test_pg16_a_dry_run_never_recovers_claims_or_touches_an_expired_execution(
+    pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dry run against a genuinely stale row on PostgreSQL: nothing but the labelled heartbeat changes."""
+    pg_url = _create_database(pg16_admin_url, "p20_dry")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    command.upgrade(cfg, "head")
+    engine = create_engine(pg_url, future=True)
+    try:
+        now = datetime.now(UTC)
+        with Session(engine) as session:
+            schedule = _seed_schedule(session, key="pg16-dry-run")
+            stale = _stale_running_execution(session, schedule, window_key="i:20261120T0600Z", now=now)
+            session.commit()
+            schedule_id, stale_id = schedule.id, stale.id
+
+        def forbidden(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise AssertionError("a dry run must never execute the operational cycle")
+
+        monkeypatch.setattr(schedule_service.operational_cycle, "run_cycle", forbidden)
+
+        def snapshot() -> dict[str, Any]:
+            with Session(engine) as session:
+                row = session.get(ScheduleExecution, stale_id)
+                assert row is not None
+                return {
+                    "status": row.status,
+                    "lease_owner": row.lease_owner,
+                    "lease_expires_at": _aware(row.lease_expires_at),
+                    "attempt_count": row.attempt_count,
+                    "next_attempt_at": row.next_attempt_at,
+                    "finished_at": row.finished_at,
+                    "error_class": row.error_class,
+                    "events": int(
+                        session.scalar(
+                            select(func.count())
+                            .select_from(OperationsScheduleEvent)
+                            .where(OperationsScheduleEvent.execution_id == stale_id)
+                        )
+                        or 0
+                    ),
+                }
+
+        before = snapshot()
+        assert before["status"] == scheduling.STATUS_RUNNING
+
+        summary = schedule_service.run_tick(
+            lambda: Session(engine),
+            _settings(),
+            worker_id="pg16-dry-run",
+            now_fn=lambda: now,
+            organisation_id=ORG_ID,
+            dry_run=True,
+        )
+
+        assert summary["status"] == "succeeded"
+        assert summary["dry_run"] is True
+        assert summary["stale_recovered"] == 0
+        assert summary["recovered_executions"] == []
+        assert summary["executions_claimed"] == 0
+        assert snapshot() == before
+        # The plan is still reported, marked as *not* claimed.
+        assert any(item["schedule_id"] == schedule_id for item in summary["executions"])
+        assert all(item["claimed"] is False and item["reason"] == "dry_run" for item in summary["executions"])
+
+        with Session(engine) as session:
+            heartbeat = session.get(SchedulerHeartbeat, summary["heartbeat_id"])
+            assert heartbeat is not None
+            assert heartbeat.mode == "dry_run"
+            assert heartbeat.status == "succeeded"
+            assert heartbeat.executions_claimed == 0
+            assert heartbeat.stale_recovered == 0
+
+        # The next *real* tick does recover it: proof the dry run did not, rather than could not.
+        monkeypatch.setattr(
+            schedule_service.operational_cycle, "run_cycle", lambda *a, **k: _cycle_summary()
+        )
+        real = schedule_service.run_tick(
+            lambda: Session(engine),
+            _settings(),
+            worker_id="pg16-real-tick",
+            now_fn=lambda: now + timedelta(seconds=5),
+            transport=InMemoryEmailTransport(),
+            organisation_id=ORG_ID,
+        )
+        assert real["stale_recovered"] == 1
+        assert [item["execution_id"] for item in real["recovered_executions"]] == [stale_id]
+    finally:
+        engine.dispose()
+
+
+def test_pg16_a_global_tick_defers_a_scope_a_tenant_tick_holds(
+    pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Global-vs-tenant, order 1: the global tick leaves the tenant's organisation completely alone.
+
+    "Completely" is the point: it does not claim, and it does not *recover* the tenant's abandoned
+    execution either, because a live tenant tick owns that decision.
+    """
+    pg_url = _create_database(pg16_admin_url, "p20_global_first")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    command.upgrade(cfg, "head")
+    engine = create_engine(pg_url, future=True)
+    try:
+        now = datetime.now(UTC)
+        with Session(engine) as session:
+            schedule = _seed_schedule(session, key="pg16-deferred-scope")
+            stale = _stale_running_execution(
+                session, schedule, window_key="i:20261120T0500Z", now=now
+            )
+            session.commit()
+            schedule_id, stale_id = schedule.id, stale.id
+
+        monkeypatch.setattr(
+            schedule_service.operational_cycle, "run_cycle", lambda *a, **k: _cycle_summary()
+        )
+        tenant_key = schedule_service._lock_key(ORG_ID)
+        with Session(engine) as session:
+            assert operational_cycle.acquire_lock(
+                session, lock_key=tenant_key, owner="pg16-tenant", now=now, ttl_seconds=600
+            )
+        try:
+            summary = schedule_service.run_tick(
+                lambda: Session(engine),
+                _settings(),
+                worker_id="pg16-global",
+                now_fn=lambda: now,
+                transport=InMemoryEmailTransport(),
+            )
+            assert summary["scopes_deferred"] == [ORG_ID]
+            assert summary["stale_recovered"] == 0
+            assert summary["executions_claimed"] == 0
+            with Session(engine) as session:
+                row = session.get(ScheduleExecution, stale_id)
+                assert row is not None and row.status == scheduling.STATUS_RUNNING
+                abandoned = session.scalar(
+                    select(func.count())
+                    .select_from(OperationsScheduleEvent)
+                    .where(OperationsScheduleEvent.event_type == "execution_abandoned")
+                )
+            assert int(abandoned or 0) == 0
+        finally:
+            with Session(engine) as session:
+                operational_cycle.release_lock(
+                    session, lock_key=tenant_key, owner="pg16-tenant", now=datetime.now(UTC)
+                )
+
+        # Once the tenant's lock is gone, the same global tick does the work itself.
+        summary = schedule_service.run_tick(
+            lambda: Session(engine),
+            _settings(),
+            worker_id="pg16-global-2",
+            now_fn=lambda: now,
+            transport=InMemoryEmailTransport(),
+        )
+        assert summary["scopes_deferred"] == []
+        assert summary["stale_recovered"] == 1
+        assert summary["executions_claimed"] == 1
+        with Session(engine) as session:
+            assert (
+                len(
+                    session.scalars(
+                        select(ScheduleExecution).where(ScheduleExecution.schedule_id == schedule_id)
+                    ).all()
+                )
+                == 1  # the recovered row was retried, never duplicated
+            )
+    finally:
+        engine.dispose()
+
+
+def test_pg16_a_tenant_tick_is_refused_for_a_scope_a_global_tick_holds(
+    pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Global-vs-tenant, order 2: the organisation key refuses the tenant tick while a global tick works it.
+
+    The gate alone does **not** block tenants (that is what keeps unrelated tenants parallel); the tenant's
+    own key does, and a global tick holds it for the whole time it works that organisation.
+    """
+    pg_url = _create_database(pg16_admin_url, "p20_tenant_first")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    command.upgrade(cfg, "head")
+    engine = create_engine(pg_url, future=True)
+    try:
+        now = datetime.now(UTC)
+        with Session(engine) as session:
+            schedule = _seed_schedule(session, key="pg16-refused-tenant")
+            session.commit()
+            schedule_id = schedule.id
+
+        monkeypatch.setattr(
+            schedule_service.operational_cycle, "run_cycle", lambda *a, **k: _cycle_summary()
+        )
+        gate = schedule_service._lock_key(None)
+        tenant_key = schedule_service._lock_key(ORG_ID)
+        with Session(engine) as session:
+            assert operational_cycle.acquire_lock(
+                session, lock_key=gate, owner="pg16-global", now=now, ttl_seconds=600
+            )
+            assert operational_cycle.acquire_lock(
+                session, lock_key=tenant_key, owner="pg16-global", now=now, ttl_seconds=600
+            )
+        try:
+            summary = schedule_service.run_tick(
+                lambda: Session(engine),
+                _settings(),
+                worker_id="pg16-tenant",
+                now_fn=lambda: now,
+                transport=InMemoryEmailTransport(),
+                organisation_id=ORG_ID,
+            )
+            assert summary["status"] == "skipped_locked"
+            assert summary["exit_code"] == 3
+            assert summary["executions_claimed"] == 0
+            with Session(engine) as session:
+                assert (
+                    session.scalars(
+                        select(ScheduleExecution).where(ScheduleExecution.schedule_id == schedule_id)
+                    ).all()
+                    == []
+                )
+        finally:
+            with Session(engine) as session:
+                operational_cycle.release_lock(
+                    session, lock_key=tenant_key, owner="pg16-global", now=datetime.now(UTC)
+                )
+                operational_cycle.release_lock(
+                    session, lock_key=gate, owner="pg16-global", now=datetime.now(UTC)
+                )
+
+        # A second tenant is unaffected by the first tenant's scope being busy.
+        with Session(engine) as session:
+            other = _seed_schedule_for(
+                session, organisation_id=SECOND_ORG_ID, key="pg16-other-tenant"
+            )
+            session.commit()
+            other_id = other.id
+        with Session(engine) as session:
+            assert operational_cycle.acquire_lock(
+                session,
+                lock_key=schedule_service._lock_key(ORG_ID),
+                owner="pg16-busy-tenant",
+                now=now,
+                ttl_seconds=600,
+            )
+        try:
+            other_summary = schedule_service.run_tick(
+                lambda: Session(engine),
+                _settings(),
+                worker_id="pg16-other",
+                now_fn=lambda: now,
+                transport=InMemoryEmailTransport(),
+                organisation_id=SECOND_ORG_ID,
+            )
+            assert other_summary["status"] == "succeeded", other_summary
+            assert other_summary["executions_claimed"] == 1
+            with Session(engine) as session:
+                assert (
+                    len(
+                        session.scalars(
+                            select(ScheduleExecution).where(ScheduleExecution.schedule_id == other_id)
+                        ).all()
+                    )
+                    == 1
+                )
+        finally:
+            with Session(engine) as session:
+                operational_cycle.release_lock(
+                    session,
+                    lock_key=schedule_service._lock_key(ORG_ID),
+                    owner="pg16-busy-tenant",
+                    now=datetime.now(UTC),
+                )
+    finally:
+        engine.dispose()
+
+
+def test_pg16_concurrent_global_and_tenant_ticks_never_duplicate_work_or_recovery(
+    pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both invocations in flight at once: one execution row, one recovery, one abandonment event."""
+    pg_url = _create_database(pg16_admin_url, "p20_scope_race")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    command.upgrade(cfg, "head")
+    engine = create_engine(pg_url, future=True, pool_size=8, max_overflow=8)
+    try:
+        now = datetime.now(UTC)
+        with Session(engine) as session:
+            schedule = _seed_schedule(session, key="pg16-scope-race")
+            stale = _stale_running_execution(
+                session, schedule, window_key="i:20261120T0400Z", now=now
+            )
+            session.commit()
+            schedule_id, stale_id = schedule.id, stale.id
+
+        def slow_cycle(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            time.sleep(0.3)  # widen the window for the race
+            return _cycle_summary()
+
+        monkeypatch.setattr(schedule_service.operational_cycle, "run_cycle", slow_cycle)
+
+        results: list[dict[str, Any]] = []
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(2)
+
+        def run(worker_id: str, organisation_id: str | None) -> None:
+            try:
+                barrier.wait(timeout=30)
+                results.append(
+                    schedule_service.run_tick(
+                        lambda: Session(engine),
+                        _settings(),
+                        worker_id=worker_id,
+                        now_fn=lambda: now,
+                        transport=InMemoryEmailTransport(),
+                        organisation_id=organisation_id,
+                    )
+                )
+            except BaseException as exc:  # pragma: no cover - surfaced by the assertion below
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=run, args=("pg16-global", None)),
+            threading.Thread(target=run, args=("pg16-tenant", ORG_ID)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=180)
+
+        assert not errors, errors
+        assert len(results) == 2
+        assert {item["status"] for item in results} <= {"succeeded", "skipped_locked"}
+
+        with Session(engine) as session:
+            rows = session.scalars(
+                select(ScheduleExecution).where(ScheduleExecution.schedule_id == schedule_id)
+            ).all()
+            abandoned = session.scalar(
+                select(func.count())
+                .select_from(OperationsScheduleEvent)
+                .where(OperationsScheduleEvent.event_type == "execution_abandoned")
+            )
+        # One row for the (schedule, window) pair, whichever invocation ran it.
+        assert len(rows) == 1
+        assert rows[0].id == stale_id  # the abandoned row was retried, not replaced
+        assert rows[0].status == scheduling.STATUS_SUCCEEDED
+        assert rows[0].attempt_count == 2
+        # Exactly one recovery happened in total, and exactly one invocation claimed work.
+        assert int(abandoned or 0) == 1
+        assert sum(int(item["stale_recovered"]) for item in results) == 1
+        assert sum(int(item["executions_claimed"]) for item in results) == 1
+        assert sum(int(item["executions_completed"]) for item in results) == 1
+        # The scope never ended up "held by nobody" (a leak) or "released by both".
+        with Session(engine) as session:
+            lock_rows = session.scalars(
+                select(OperationalJobLock).where(
+                    OperationalJobLock.lock_key.in_(
+                        [schedule_service._lock_key(None), schedule_service._lock_key(ORG_ID)]
+                    )
+                )
+            ).all()
+        assert all(row.released_at is not None for row in lock_rows)
+    finally:
+        engine.dispose()

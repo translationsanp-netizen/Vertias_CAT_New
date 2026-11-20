@@ -42,7 +42,8 @@ def _format_summary(result: dict) -> str:
         "scheduler status={status} exit={exit_code} provider={provider} "
         "heartbeat={heartbeat} schedules={schedules} due={due} claimed={claimed} "
         "completed={completed} failed={failed} deferred={deferred} missed={missed} "
-        "stale_recovered={stale} dry_run={dry_run}\n".format(
+        "stale_recovered={stale} dry_run={dry_run} lock={lock} lock_renewals={renewals} "
+        "scopes_deferred={deferred_scopes} scope_lost={scope_lost}\n".format(
             status=result.get("status"),
             exit_code=result.get("exit_code"),
             provider=result.get("provider") or "-",
@@ -56,6 +57,12 @@ def _format_summary(result: dict) -> str:
             missed=result.get("missed_windows", 0),
             stale=result.get("stale_recovered", 0),
             dry_run=bool(result.get("dry_run")),
+            # A tick's authority is part of its evidence: which scope it held, whether it renewed that
+            # lock while running, and whether it lost it (and therefore stopped claiming).
+            lock=result.get("lock_key") or "-",
+            renewals=result.get("tick_lock_renewals", 0),
+            deferred_scopes=len(result.get("scopes_deferred") or []),
+            scope_lost=bool(result.get("scope_lost")),
         )
     )
 

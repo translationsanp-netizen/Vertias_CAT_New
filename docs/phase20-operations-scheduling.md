@@ -174,6 +174,16 @@ real connections.
 `actor_id` (nullable for worker events), `actor_role`, `summary`, `metadata_json`, `created_at`.
 Append-only: no update or delete path exists in the service.
 
+### 3.5 Tick summary (the JSON the worker prints)
+
+`worker_id`, `provider`, `status`, `exit_code`, `dry_run`, `started_at`, `finished_at`,
+`heartbeat_id`, `schedules_evaluated`, `due_windows`, `executions_claimed`, `executions_completed`,
+`executions_failed`, `executions_deferred`, `missed_windows`, `stale_recovered`, `recovered_executions`,
+`executions[]`, `schedule_errors[]`, `provider_problem`, `note`, `scheduler_installed_by_platform`, and the
+scope-lock fields described in §11: `lock_key`, `lock_acquired`, `lock_released`, `lock_ttl_seconds`,
+`lock_renewal_seconds`, `tick_lock_renewals`, `tick_lock_lost`, `locks_held`, `scopes`, `scopes_deferred`,
+`scopes_released`, `scope_lost`.
+
 ---
 
 ## 4. Window and cadence semantics
@@ -415,3 +425,145 @@ The database-enforced guarantee (`UNIQUE (schedule_id, window_key)`), the per-sc
 cycle and its SLA-before-delivery ordering, tenant isolation, RBAC, audit/event evidence, the fail-closed
 downgrade and the migration itself are untouched. The corrections changed *when* a lease is written, *how*
 a stale row is transitioned, *what* a heartbeat may prove, and *whether* a transport is forwarded.
+
+---
+
+## 11. Scope locking: one lease per scope, renewed for the whole tick (follow-up review)
+
+Section 10 fixed *execution* leases. This section fixes the **tick** lock, which had the same shape of
+defect one level up: it was acquired with a fixed TTL and never renewed, and the key layout let a global
+tick and a tenant tick overlap.
+
+### 11.1 The lock is now renewed for the complete tick lifecycle
+
+`operational_job_locks` is a lease table (`acquired_at`, `expires_at`, `released_at`), so a lock with a
+fixed TTL is a lock that *expires while its owner is still working* if the owner runs longer than the TTL.
+A tick with many windows, or with cycles slower than expected, is exactly such an owner: another invocation
+would take the scope while the first tick was still recovering, planning and claiming in it. Both would
+then believe they were the scope owner, which is the situation the lock exists to prevent.
+
+The fix has three parts, and all three are needed:
+
+1. **Owner-fenced conditional renewal** — `operational_cycle.renew_lock()` is a single statement:
+
+   ```sql
+   UPDATE operational_job_locks SET expires_at = :now + :ttl
+    WHERE lock_key = :key AND owner = :owner
+      AND released_at IS NULL AND acquired_at <= :now
+   RETURNING *  -- rowcount == 1 means "still mine"
+   ```
+
+   `owner = :owner` is the fence: an owner whose lease expired and was taken over can never extend, and
+   `released_at IS NULL` means a released lock is never renewed back into existence. `acquired_at <= :now`
+   keeps the deadline monotonic, so the `expires_at >= acquired_at` check constraint cannot be violated by
+   a clock that stepped backwards.
+2. **A keeper thread for the whole tick** — `_ScopeLocks.start_keeper()` renews the whole held set every
+   `clamp(ttl / 3, 5 s, 300 s)`, so a long tick keeps its scope for as long as it is alive.
+3. **A renewal immediately before every claim** — `_run_tick_body()` renews before claiming each window,
+   not just "we took the lock at the start". If the renewal is refused the tick marks `scope_lost`, returns
+   **failed** with `error_class=scope_lock_lost`, and claims nothing further: the invocation that owns the
+   scope now finishes the work. A tick never claims under a lock it does not hold.
+
+Release is owner-fenced too (`release_lock` matches on `owner`), so a tick that lost its scope cannot
+release or overwrite the later owner's row — `summary.lock_released` and `summary.tick_lock_lost` report
+exactly which keys were released and which were lost.
+
+**What this does not claim**: renewal is a *lease extension*, not a distributed fence over the whole
+database. If a tick's process is frozen for longer than the TTL, its lease genuinely expires, another
+invocation legitimately takes the scope, and the frozen tick will discover the loss at its next renewal and
+stop. Bounded by the TTL, never unbounded.
+
+### 11.2 Global and tenant ticks: exclusion per scope, not global serialisation
+
+The old layout created `scheduler:all` for a global tick and `scheduler:<org>` for a tenant tick. Those are
+different rows, so a global tick and a tenant tick could work the **same organisation** at the same time: it
+could claim the same window (harmless, the unique constraint stops it) and, worse, both could run recovery
+for that organisation (not harmless — that is a decision about another worker's lease).
+
+The final layout is one key per *scope of work*, and the lock is taken for exactly the scope being touched:
+
+| Invocation | Keys held |
+| --- | --- |
+| Tenant tick (`--organisation-id X`) | `scheduler:X` |
+| Global tick (no organisation) | `scheduler:all` (gate), **plus** `scheduler:X` for each organisation it is working, in sorted order |
+
+* `scheduler:all` is a **gate between global ticks**: two global invocations exclude each other, so the
+  scope of a global tick is never split between two processes.
+* `scheduler:X` is the **scope guard**: whoever holds it does organisation X's recovery, planning and
+  claiming, and nobody else touches X. That is what makes global-vs-tenant exclusion hold *in both
+  directions*, without a schema change and without an unbounded set of acquisitions.
+* Two tenants still tick in parallel: tenant A holding `scheduler:A` never blocks tenant B, and the gate is
+  not taken by tenant ticks at all.
+
+A global tick that cannot take an organisation's key **defers that organisation entirely** — it does not
+plan it, claim it, or recover its executions — and records it in `summary.scopes_deferred`. That is why
+`scopes_deferred` is the field to read when a global tick reports less work than expected: a tenant tick was
+working that organisation, which is the correct division of labour, not an error.
+
+Consequence for operators: a global tick and a tenant tick for the same organisation do not queue, they
+*defer*. The deferred side finishes its pass and reports `scopes_deferred`/`skipped_locked`; it does not
+retry within the same invocation. The next tick picks the scope up normally.
+
+### 11.3 Why this is safe even if the lock were lost
+
+The lock is not the correctness guarantee, and the design does not pretend it is. Correctness rests on:
+
+* `UNIQUE (schedule_id, window_key)` — a second execution row for a window is impossible;
+* conditional claims (`UPDATE … WHERE status … RETURNING`) — one winner, no read-then-write;
+* conditional, fenced recovery (`status IN ('claimed','running') AND lease_expires_at <= now`) — a live
+  lease is never stolen, and evidence is only written for a row that actually transitioned;
+* execution leases with their own keeper — a running cycle is not recovered underneath itself.
+
+The lock prevents *wasted duplicate work and competing recovery decisions*; the database constraints
+prevent *duplicate state*. Both are tested.
+
+### 11.4 Tests added for §11
+
+Integration (SQLite, deterministic virtual clock): tick outliving its TTL keeps the scope and refuses a
+concurrent tick; a stale owner can neither renew nor release a lock a later owner took; a tick that loses
+its scope stops claiming and reports `scope_lock_lost`; global-tick-defers-tenant; tenant-vs-global; one
+busy tenant does not serialise another.
+
+PostgreSQL 16: `renew_lock` owner fencing (renew, refusal, takeover, released-lock resurrection);
+a renewed tick lock keeps a concurrent tick out across two real connections with the clock advanced 300 s
+into a 30 s lock; global-vs-tenant deferral with an abandoned execution that the global tick must *not*
+recover; tenant refusal for a scope a global tick holds; and a true race where both invocations run at once
+and produce one row, one recovery and one abandonment event.
+
+---
+
+## 12. A dry run is operationally non-mutating (follow-up review)
+
+A dry run is a **preview of the plan**, not a rehearsal. The first implementation planned correctly (no
+claims) but still ran recovery, which mutates: it would abandon an expired execution, requeue it, write an
+`execution_abandoned` event and, with attempts remaining, make it due again. Nothing about that is
+"dry". Now:
+
+| Dry run behaviour | Guarantee |
+| --- | --- |
+| Recovery | **Not run.** An expired execution keeps its status, lease owner, lease deadline, attempt count, `next_attempt_at`, `finished_at`, `error_class` and its event history |
+| Claiming | Not run. Planned windows are listed with `claimed=false`, `reason="dry_run"` |
+| Cycle | Not run. No SLA evaluation, no delivery, no transport use |
+| Events | None written |
+| Heartbeat | Written, `mode=dry_run` — evidence of a *dry-run invocation*, nothing more |
+| Health | `has_ever_run` becomes `true`; `verified`, `is_fresh` and `provider.verified` stay `false` unless a real tick already verified them |
+
+**Does a dry run need the lock?** Yes — and it is honest about what that costs. A dry run takes the scope's
+gate key for the duration of its planning pass so that the plan it reports is a coherent snapshot rather
+than a mix of two different moments. Because it holds that key:
+
+* a concurrent **global** tick reports `skipped_locked` while a dry run is planning;
+* a concurrent **tenant** tick for the same organisation is *not* blocked by the gate alone, but may find
+  `scheduler:X` busy if a dry run took it — the dry run takes only the gate, so in practice tenant ticks are
+  unaffected.
+
+So the accurate statement is: **a dry run can temporarily exclude a concurrent global invocation.** It
+cannot corrupt anything, it cannot claim work, and it releases the key in its `finally` block; but it is not
+free of side effects on scheduling. It is also *not* a health check — see §10.3.
+
+### 12.1 Tests added for §12
+
+Integration: an expired execution's full row and event history are byte-identical before and after a dry run
+(and the next *real* tick does recover it, proving the dry run did not rather than could not); a dry run
+refused by a held gate reports `skipped_locked` with a `mode=dry_run` heartbeat. PostgreSQL 16: the same
+immutability proof plus "no cycle ran" and the labelled heartbeat.
