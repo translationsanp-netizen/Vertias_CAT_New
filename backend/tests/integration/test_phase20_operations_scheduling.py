@@ -26,6 +26,7 @@ The groups pin these guarantees:
 from __future__ import annotations
 
 import threading
+import time
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -1148,3 +1149,596 @@ def test_the_worker_cli_dry_run_claims_nothing(
     assert payload["dry_run"] is True
     assert payload["executions_claimed"] == 0
     assert _executions(env, created["id"]) == []
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Reliability corrections: lease timing, recovery fencing, dry-run honesty,
+# transport forwarding
+# ══════════════════════════════════════════════════════════════════════════════
+
+LEASE_FLOOR_SECONDS = 120  # the scheduler's own floor (``max(120, settings…)``)
+
+
+def _virtual_tick(env: dict[str, Any], *, clock: list[datetime], **kwargs: Any) -> dict[str, Any]:
+    """A tick whose clock the test advances — so "a slow cycle" is deterministic, not a sleep."""
+
+    def now_fn() -> datetime:
+        return clock[0]
+
+    kwargs.setdefault("transport", InMemoryEmailTransport())
+    return schedule_service.run_tick(
+        env["session_factory"], env["settings"], now_fn=now_fn, **kwargs
+    )
+
+
+def _succeeded_cycle(**_: Any) -> dict[str, Any]:
+    return {
+        "status": "succeeded",
+        "exit_code": 0,
+        "error_class": "",
+        "steps": [
+            {"order": 1, "name": "sla_evaluation", "ran": True, "status": "succeeded"},
+            {"order": 2, "name": "notification_delivery", "ran": True, "status": "succeeded"},
+        ],
+        "sla": {"status": "succeeded", "error_class": "", "claimed": 0, "processed": 0},
+        "delivery": {"status": "succeeded", "error_class": "", "claimed": 0, "delivered": 0},
+    }
+
+
+def test_windows_claimed_just_in_time_never_let_their_lease_expire_in_the_batch(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: leases used to start at *claim* time, for a whole batch, before any cycle ran.
+
+    Two schedules are due in one tick and the first cycle takes longer than the whole lease. Under the old
+    behaviour the second window was claimed at t=0 with a 120 s lease and only started at t=130 s, so it was
+    recoverable (and recoverable *by another tick*) while it was still waiting. With just-in-time claiming
+    the second window is claimed after the first finishes, so its lease is fresh and nothing can recover it.
+    """
+    monkeypatch.setattr(schedule_service.operational_cycle, "run_cycle", _succeeded_cycle)
+    first = _create(env, key=f"lease-a-{uuid.uuid4().hex[:6]}", interval_minutes=60)
+    second = _create(env, key=f"lease-b-{uuid.uuid4().hex[:6]}", interval_minutes=60)
+
+    clock = [datetime.now(UTC)]
+    observed: list[dict[str, Any]] = []
+
+    def slow_cycle(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        # What *another* tick's recovery pass would see right now: the windows still queued must not be
+        # recoverable, because they are not claimed yet.
+        with env["session_factory"]() as session:
+            observed.append(
+                {
+                    "at": clock[0],
+                    "stale_candidates": schedule_service.stale_candidates(
+                        session, now=clock[0], organisation_id=None
+                    ),
+                }
+            )
+        clock[0] = clock[0] + timedelta(seconds=LEASE_FLOOR_SECONDS + 10)
+        return _succeeded_cycle()
+
+    monkeypatch.setattr(schedule_service.operational_cycle, "run_cycle", slow_cycle)
+    summary = _virtual_tick(env, clock=clock, max_windows=5)
+
+    assert summary["status"] == "succeeded", summary
+    assert summary["executions_claimed"] == 2
+    assert summary["executions_completed"] == 2
+    # No window was recoverable while it waited behind the first cycle.
+    assert [entry["stale_candidates"] for entry in observed] == [[], []]
+    assert summary["stale_recovered"] == 0
+
+    rows = sorted(
+        _executions(env, first["id"]) + _executions(env, second["id"]),
+        key=lambda row: row.started_at.replace(tzinfo=UTC),
+    )
+    assert len(rows) == 2
+    assert [row.status for row in rows] == [
+        scheduling.STATUS_SUCCEEDED,
+        scheduling.STATUS_SUCCEEDED,
+    ]
+    assert [row.attempt_count for row in rows] == [1, 1]
+    # Both completed, so both leases are cleared: nothing is left looking live after a finished cycle.
+    assert [row.lease_expires_at for row in rows] == [None, None]
+    for row in rows:
+        assert row.finished_at.replace(tzinfo=UTC) >= row.started_at.replace(tzinfo=UTC)
+    # The second window started only after the first cycle had consumed its time: claims are sequential and
+    # just-in-time, which is the property the old batch-claim broke.
+    first_row, second_row = rows
+    assert second_row.started_at.replace(tzinfo=UTC) - first_row.started_at.replace(
+        tzinfo=UTC
+    ) >= timedelta(seconds=LEASE_FLOOR_SECONDS)
+
+
+def test_a_running_cycle_renews_its_lease_and_is_never_recovered_past_the_original_lease(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A window that is *executing* keeps extending its lease, so no tick may abandon it mid-cycle.
+
+    The renewal interval is shortened for the test and the cycle is held open for longer than the original
+    lease. If the keeper did not run, the row would be recoverable at `claim + lease + 1s` while its worker
+    is still working — the exact false abandonment this correction removes.
+    """
+    created = _create(env, key=f"renew-{uuid.uuid4().hex[:6]}", interval_minutes=60, max_attempts=2)
+    monkeypatch.setattr(schedule_service, "_lease_renewal_seconds", lambda _lease: 1)
+
+    claim_time = [datetime.now(UTC)]
+    observed: list[dict[str, Any]] = []
+
+    def slow_cycle(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        # A tick trying to recover 1 second past the ORIGINAL claim lease must find nothing: the keeper has
+        # renewed the lease for as long as the cycle runs.
+        beyond_original_lease = claim_time[0] + timedelta(
+            seconds=LEASE_FLOOR_SECONDS + 1, milliseconds=500
+        )
+        with env["session_factory"]() as session:
+            observed.append(
+                {
+                    "candidates": schedule_service.stale_candidates(
+                        session, now=beyond_original_lease, organisation_id=None
+                    )
+                }
+            )
+        time.sleep(2.5)
+        return _succeeded_cycle()
+
+    monkeypatch.setattr(schedule_service.operational_cycle, "run_cycle", slow_cycle)
+    summary = _tick(env, now=claim_time[0])
+
+    assert summary["status"] == "succeeded", summary
+    assert summary["stale_recovered"] == 0
+    # Nothing was recoverable past the original lease, because the lease kept moving forward.
+    assert [entry["candidates"] for entry in observed] == [[]]
+    assert summary["executions"][0]["lease_renewals_lost"] == 0
+
+    row = _executions(env, created["id"])[0]
+    assert row.status == scheduling.STATUS_SUCCEEDED
+    assert row.attempt_count == 1
+    assert row.lease_expires_at is None  # cleared on completion: nothing looks live afterwards
+
+
+def test_the_lease_keeper_stops_and_reports_loss_when_ownership_is_taken_away(
+    env: dict[str, Any]
+) -> None:
+    """Renewal is owner-fenced: losing the row stops the keeper instead of fighting over it."""
+    created = _create(env, key=f"keeper-{uuid.uuid4().hex[:6]}", interval_minutes=60)
+    now = datetime.now(UTC)
+    with Session(env["engine"]) as session:
+        session.add(
+            ScheduleExecution(
+                organisation_id=env["org_id"],
+                schedule_id=created["id"],
+                schedule_version=created["version"],
+                window_key="i:20260101T0000Z",
+                window_start_at=now - timedelta(minutes=5),
+                scheduled_for=now - timedelta(minutes=5),
+                trigger=scheduling.TRIGGER_SCHEDULED,
+                status=scheduling.STATUS_RUNNING,
+                attempt_count=1,
+                max_attempts=3,
+                lease_owner="keeper-owner",
+                lease_expires_at=now + timedelta(seconds=30),
+                started_at=now,
+            )
+        )
+        session.commit()
+    execution_id = _executions(env, created["id"])[0].id
+
+    stop = threading.Event()
+    lost: list[str] = []
+    keeper = threading.Thread(
+        target=schedule_service._lease_keeper,
+        kwargs={
+            "session_factory": env["session_factory"],
+            "execution_id": execution_id,
+            "owner": "keeper-owner",
+            "lease_seconds": 600,
+            "interval_seconds": 1,
+            "stop": stop,
+            "lost": lost,
+            "now_fn": lambda: now + timedelta(seconds=120),
+        },
+        daemon=True,
+    )
+    keeper.start()
+    try:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            row = _executions(env, created["id"])[0]
+            if row.lease_expires_at is not None and row.lease_expires_at.replace(
+                tzinfo=UTC
+            ) > now + timedelta(seconds=30):
+                break
+            time.sleep(0.1)
+        else:  # pragma: no cover - only on a pathological environment
+            raise AssertionError("the lease keeper never renewed the lease")
+        assert lost == []
+    finally:
+        stop.set()
+        keeper.join(timeout=10)
+
+    # Take the row away from that owner; the next renewal must fail and be reported, not retried for ever.
+    with Session(env["engine"]) as session:
+        row = session.get(ScheduleExecution, execution_id)
+        assert row is not None
+        row.lease_owner = "new-owner"
+        session.commit()
+    assert (
+        schedule_service._renew_lease(
+            env["session_factory"],
+            execution_id=execution_id,
+            owner="keeper-owner",
+            now=now + timedelta(seconds=130),
+            lease_seconds=600,
+        )
+        is False
+    )
+    assert _executions(env, created["id"])[0].lease_owner == "new-owner"
+
+
+def test_lease_renewal_is_owner_fenced(env: dict[str, Any]) -> None:
+    """A renewal can only extend a lease its own owner still holds — it cannot steal a window."""
+    created = _create(env, key=f"fence-{uuid.uuid4().hex[:6]}", interval_minutes=60)
+    now = datetime.now(UTC)
+    with Session(env["engine"]) as session:
+        session.add(
+            ScheduleExecution(
+                organisation_id=env["org_id"],
+                schedule_id=created["id"],
+                schedule_version=created["version"],
+                window_key="i:20260101T0000Z",
+                window_start_at=now - timedelta(hours=1),
+                scheduled_for=now - timedelta(hours=1),
+                trigger=scheduling.TRIGGER_SCHEDULED,
+                status=scheduling.STATUS_RUNNING,
+                attempt_count=1,
+                max_attempts=3,
+                lease_owner="someone-else",
+                lease_expires_at=now + timedelta(minutes=5),
+                started_at=now - timedelta(minutes=1),
+            )
+        )
+        session.commit()
+
+    assert (
+        schedule_service._renew_lease(
+            env["session_factory"],
+            execution_id=_executions(env, created["id"])[0].id,
+            owner="not-the-owner",
+            now=now,
+            lease_seconds=600,
+        )
+        is False
+    )
+    assert (
+        schedule_service._renew_lease(
+            env["session_factory"],
+            execution_id=_executions(env, created["id"])[0].id,
+            owner="someone-else",
+            now=now,
+            lease_seconds=600,
+        )
+        is True
+    )
+    row = _executions(env, created["id"])[0]
+    assert row.lease_owner == "someone-else"
+    assert row.lease_expires_at.replace(tzinfo=UTC) >= now + timedelta(minutes=9)
+
+
+def test_recovery_transition_is_conditional_against_a_finishing_worker(
+    env: dict[str, Any]
+) -> None:
+    """The race that matters: a worker finishes between the candidate scan and the transition.
+
+    The candidate list is a *hint*. The transition re-checks the row's state and expiry in SQL, so a window
+    that finished in the meantime is left alone and no `execution_abandoned` event is invented for it.
+    """
+    created = _create(env, key=f"race-finish-{uuid.uuid4().hex[:6]}", interval_minutes=60)
+    now = datetime.now(UTC)
+    with Session(env["engine"]) as session:
+        session.add(
+            ScheduleExecution(
+                organisation_id=env["org_id"],
+                schedule_id=created["id"],
+                schedule_version=created["version"],
+                window_key="i:20260101T0000Z",
+                window_start_at=now - timedelta(hours=1),
+                scheduled_for=now - timedelta(hours=1),
+                trigger=scheduling.TRIGGER_SCHEDULED,
+                status=scheduling.STATUS_RUNNING,
+                attempt_count=1,
+                max_attempts=3,
+                lease_owner="slow-worker",
+                lease_expires_at=now - timedelta(minutes=1),
+                started_at=now - timedelta(minutes=30),
+            )
+        )
+        session.commit()
+    execution_id = _executions(env, created["id"])[0].id
+
+    # 1. The recovery pass lists it as a candidate (its lease really has expired).
+    with env["session_factory"]() as session:
+        candidates = schedule_service.stale_candidates(session, now=now, organisation_id=None)
+    assert execution_id in candidates
+
+    # 2. Before the transition runs, its worker finishes successfully (and clears its lease).
+    with env["session_factory"]() as session:
+        row = session.get(ScheduleExecution, execution_id)
+        assert row is not None
+        row.status = scheduling.STATUS_SUCCEEDED
+        row.lease_expires_at = None
+        row.finished_at = now
+        session.commit()
+
+    # 3. The transition matches nothing, reports nothing, and invents no abandonment evidence.
+    with env["session_factory"]() as session:
+        assert schedule_service.recover_execution(session, execution_id=execution_id, now=now) is None
+        session.commit()
+    row = _executions(env, created["id"])[0]
+    assert row.status == scheduling.STATUS_SUCCEEDED
+    assert row.error_class == ""
+    assert (
+        _count(
+            env,
+            OperationsScheduleEvent,
+            OperationsScheduleEvent.execution_id == execution_id,
+            OperationsScheduleEvent.event_type == "execution_abandoned",
+        )
+        == 0
+    )
+
+    # A full tick also leaves it alone: a succeeded window is never recovered or re-run.
+    summary = _tick(env, now=now + timedelta(minutes=1))
+    assert summary["stale_recovered"] == 0
+    assert _executions(env, created["id"])[0].status == scheduling.STATUS_SUCCEEDED
+
+
+def test_concurrent_recovery_yields_one_transition_and_one_abandonment_event(
+    env: dict[str, Any]
+) -> None:
+    """Two invocations recovering the same scope: exactly one transitions and writes the evidence."""
+    created = _create(env, key=f"race-recover-{uuid.uuid4().hex[:6]}", interval_minutes=60)
+    now = datetime.now(UTC)
+    with Session(env["engine"]) as session:
+        session.add(
+            ScheduleExecution(
+                organisation_id=env["org_id"],
+                schedule_id=created["id"],
+                schedule_version=created["version"],
+                window_key="i:20260101T0000Z",
+                window_start_at=now - timedelta(hours=1),
+                scheduled_for=now - timedelta(hours=1),
+                trigger=scheduling.TRIGGER_SCHEDULED,
+                status=scheduling.STATUS_RUNNING,
+                attempt_count=1,
+                max_attempts=3,
+                lease_owner="dead-worker",
+                lease_expires_at=now - timedelta(minutes=2),
+                started_at=now - timedelta(minutes=30),
+            )
+        )
+        session.commit()
+    execution_id = _executions(env, created["id"])[0].id
+
+    recovered: list[list[dict[str, Any]]] = []
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(2)
+
+    def recover() -> None:
+        try:
+            barrier.wait(timeout=30)
+            with env["session_factory"]() as session:
+                recovered.append(
+                    schedule_service._recover_stale_executions(
+                        session, now=now, organisation_id=None
+                    )
+                )
+        except BaseException as exc:  # pragma: no cover - surfaced by the assertion below
+            errors.append(exc)
+
+    # SQLite serialises writers, so this proves the *conditional* transition rather than row-level
+    # locking; the PostgreSQL 16 suite proves the same statement under real concurrency.
+    threads = [threading.Thread(target=recover) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=120)
+
+    assert not errors, errors
+    total = [item for batch in recovered for item in batch]
+    assert len(total) == 1
+    assert total[0]["execution_id"] == execution_id
+    assert total[0]["attempt_count"] == 1
+    row = _executions(env, created["id"])[0]
+    assert row.status == scheduling.STATUS_ABANDONED
+    assert row.error_class == "worker_abandoned"
+    assert (
+        _count(
+            env,
+            OperationsScheduleEvent,
+            OperationsScheduleEvent.execution_id == execution_id,
+            OperationsScheduleEvent.event_type == "execution_abandoned",
+        )
+        == 1
+    )
+
+
+def test_recovery_runs_inside_the_scope_lock(env: dict[str, Any]) -> None:
+    """A tick that cannot take the lock recovers nothing: the holder owns the scope's recovery."""
+    created = _create(env, key=f"lock-recover-{uuid.uuid4().hex[:6]}", interval_minutes=60)
+    now = datetime.now(UTC)
+    with Session(env["engine"]) as session:
+        session.add(
+            ScheduleExecution(
+                organisation_id=env["org_id"],
+                schedule_id=created["id"],
+                schedule_version=created["version"],
+                window_key="i:20260101T0000Z",
+                window_start_at=now - timedelta(hours=1),
+                scheduled_for=now - timedelta(hours=1),
+                trigger=scheduling.TRIGGER_SCHEDULED,
+                status=scheduling.STATUS_RUNNING,
+                attempt_count=1,
+                max_attempts=3,
+                lease_owner="dead-worker",
+                lease_expires_at=now - timedelta(minutes=2),
+                started_at=now - timedelta(minutes=30),
+            )
+        )
+        session.commit()
+
+    lock_key = f"{schedule_service.SCHEDULER_LOCK_PREFIX}:all"
+    with env["session_factory"]() as session:
+        assert (
+            operational_cycle.acquire_lock(
+                session, lock_key=lock_key, owner="holder-tick", now=now, ttl_seconds=600
+            )
+            is True
+        )
+    try:
+        summary = _tick(env, now=now)
+        assert summary["status"] == "skipped_locked"
+        assert summary["stale_recovered"] == 0
+        assert summary["recovered_executions"] == []
+        assert _executions(env, created["id"])[0].status == scheduling.STATUS_RUNNING
+        assert (
+            _count(
+                env,
+                OperationsScheduleEvent,
+                OperationsScheduleEvent.event_type == "execution_abandoned",
+            )
+            == 0
+        )
+    finally:
+        with env["session_factory"]() as session:
+            operational_cycle.release_lock(
+                session, lock_key=lock_key, owner="holder-tick", now=datetime.now(UTC)
+            )
+
+    # The next tick holds the lock, so it performs the recovery itself — and, because the abandoned window
+    # still has attempts left, it is requeued and retried by that same tick (never a second row).
+    execution_id = _executions(env, created["id"])[0].id
+    summary = _tick(env, now=now + timedelta(minutes=1))
+    assert summary["stale_recovered"] == 1
+    assert [item["execution_id"] for item in summary["recovered_executions"]] == [execution_id]
+    assert (
+        _count(
+            env,
+            OperationsScheduleEvent,
+            OperationsScheduleEvent.execution_id == execution_id,
+            OperationsScheduleEvent.event_type == "execution_abandoned",
+        )
+        == 1
+    )
+    rows = _executions(env, created["id"])
+    assert len(rows) == 1
+    assert rows[0].attempt_count == 2
+    assert rows[0].status == scheduling.STATUS_SUCCEEDED
+
+
+def test_a_dry_run_never_establishes_worker_health(env: dict[str, Any]) -> None:
+    """A successful dry run is invocation evidence, never health evidence."""
+    created = _create(env, key=f"dryhealth-{uuid.uuid4().hex[:6]}", interval_minutes=60)
+    summary = _tick(env, now=datetime.now(UTC), dry_run=True)
+    assert summary["status"] == "succeeded"
+    assert summary["executions_claimed"] == 0
+    assert _executions(env, created["id"]) == []
+
+    health = _health(env)
+    assert health["heartbeat"]["has_ever_run"] is True  # the command really was invoked
+    assert health["heartbeat"]["mode"] == "dry_run"
+    assert health["heartbeat"]["is_dry_run"] is True
+    assert health["heartbeat"]["last"]["is_dry_run"] is True
+    # …and that is not health: nothing was claimed, executed or proven.
+    assert health["heartbeat"]["verified"] is False
+    assert health["heartbeat"]["is_fresh"] is False
+    assert health["provider"]["verified"] is False
+    assert health["heartbeat"]["has_operational_tick"] is False
+    assert health["heartbeat"]["last_operational_tick"] is None
+    assert health["executions_last_24h"]["succeeded"] == 0
+    assert any("dry run" in line for line in health["guidance"])
+
+    # A real tick is what establishes health, and the payload distinguishes the two invocations.
+    real = _tick(env, now=datetime.now(UTC))
+    assert real["executions_claimed"] == 1
+    after = _health(env)
+    assert after["heartbeat"]["mode"] == "once"
+    assert after["heartbeat"]["is_dry_run"] is False
+    assert after["heartbeat"]["verified"] is True
+    assert after["heartbeat"]["is_fresh"] is True
+    assert after["provider"]["verified"] is True
+    assert after["heartbeat"]["has_operational_tick"] is True
+    assert after["heartbeat"]["last_operational_tick"]["mode"] == "once"
+    assert after["heartbeat"]["last_operational_tick"]["status"] == "succeeded"
+    assert not any("dry run" in line for line in after["guidance"])
+
+
+def test_a_dry_run_after_a_real_tick_neither_verifies_nor_un_verifies(
+    env: dict[str, Any]
+) -> None:
+    created = _create(env, key=f"dryafter-{uuid.uuid4().hex[:6]}", interval_minutes=60)
+    _tick(env, now=datetime.now(UTC))
+    assert _executions(env, created["id"])[0].status == scheduling.STATUS_SUCCEEDED
+    verified_after_tick = _health(env)["heartbeat"]["verified"]
+    assert verified_after_tick is True
+
+    _tick(env, now=datetime.now(UTC) + timedelta(seconds=30), dry_run=True)
+    health = _health(env)
+    # The newest invocation is a dry run, and is reported as such…
+    assert health["heartbeat"]["mode"] == "dry_run"
+    assert health["heartbeat"]["is_dry_run"] is True
+    # …while health still reflects the real tick that actually established it.
+    assert health["heartbeat"]["verified"] is True
+    assert health["heartbeat"]["last_operational_tick"]["mode"] == "once"
+    assert health["heartbeat"]["age_seconds"] is not None
+
+
+def test_the_supplied_transport_reaches_the_notification_worker(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: `_execute_cycle` accepted a transport and silently dropped it."""
+    from app.security.permissions import emit_org_notification
+
+    monkeypatch.setattr(schedule_service.operational_cycle, "run_cycle", schedule_service.operational_cycle.run_cycle)
+    created = _create(env, key=f"transport-{uuid.uuid4().hex[:6]}", interval_minutes=60)
+
+    # Reviewers receive email once they opt in; the delivery row then waits for a cycle to send it.
+    enabled = env["client"].put(
+        "/api/v1/notifications/preferences",
+        headers=env["headers"]("reviewer"),
+        json={"email_enabled": True},
+    )
+    assert enabled.status_code == 200, enabled.text
+    with Session(env["engine"]) as session:
+        recipient_id = session.scalar(select(User.id).where(User.email == EMAILS["reviewer"]))
+        emit_org_notification(
+            session,
+            organisation_id=env["org_id"],
+            recipient_user_id=recipient_id,
+            kind="workflow_stage_assigned",
+            title="Workflow stage: Translation",
+            body="'Treaty Review' is now at 'Translation'.",
+            link_path="/workflows/instances/abc",
+        )
+        session.commit()
+
+    transport = InMemoryEmailTransport()
+    captured: list[Any] = []
+    from app.services import notification_worker as worker_module
+
+    real_run_once = worker_module.run_once
+
+    def capturing_run_once(*args: Any, **kwargs: Any) -> Any:
+        captured.append(kwargs.get("transport"))
+        return real_run_once(*args, **kwargs)
+
+    monkeypatch.setattr(worker_module, "run_once", capturing_run_once)
+    summary = _tick(env, now=datetime.now(UTC), transport=transport)
+
+    assert summary["status"] == "succeeded", summary
+    # The exact object handed to the tick is what the notification worker received…
+    assert captured == [transport]
+    # …and it is the one that actually sent the queued email (no transport was created behind our back).
+    assert [message.to_address for message in transport.sent] == [EMAILS["reviewer"]]
+    execution = _executions(env, created["id"])[0]
+    assert execution.delivery_status == "succeeded"
+    assert execution.delivery_summary_json["delivered"] == 1

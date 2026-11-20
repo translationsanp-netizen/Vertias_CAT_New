@@ -3110,14 +3110,39 @@ export interface SchedulingProviderCatalogueResponse {
   note: string;
 }
 
+export interface SchedulingHeartbeatTickDto {
+  id: string;
+  status: string;
+  mode: string;
+  provider: string;
+  worker_id: string;
+  started_at: string | null;
+  finished_at: string | null;
+  executions_claimed: number;
+  executions_completed: number;
+  executions_failed: number;
+}
+
 export interface SchedulingHealthHeartbeatDto {
+  /** A heartbeat row exists at all — the command *was* invoked (a dry run counts). */
   has_ever_run: boolean;
+  /** Only ever true for a recent, non-dry-run, successful tick. */
   is_fresh: boolean;
   age_seconds: number | null;
   stale_after_seconds: number;
+  /** Mode of the most recent invocation: "once" (a real tick) or "dry_run". */
+  mode: string | null;
+  is_dry_run: boolean;
+  verified: boolean;
+  verified_definition: string;
+  has_operational_tick: boolean;
+  operational_age_seconds: number | null;
+  last_operational_tick: SchedulingHeartbeatTickDto | null;
   last: {
     id: string;
     status: string;
+    mode: string;
+    is_dry_run: boolean;
     provider: string;
     worker_id: string;
     started_at: string | null;

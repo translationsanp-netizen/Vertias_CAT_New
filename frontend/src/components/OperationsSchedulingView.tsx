@@ -151,7 +151,36 @@ export function heartbeatSummary(health: SchedulingHealthResponse | null): strin
   const freshness = heartbeat.is_fresh
     ? `fresh (threshold ${heartbeat.stale_after_seconds}s)`
     : "STALE — nothing has invoked the tick recently";
-  return `Last tick ${formatSchedulingTimestamp(last?.finished_at ?? last?.started_at)} · ${age}s ago · ${freshness} · claimed ${last?.executions_claimed ?? 0}, completed ${last?.executions_completed ?? 0}, failed ${last?.executions_failed ?? 0}.`;
+  const invocation = `Last invocation ${formatSchedulingTimestamp(
+    last?.finished_at ?? last?.started_at
+  )} · mode=${heartbeat.mode ?? "unknown"} · ${age}s ago · ${freshness}`;
+  if (heartbeat.is_dry_run) {
+    // A dry run proves the command was invoked and nothing else. Saying so is the whole point.
+    return `${invocation} · a dry run: it claimed and executed nothing, so it does not establish worker health.`;
+  }
+  return `${invocation} · claimed ${last?.executions_claimed ?? 0}, completed ${
+    last?.executions_completed ?? 0
+  }, failed ${last?.executions_failed ?? 0}.`;
+}
+
+/**
+ * Whether an operator may believe the scheduler is working. Only a recent, non-dry-run, successful tick
+ * counts — "the command ran" and "work happened" are different claims.
+ */
+export function verifiedTickLabel(health: SchedulingHealthResponse | null): string {
+  if (!health) return "Worker health unavailable.";
+  const { heartbeat } = health;
+  if (heartbeat.verified) {
+    const tick = heartbeat.last_operational_tick;
+    return `Verified: a real tick (mode=${tick?.mode ?? "once"}) succeeded ${heartbeat.operational_age_seconds ?? 0}s ago.`;
+  }
+  if (heartbeat.has_operational_tick) {
+    return "Not verified: the last real tick is older than the freshness threshold.";
+  }
+  if (heartbeat.is_dry_run) {
+    return "Not verified: only a dry run has been recorded, and a dry run proves nothing ran.";
+  }
+  return "Not verified: no real scheduler tick has been recorded.";
 }
 
 export function formatSchedulingTimestamp(value: string | null | undefined): string {
@@ -393,6 +422,19 @@ export const OperationsSchedulingView: React.FC<{ currentRole: string }> = ({ cu
           <p className="kpi-meta" data-testid="scheduling-heartbeat-line">
             {heartbeatSummary(health)}
           </p>
+          <p className="kpi-meta" data-testid="scheduling-verified-line">
+            {verifiedTickLabel(health)}
+          </p>
+          {health?.heartbeat.is_dry_run && (
+            <div
+              className="banner banner-warning"
+              role="status"
+              data-testid="scheduling-dry-run-banner"
+            >
+              The most recent invocation was a <strong>dry run</strong> (mode=dry_run). It listed what would
+              be claimed and claimed nothing, so it is not evidence that the scheduler is working.
+            </div>
+          )}
           <p className="kpi-meta">
             Cycle order: {health?.invocation.ordering.join(" → ") ?? "sla_evaluation → notification_delivery"}
             . SLA evaluation always precedes delivery.
