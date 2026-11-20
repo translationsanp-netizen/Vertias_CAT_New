@@ -44,6 +44,10 @@ DEFAULT_REQUIRED = (
     "test_pg16_concurrent_ticks_claim_each_window_exactly_once",
     "test_pg16_retry_claim_is_atomic_and_keeps_one_row",
     "test_pg16_tenant_isolation_is_structural",
+    # Phase 20 reliability corrections: leases, conditional recovery and the recovery race.
+    "test_pg16_just_in_time_lease_covers_execution_and_renewal_is_owner_fenced",
+    "test_pg16_recovery_leaves_alone_a_window_whose_worker_finishes_first",
+    "test_pg16_concurrent_recovery_transitions_each_execution_exactly_once",
 )
 
 

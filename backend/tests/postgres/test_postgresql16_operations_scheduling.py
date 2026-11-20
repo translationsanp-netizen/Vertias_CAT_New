@@ -36,6 +36,7 @@ from alembic.config import Config as AlembicConfig
 from app.config import Settings
 from app.db.models import (
     OperationsSchedule,
+    OperationsScheduleEvent,
     Organisation,
     ScheduleExecution,
     SchedulerHeartbeat,
@@ -45,7 +46,7 @@ from app.domain import scheduling
 from app.security.auth import hash_password
 from app.services import schedule_service
 from app.services.email_transport import InMemoryEmailTransport
-from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy import create_engine, func, inspect, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -512,13 +513,29 @@ def test_pg16_retry_claim_is_atomic_and_keeps_one_row(
         def claim(owner: str) -> None:
             with Session(engine) as session:
                 barrier.wait(timeout=30)
+                # The retry claim now takes the planned window (claiming is just-in-time); the conditional
+                # UPDATE it runs is unchanged, which is what this test proves.
                 row = schedule_service._claim_retry(
                     session,
-                    execution_id=execution_id,
+                    plan=schedule_service._PlannedWindow(
+                        schedule_id=schedule_id,
+                        schedule_key="pg16-retry-claim",
+                        organisation_id=ORG_ID,
+                        schedule_version=1,
+                        max_attempts=3,
+                        cycle_batch_size=100,
+                        retry_base_seconds=60,
+                        retry_max_seconds=300,
+                        action="retry",
+                        trigger=scheduling.TRIGGER_SCHEDULED,
+                        window_key="i:20261120T1000Z",
+                        window_start_at=now,
+                        scheduled_for=now,
+                        execution_id=execution_id,
+                    ),
                     owner=owner,
                     now=now,
                     lease_seconds=900,
-                    trigger=scheduling.TRIGGER_SCHEDULED,
                 )
                 claimed.append(row is not None)
 
@@ -593,3 +610,337 @@ def test_pg16_tenant_isolation_is_structural(
             assert conn.execute(text("SELECT count(*) FROM schedule_executions")).scalar_one() == 0
     finally:
         engine.dispose()
+
+
+# ── Phase 20 reliability corrections: conditional recovery and lease behaviour ──────────────────
+
+
+def _stale_execution(
+    session: Session,
+    schedule: OperationsSchedule,
+    *,
+    window_key: str,
+    now: datetime,
+    lease_expired_seconds: int = 60,
+    status: str = scheduling.STATUS_RUNNING,
+    owner: str = "dead-pg16-worker",
+) -> ScheduleExecution:
+    row = ScheduleExecution(
+        id=str(uuid.uuid4()),
+        organisation_id=ORG_ID,
+        schedule_id=schedule.id,
+        schedule_version=1,
+        window_key=window_key,
+        window_start_at=now - timedelta(hours=1),
+        scheduled_for=now - timedelta(hours=1),
+        trigger=scheduling.TRIGGER_SCHEDULED,
+        status=status,
+        attempt_count=1,
+        max_attempts=3,
+        lease_owner=owner,
+        lease_expires_at=now - timedelta(seconds=lease_expired_seconds),
+        started_at=now - timedelta(minutes=30),
+        created_at=now,
+        updated_at=now,
+    )
+    session.add(row)
+    session.flush()
+    return row
+
+
+def test_pg16_concurrent_recovery_transitions_each_execution_exactly_once(
+    pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two invocations recovering the same scope: one transition, one abandonment event, per execution.
+
+    PostgreSQL is what makes this a real test: the losing ``UPDATE`` blocks on the winner's write, and under
+    ``READ COMMITTED`` its predicate is then re-evaluated against the committed row — which is no longer
+    live — so it matches zero rows and writes no evidence.
+    """
+    pg_url = _create_database(pg16_admin_url, "p20_recover")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    command.upgrade(cfg, "head")
+    engine = create_engine(pg_url, future=True, pool_size=8, max_overflow=8)
+    try:
+        now = datetime.now(UTC)
+        with Session(engine) as session:
+            schedule = _seed_schedule(session, key="pg16-recovery-race")
+            first = _stale_execution(session, schedule, window_key="i:20261120T0800Z", now=now)
+            second = _stale_execution(session, schedule, window_key="i:20261120T0900Z", now=now)
+            # A third window is live and healthy: it must never be touched by recovery.
+            live = _stale_execution(
+                session, schedule, window_key="i:20261120T1000Z", now=now, lease_expired_seconds=-600
+            )
+            session.commit()
+            ids = [first.id, second.id, live.id]
+
+        recovered: list[list[dict[str, Any]]] = []
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(2)
+
+        def recover() -> None:
+            try:
+                barrier.wait(timeout=30)
+                with Session(engine) as session:
+                    recovered.append(
+                        schedule_service._recover_stale_executions(
+                            session, now=now, organisation_id=ORG_ID
+                        )
+                    )
+            except BaseException as exc:  # pragma: no cover - surfaced by the assertion below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=recover) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=180)
+
+        assert not errors, errors
+        flattened = [item for batch in recovered for item in batch]
+        assert len(flattened) == 2
+        assert sorted(item["execution_id"] for item in flattened) == sorted(ids[:2])
+        assert len({item["execution_id"] for item in flattened}) == 2
+        # Each invocation reported only what it itself transitioned.
+        assert all(len(batch) <= 2 for batch in recovered)
+
+        with Session(engine) as session:
+            rows = {
+                row.id: row
+                for row in session.scalars(
+                    select(ScheduleExecution).where(ScheduleExecution.id.in_(ids))
+                ).all()
+            }
+            events = session.scalars(
+                select(OperationsScheduleEvent).where(
+                    OperationsScheduleEvent.event_type == "execution_abandoned"
+                )
+            ).all()
+        assert rows[ids[0]].status == scheduling.STATUS_ABANDONED
+        assert rows[ids[1]].status == scheduling.STATUS_ABANDONED
+        assert rows[ids[2]].status == scheduling.STATUS_RUNNING  # untouched: its lease is valid
+        assert sorted(event.execution_id for event in events) == sorted(ids[:2])
+        # The requeue is faithful: attempts remain, so the window is due again.
+        assert rows[ids[0]].next_attempt_at is not None
+        assert rows[ids[0]].attempt_count == 1
+        assert all(event.actor_id is None for event in events)
+        assert all(event.actor_role == "worker" for event in events)
+        assert len(recovered) == 2, "both racing invocations must report a result"
+
+        # ── The sharpest form of the race: one row, two invocations, one transition ─────────────
+        with Session(engine) as session:
+            schedule = _seed_schedule(session, key="pg16-recovery-single")
+            single = _stale_execution(session, schedule, window_key="i:20261120T0700Z", now=now)
+            session.commit()
+            single_id = single.id
+
+        outcomes: list[dict[str, Any] | None] = []
+        errors.clear()
+        barrier_single = threading.Barrier(2)
+
+        def recover_single() -> None:
+            try:
+                barrier_single.wait(timeout=30)
+                with Session(engine) as session:
+                    outcomes.append(
+                        schedule_service.recover_execution(
+                            session, execution_id=single_id, now=now
+                        )
+                    )
+                    session.commit()
+            except BaseException as exc:  # pragma: no cover - surfaced by the assertion below
+                errors.append(exc)
+
+        racers = [threading.Thread(target=recover_single) for _ in range(2)]
+        for thread in racers:
+            thread.start()
+        for thread in racers:
+            thread.join(timeout=180)
+
+        assert not errors, errors
+        assert len(outcomes) == 2
+        assert sum(1 for item in outcomes if item is not None) == 1
+        with Session(engine) as session:
+            single_row = session.get(ScheduleExecution, single_id)
+            single_events = session.scalar(
+                select(func.count())
+                .select_from(OperationsScheduleEvent)
+                .where(
+                    OperationsScheduleEvent.execution_id == single_id,
+                    OperationsScheduleEvent.event_type == "execution_abandoned",
+                )
+            )
+        assert single_row is not None
+        assert single_row.status == scheduling.STATUS_ABANDONED
+        assert int(single_events or 0) == 1
+    finally:
+        engine.dispose()
+
+
+def test_pg16_recovery_leaves_alone_a_window_whose_worker_finishes_first(
+    pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A candidate that finishes (or renews) between the scan and the transition is not abandoned."""
+    pg_url = _create_database(pg16_admin_url, "p20_finish")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    command.upgrade(cfg, "head")
+    engine = create_engine(pg_url, future=True)
+    try:
+        now = datetime.now(UTC)
+        with Session(engine) as session:
+            schedule = _seed_schedule(session, key="pg16-finish-race")
+            stale = _stale_execution(session, schedule, window_key="i:20261120T0800Z", now=now)
+            renewed = _stale_execution(session, schedule, window_key="i:20261120T0900Z", now=now)
+            session.commit()
+            stale_id, renewed_id = stale.id, renewed.id
+
+        # Scan: both are candidates (their leases really have expired).
+        with Session(engine) as session:
+            candidates = schedule_service.stale_candidates(
+                session, now=now, organisation_id=ORG_ID
+            )
+        assert {stale_id, renewed_id} <= set(candidates)
+
+        # A worker finishes one and renews the other — both before the transition runs.
+        with Session(engine) as session:
+            row = session.get(ScheduleExecution, stale_id)
+            assert row is not None
+            row.status = scheduling.STATUS_SUCCEEDED
+            row.lease_expires_at = None
+            row.finished_at = now
+            session.commit()
+        assert (
+            schedule_service._renew_lease(
+                lambda: Session(engine),
+                execution_id=renewed_id,
+                owner="dead-pg16-worker",
+                now=now,
+                lease_seconds=900,
+            )
+            is True
+        )
+
+        with Session(engine) as session:
+            assert schedule_service.recover_execution(session, execution_id=stale_id, now=now) is None
+            assert schedule_service.recover_execution(session, execution_id=renewed_id, now=now) is None
+            session.commit()
+
+        with Session(engine) as session:
+            finished = session.get(ScheduleExecution, stale_id)
+            retried = session.get(ScheduleExecution, renewed_id)
+            event_count = session.scalar(
+                select(func.count())
+                .select_from(OperationsScheduleEvent)
+                .where(OperationsScheduleEvent.event_type == "execution_abandoned")
+            )
+        assert finished is not None and finished.status == scheduling.STATUS_SUCCEEDED
+        assert finished.error_class == ""
+        assert retried is not None and retried.status == scheduling.STATUS_RUNNING
+        assert retried.error_class == ""
+        assert retried.lease_owner == "dead-pg16-worker"
+        assert int(event_count or 0) == 0  # no evidence invented for work that was not abandoned
+    finally:
+        engine.dispose()
+
+
+def test_pg16_just_in_time_lease_covers_execution_and_renewal_is_owner_fenced(
+    pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lease starts when the window starts, is extendable by its owner, and is not stealable."""
+    pg_url = _create_database(pg16_admin_url, "p20_lease")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    command.upgrade(cfg, "head")
+    engine = create_engine(pg_url, future=True)
+    try:
+        now = datetime.now(UTC)
+        lease_seconds = 900
+        with Session(engine) as session:
+            schedule = _seed_schedule(session, key="pg16-lease", interval_minutes=60)
+            session.commit()
+            schedule_id = schedule.id
+
+        # Claim the way the tick now does: immediately before execution, stamping the lease then.
+        with Session(engine) as session:
+            schedule = session.get(OperationsSchedule, schedule_id)
+            assert schedule is not None
+            spec = schedule_service.spec_for(schedule)
+            window = scheduling.latest_window(spec, now)
+            assert window is not None
+            plan = schedule_service._PlannedWindow(
+                schedule_id=str(schedule.id),
+                schedule_key=schedule.schedule_key,
+                organisation_id=str(schedule.organisation_id),
+                schedule_version=1,
+                max_attempts=3,
+                cycle_batch_size=100,
+                retry_base_seconds=60,
+                retry_max_seconds=300,
+                action="scheduled",
+                trigger=scheduling.TRIGGER_SCHEDULED,
+                window_key=window.key,
+                window_start_at=window.start_at,
+                scheduled_for=window.scheduled_for,
+            )
+            claimed = schedule_service._claim_new_execution(
+                session, plan=plan, owner="pg16-lease-owner", now=now, lease_seconds=lease_seconds
+            )
+        assert claimed is not None
+
+        with Session(engine) as session:
+            row = session.get(ScheduleExecution, claimed.execution_id)
+            assert row is not None
+            started = ensure_utc_from_db(row.started_at)
+            expires = ensure_utc_from_db(row.lease_expires_at)
+            assert started == now
+            assert expires - started >= timedelta(seconds=lease_seconds)
+            assert row.lease_owner == "pg16-lease-owner"
+            # Nothing about this window is recoverable while its lease runs.
+            assert (
+                schedule_service.recover_execution(session, execution_id=row.id, now=now) is None
+            )
+            session.commit()
+
+        # Renewal extends it, but only for the owner.
+        assert (
+            schedule_service._renew_lease(
+                lambda: Session(engine),
+                execution_id=claimed.execution_id,
+                owner="not-the-owner",
+                now=now + timedelta(seconds=60),
+                lease_seconds=lease_seconds,
+            )
+            is False
+        )
+        assert (
+            schedule_service._renew_lease(
+                lambda: Session(engine),
+                execution_id=claimed.execution_id,
+                owner="pg16-lease-owner",
+                now=now + timedelta(seconds=60),
+                lease_seconds=lease_seconds,
+            )
+            is True
+        )
+        with Session(engine) as session:
+            row = session.get(ScheduleExecution, claimed.execution_id)
+            assert row is not None
+            extended = ensure_utc_from_db(row.lease_expires_at)
+            assert extended >= now + timedelta(seconds=60 + lease_seconds - 1)
+            # A window that keeps renewing is never recovered past its original lease.
+            original_expiry = now + timedelta(seconds=lease_seconds)
+            assert (
+                schedule_service.recover_execution(
+                    session, execution_id=row.id, now=original_expiry + timedelta(seconds=1)
+                )
+                is None
+            )
+            session.commit()
+            assert row.status == scheduling.STATUS_CLAIMED
+    finally:
+        engine.dispose()
+
+
+def ensure_utc_from_db(value: datetime | None) -> datetime:
+    """PostgreSQL returns aware datetimes; normalise defensively so the assertion is about the instant."""
+    assert value is not None
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)

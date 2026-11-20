@@ -75,8 +75,11 @@ Read the fields in this order — each answers a different question:
 | `provider.configured` | Is a provider *declared*? | `false` for `none` and for an unrecognised name (fail-closed) |
 | `provider.problem` | Is the declared name valid? | Non-empty ⇒ nothing is assumed; no tick can run until corrected |
 | `provider.available_on_current_hosting` | Can that provider run here? | `false` ⇒ it must be provisioned elsewhere (`null` ⇒ unknown, stated as unknown) |
-| `heartbeat.has_ever_run` | Has anything ever been invoked? | `false` ⇒ no tick has ever run for this organisation |
-| `heartbeat.is_fresh` | Is it being invoked now? | `false` while `age_seconds > stale_after_seconds` (default 900) |
+| `heartbeat.has_ever_run` | Has anything ever been invoked? | `false` ⇒ no tick has ever run for this organisation. A **dry run counts here** — it proves the command ran |
+| `heartbeat.mode` / `is_dry_run` | What kind of invocation was the last one? | `once` = a real tick; `dry_run` = it claimed and executed nothing |
+| `heartbeat.verified` | Is the scheduler *working*? | `true` **only** for a non-dry-run tick that succeeded inside the freshness window. Never set by a dry run |
+| `heartbeat.last_operational_tick` / `operational_age_seconds` | When did real work last happen? | The newest non-dry-run tick, however recent the dry runs are |
+| `heartbeat.is_fresh` | Is it being invoked now? | `false` while `age_seconds > stale_after_seconds` (default 900), and always `false` for a dry run |
 | `schedules[].state` | What is each schedule doing? | `never_run` / `idle` / `due` / `running` / `failing` / `missed` / `disabled` |
 | `schedules[].missed_windows` | How many eligible windows were skipped? | Reported, **not** run |
 | `executions_last_24h` | Did the cycles succeed? | Counts per status, from execution rows only |
@@ -84,6 +87,12 @@ Read the fields in this order — each answers a different question:
 
 `configured: true` + `verified: false` is the normal, honest state of a declared-but-unprovisioned
 provider. It is not an error; it is the platform refusing to claim a worker exists.
+
+**A dry run is not a health check.** `--dry-run` takes the scope lock, plans the windows it would claim and
+claims none, so the heartbeat it writes carries `mode=dry_run`. Afterwards `has_ever_run` is `true`
+(something genuinely ran) but `verified` stays `false`. Only a real tick — `mode=once` with
+`status=succeeded` — can verify the worker. If the console says "Not verified: only a dry run has been
+recorded", the scheduler has never done any work; go to §3.2.
 
 ### 3.2 Run one tick
 
@@ -178,6 +187,25 @@ A failed first step is never reported as success: `status=failed` with `sla_stat
 `status=abandoned`, `error_class=worker_abandoned` means a process died while holding the window's lease.
 The evidence is kept (attempt count included) and the window becomes due again **only** if attempts
 remain. An abandoned window whose budget is spent stays terminal until an administrator retries it.
+
+Recovery is deliberately conservative, so this status means the worker really did stop:
+
+* it runs **inside** the per-scope lock — a tick reporting `skipped_locked` did no recovery at all;
+* the transition is a single conditional `UPDATE` fenced on `status IN ('claimed','running') AND
+  lease_expires_at <= now`, so a worker that finishes or renews a moment earlier is not abandoned, and two
+  racing invocations produce exactly one transition and one event;
+* a running cycle renews its own lease every `clamp(lease/3, 5s, 300s)`, so a slow-but-alive cycle is not
+  recovered past its original lease.
+
+Read `summary.recovered_executions` (`execution_id`, `schedule_id`, `window_key`) to see exactly what the
+last tick abandoned. A recovered window with attempts left is retried **in the same tick** that recovered
+it, so `abandoned` usually appears as an intermediate state in the event stream rather than as the final
+row status.
+
+`lease_renewals_lost` on an execution means that execution lost ownership while running (its renewals were
+rejected). Treat a non-empty value as an infrastructure alarm: the same scope is being worked on
+concurrently, or the database was unreachable for longer than a lease. Investigate before assuming the
+cycle's own work was sound.
 
 ### 4.4 Windows were missed
 
@@ -298,3 +326,14 @@ python3 scripts/verify_pg16_migrations.py /tmp/pg16-migrations.xml
 | `409 OPERATIONS_EXECUTION_RETRY_REFUSED` | Window is completed, or its budget is spent | `status`, `attempt_count/max_attempts` | Raise `max_attempts` on the schedule (audited) |
 | `422 OPERATIONS_SCHEDULE_INVALID` | Incoherent cadence/timezone combination | `diagnostics.problems` | Fix the definition; nothing was stored |
 | Downgrade raises `RuntimeError` | Schedule/execution/heartbeat/event history exists | Message names the counts | Archive or delete that history first — deliberately not automatic |
+
+## 9. Reading the reliability counters
+
+| Signal | Where | Meaning |
+| --- | --- | --- |
+| `recovered_executions` | tick summary | Windows this invocation abandoned and requeued. Empty is the healthy answer |
+| `lease_renewals_lost` | tick summary, per execution | Renewals rejected because ownership moved or the database was unreachable past a lease. Non-empty = alarm |
+| `heartbeat.mode` / `is_dry_run` | health | What the newest invocation was; `dry_run` never verifies |
+| `heartbeat.verified` | health | The only field that may be read as "the scheduler works" |
+| `heartbeat.has_operational_tick` | health | Whether a real (`non-dry-run`) tick has *ever* succeeded |
+| `executions_claimed` on a dry run | tick summary | Always `0`; planned windows are listed with `claimed=false`, `reason="dry_run"` |

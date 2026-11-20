@@ -13,6 +13,7 @@ import {
   scheduleCadenceLabel,
   scheduleStateBadgeClass,
   scheduleStateLabel,
+  verifiedTickLabel,
   windowLabel,
 } from "../components/OperationsSchedulingView";
 import { RouterProvider } from "../router";
@@ -140,9 +141,29 @@ const health: SchedulingHealthResponse = {
     is_fresh: false,
     age_seconds: 5400,
     stale_after_seconds: 900,
+    mode: "once",
+    is_dry_run: false,
+    verified: false,
+    verified_definition: "A non-dry-run tick succeeded within stale_after_seconds.",
+    has_operational_tick: true,
+    operational_age_seconds: 5400,
+    last_operational_tick: {
+      id: "hb-1",
+      status: "succeeded",
+      mode: "once",
+      provider: "none",
+      worker_id: "manual-1",
+      started_at: "2026-11-20T09:00:00+00:00",
+      finished_at: "2026-11-20T09:00:02+00:00",
+      executions_claimed: 1,
+      executions_completed: 1,
+      executions_failed: 0,
+    },
     last: {
       id: "hb-1",
       status: "succeeded",
+      mode: "once",
+      is_dry_run: false,
       provider: "none",
       worker_id: "manual-1",
       started_at: "2026-11-20T09:00:00+00:00",
@@ -323,6 +344,44 @@ describe("Phase 20 scheduling presentation helpers", () => {
     expect(declared).toMatch(/not available on the current hosting plan/i);
   });
 
+  it("never treats a dry run as evidence that the scheduler works", () => {
+    const dryRun: SchedulingHealthResponse = {
+      ...health,
+      heartbeat: {
+        ...health.heartbeat,
+        is_fresh: false,
+        verified: false,
+        mode: "dry_run",
+        is_dry_run: true,
+        has_operational_tick: false,
+        operational_age_seconds: null,
+        last_operational_tick: null,
+        age_seconds: 5,
+        last: {
+          ...health.heartbeat.last!,
+          mode: "dry_run",
+          is_dry_run: true,
+          executions_claimed: 0,
+          executions_completed: 0,
+        },
+      },
+    };
+    expect(heartbeatSummary(dryRun)).toMatch(/a dry run/i);
+    expect(heartbeatSummary(dryRun)).toMatch(/does not establish worker health/i);
+    expect(heartbeatSummary(dryRun)).not.toMatch(/fresh \(threshold/i);
+    expect(verifiedTickLabel(dryRun)).toMatch(/only a dry run has been recorded/i);
+    expect(verifiedTickLabel({ ...dryRun, heartbeat: { ...dryRun.heartbeat, has_operational_tick: true } })).toMatch(
+      /older than the freshness threshold/i
+    );
+    expect(verifiedTickLabel(null)).toBe("Worker health unavailable.");
+    // A verified, real tick is the only state that reads as healthy.
+    const verified: SchedulingHealthResponse = {
+      ...health,
+      heartbeat: { ...health.heartbeat, verified: true, is_fresh: true, is_dry_run: false },
+    };
+    expect(verifiedTickLabel(verified)).toMatch(/^Verified: a real tick/);
+  });
+
   it("reports the heartbeat as the only proof of invocation", () => {
     expect(heartbeatSummary(null)).toBe("No scheduler heartbeat data.");
     expect(
@@ -495,5 +554,87 @@ describe("Phase 20 operations scheduling view", () => {
       /not valid/i
     );
     expect(screen.queryByTestId("scheduling-notice")).not.toBeInTheDocument();
+  });
+});
+
+describe("Phase 20 dry-run honesty in the console", () => {
+  it("shows a dry run as an invocation that proves nothing ran", async () => {
+    const dryRunHealth: SchedulingHealthResponse = {
+      ...health,
+      guidance: ["The most recent invocation was a dry run (mode=dry_run)."],
+      heartbeat: {
+        ...health.heartbeat,
+        mode: "dry_run",
+        is_dry_run: true,
+        verified: false,
+        is_fresh: false,
+        has_operational_tick: false,
+        operational_age_seconds: null,
+        last_operational_tick: null,
+        age_seconds: 5,
+        last: {
+          ...health.heartbeat.last!,
+          mode: "dry_run",
+          is_dry_run: true,
+          executions_claimed: 0,
+          executions_completed: 0,
+        },
+      },
+    };
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/operations/scheduling/health")) return jsonResponse(dryRunHealth);
+      if (url.endsWith("/api/v1/operations/scheduling/providers")) return jsonResponse(providers);
+      if (url.endsWith("/api/v1/operations/scheduling/schedules")) {
+        return jsonResponse({ generated_at: null, items: [] });
+      }
+      if (url.includes("/api/v1/operations/scheduling/executions")) {
+        return jsonResponse({ generated_at: null, items: [] });
+      }
+      return jsonResponse({ items: [] });
+    }) as never;
+
+    renderView();
+
+    expect(await screen.findByTestId("scheduling-dry-run-banner")).toHaveTextContent(/dry run/i);
+    expect(screen.getByTestId("scheduling-heartbeat-line")).toHaveTextContent(/mode=dry_run/);
+    expect(screen.getByTestId("scheduling-verified-line")).toHaveTextContent(/Not verified/i);
+    expect(screen.getByTestId("scheduling-verified-line")).toHaveTextContent(/dry run/i);
+    expect(screen.queryByTestId("scheduling-verified-line")).not.toHaveTextContent(/^Verified/);
+  });
+
+  it("shows a real tick as verified and names its mode", async () => {
+    const verifiedHealth: SchedulingHealthResponse = {
+      ...health,
+      heartbeat: {
+        ...health.heartbeat,
+        mode: "once",
+        is_dry_run: false,
+        verified: true,
+        is_fresh: true,
+        age_seconds: 30,
+        operational_age_seconds: 30,
+      },
+    };
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/operations/scheduling/health")) return jsonResponse(verifiedHealth);
+      if (url.endsWith("/api/v1/operations/scheduling/providers")) return jsonResponse(providers);
+      if (url.endsWith("/api/v1/operations/scheduling/schedules")) {
+        return jsonResponse({ generated_at: null, items: [] });
+      }
+      if (url.includes("/api/v1/operations/scheduling/executions")) {
+        return jsonResponse({ generated_at: null, items: [] });
+      }
+      return jsonResponse({ items: [] });
+    }) as never;
+
+    renderView();
+
+    expect(await screen.findByTestId("scheduling-verified-line")).toHaveTextContent(
+      /Verified: a real tick/
+    );
+    expect(screen.getByTestId("scheduling-heartbeat-line")).toHaveTextContent(/fresh/);
+    expect(screen.queryByTestId("scheduling-dry-run-banner")).not.toBeInTheDocument();
   });
 });

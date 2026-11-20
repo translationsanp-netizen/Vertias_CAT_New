@@ -24,13 +24,14 @@ Honesty rules that are enforced in code, not just documented:
 
 from __future__ import annotations
 
+import threading
 import uuid
 from collections.abc import Callable, Iterable
 from typing import NamedTuple
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -58,6 +59,11 @@ MAX_PAGE_SIZE = 100
 #: Prefix of the per-organisation tick lock held in ``operational_job_locks``. Two ticks cannot evaluate
 #: the same tenant concurrently, but two ticks for different tenants do not block each other.
 SCHEDULER_LOCK_PREFIX = "scheduler"
+
+#: A window that is actually executing renews its lease this often (``lease_seconds / 3``), bounded so a
+#: long lease is still refreshed regularly and a short lease is not renewed in a busy loop.
+LEASE_RENEW_MIN_SECONDS = 5
+LEASE_RENEW_MAX_SECONDS = 300
 
 STATE_RUNNING = "running"
 STATE_DUE = "due"
@@ -883,21 +889,37 @@ def health(
         resolved_settings.operations_scheduling_provider
     )
 
-    heartbeat = session.scalar(
-        select(SchedulerHeartbeat)
-        .where(
+    def _latest_heartbeat(*, operational_only: bool) -> SchedulerHeartbeat | None:
+        statement = select(SchedulerHeartbeat).where(
             or_(
                 SchedulerHeartbeat.organisation_id == org_id,
                 SchedulerHeartbeat.organisation_id.is_(None),
             )
         )
-        .order_by(SchedulerHeartbeat.started_at.desc())
-        .limit(1)
-    )
+        if operational_only:
+            # A dry run proves the command was invoked and nothing more. It never establishes worker
+            # health, so the "is this working?" question is answered only by a real tick.
+            statement = statement.where(SchedulerHeartbeat.mode != "dry_run")
+        return session.scalar(statement.order_by(SchedulerHeartbeat.started_at.desc()).limit(1))
+
+    heartbeat = _latest_heartbeat(operational_only=False)
+    operational_heartbeat = _latest_heartbeat(operational_only=True)
     stale_after = max(60, int(resolved_settings.operations_scheduler_heartbeat_stale_seconds))
     finished = ensure_utc(heartbeat.finished_at) if heartbeat is not None else None
     reference = finished or (ensure_utc(heartbeat.started_at) if heartbeat is not None else None)
     age_seconds = int((now - reference).total_seconds()) if reference is not None else None
+    operational_finished = (
+        ensure_utc(operational_heartbeat.finished_at) if operational_heartbeat is not None else None
+    )
+    operational_reference = operational_finished or (
+        ensure_utc(operational_heartbeat.started_at) if operational_heartbeat is not None else None
+    )
+    operational_age_seconds = (
+        int((now - operational_reference).total_seconds())
+        if operational_reference is not None
+        else None
+    )
+    last_was_dry_run = bool(heartbeat is not None and heartbeat.mode == "dry_run")
 
     schedules = session.scalars(
         _schedule_scope(session, org_id).order_by(OperationsSchedule.created_at.asc())
@@ -945,17 +967,25 @@ def health(
         or 0
     )
 
+    # Verified == "a real (non-dry-run) tick succeeded recently". A successful dry run is honestly
+    # reported as a heartbeat, and honestly excluded from this.
     verified = bool(
-        heartbeat is not None
-        and heartbeat.status == "succeeded"
-        and age_seconds is not None
-        and age_seconds <= stale_after
+        operational_heartbeat is not None
+        and operational_heartbeat.status == "succeeded"
+        and operational_heartbeat.mode != "dry_run"
+        and operational_age_seconds is not None
+        and operational_age_seconds <= stale_after
     )
     guidance: list[str] = []
     if not verified:
         guidance.append(
             "No recent scheduler tick has been recorded. A configured schedule does not run itself: "
             f"invoke '{operational_cycle_invocation()}' from an external scheduler or run it manually."
+        )
+    if last_was_dry_run:
+        guidance.append(
+            "The most recent invocation was a dry run (mode=dry_run). It claimed and executed nothing, so "
+            "it does not establish that the scheduler is working; only a real tick does."
         )
     if provider_problem:
         guidance.append(
@@ -996,10 +1026,38 @@ def health(
             "is_fresh": verified,
             "age_seconds": age_seconds,
             "stale_after_seconds": stale_after,
+            # Mode is part of the evidence, not a detail: "dry_run" invoked the command without touching
+            # a single window, so it can never be mistaken for an operational tick.
+            "mode": heartbeat.mode if heartbeat is not None else None,
+            "is_dry_run": last_was_dry_run,
+            "verified": verified,
+            "verified_definition": (
+                "A non-dry-run tick succeeded within stale_after_seconds."
+            ),
+            "has_operational_tick": operational_heartbeat is not None,
+            "operational_age_seconds": operational_age_seconds,
+            "last_operational_tick": (
+                {
+                    "id": operational_heartbeat.id,
+                    "status": operational_heartbeat.status,
+                    "mode": operational_heartbeat.mode,
+                    "provider": operational_heartbeat.provider,
+                    "worker_id": operational_heartbeat.worker_id,
+                    "started_at": _iso(operational_heartbeat.started_at),
+                    "finished_at": _iso(operational_heartbeat.finished_at),
+                    "executions_claimed": operational_heartbeat.executions_claimed,
+                    "executions_completed": operational_heartbeat.executions_completed,
+                    "executions_failed": operational_heartbeat.executions_failed,
+                }
+                if operational_heartbeat is not None
+                else None
+            ),
             "last": (
                 {
                     "id": heartbeat.id,
                     "status": heartbeat.status,
+                    "mode": heartbeat.mode,
+                    "is_dry_run": heartbeat.mode == "dry_run",
                     "provider": heartbeat.provider,
                     "worker_id": heartbeat.worker_id,
                     "started_at": _iso(heartbeat.started_at),
@@ -1055,31 +1113,33 @@ def _lock_key(organisation_id: str | None) -> str:
 def _claim_new_execution(
     session: Session,
     *,
-    schedule: OperationsSchedule,
-    window: scheduling.Window,
+    plan: "_PlannedWindow",
     owner: str,
     now: datetime,
     lease_seconds: int,
-    trigger: str,
-) -> ScheduleExecution | None:
+) -> "_ClaimedWindow | None":
     """Insert the one execution row for this window, or return ``None`` if it already exists.
 
     The database unique constraint ``(schedule_id, window_key)`` decides the winner. Two processes that
     compute the same window at the same time both attempt this insert; exactly one commits a row, and the
     loser is told so instead of running a second cycle.
+
+    The claim happens **immediately before** the cycle runs (just-in-time claiming: planning writes
+    nothing), so the lease stamped here covers execution rather than queueing.
     """
+    execution_id = str(uuid.uuid4())
     row = ScheduleExecution(
-        id=str(uuid.uuid4()),
-        organisation_id=schedule.organisation_id,
-        schedule_id=schedule.id,
-        schedule_version=int(schedule.version or 1),
-        window_key=window.key,
-        window_start_at=ensure_utc(window.start_at),
-        scheduled_for=ensure_utc(window.scheduled_for),
-        trigger=trigger,
+        id=execution_id,
+        organisation_id=plan.organisation_id,
+        schedule_id=plan.schedule_id,
+        schedule_version=plan.schedule_version,
+        window_key=plan.window_key,
+        window_start_at=ensure_utc(plan.window_start_at),
+        scheduled_for=ensure_utc(plan.scheduled_for),
+        trigger=plan.trigger,
         status=scheduling.STATUS_CLAIMED,
         attempt_count=1,
-        max_attempts=int(schedule.max_attempts or 1),
+        max_attempts=int(plan.max_attempts or 1),
         next_attempt_at=None,
         lease_owner=owner,
         lease_expires_at=now + timedelta(seconds=max(60, lease_seconds)),
@@ -1093,35 +1153,36 @@ def _claim_new_execution(
         session.flush()
         savepoint.commit()
         session.commit()
-        return row
     except IntegrityError:
         savepoint.rollback()
         session.rollback()
         return None
+    return _claimed_snapshot(plan, execution_id=execution_id, attempt_count=1)
 
 
 def _claim_retry(
     session: Session,
     *,
-    execution_id: str,
+    plan: "_PlannedWindow",
     owner: str,
     now: datetime,
     lease_seconds: int,
-    trigger: str,
-) -> ScheduleExecution | None:
+) -> "_ClaimedWindow | None":
     """Take over a retryable execution for another attempt, atomically.
 
     The conditional ``UPDATE`` is the claim: it only matches a row that is still retryable, still under
-    its attempt budget and actually due, so two ticks cannot both start the same attempt.
+    its attempt budget and actually due, so two ticks cannot both start the same attempt. ``RETURNING``
+    reports the values of the row this statement actually updated — no second read is needed, and no
+    expired ORM instance is dereferenced afterwards.
+
+    ``synchronize_session=False`` matters: the ORM's "evaluate" strategy would compare the in-memory
+    ``next_attempt_at`` (which SQLite hands back naive) with the timezone-aware ``now`` and raise
+    ``TypeError`` before the statement ever reaches the database. The statement is authoritative.
     """
-    # ``synchronize_session=False`` matters: the ORM's "evaluate" strategy would compare the in-memory
-    # ``next_attempt_at`` (which SQLite hands back naive) with the timezone-aware ``now`` and raise
-    # ``TypeError`` before the statement ever reaches the database. The statement is authoritative; the
-    # caller re-reads the row afterwards.
     result = session.execute(
         update(ScheduleExecution)
         .where(
-            ScheduleExecution.id == execution_id,
+            ScheduleExecution.id == plan.execution_id,
             ScheduleExecution.status.in_(tuple(scheduling.RETRYABLE_STATUSES)),
             ScheduleExecution.attempt_count < ScheduleExecution.max_attempts,
             or_(
@@ -1132,7 +1193,7 @@ def _claim_retry(
         .values(
             status=scheduling.STATUS_CLAIMED,
             attempt_count=ScheduleExecution.attempt_count + 1,
-            trigger=trigger,
+            trigger=plan.trigger,
             lease_owner=owner,
             lease_expires_at=now + timedelta(seconds=max(60, lease_seconds)),
             started_at=now,
@@ -1141,66 +1202,152 @@ def _claim_retry(
             error_class="",
             updated_at=now,
         )
+        .returning(ScheduleExecution.window_key, ScheduleExecution.attempt_count)
         .execution_options(synchronize_session=False)
     )
+    row = result.first()
     session.commit()
-    if result.rowcount != 1:
+    if row is None:
         return None
-    return session.get(ScheduleExecution, execution_id)
+    return _claimed_snapshot(
+        plan, execution_id=str(plan.execution_id), attempt_count=int(row.attempt_count)
+    )
 
 
-def _recover_stale_executions(
+def stale_candidates(
     session: Session, *, now: datetime, organisation_id: str | None
-) -> list[ScheduleExecution]:
-    """Mark executions whose lease expired as abandoned evidence (never silently re-run)."""
-    stmt = select(ScheduleExecution).where(
-        ScheduleExecution.status.in_((scheduling.STATUS_CLAIMED, scheduling.STATUS_RUNNING)),
+) -> list[str]:
+    """Ids of executions whose lease has expired while they still claim to be live.
+
+    A candidate is only a *candidate*: by the time the transition runs the row may already have been
+    recovered by another invocation, renewed, or finished by its worker.
+    """
+    stmt = select(ScheduleExecution.id).where(
+        ScheduleExecution.status.in_(tuple(scheduling.LIVE_STATUSES)),
         ScheduleExecution.lease_expires_at.is_not(None),
         ScheduleExecution.lease_expires_at <= now,
     )
     if organisation_id:
         stmt = stmt.where(ScheduleExecution.organisation_id == organisation_id)
-    rows = session.scalars(stmt).all()
-    recovered: list[ScheduleExecution] = []
-    for row in rows:
-        row.status = scheduling.STATUS_ABANDONED
-        row.error_class = "worker_abandoned"
-        row.finished_at = row.finished_at or now
-        row.lease_owner = ""
-        row.lease_expires_at = None
-        row.updated_at = now
-        # A window with attempts left becomes due again; the next claim increments the attempt count and
-        # re-runs the *cycle*, which is safe because the Phase 18/19 workers are lease-based and
-        # idempotent per stage/delivery.
-        row.next_attempt_at = (
-            now
-            if int(row.attempt_count) < int(row.max_attempts)
-            else None
+    return [str(row) for row in session.scalars(stmt).all()]
+
+
+def recover_execution(session: Session, *, execution_id: str, now: datetime) -> dict[str, Any] | None:
+    """Conditionally abandon **one** execution row, and return it only if this call recovered it.
+
+    The ``UPDATE`` restates the row's live state and expiry in its ``WHERE`` clause, so it can only move a
+    row that is *still* live and *still* expired at the moment the statement runs. Under PostgreSQL's
+    ``READ COMMITTED`` the predicate is re-evaluated against the committed row, so a worker that finished
+    (or renewed) concurrently makes this statement match zero rows — and then no abandonment evidence is
+    written, because nothing was abandoned.
+
+    ``RETURNING`` is what makes the evidence fenced: the event is emitted for the row this statement
+    actually transitioned, never for a row that merely looked stale a moment earlier.
+    """
+    result = session.execute(
+        update(ScheduleExecution)
+        .where(
+            ScheduleExecution.id == execution_id,
+            # Re-stated so the transition is atomic: only a live row with an expired lease changes.
+            ScheduleExecution.status.in_(tuple(scheduling.LIVE_STATUSES)),
+            ScheduleExecution.lease_expires_at.is_not(None),
+            ScheduleExecution.lease_expires_at <= now,
         )
-        _record_event(
-            session,
-            organisation_id=row.organisation_id,
-            schedule_id=row.schedule_id,
-            execution_id=row.id,
-            event_type="execution_abandoned",
-            summary=(
-                f"Execution of window {row.window_key} was abandoned by its worker "
-                f"(attempt {row.attempt_count}/{row.max_attempts})."
+        .values(
+            status=scheduling.STATUS_ABANDONED,
+            error_class="worker_abandoned",
+            finished_at=func.coalesce(ScheduleExecution.finished_at, now),
+            lease_owner="",
+            lease_expires_at=None,
+            # A window with attempts left becomes due again; the next claim increments the attempt count
+            # and re-runs the *cycle*, which is safe because the Phase 18/19 workers are lease-based and
+            # idempotent per stage/delivery.
+            next_attempt_at=case(
+                (ScheduleExecution.attempt_count < ScheduleExecution.max_attempts, now),
+                else_=None,
             ),
-            metadata={
-                "window_key": row.window_key,
-                "attempt_count": row.attempt_count,
-                "max_attempts": row.max_attempts,
-            },
+            updated_at=now,
         )
-        recovered.append(row)
+        .returning(
+            ScheduleExecution.id,
+            ScheduleExecution.organisation_id,
+            ScheduleExecution.schedule_id,
+            ScheduleExecution.window_key,
+            ScheduleExecution.attempt_count,
+            ScheduleExecution.max_attempts,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    row = result.first()
+    if row is None:
+        return None
+    _record_event(
+        session,
+        organisation_id=row.organisation_id,
+        schedule_id=row.schedule_id,
+        execution_id=row.id,
+        event_type="execution_abandoned",
+        summary=(
+            f"Execution of window {row.window_key} was abandoned by its worker "
+            f"(attempt {row.attempt_count}/{row.max_attempts})."
+        ),
+        metadata={
+            "window_key": row.window_key,
+            "attempt_count": int(row.attempt_count),
+            "max_attempts": int(row.max_attempts),
+        },
+    )
+    return {
+        "execution_id": row.id,
+        "schedule_id": row.schedule_id,
+        "organisation_id": row.organisation_id,
+        "window_key": row.window_key,
+        "attempt_count": int(row.attempt_count),
+        "max_attempts": int(row.max_attempts),
+    }
+
+
+def _recover_stale_executions(
+    session: Session, *, now: datetime, organisation_id: str | None
+) -> list[dict[str, Any]]:
+    """Recover every genuinely-abandoned execution in scope, one conditional transition at a time."""
+    recovered: list[dict[str, Any]] = []
+    for execution_id in stale_candidates(
+        session, now=now, organisation_id=organisation_id
+    ):
+        item = recover_execution(session, execution_id=execution_id, now=now)
+        if item is not None:
+            recovered.append(item)
     if recovered:
         session.commit()
     return recovered
 
 
+class _PlannedWindow(NamedTuple):
+    """A window this tick *intends* to run, computed from a read-only planning pass.
+
+    Planning writes nothing at all: no execution row, no lease. The row is claimed immediately before the
+    cycle runs, so two ticks cannot leave half this batch claimed while the first cycles execute.
+    """
+
+    schedule_id: str
+    schedule_key: str
+    organisation_id: str
+    schedule_version: int
+    max_attempts: int
+    cycle_batch_size: int
+    retry_base_seconds: int
+    retry_max_seconds: int
+    action: str
+    trigger: str
+    window_key: str
+    window_start_at: datetime
+    scheduled_for: datetime
+    execution_id: str | None = None
+
+
 class _ClaimedWindow(NamedTuple):
-    """A plain snapshot of everything the execution phase needs.
+    """A plain snapshot of everything the execution phase needs, taken at claim time.
 
     ORM instances must not be carried across sessions: every claim commits, which expires the
     instances, and reading an expired attribute after its session has closed raises
@@ -1220,19 +1367,117 @@ class _ClaimedWindow(NamedTuple):
     attempt_count: int
 
 
-def _plan_claim(schedule: OperationsSchedule, execution: ScheduleExecution) -> _ClaimedWindow:
-    """Read the values the execution phase needs while the claiming session is still open."""
+def _claimed_snapshot(
+    plan: _PlannedWindow, *, execution_id: str, attempt_count: int
+) -> _ClaimedWindow:
     return _ClaimedWindow(
+        schedule_id=plan.schedule_id,
+        schedule_key=plan.schedule_key,
+        execution_id=execution_id,
+        window_key=plan.window_key,
+        organisation_id=plan.organisation_id,
+        cycle_batch_size=plan.cycle_batch_size,
+        retry_base_seconds=plan.retry_base_seconds,
+        retry_max_seconds=plan.retry_max_seconds,
+        attempt_count=int(attempt_count),
+    )
+
+
+def _plan_from_schedule(
+    schedule: OperationsSchedule,
+    *,
+    action: str,
+    trigger: str,
+    window_key: str,
+    window_start_at: datetime,
+    scheduled_for: datetime,
+    execution_id: str | None = None,
+) -> _PlannedWindow:
+    """Snapshot the schedule policy while its session is open (a plan outlives that session)."""
+    return _PlannedWindow(
         schedule_id=str(schedule.id),
         schedule_key=str(schedule.schedule_key),
-        execution_id=str(execution.id),
-        window_key=str(execution.window_key),
         organisation_id=str(schedule.organisation_id),
+        schedule_version=int(schedule.version or 1),
+        max_attempts=int(schedule.max_attempts or 1),
         cycle_batch_size=int(schedule.cycle_batch_size or 100),
         retry_base_seconds=int(schedule.retry_base_seconds or 300),
         retry_max_seconds=int(schedule.retry_max_seconds or 3600),
-        attempt_count=int(execution.attempt_count or 0),
+        action=action,
+        trigger=trigger,
+        window_key=window_key,
+        window_start_at=ensure_utc(window_start_at) or window_start_at,
+        scheduled_for=ensure_utc(scheduled_for) or scheduled_for,
+        execution_id=execution_id,
     )
+
+
+def _lease_renewal_seconds(lease_seconds: int) -> int:
+    return max(LEASE_RENEW_MIN_SECONDS, min(int(lease_seconds) // 3, LEASE_RENEW_MAX_SECONDS))
+
+
+def _renew_lease(
+    session_factory: Callable[[], Session],
+    *,
+    execution_id: str,
+    owner: str,
+    now: datetime,
+    lease_seconds: int,
+) -> bool:
+    """Extend the lease of a window this process still owns. Owner-fenced, so it cannot steal a row.
+
+    Returns ``False`` when ownership was lost (or the row already finished), which the caller treats as a
+    fence: the cycle keeps running but its outcome will not be written by this owner.
+    """
+    with session_factory() as session:
+        result = session.execute(
+            update(ScheduleExecution)
+            .where(
+                ScheduleExecution.id == execution_id,
+                ScheduleExecution.lease_owner == owner,
+                ScheduleExecution.status.in_(tuple(scheduling.LIVE_STATUSES)),
+            )
+            .values(
+                lease_expires_at=now + timedelta(seconds=max(60, lease_seconds)),
+                updated_at=now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        session.commit()
+        return result.rowcount == 1
+
+
+def _lease_keeper(
+    session_factory: Callable[[], Session],
+    *,
+    execution_id: str,
+    owner: str,
+    lease_seconds: int,
+    interval_seconds: int,
+    stop: threading.Event,
+    lost: list[str],
+    now_fn: Callable[[], datetime],
+) -> None:
+    """Heartbeat the lease of the window being executed, so a long cycle is never recovered underneath it.
+
+    A live execution is not only "claimed recently": it renews for as long as it runs. If renewal fails —
+    the row was recovered, or finished by someone else — the fence is recorded and renewals stop.
+    """
+    while not stop.wait(interval_seconds):
+        try:
+            renewed = _renew_lease(
+                session_factory,
+                execution_id=execution_id,
+                owner=owner,
+                now=ensure_utc(now_fn()) or utcnow(),
+                lease_seconds=lease_seconds,
+            )
+        except Exception as exc:  # noqa: BLE001 - a keeper must never break the cycle it protects
+            lost.append(type(exc).__name__)
+            return
+        if not renewed:
+            lost.append("lease_lost")
+            return
 
 
 def _execute_cycle(
@@ -1404,6 +1649,7 @@ def _empty_summary(worker_id: str, provider: str, started: datetime) -> dict[str
         "executions_deferred": 0,
         "missed_windows": 0,
         "stale_recovered": 0,
+        "recovered_executions": [],
         "provider_problem": "",
         "schedule_errors": [],
         "executions": [],
@@ -1429,13 +1675,19 @@ def run_tick(
     Order of operations, and why:
 
     1. resolve the declared provider (reporting only) and refuse to pretend when it is unknown;
-    2. recover stale leases **before** claiming, so an abandoned window is retried in this tick rather
-       than being blocked by its own leftovers;
-    3. take the per-scope tick lock (a second concurrent tick does nothing and says so);
-    4. for each enabled schedule: detect missed windows, claim due retries, claim the current window, and
-       optionally claim one catch-up window — bounded overall by ``max_windows``;
-    5. execute the claimed windows through the Phase 19 cycle and record per-step truth;
-    6. write the heartbeat and exit.
+    2. take the per-scope tick lock (a second concurrent tick does nothing and says so);
+    3. **inside that lock**, recover leases that expired. Recovery is a conditional database transition, so
+       it is safe even between scopes, but it belongs inside the lock so only the tick that holds the
+       scope can abandon the scope's work — and so an abandoned window is requeued before this tick plans
+       anything;
+    4. plan, read-only, which windows this tick would run, bounded by ``max_windows``;
+    5. claim each window **just before** running it, stamping its lease then, and keep renewing that lease
+       with a keeper thread for as long as the cycle runs;
+    6. execute the Phase 19 cycle and record per-step truth;
+    7. write the heartbeat and exit.
+
+    ``dry_run`` still takes the lock (it is read-only, so it cannot block anyone) and still writes a
+    heartbeat marked ``mode=dry_run`` — but that heartbeat never makes the worker look healthy.
     """
     owner = worker_id or f"scheduler-{uuid.uuid4().hex[:12]}"
     started = ensure_utc(now_fn()) or utcnow()
@@ -1483,44 +1735,51 @@ def run_tick(
         summary["finished_at"] = (ensure_utc(now_fn()) or utcnow()).isoformat()
         return summary
 
-    # ── 1. Recovery before claiming ────────────────────────────────────────
-    with session_factory() as session:
-        recovered = _recover_stale_executions(
-            session, now=started, organisation_id=organisation_id
-        )
-        summary["stale_recovered"] = len(recovered)
-
-    # ── 2. Per-scope tick lock ─────────────────────────────────────────────
+    # ── 1. Per-scope tick lock ─────────────────────────────────────────────
     lock_key = _lock_key(organisation_id)
-    if not dry_run:
-        with session_factory() as session:
-            summary["lock_acquired"] = operational_cycle.acquire_lock(
-                session,
-                lock_key=lock_key,
-                owner=owner,
-                now=started,
-                ttl_seconds=int(settings.operations_scheduler_lock_seconds or 900),
-                note="operations scheduler tick",
-            )
-        if not summary["lock_acquired"]:
-            summary["status"] = "skipped_locked"
-            summary["exit_code"] = 3
-            summary["note"] = (
-                "Another scheduler tick holds the scope lock; this invocation claimed nothing. The "
-                "leaseless recovery above still ran, so nothing was lost."
-            )
-            summary["finished_at"] = (ensure_utc(now_fn()) or utcnow()).isoformat()
-            _finish_heartbeat(
-                session_factory,
-                heartbeat_id=summary["heartbeat_id"],
-                summary=summary,
-                status="skipped_locked",
-                error_class="",
-                now=ensure_utc(now_fn()) or utcnow(),
-            )
-            return summary
+    with session_factory() as session:
+        summary["lock_acquired"] = operational_cycle.acquire_lock(
+            session,
+            lock_key=lock_key,
+            owner=owner,
+            now=started,
+            ttl_seconds=int(settings.operations_scheduler_lock_seconds or 900),
+            note="operations scheduler tick",
+        )
+    if not summary["lock_acquired"]:
+        summary["status"] = "skipped_locked"
+        summary["exit_code"] = 3
+        summary["note"] = (
+            "Another scheduler tick holds the scope lock; this invocation recovered nothing and claimed "
+            "nothing. The lock holder is responsible for recovering abandoned leases in this scope."
+        )
+        summary["finished_at"] = (ensure_utc(now_fn()) or utcnow()).isoformat()
+        _finish_heartbeat(
+            session_factory,
+            heartbeat_id=summary["heartbeat_id"],
+            summary=summary,
+            status="skipped_locked",
+            error_class="",
+            now=ensure_utc(now_fn()) or utcnow(),
+        )
+        return summary
 
     try:
+        # ── 2. Recovery, inside the lock ───────────────────────────────────
+        with session_factory() as session:
+            recovered = _recover_stale_executions(
+                session, now=ensure_utc(now_fn()) or started, organisation_id=organisation_id
+            )
+            summary["stale_recovered"] = len(recovered)
+            summary["recovered_executions"] = [
+                {
+                    "execution_id": item["execution_id"],
+                    "schedule_id": item["schedule_id"],
+                    "window_key": item["window_key"],
+                }
+                for item in recovered
+            ]
+
         _run_tick_body(
             session_factory,
             settings,
@@ -1534,7 +1793,11 @@ def run_tick(
             lease_seconds=lease_seconds,
             dry_run=dry_run,
         )
-        if summary["executions_failed"]:
+        if dry_run:
+            # A dry run executed nothing, so it can never be reported as a failed tick.
+            summary["status"] = "succeeded"
+            summary["exit_code"] = 0
+        elif summary["executions_failed"]:
             summary["status"] = "failed"
             summary["exit_code"] = 1
             summary["error_class"] = summary["error_class"] or "execution_failed"
@@ -1546,18 +1809,15 @@ def run_tick(
         summary["exit_code"] = 1
         summary["error_class"] = type(exc).__name__[:120]
     finally:
-        if not dry_run:
-            with session_factory() as session:
-                summary["lock_released"] = operational_cycle.release_lock(
-                    session,
-                    lock_key=lock_key,
-                    owner=owner,
-                    now=ensure_utc(now_fn()) or utcnow(),
-                )
+        with session_factory() as session:
+            summary["lock_released"] = operational_cycle.release_lock(
+                session,
+                lock_key=lock_key,
+                owner=owner,
+                now=ensure_utc(now_fn()) or utcnow(),
+            )
         finished = ensure_utc(now_fn()) or utcnow()
         summary["finished_at"] = finished.isoformat()
-        if dry_run:
-            summary["status"] = "succeeded" if summary["status"] != "failed" else "failed"
         _finish_heartbeat(
             session_factory,
             heartbeat_id=summary["heartbeat_id"],
@@ -1617,18 +1877,150 @@ def _run_tick_body(
     lease_seconds: int,
     dry_run: bool,
 ) -> None:
-    claimed: list[_ClaimedWindow] = []
+    plans = _plan_windows(
+        session_factory,
+        summary=summary,
+        organisation_id=organisation_id,
+        started=started,
+        now_fn=now_fn,
+        limit=limit,
+    )
+    if dry_run:
+        for plan in plans:
+            summary["executions"] = summary["executions"] + [
+                {
+                    "schedule_id": plan.schedule_id,
+                    "schedule_key": plan.schedule_key,
+                    "window_key": plan.window_key,
+                    "action": plan.action,
+                    "claimed": False,
+                    "reason": "dry_run",
+                }
+            ]
+        return
+
+    for plan in plans:
+        # Just-in-time claim: the lease is stamped when this window is about to run, not when the batch
+        # was planned. A window waiting behind earlier cycles holds no lease that could expire.
+        now = ensure_utc(now_fn()) or started
+        with session_factory() as session:
+            claimed = (
+                _claim_retry(session, plan=plan, owner=owner, now=now, lease_seconds=lease_seconds)
+                if plan.action == "retry"
+                else _claim_new_execution(
+                    session, plan=plan, owner=owner, now=now, lease_seconds=lease_seconds
+                )
+            )
+        if claimed is None:
+            # Another worker holds it, it was recovered first, or it already ran. Never a second row.
+            summary["executions_deferred"] += 1
+            continue
+        summary["executions_claimed"] += 1
+
+        with session_factory() as session:
+            live = session.get(ScheduleExecution, claimed.execution_id)
+            if live is None or live.lease_owner != owner:
+                summary["executions_deferred"] += 1
+                continue
+            live.status = scheduling.STATUS_RUNNING
+            live.lease_expires_at = now + timedelta(seconds=max(60, lease_seconds))
+            live.updated_at = now
+            session.commit()
+
+        stop = threading.Event()
+        lost: list[str] = []
+        keeper = threading.Thread(
+            target=_lease_keeper,
+            kwargs={
+                "session_factory": session_factory,
+                "execution_id": claimed.execution_id,
+                "owner": owner,
+                "lease_seconds": lease_seconds,
+                "interval_seconds": _lease_renewal_seconds(lease_seconds),
+                "stop": stop,
+                "lost": lost,
+                "now_fn": now_fn,
+            },
+            name=f"lease-keeper-{claimed.execution_id[:8]}",
+            daemon=True,
+        )
+        keeper.start()
+        try:
+            result = _execute_cycle(
+                session_factory,
+                settings,
+                plan=claimed,
+                owner=owner,
+                transport=transport,
+                now_fn=now_fn,
+            )
+        finally:
+            stop.set()
+            keeper.join(timeout=5.0)
+
+        finished = ensure_utc(now_fn()) or utcnow()
+        with session_factory() as session:
+            row = _finalise_execution(
+                session,
+                execution_id=claimed.execution_id,
+                owner=owner,
+                result=result,
+                now=finished,
+                retry_base_seconds=claimed.retry_base_seconds,
+                retry_max_seconds=claimed.retry_max_seconds,
+                settings=settings,
+            )
+        executed = row is not None
+        summary["executions"] = summary["executions"] + [
+            {
+                "execution_id": claimed.execution_id,
+                "schedule_id": claimed.schedule_id,
+                "schedule_key": claimed.schedule_key,
+                "window_key": claimed.window_key,
+                "status": row["status"] if executed else "unknown",
+                "sla_status": row["sla_status"] if executed else "",
+                "delivery_status": row["delivery_status"] if executed else "",
+                "attempt_count": row["attempt_count"] if executed else claimed.attempt_count,
+                "error_class": row["error_class"] if executed else "",
+                "lease_renewals_lost": len(lost),
+            }
+        ]
+        if executed and row["status"] == scheduling.STATUS_SUCCEEDED:
+            summary["executions_completed"] += 1
+        else:
+            summary["executions_failed"] += 1
+            if executed and row["error_class"]:
+                summary["error_class"] = summary["error_class"] or row["error_class"]
+
+
+def _plan_windows(
+    session_factory: Callable[[], Session],
+    *,
+    summary: dict[str, Any],
+    organisation_id: str | None,
+    started: datetime,
+    now_fn: Callable[[], datetime],
+    limit: int,
+) -> list[_PlannedWindow]:
+    """Decide which windows this tick would run. **Read-only**: no row, lease or counter is written.
+
+    Bounding happens here (so ``--max-windows`` still limits a real tick) and the deciding queries are the
+    same ownership checks the claim repeats under a conditional write.
+    """
+    plans: list[_PlannedWindow] = []
     with session_factory() as session:
         stmt = select(OperationsSchedule).where(OperationsSchedule.enabled.is_(True))
         if organisation_id:
             stmt = stmt.where(OperationsSchedule.organisation_id == organisation_id)
         schedules = session.scalars(
-            stmt.order_by(OperationsSchedule.organisation_id.asc(), OperationsSchedule.created_at.asc())
+            stmt.order_by(
+                OperationsSchedule.organisation_id.asc(), OperationsSchedule.created_at.asc()
+            )
         ).all()
         summary["schedules_evaluated"] = len(schedules)
 
         for schedule in schedules:
-            if len(claimed) >= limit:
+            if len(plans) >= limit:
                 summary["note"] = (
                     f"Bounded at {limit} windows for this tick; remaining due windows are handled by "
                     "the next tick."
@@ -1674,31 +2066,17 @@ def _run_tick_body(
             )
             if due_retry is not None:
                 summary["due_windows"] += 1
-                if dry_run:
-                    summary["executions"] = summary["executions"] + [
-                        {
-                            "schedule_id": schedule.id,
-                            "schedule_key": schedule.schedule_key,
-                            "window_key": due_retry.window_key,
-                            "action": "retry",
-                            "claimed": False,
-                            "reason": "dry_run",
-                        }
-                    ]
-                    continue
-                retried = _claim_retry(
-                    session,
-                    execution_id=due_retry.id,
-                    owner=owner,
-                    now=now,
-                    lease_seconds=lease_seconds,
-                    trigger=due_retry.trigger or scheduling.TRIGGER_SCHEDULED,
+                plans.append(
+                    _plan_from_schedule(
+                        schedule,
+                        action="retry",
+                        trigger=due_retry.trigger or scheduling.TRIGGER_SCHEDULED,
+                        window_key=str(due_retry.window_key),
+                        window_start_at=due_retry.window_start_at,
+                        scheduled_for=due_retry.scheduled_for,
+                        execution_id=str(due_retry.id),
+                    )
                 )
-                if retried is None:
-                    summary["executions_deferred"] += 1
-                    continue
-                summary["executions_claimed"] += 1
-                claimed.append(_plan_claim(schedule, retried))
                 continue
 
             current = scheduling.latest_window(spec, now)
@@ -1717,126 +2095,43 @@ def _run_tick_body(
                 )
             if lateness_ok and already is None:
                 summary["due_windows"] += 1
-                if dry_run:
-                    summary["executions"] = summary["executions"] + [
-                        {
-                            "schedule_id": schedule.id,
-                            "schedule_key": schedule.schedule_key,
-                            "window_key": current.key,
-                            "action": "scheduled",
-                            "claimed": False,
-                            "reason": "dry_run",
-                        }
-                    ]
-                    continue
-                execution = _claim_new_execution(
-                    session,
-                    schedule=schedule,
-                    window=current,
-                    owner=owner,
-                    now=now,
-                    lease_seconds=lease_seconds,
-                    trigger=scheduling.TRIGGER_SCHEDULED,
+                plans.append(
+                    _plan_from_schedule(
+                        schedule,
+                        action="scheduled",
+                        trigger=scheduling.TRIGGER_SCHEDULED,
+                        window_key=current.key,
+                        window_start_at=current.start_at,
+                        scheduled_for=current.scheduled_for,
+                    )
                 )
-                if execution is None:
-                    # Another process won the window. That is the guarantee working, not an error.
-                    summary["executions_deferred"] += 1
-                    continue
-                summary["executions_claimed"] += 1
-                claimed.append(_plan_claim(schedule, execution))
                 continue
 
             # (c) Catch-up: at most one missed window per schedule per tick.
             if (
                 missed
                 and schedule.catch_up_policy == scheduling.CATCH_UP_RUN_ONCE
-                and len(claimed) < limit
+                and len(plans) < limit
             ):
                 target = missed[0]
                 summary["due_windows"] += 1
-                if dry_run:
-                    summary["executions"] = summary["executions"] + [
-                        {
-                            "schedule_id": schedule.id,
-                            "schedule_key": schedule.schedule_key,
-                            "window_key": target.key,
-                            "action": "catch_up",
-                            "claimed": False,
-                            "reason": "dry_run",
-                        }
-                    ]
-                    continue
-                execution = _claim_new_execution(
-                    session,
-                    schedule=schedule,
-                    window=target,
-                    owner=owner,
-                    now=now,
-                    lease_seconds=lease_seconds,
-                    trigger=scheduling.TRIGGER_CATCH_UP,
+                plans.append(
+                    _plan_from_schedule(
+                        schedule,
+                        action="catch_up",
+                        trigger=scheduling.TRIGGER_CATCH_UP,
+                        window_key=target.key,
+                        window_start_at=target.start_at,
+                        scheduled_for=target.scheduled_for,
+                    )
                 )
-                if execution is None:
-                    summary["executions_deferred"] += 1
-                    continue
-                summary["executions_claimed"] += 1
-                claimed.append(_plan_claim(schedule, execution))
+    return plans
 
-    if dry_run:
-        return
-
-    for plan in claimed:
-        now = ensure_utc(now_fn()) or started
-        with session_factory() as session:
-            live = session.get(ScheduleExecution, plan.execution_id)
-            if live is None or live.lease_owner != owner:
-                continue
-            live.status = scheduling.STATUS_RUNNING
-            live.updated_at = now
-            session.commit()
-
-        result = _execute_cycle(
-            session_factory,
-            settings,
-            plan=plan,
-            owner=owner,
-            transport=transport,
-            now_fn=now_fn,
-        )
-        finished = ensure_utc(now_fn()) or utcnow()
-        with session_factory() as session:
-            row = _finalise_execution(
-                session,
-                execution_id=plan.execution_id,
-                owner=owner,
-                result=result,
-                now=finished,
-                retry_base_seconds=plan.retry_base_seconds,
-                retry_max_seconds=plan.retry_max_seconds,
-                settings=settings,
-            )
-        executed = row is not None
-        summary["executions"] = summary["executions"] + [
-            {
-                "execution_id": plan.execution_id,
-                "schedule_id": plan.schedule_id,
-                "schedule_key": plan.schedule_key,
-                "window_key": plan.window_key,
-                "status": row["status"] if executed else "unknown",
-                "sla_status": row["sla_status"] if executed else "",
-                "delivery_status": row["delivery_status"] if executed else "",
-                "attempt_count": row["attempt_count"] if executed else plan.attempt_count,
-                "error_class": row["error_class"] if executed else "",
-            }
-        ]
-        if executed and row["status"] == scheduling.STATUS_SUCCEEDED:
-            summary["executions_completed"] += 1
-        else:
-            summary["executions_failed"] += 1
-            if executed and row["error_class"]:
-                summary["error_class"] = summary["error_class"] or row["error_class"]
 
 
 __all__ = [
+    "LEASE_RENEW_MAX_SECONDS",
+    "LEASE_RENEW_MIN_SECONDS",
     "SCHEDULER_LOCK_PREFIX",
     "create_schedule",
     "get_schedule",
@@ -1846,10 +2141,12 @@ __all__ = [
     "list_schedules",
     "operational_cycle_invocation",
     "provider_catalogue",
+    "recover_execution",
     "require_view",
     "retry_execution",
     "run_tick",
     "scheduler_invocation",
     "spec_for",
+    "stale_candidates",
     "update_schedule",
 ]

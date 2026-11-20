@@ -101,7 +101,8 @@ mistaken for another:
 | Question | Field | Semantics |
 | --- | --- | --- |
 | Is a provider configured? | `provider.configured` | a *recognised* provider other than `none` is declared (`none` and unknown names are both `false`) |
-| Is anything actually invoking it? | `heartbeat.is_fresh`, `heartbeat.age_seconds` | a tick row exists and is inside the freshness window |
+| Is anything actually invoking it? | `heartbeat.mode`, `heartbeat.is_dry_run`, `heartbeat.age_seconds` | the most recent invocation and what mode it ran in; a dry run is invocation evidence only |
+| Is the scheduler *working*? | `heartbeat.verified`, `heartbeat.last_operational_tick` | a **non-dry-run** tick succeeded inside the freshness window; a dry run can never set this |
 | Did the last window happen? | `schedules[].last_execution`, `next_window_at`, `missed_windows` | derived from claimed execution rows, never from a counter |
 | Did it deliver? | `schedules[].last_execution.delivery` + notification health | delivery counters come from the Phase 19 ledger, and `unknown`/`unconfirmed` is reported separately from `delivered` |
 
@@ -327,3 +328,90 @@ complete. They are recorded because each one was a silent lie in a different lay
 The same suites also added two guarantees that are easy to get wrong and are now pinned by tests: health
 never reports an unrecognised provider as configured, and a schedule state is `missed`/`failing` rather
 than `idle` whenever the evidence says so.
+
+---
+
+## 10. Reliability corrections after review (execution leases, recovery, dry runs, transport)
+
+Four defects were found in review of the first implementation and are corrected here. Each one is a case
+where the code claimed more than it could prove, so each is pinned by a regression test rather than a
+comment.
+
+### 10.1 Leases started at claim time, for the whole batch
+
+The first implementation planned *and claimed* every due window in one pass, then executed them in
+sequence. Every lease was therefore stamped at `t0`, while the last window might only start at `t0 + n ×
+cycle_duration`. A tick that took longer than one lease per cycle left later windows with an expired lease
+before they had done anything — so another tick could legitimately recover (abandon) a window that was
+merely queued, and the attempt budget would be spent on work that never started.
+
+**Correction — planning is read-only, claims are just-in-time.**
+
+1. A planning pass decides which windows *would* run (bounded by `--max-windows`) and writes nothing: no
+   execution row, no lease, no counter.
+2. Each planned window is claimed immediately before its cycle starts, so `started_at ≈ claim time` and
+   the full lease covers execution.
+3. A window that is actually executing renews its own lease from a keeper thread every
+   `clamp(lease_seconds / 3, 5s, 300s)`, using an owner-fenced conditional `UPDATE`. A cycle longer than one
+   lease stays live for as long as it runs, and losing ownership is recorded (`lease_renewals_lost`) rather
+   than fought over.
+4. Recovery is fenced both ways: it can only move rows that are still live and still expired, and a row
+   that renews or finishes first is left alone.
+
+Net effect: **a window waiting in the batch holds no lease to expire**, because it is not claimed yet.
+
+### 10.2 Recovery ran outside the scope lock and was not conditional
+
+Recovery used to run before the per-scope lock was acquired, and it read candidate rows and then mutated
+them in Python (`row.status = abandoned`) with no re-check. Two invocations could both decide the same row
+was stale and both write `execution_abandoned` evidence; a worker that finished between the read and the
+write could be marked abandoned after succeeding.
+
+**Correction — inside the lock, one conditional statement per row, evidence only from `RETURNING`.**
+
+* Recovery now runs **after** the per-scope lock is taken. A tick that cannot take the lock recovers
+  nothing (`skipped_locked`) and says so; the holder owns the scope's recovery.
+* `recover_execution()` performs
+  `UPDATE … WHERE id = :id AND status IN ('claimed','running') AND lease_expires_at IS NOT NULL AND lease_expires_at <= :now … RETURNING …`.
+  The predicate is re-evaluated by the database (PostgreSQL `READ COMMITTED`), so a row that changed in the
+  meantime matches zero rows.
+* The `execution_abandoned` event is emitted only for the row the `RETURNING` clause actually returned.
+  No transition, no evidence — and `summary.stale_recovered`/`summary.recovered_executions` report exactly
+  what this invocation did.
+
+### 10.3 A dry run looked like a healthy worker
+
+A successful dry run wrote a `succeeded` heartbeat, and health treated any recent `succeeded` heartbeat as
+verified — so running `--dry-run` made the platform look operational while nothing had been claimed.
+
+**Correction — mode is part of the evidence.**
+
+* A dry run still takes the lock (it is read-only, so it cannot block real work) and still writes a
+  heartbeat, now explicitly `mode=dry_run`. Invocation evidence is preserved: something really did run.
+* `heartbeat.verified` (and therefore `provider.verified`) is computed **only** from non-dry-run
+  heartbeats. `heartbeat` also exposes `mode`, `is_dry_run`, `has_operational_tick`,
+  `operational_age_seconds` and `last_operational_tick`, and `last` carries its own `mode`/`is_dry_run`.
+* Guidance gains a dedicated line when the most recent invocation was a dry run, and the console shows a
+  warning banner plus a "Not verified" line instead of a green state.
+
+A dry run also no longer downgrades an established healthy state: if a real tick verified the worker 30
+seconds ago, a dry run afterwards still reports `verified: true` (with `mode=dry_run` naming the newest
+invocation). It neither verifies nor un-verifies.
+
+### 10.4 The injected transport was dropped
+
+`_execute_cycle()` accepted a `transport` argument and then called `operational_cycle.run_cycle()` without
+it, so every scheduled cycle silently constructed a fresh transport from settings. Tests that injected a
+capture transport were passing only because they asserted on summaries, not on the transport.
+
+**Correction.** The supplied transport is forwarded to `run_cycle()` (which already forwarded it to
+`notification_worker.run_once()`), and a regression test proves the *exact object* reaches the worker and
+is the one that actually sends a queued email — asserted through `InMemoryEmailTransport.sent`, not through
+a mock counting calls.
+
+### 10.5 What did not change
+
+The database-enforced guarantee (`UNIQUE (schedule_id, window_key)`), the per-scope lock, the Phase 19
+cycle and its SLA-before-delivery ordering, tenant isolation, RBAC, audit/event evidence, the fail-closed
+downgrade and the migration itself are untouched. The corrections changed *when* a lease is written, *how*
+a stale row is transitioned, *what* a heartbeat may prove, and *whether* a transport is forwarded.
