@@ -36,12 +36,14 @@ import pytest
 from app.config import Settings
 from app.db.models import (
     AuditEvent,
+    OperationalJobLock,
     OperationsSchedule,
     OperationsScheduleEvent,
     Organisation,
     ScheduleExecution,
     SchedulerHeartbeat,
     User,
+    ensure_utc,
 )
 from app.domain import scheduling
 from app.main import create_app
@@ -49,7 +51,7 @@ from app.security.auth import hash_password
 from app.services import notification_worker, operational_cycle, schedule_service, sla_worker
 from app.services.email_transport import InMemoryEmailTransport
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 PASSWORD = "Phase20Schedule!2026"
@@ -1171,7 +1173,7 @@ def _virtual_tick(env: dict[str, Any], *, clock: list[datetime], **kwargs: Any) 
     )
 
 
-def _succeeded_cycle(**_: Any) -> dict[str, Any]:
+def _succeeded_cycle(*_args: Any, **_: Any) -> dict[str, Any]:
     return {
         "status": "succeeded",
         "exit_code": 0,
@@ -1742,3 +1744,453 @@ def test_the_supplied_transport_reaches_the_notification_worker(
     execution = _executions(env, created["id"])[0]
     assert execution.delivery_status == "succeeded"
     assert execution.delivery_summary_json["delivered"] == 1
+
+
+# ── Follow-up review: tick-lock renewal, dry-run non-mutation and global-vs-tenant exclusion ────
+
+
+def _settings_with(env: dict[str, Any], **overrides: Any) -> Any:
+    return env["settings"].model_copy(update=overrides)
+
+
+def test_a_tick_that_outlives_its_lock_ttl_keeps_its_scope(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A long tick keeps the scope lock by renewing it; a concurrent tick cannot enter.
+
+    Deterministic, not timing-dependent: the fake cycle *waits until the lock row's deadline has actually
+    moved past the original TTL*, and only then does a second invocation try to run. Without the keeper that
+    attempt would succeed (the original 30 s TTL is long gone at t+120 s), which is exactly what the last
+    assertion of this test proves about the counterfactual.
+    """
+    created = _create(env, key=f"renew-{uuid.uuid4().hex[:6]}", interval_minutes=60)
+    lock_key = schedule_service._lock_key(env["org_id"])
+    t0 = datetime.now(UTC)
+    clock = [t0]
+    original_deadline = t0 + timedelta(seconds=30)
+    challenger: list[dict[str, Any]] = []
+
+    def slow_cycle(*_: Any, **__: Any) -> dict[str, Any]:
+        # The tick is now 120 s into a 30 s lock: only renewal can still be holding it.
+        clock[0] = t0 + timedelta(seconds=120)
+        deadline = None
+        for _ in range(400):  # ≤ 20 s, and in practice immediate
+            with env["session_factory"]() as session:
+                row = session.get(OperationalJobLock, lock_key)
+                assert row is not None
+                deadline = ensure_utc(row.expires_at)
+            if deadline is not None and deadline > original_deadline:
+                break
+            time.sleep(0.05)
+        assert deadline is not None and deadline > original_deadline, (
+            "the tick lock was never renewed, so a long tick would have lost its scope"
+        )
+        # A second invocation arrives while this tick is still working.
+        challenger.append(_virtual_tick(env, clock=clock))
+        return _succeeded_cycle()
+
+    monkeypatch.setattr(schedule_service.operational_cycle, "run_cycle", slow_cycle)
+    monkeypatch.setattr(schedule_service, "_tick_lock_renewal_seconds", lambda _ttl: 0.05)
+
+    summary = schedule_service.run_tick(
+        env["session_factory"],
+        _settings_with(env, operations_scheduler_lock_seconds=30),
+        now_fn=lambda: clock[0],
+        transport=InMemoryEmailTransport(),
+    )
+
+    assert summary["status"] == "succeeded"
+    assert summary["lock_ttl_seconds"] == 30
+    assert summary["tick_lock_renewals"] >= 1
+    assert summary["tick_lock_lost"] == []
+    assert summary["lock_released"] is True
+    assert summary["executions_claimed"] == 1
+
+    # The concurrent invocation was refused — and it was refused *because* the lock was renewed.
+    assert len(challenger) == 1
+    assert challenger[0]["status"] == "skipped_locked"
+    assert challenger[0]["exit_code"] == 3
+    assert challenger[0]["executions_claimed"] == 0
+    assert _count(env, ScheduleExecution, ScheduleExecution.schedule_id == created["id"]) == 1
+
+    # Counterfactual, for the record: at t+120 s the *original* deadline is in the past, so an unrenewed
+    # lock would have been acquirable. This is the door the keeper closes.
+    assert original_deadline <= clock[0]
+
+    # After the tick released, the next invocation may run normally.
+    later = _virtual_tick(env, clock=[clock[0]])
+    assert later["status"] in {"succeeded", "skipped_locked"}  # nothing due; never a second row
+    assert later["executions_claimed"] == 0
+
+
+def test_a_tick_never_releases_or_renews_a_lock_a_later_owner_took(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Owner fencing: once the lease expires and someone else takes it, the old owner is a spectator."""
+    lock_key = schedule_service._lock_key(env["org_id"])
+    t0 = datetime.now(UTC)
+    monkeypatch.setattr(
+        schedule_service,
+        "_tick_lock_renewal_seconds",
+        lambda _ttl: schedule_service.TICK_LOCK_RENEW_MIN_SECONDS,
+    )
+
+    locks = schedule_service._ScopeLocks(
+        env["session_factory"], owner="first-owner", ttl_seconds=60, now_fn=lambda: t0
+    )
+    assert locks.acquire(lock_key, now=t0) is True
+
+    # The first owner's lease expires and a later tick takes the scope.
+    takeover = t0 + timedelta(seconds=61)
+    with env["session_factory"]() as session:
+        assert (
+            operational_cycle.acquire_lock(
+                session, lock_key=lock_key, owner="later-owner", now=takeover, ttl_seconds=600
+            )
+            is True
+        )
+    with env["session_factory"]() as session:
+        row = session.get(OperationalJobLock, lock_key)
+        assert row is not None
+        later_deadline = ensure_utc(row.expires_at)
+
+    # The stale owner can neither renew nor release it, and reports the loss instead of guessing.
+    assert locks.renew_all(now=takeover + timedelta(seconds=1)) == [lock_key]
+    assert locks.lost == [lock_key]
+    assert locks.release_all(now=takeover + timedelta(seconds=2)) == []
+    with env["session_factory"]() as session:
+        row = session.get(OperationalJobLock, lock_key)
+        assert row is not None
+        assert row.owner == "later-owner"
+        assert row.released_at is None
+        assert ensure_utc(row.expires_at) == later_deadline
+
+
+def test_a_tick_that_loses_its_lock_mid_run_stops_claiming(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Losing the scope is reported as a failed tick, and no further window is claimed under it."""
+    first = _create(env, key=f"lost-a-{uuid.uuid4().hex[:6]}", interval_minutes=60)
+    second = _create(env, key=f"lost-b-{uuid.uuid4().hex[:6]}", interval_minutes=60)
+    lock_key = schedule_service._lock_key(env["org_id"])
+    t0 = datetime.now(UTC)
+    clock = [t0]
+
+    def cycle_then_steal(*_: Any, **__: Any) -> dict[str, Any]:
+        # A later owner takes the scope while this tick is executing its first window.
+        with env["session_factory"]() as session:
+            session.execute(
+                update(OperationalJobLock)
+                .where(OperationalJobLock.lock_key == lock_key)
+                .values(owner="usurper", expires_at=t0 + timedelta(hours=1), released_at=None)
+            )
+            session.commit()
+        return _succeeded_cycle()
+
+    monkeypatch.setattr(schedule_service.operational_cycle, "run_cycle", cycle_then_steal)
+
+    summary = schedule_service.run_tick(
+        env["session_factory"],
+        env["settings"],
+        organisation_id=env["org_id"],
+        now_fn=lambda: clock[0],
+        transport=InMemoryEmailTransport(),
+    )
+
+    assert summary["status"] == "failed"
+    assert summary["error_class"] == "scope_lock_lost"
+    assert summary["scope_lost"] is True
+    # The window it had already claimed did run; the one behind it was never touched.
+    assert summary["executions_claimed"] == 1
+    assert _count(env, ScheduleExecution, ScheduleExecution.schedule_id == second["id"]) == 0
+    assert summary["tick_lock_lost"] == [lock_key]
+    # Owner-fenced: it no longer owns the key, so it must not release the usurper's row.
+    assert summary["lock_released"] is False
+    assert summary["scopes_released"] == []
+    with env["session_factory"]() as session:
+        row = session.get(OperationalJobLock, lock_key)
+        assert row is not None
+        assert row.owner == "usurper"
+        assert row.released_at is None
+    # The first window's own outcome is not erased by the loss.
+    assert _count(env, ScheduleExecution, ScheduleExecution.schedule_id == first["id"]) == 1
+
+
+def test_a_dry_run_leaves_an_expired_execution_completely_untouched(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dry run is read-only: no recovery, no requeue, no event, no claim, no cycle."""
+    created = _create(env, key=f"dry-run-stale-{uuid.uuid4().hex[:6]}", interval_minutes=60)
+    now = datetime.now(UTC)
+    lease_deadline = now - timedelta(seconds=90)
+    with env["session_factory"]() as session:
+        stale = ScheduleExecution(
+            organisation_id=env["org_id"],
+            schedule_id=created["id"],
+            schedule_version=created["version"],
+            window_key="i:20260101T0000Z",
+            window_start_at=now - timedelta(hours=2),
+            scheduled_for=now - timedelta(hours=2),
+            trigger=scheduling.TRIGGER_SCHEDULED,
+            status=scheduling.STATUS_RUNNING,
+            attempt_count=1,
+            max_attempts=3,
+            lease_owner="dead-dry-run-worker",
+            lease_expires_at=lease_deadline,
+            started_at=now - timedelta(minutes=30),
+            error_class="",
+        )
+        session.add(stale)
+        session.commit()
+        stale_id = stale.id
+
+    calls: list[str] = []
+
+    def forbidden(*_: Any, **__: Any) -> dict[str, Any]:
+        calls.append("cycle")
+        raise AssertionError("a dry run must never execute the operational cycle")
+
+    monkeypatch.setattr(schedule_service.operational_cycle, "run_cycle", forbidden)
+
+    def snapshot() -> dict[str, Any]:
+        with env["session_factory"]() as session:
+            row = session.get(ScheduleExecution, stale_id)
+            assert row is not None
+            return {
+                "status": row.status,
+                "lease_owner": row.lease_owner,
+                "lease_expires_at": ensure_utc(row.lease_expires_at),
+                "attempt_count": row.attempt_count,
+                "max_attempts": row.max_attempts,
+                "next_attempt_at": row.next_attempt_at,
+                "finished_at": row.finished_at,
+                "error_class": row.error_class,
+                "updated_at": ensure_utc(row.updated_at) if row.updated_at else None,
+                "events": _count(
+                    env, OperationsScheduleEvent,
+                    OperationsScheduleEvent.execution_id == stale_id,
+                ),
+            }
+
+    before = snapshot()
+    assert before["status"] == scheduling.STATUS_RUNNING
+    assert before["events"] == 0
+
+    summary = _tick(env, now=now, dry_run=True)
+
+    assert summary["dry_run"] is True
+    assert summary["status"] == "succeeded"
+    assert summary["stale_recovered"] == 0
+    assert summary["recovered_executions"] == []
+    assert summary["executions_claimed"] == 0
+    assert calls == []
+    assert snapshot() == before
+
+    # The heartbeat is the one row a dry run writes, and it says exactly what it is.
+    with Session(env["engine"]) as session:
+        heartbeat = session.get(SchedulerHeartbeat, summary["heartbeat_id"])
+    assert heartbeat is not None
+    assert heartbeat.mode == "dry_run"
+    assert heartbeat.status == "succeeded"
+    assert heartbeat.executions_claimed == 0
+    assert heartbeat.stale_recovered == 0
+
+    # The very next real tick does recover it — proof the dry run did not, rather than could not.
+    monkeypatch.setattr(schedule_service.operational_cycle, "run_cycle", _succeeded_cycle)
+    real = _tick(env, now=now + timedelta(seconds=5))
+    assert real["stale_recovered"] == 1
+    assert [item["execution_id"] for item in real["recovered_executions"]] == [stale_id]
+
+
+def test_a_dry_run_still_takes_the_gate_and_says_so(env: dict[str, Any]) -> None:
+    """A dry run does hold the gate while it plans, so it *can* exclude a concurrent global tick."""
+    now = datetime.now(UTC)
+    gate = schedule_service._lock_key(None)
+    with env["session_factory"]() as session:
+        assert (
+            operational_cycle.acquire_lock(
+                session, lock_key=gate, owner="real-tick", now=now, ttl_seconds=600
+            )
+            is True
+        )
+    try:
+        summary = _tick(env, now=now, dry_run=True)
+        assert summary["status"] == "skipped_locked"
+        assert summary["lock_acquired"] is False
+        assert summary["executions"] == []
+        with Session(env["engine"]) as session:
+            heartbeat = session.get(SchedulerHeartbeat, summary["heartbeat_id"])
+        assert heartbeat is not None and heartbeat.mode == "dry_run"
+        assert heartbeat.status == "skipped_locked"
+    finally:
+        with env["session_factory"]() as session:
+            operational_cycle.release_lock(
+                session, lock_key=gate, owner="real-tick", now=datetime.now(UTC)
+            )
+
+
+def test_a_global_tick_defers_a_scope_a_tenant_tick_holds(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Global-vs-tenant exclusion: the global tick never touches an organisation it cannot lock."""
+    created = _create(env, key=f"scope-global-{uuid.uuid4().hex[:6]}", interval_minutes=60)
+    now = datetime.now(UTC)
+    # A genuinely stale execution in that organisation: a global tick that ignored the tenant's lock would
+    # recover it. Exclusion therefore also protects recovery, not just claiming.
+    with env["session_factory"]() as session:
+        session.add(
+            ScheduleExecution(
+                organisation_id=env["org_id"],
+                schedule_id=created["id"],
+                schedule_version=created["version"],
+                window_key="i:20251231T0000Z",
+                window_start_at=now - timedelta(hours=3),
+                scheduled_for=now - timedelta(hours=3),
+                trigger=scheduling.TRIGGER_SCHEDULED,
+                status=scheduling.STATUS_RUNNING,
+                attempt_count=1,
+                max_attempts=3,
+                lease_owner="dead-global-worker",
+                lease_expires_at=now - timedelta(minutes=5),
+                started_at=now - timedelta(hours=1),
+            )
+        )
+        session.commit()
+
+    monkeypatch.setattr(schedule_service.operational_cycle, "run_cycle", _succeeded_cycle)
+    tenant_key = schedule_service._lock_key(env["org_id"])
+    with env["session_factory"]() as session:
+        assert (
+            operational_cycle.acquire_lock(
+                session, lock_key=tenant_key, owner="tenant-tick", now=now, ttl_seconds=600
+            )
+            is True
+        )
+    try:
+        summary = _tick(env, now=now)  # global invocation: no organisation_id
+        assert summary["scopes_deferred"] == [env["org_id"]]
+        assert summary["stale_recovered"] == 0
+        assert summary["executions_claimed"] == 0
+        assert _executions(env, created["id"])[-1].status == scheduling.STATUS_RUNNING
+        assert _count(
+            env, OperationsScheduleEvent,
+            OperationsScheduleEvent.event_type == "execution_abandoned",
+        ) == 0
+    finally:
+        with env["session_factory"]() as session:
+            operational_cycle.release_lock(
+                session, lock_key=tenant_key, owner="tenant-tick", now=datetime.now(UTC)
+            )
+
+    # With the tenant's lock gone, the same global tick does recover and run that organisation.
+    summary = _tick(env, now=now)
+    assert summary["scopes_deferred"] == []
+    assert summary["stale_recovered"] == 1
+    assert summary["executions_claimed"] == 1
+
+
+def test_a_global_tick_excludes_a_tenant_tick_only_for_the_scope_it_holds(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tenant-vs-global, from the tenant's side, with the exact key layout the design uses.
+
+    The gate alone does **not** block tenants — that is deliberate, so unrelated tenants never serialise.
+    What excludes a tenant tick is the global tick holding *that organisation's* key, which it does for the
+    whole time it works that organisation.
+    """
+    monkeypatch.setattr(schedule_service.operational_cycle, "run_cycle", _succeeded_cycle)
+    created = _create(env, key=f"scope-order-{uuid.uuid4().hex[:6]}", interval_minutes=60)
+    now = datetime.now(UTC)
+    gate = schedule_service._lock_key(None)
+    tenant_key = schedule_service._lock_key(env["org_id"])
+
+    with env["session_factory"]() as session:
+        assert operational_cycle.acquire_lock(
+            session, lock_key=gate, owner="global-tick", now=now, ttl_seconds=600
+        )
+    try:
+        # Gate only: the tenant tick is *not* blocked (and must not claim anything a global tick could
+        # be planning differently — it simply runs its own scope).
+        with_gate_only = _tick(env, now=now, organisation_id=env["org_id"])
+        assert with_gate_only["status"] == "succeeded"
+        assert with_gate_only["executions_claimed"] == 1
+        with env["session_factory"]() as session:
+            operational_cycle.release_lock(
+                session, lock_key=tenant_key, owner=with_gate_only["worker_id"], now=now
+            )
+
+        # Gate + this organisation's key: exactly what a global tick holds while working this tenant.
+        with env["session_factory"]() as session:
+            assert operational_cycle.acquire_lock(
+                session, lock_key=tenant_key, owner="global-tick", now=now, ttl_seconds=600
+            )
+        blocked = _tick(env, now=now + timedelta(seconds=1), organisation_id=env["org_id"])
+        assert blocked["status"] == "skipped_locked"
+        assert blocked["exit_code"] == 3
+        assert blocked["executions_claimed"] == 0
+        assert _count(env, ScheduleExecution, ScheduleExecution.schedule_id == created["id"]) == 1
+    finally:
+        with env["session_factory"]() as session:
+            operational_cycle.release_lock(
+                session, lock_key=gate, owner="global-tick", now=datetime.now(UTC)
+            )
+            operational_cycle.release_lock(
+                session, lock_key=tenant_key, owner="global-tick", now=datetime.now(UTC)
+            )
+
+
+def test_one_busy_tenant_does_not_serialise_another_tenant(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The design claim behind the key layout: unrelated tenants never block each other."""
+    monkeypatch.setattr(schedule_service.operational_cycle, "run_cycle", _succeeded_cycle)
+    now = datetime.now(UTC)
+    # A schedule in the *other* organisation, and our organisation's lock held the whole time.
+    with env["session_factory"]() as session:
+        session.add(
+            OperationsSchedule(
+                organisation_id=env["other_org_id"],
+                schedule_key=f"other-{uuid.uuid4().hex[:6]}",
+                name="Other tenant schedule",
+                cadence="interval",
+                timezone="UTC",
+                interval_minutes=60,
+                daily_at="06:00",
+                weekdays="",
+                anchor_at=now - timedelta(minutes=65),
+                enabled=True,
+                catch_up_policy="skip",
+                grace_seconds=0,
+                max_catchup_hours=24,
+                max_attempts=3,
+                retry_base_seconds=60,
+                retry_max_seconds=300,
+                version=1,
+            )
+        )
+        session.commit()
+
+    with env["session_factory"]() as session:
+        assert (
+            operational_cycle.acquire_lock(
+                session,
+                lock_key=schedule_service._lock_key(env["org_id"]),
+                owner="busy-tenant",
+                now=now,
+                ttl_seconds=600,
+            )
+            is True
+        )
+    try:
+        summary = _tick(env, now=now, organisation_id=env["other_org_id"])
+        assert summary["status"] == "succeeded"
+        assert summary["executions_claimed"] == 1
+        assert summary["scopes_deferred"] == []
+    finally:
+        with env["session_factory"]() as session:
+            operational_cycle.release_lock(
+                session,
+                lock_key=schedule_service._lock_key(env["org_id"]),
+                owner="busy-tenant",
+                now=datetime.now(UTC),
+            )

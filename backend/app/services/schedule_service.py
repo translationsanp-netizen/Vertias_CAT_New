@@ -65,6 +65,12 @@ SCHEDULER_LOCK_PREFIX = "scheduler"
 LEASE_RENEW_MIN_SECONDS = 5
 LEASE_RENEW_MAX_SECONDS = 300
 
+#: A tick renews the scope lock it holds this often (``lock_seconds / 3``), bounded for the same reasons.
+#: Without this a tick that outlives ``operations_scheduler_lock_seconds`` would silently lose the scope
+#: while it was still working in it, which is what the renewal exists to prevent.
+TICK_LOCK_RENEW_MIN_SECONDS = 5
+TICK_LOCK_RENEW_MAX_SECONDS = 300
+
 STATE_RUNNING = "running"
 STATE_DUE = "due"
 STATE_IDLE = "idle"
@@ -1107,7 +1113,179 @@ def provider_catalogue() -> dict[str, Any]:
 # Tick: claim, execute, recover
 # ══════════════════════════════════════════════════════════════════════════════
 def _lock_key(organisation_id: str | None) -> str:
+    """The ``operational_job_locks`` key guarding a scope.
+
+    ``scheduler:all`` is the **gate** a global tick holds; ``scheduler:<org>`` guards one tenant. A tenant
+    tick takes only its own organisation key, so two tenants never block each other. A global tick takes
+    the gate *and* each organisation key it actually works on, in sorted order, which is what makes a
+    global tick and a tenant tick mutually exclusive **for the same organisation** without serialising
+    unrelated tenants (see ADR §11).
+    """
     return f"{SCHEDULER_LOCK_PREFIX}:{organisation_id or 'all'}"
+
+
+def _tick_lock_renewal_seconds(ttl_seconds: int) -> int:
+    return max(TICK_LOCK_RENEW_MIN_SECONDS, min(int(ttl_seconds) // 3, TICK_LOCK_RENEW_MAX_SECONDS))
+
+
+class _ScopeLocks:
+    """The scope locks one tick owns, kept alive for the whole tick lifecycle.
+
+    The scope lock is what makes recovery and claiming safe: **whoever holds an organisation's key does
+    that organisation's recovery, planning and claiming**, and nobody else touches it. It is a *lease*,
+    not a mutex, so three rules apply and all three are enforced by conditional SQL:
+
+    * every renewal is owner-fenced (:func:`operational_cycle.renew_lock`), so an owner that lost the
+      lock to a later invocation can never renew, release or overwrite that invocation's lock;
+    * a keeper thread renews the whole set every ``ttl / 3`` seconds, so a tick that runs longer than
+      ``operations_scheduler_lock_seconds`` keeps its scope instead of being silently replaced mid-flight;
+    * a failed renewal is remembered (:attr:`lost`) and the caller stops working in that scope, because
+      claiming work under a lock this process no longer holds would be exactly the double-recovery the
+      lock exists to prevent.
+    """
+
+    def __init__(
+        self,
+        session_factory: Callable[[], Session],
+        *,
+        owner: str,
+        ttl_seconds: int,
+        now_fn: Callable[[], datetime],
+    ) -> None:
+        self._session_factory = session_factory
+        self._owner = owner
+        self._ttl_seconds = max(30, int(ttl_seconds))
+        self._now_fn = now_fn
+        self._guard = threading.Lock()
+        self._held: list[str] = []
+        self._lost: list[str] = []
+        self._renewals = 0
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    # ── state ──────────────────────────────────────────────────────────────
+    @property
+    def owner(self) -> str:
+        return self._owner
+
+    @property
+    def held(self) -> list[str]:
+        with self._guard:
+            return list(self._held)
+
+    @property
+    def lost(self) -> list[str]:
+        with self._guard:
+            return list(self._lost)
+
+    @property
+    def renewals(self) -> int:
+        with self._guard:
+            return self._renewals
+
+    def any_lost(self) -> bool:
+        with self._guard:
+            return bool(self._lost)
+
+    def scope_lost(self, organisation_id: str | None) -> bool:
+        with self._guard:
+            return _lock_key(organisation_id) in self._lost
+
+    # ── acquisition ────────────────────────────────────────────────────────
+    def acquire(self, key: str, *, now: datetime) -> bool:
+        with self._guard:
+            if key in self._held:
+                return True
+            if key in self._lost:
+                return False
+        with self._session_factory() as session:
+            acquired = operational_cycle.acquire_lock(
+                session,
+                lock_key=key,
+                owner=self._owner,
+                now=now,
+                ttl_seconds=self._ttl_seconds,
+                note="operations scheduler tick",
+            )
+        if acquired:
+            with self._guard:
+                if key not in self._held:
+                    self._held.append(key)
+        return acquired
+
+    def acquire_scope(self, organisation_id: str | None, *, now: datetime) -> bool:
+        return self.acquire(_lock_key(organisation_id), now=now)
+
+    # ── renewal ────────────────────────────────────────────────────────────
+    def renew_all(self, *, now: datetime) -> list[str]:
+        """Renew every lock still held. Returns the keys that could **not** be renewed.
+
+        A key that fails to renew is moved to :attr:`lost` and is never renewed, released or re-acquired
+        by this instance again: ownership moved, so this process must stop acting in that scope.
+        """
+        with self._guard:
+            candidates = [key for key in self._held if key not in self._lost]
+        newly_lost: list[str] = []
+        for key in candidates:
+            try:
+                with self._session_factory() as session:
+                    renewed = operational_cycle.renew_lock(
+                        session,
+                        lock_key=key,
+                        owner=self._owner,
+                        now=now,
+                        ttl_seconds=self._ttl_seconds,
+                    )
+            except Exception:  # noqa: BLE001 - a keeper must never break the tick it protects
+                renewed = False
+            with self._guard:
+                if renewed:
+                    self._renewals += 1
+                else:
+                    if key not in self._lost:
+                        self._lost.append(key)
+                    newly_lost.append(key)
+        return newly_lost
+
+    def start_keeper(self) -> None:
+        interval = _tick_lock_renewal_seconds(self._ttl_seconds)
+
+        def keep() -> None:
+            while not self._stop.wait(interval):
+                self.renew_all(now=ensure_utc(self._now_fn()) or utcnow())
+
+        self._thread = threading.Thread(
+            target=keep, name=f"tick-lock-keeper-{self._owner[:12]}", daemon=True
+        )
+        self._thread.start()
+
+    def stop_keeper(self) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=5.0)
+            self._thread = None
+
+    # ── release ────────────────────────────────────────────────────────────
+    def release_all(self, *, now: datetime) -> list[str]:
+        """Release every lock this instance still owns. Owner-fenced, so it is always safe to call."""
+        with self._guard:
+            keys = list(self._held)
+            self._held = []
+        released: list[str] = []
+        for key in keys:
+            if key in self._lost:
+                # Ownership moved; the row now belongs to a later owner and must not be touched.
+                continue
+            try:
+                with self._session_factory() as session:
+                    if operational_cycle.release_lock(
+                        session, lock_key=key, owner=self._owner, now=now
+                    ):
+                        released.append(key)
+            except Exception:  # noqa: BLE001 - releasing is best effort; the lease expires anyway
+                continue
+        return released
 
 
 def _claim_new_execution(
@@ -1638,6 +1816,17 @@ def _empty_summary(worker_id: str, provider: str, started: datetime) -> dict[str
         "status": "running",
         "exit_code": 0,
         "lock_acquired": False,
+        "lock_released": False,
+        "lock_key": "",
+        "lock_ttl_seconds": 0,
+        "lock_renewal_seconds": 0,
+        "tick_lock_renewals": 0,
+        "tick_lock_lost": [],
+        "locks_held": [],
+        "scopes": [],
+        "scopes_deferred": [],
+        "scopes_released": [],
+        "scope_lost": False,
         "storage": "database",
         "scheduler_installed_by_platform": False,
         "ordering": ["sla_evaluation", "notification_delivery"],
@@ -1735,17 +1924,19 @@ def run_tick(
         summary["finished_at"] = (ensure_utc(now_fn()) or utcnow()).isoformat()
         return summary
 
-    # ── 1. Per-scope tick lock ─────────────────────────────────────────────
-    lock_key = _lock_key(organisation_id)
-    with session_factory() as session:
-        summary["lock_acquired"] = operational_cycle.acquire_lock(
-            session,
-            lock_key=lock_key,
-            owner=owner,
-            now=started,
-            ttl_seconds=int(settings.operations_scheduler_lock_seconds or 900),
-            note="operations scheduler tick",
-        )
+    # ── 1. Scope lock: leased *and renewed for the whole tick* ──────────────
+    #
+    # The lock is a lease with a TTL, so a tick that outlives ``operations_scheduler_lock_seconds`` would
+    # otherwise let the next invocation in while it was still working. A keeper thread renews every
+    # ``ttl / 3`` seconds with an owner-fenced conditional UPDATE, which means (a) the scope stays ours for
+    # as long as we are alive, and (b) if we ever *do* lose it, we stop claiming instead of fighting.
+    tick_ttl = max(30, int(settings.operations_scheduler_lock_seconds or 900))
+    locks = _ScopeLocks(session_factory, owner=owner, ttl_seconds=tick_ttl, now_fn=now_fn)
+    gate_key = _lock_key(organisation_id)
+    summary["lock_key"] = gate_key
+    summary["lock_ttl_seconds"] = tick_ttl
+    summary["lock_renewal_seconds"] = int(_tick_lock_renewal_seconds(tick_ttl))
+    summary["lock_acquired"] = locks.acquire(gate_key, now=started)
     if not summary["lock_acquired"]:
         summary["status"] = "skipped_locked"
         summary["exit_code"] = 3
@@ -1764,59 +1955,131 @@ def run_tick(
         )
         return summary
 
+    locks.start_keeper()
     try:
-        # ── 2. Recovery, inside the lock ───────────────────────────────────
-        with session_factory() as session:
-            recovered = _recover_stale_executions(
-                session, now=ensure_utc(now_fn()) or started, organisation_id=organisation_id
-            )
-            summary["stale_recovered"] = len(recovered)
-            summary["recovered_executions"] = [
-                {
-                    "execution_id": item["execution_id"],
-                    "schedule_id": item["schedule_id"],
-                    "window_key": item["window_key"],
-                }
-                for item in recovered
-            ]
-
-        _run_tick_body(
-            session_factory,
-            settings,
-            summary=summary,
-            owner=owner,
-            organisation_id=organisation_id,
-            started=started,
-            now_fn=now_fn,
-            transport=transport,
-            limit=limit,
-            lease_seconds=lease_seconds,
-            dry_run=dry_run,
-        )
         if dry_run:
-            # A dry run executed nothing, so it can never be reported as a failed tick.
+            # ── 2. Dry run: read-only planning, and *only* planning ──────────
+            #
+            # No recovery (an expired execution is left exactly as it is, evidence and all), no claim,
+            # no execution event, no cycle. It holds the gate key so the plan it reports is a coherent
+            # snapshot, and it holds it briefly — but it does hold it, so a concurrent global tick can
+            # legitimately report ``skipped_locked`` while a dry run is planning (ADR §12).
+            plans = _plan_windows(
+                session_factory,
+                summary=summary,
+                organisation_id=organisation_id,
+                started=started,
+                now_fn=now_fn,
+                limit=limit,
+            )
+            for plan in plans:
+                summary["executions"] = summary["executions"] + [
+                    {
+                        "schedule_id": plan.schedule_id,
+                        "schedule_key": plan.schedule_key,
+                        "window_key": plan.window_key,
+                        "action": plan.action,
+                        "claimed": False,
+                        "reason": "dry_run",
+                    }
+                ]
             summary["status"] = "succeeded"
             summary["exit_code"] = 0
-        elif summary["executions_failed"]:
-            summary["status"] = "failed"
-            summary["exit_code"] = 1
-            summary["error_class"] = summary["error_class"] or "execution_failed"
+            summary["note"] = (
+                "Dry run: nothing was recovered, claimed or executed. The heartbeat this wrote is "
+                "evidence of a dry-run invocation only and cannot verify the worker."
+            )
         else:
-            summary["status"] = "succeeded"
-            summary["exit_code"] = 0
+            scopes = _scope_organisations(session_factory, organisation_id=organisation_id)
+            summary["scopes"] = scopes
+            remaining = limit
+            for org in scopes:
+                if remaining <= 0:
+                    break
+                if organisation_id is None:
+                    # A global tick works an organisation only while holding *that* organisation's key.
+                    # A concurrent tenant tick keeps its own scope and this tick defers that org rather
+                    # than touching a single row of it (ADR §11).
+                    if not locks.acquire_scope(org, now=ensure_utc(now_fn()) or started):
+                        summary["scopes_deferred"].append(org)
+                        continue
+                if locks.any_lost():
+                    summary["scope_lost"] = True
+                    summary["error_class"] = "scope_lock_lost"
+                    break
+
+                # ── 3. Recovery, inside the lock for this scope ─────────────
+                with session_factory() as session:
+                    recovered = _recover_stale_executions(
+                        session, now=ensure_utc(now_fn()) or started, organisation_id=org
+                    )
+                summary["stale_recovered"] += len(recovered)
+                summary["recovered_executions"].extend(
+                    {
+                        "execution_id": item["execution_id"],
+                        "schedule_id": item["schedule_id"],
+                        "window_key": item["window_key"],
+                    }
+                    for item in recovered
+                )
+
+                plans = _plan_windows(
+                    session_factory,
+                    summary=summary,
+                    organisation_id=org,
+                    started=started,
+                    now_fn=now_fn,
+                    limit=remaining,
+                )
+                remaining -= len(plans)
+                _run_tick_body(
+                    session_factory,
+                    settings,
+                    summary=summary,
+                    plans=plans,
+                    owner=owner,
+                    organisation_id=org,
+                    started=started,
+                    now_fn=now_fn,
+                    transport=transport,
+                    lease_seconds=lease_seconds,
+                    locks=locks,
+                )
+
+            if summary["scope_lost"]:
+                # Partial work may well have succeeded, but this tick lost the authority it was relying
+                # on, so it must not report a clean run. The new owner finishes the scope.
+                summary["status"] = "failed"
+                summary["exit_code"] = 1
+                summary["error_class"] = summary["error_class"] or "scope_lock_lost"
+                summary["note"] = (
+                    "This tick lost its scope lock mid-run (renewal was refused). It stopped claiming; "
+                    "the invocation that now owns the scope is responsible for the remaining windows."
+                )
+            elif summary["executions_failed"]:
+                summary["status"] = "failed"
+                summary["exit_code"] = 1
+                summary["error_class"] = summary["error_class"] or "execution_failed"
+            else:
+                summary["status"] = "succeeded"
+                summary["exit_code"] = 0
     except Exception as exc:  # noqa: BLE001 - classified, reported, never swallowed
         summary["status"] = "failed"
         summary["exit_code"] = 1
         summary["error_class"] = type(exc).__name__[:120]
     finally:
-        with session_factory() as session:
-            summary["lock_released"] = operational_cycle.release_lock(
-                session,
-                lock_key=lock_key,
-                owner=owner,
-                now=ensure_utc(now_fn()) or utcnow(),
-            )
         finished = ensure_utc(now_fn()) or utcnow()
+        locks.stop_keeper()
+        held = locks.held
+        lost = locks.lost
+        released = locks.release_all(now=finished)
+        summary["tick_lock_renewals"] = locks.renewals
+        summary["tick_lock_lost"] = lost
+        summary["locks_held"] = held
+        summary["scopes_released"] = released
+        # Owner-fenced: ``False`` here means ownership had already moved on and this tick correctly left
+        # the later owner's row untouched.
+        summary["lock_released"] = gate_key in released
         summary["finished_at"] = finished.isoformat()
         _finish_heartbeat(
             session_factory,
@@ -1868,41 +2131,29 @@ def _run_tick_body(
     settings: Settings,
     *,
     summary: dict[str, Any],
+    plans: list[_PlannedWindow],
     owner: str,
     organisation_id: str | None,
     started: datetime,
     now_fn: Callable[[], datetime],
     transport: EmailTransport | None,
-    limit: int,
     lease_seconds: int,
-    dry_run: bool,
+    locks: _ScopeLocks,
 ) -> None:
-    plans = _plan_windows(
-        session_factory,
-        summary=summary,
-        organisation_id=organisation_id,
-        started=started,
-        now_fn=now_fn,
-        limit=limit,
-    )
-    if dry_run:
-        for plan in plans:
-            summary["executions"] = summary["executions"] + [
-                {
-                    "schedule_id": plan.schedule_id,
-                    "schedule_key": plan.schedule_key,
-                    "window_key": plan.window_key,
-                    "action": plan.action,
-                    "claimed": False,
-                    "reason": "dry_run",
-                }
-            ]
-        return
-
+    """Claim and execute the planned windows of one scope, just in time, while holding its lock."""
     for plan in plans:
+        now = ensure_utc(now_fn()) or started
+        # Prove ownership *immediately before* claiming, not just "we took it once at the beginning":
+        # the keeper exists for long cycles, this covers everything between them. If the renewal is
+        # refused, another invocation owns this scope now and this one must not touch another window.
+        locks.renew_all(now=now)
+        if locks.any_lost():
+            summary["scope_lost"] = True
+            summary["error_class"] = summary["error_class"] or "scope_lock_lost"
+            return
         # Just-in-time claim: the lease is stamped when this window is about to run, not when the batch
         # was planned. A window waiting behind earlier cycles holds no lease that could expire.
-        now = ensure_utc(now_fn()) or started
+
         with session_factory() as session:
             claimed = (
                 _claim_retry(session, plan=plan, owner=owner, now=now, lease_seconds=lease_seconds)
@@ -1993,6 +2244,38 @@ def _run_tick_body(
                 summary["error_class"] = summary["error_class"] or row["error_class"]
 
 
+def _scope_organisations(
+    session_factory: Callable[[], Session], *, organisation_id: str | None
+) -> list[str]:
+    """Organisations this tick may work on, in a stable order.
+
+    A tenant tick has exactly one scope. A global tick covers every organisation that either has an
+    enabled schedule (so there is something to plan) or still has a live execution (so a crashed worker's
+    lease can be recovered even if the schedule was disabled in the meantime). Each of those organisations
+    is then worked only while holding its own lock key.
+    """
+    if organisation_id:
+        return [organisation_id]
+    with session_factory() as session:
+        organisations = set(
+            str(value)
+            for value in session.scalars(
+                select(OperationsSchedule.organisation_id)
+                .where(OperationsSchedule.enabled.is_(True))
+                .distinct()
+            ).all()
+        )
+        organisations |= set(
+            str(value)
+            for value in session.scalars(
+                select(ScheduleExecution.organisation_id)
+                .where(ScheduleExecution.status.in_(tuple(scheduling.LIVE_STATUSES)))
+                .distinct()
+            ).all()
+        )
+    return sorted(organisations)
+
+
 def _plan_windows(
     session_factory: Callable[[], Session],
     *,
@@ -2017,7 +2300,7 @@ def _plan_windows(
                 OperationsSchedule.organisation_id.asc(), OperationsSchedule.created_at.asc()
             )
         ).all()
-        summary["schedules_evaluated"] = len(schedules)
+        summary["schedules_evaluated"] += len(schedules)
 
         for schedule in schedules:
             if len(plans) >= limit:

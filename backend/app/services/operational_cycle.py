@@ -140,6 +140,44 @@ def release_lock(
     return result.rowcount == 1
 
 
+def renew_lock(
+    session: Session,
+    *,
+    lock_key: str = CYCLE_LOCK_KEY,
+    owner: str,
+    now: datetime,
+    ttl_seconds: int,
+) -> bool:
+    """Extend a lock **this caller still owns**. Owner-fenced, conditional, single statement.
+
+    ``acquire_lock`` hands out a *leased* row, so a lock that is not renewed expires and may legitimately
+    be taken by the next invocation. A holder that outlives its TTL therefore has to keep its lease alive,
+    and the only way to do that is a conditional renewal that matches on ownership:
+
+    * ``lock_key = :key``: it renews the exact row it holds;
+    * ``owner = :owner``: it can never extend (or resurrect) a lock some later owner took;
+    * ``released_at IS NULL``: a released lock is not renewed back into existence;
+    * ``acquired_at <= :now``: renewal only moves the deadline *forward*, so the
+      ``expires_at >= acquired_at`` check constraint can never be violated by a clock that stepped back.
+
+    Returns ``True`` only when this statement matched the row, i.e. this owner still holds the lock.
+    """
+    deadline = now + timedelta(seconds=max(30, int(ttl_seconds)))
+    result = session.execute(
+        update(OperationalJobLock)
+        .where(
+            OperationalJobLock.lock_key == lock_key,
+            OperationalJobLock.owner == owner,
+            OperationalJobLock.released_at.is_(None),
+            OperationalJobLock.acquired_at <= now,
+        )
+        .values(expires_at=deadline)
+        .execution_options(synchronize_session=False)
+    )
+    session.commit()
+    return result.rowcount == 1
+
+
 def lock_status(session: Session, *, lock_key: str = CYCLE_LOCK_KEY, now: datetime) -> dict[str, Any]:
     row = session.get(OperationalJobLock, lock_key)
     if row is None:
@@ -392,6 +430,7 @@ __all__ = [
     "lock_key_for_organisation",
     "lock_status",
     "release_lock",
+    "renew_lock",
     "run_cli",
     "run_cycle",
 ]
