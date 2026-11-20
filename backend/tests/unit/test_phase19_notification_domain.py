@@ -375,17 +375,33 @@ class _FakeSmtp:
     ``data`` (before the body is offered) or ``body``/``final_reply`` (after the server accepted
     responsibility with ``354``). That distinction is the whole point of the classification: a break
     before ``354`` means nothing was sent; a break after it may mean the message was accepted.
+
+    ``replies`` scripts the *reply tuples* of the envelope steps, which is how real ``smtplib`` reports
+    an ordinary refusal: ``SMTP.mail()`` and ``SMTP.rcpt()`` **return** ``(code, response)`` and raise
+    nothing, so a refusal must be modelled as a returned code, never as an exception. Exceptions are
+    reserved for a broken conversation (``fail_on``).
     """
 
-    def __init__(self, *, exc: BaseException | None = None, fail_on: str = "body") -> None:
+    def __init__(
+        self,
+        *,
+        exc: BaseException | None = None,
+        fail_on: str = "body",
+        replies: dict[str, tuple[int, bytes]] | None = None,
+        quit_reply: tuple[int, bytes] | None = None,
+    ) -> None:
         self.exc = exc
         self.fail_on = fail_on
+        self.replies = dict(replies or {})
+        self.quit_reply = quit_reply
         self.sent: list[object] = []
         self.logged_in = False
         self.starttls_used = False
         self.conversation: list[str] = []
         self.sender = ""
         self.recipients: list[str] = []
+        self.quit_count = 0
+        self.closed = False
 
     def __enter__(self) -> "_FakeSmtp":
         return self
@@ -396,6 +412,9 @@ class _FakeSmtp:
     def _maybe_fail(self, step: str) -> None:
         if self.fail_on == step and self.exc is not None:
             raise self.exc
+
+    def _reply(self, step: str, default_code: int, default_response: bytes) -> tuple[int, bytes]:
+        return self.replies.get(step, (default_code, default_response))
 
     def ehlo(self) -> None:
         self.conversation.append("ehlo")
@@ -415,7 +434,7 @@ class _FakeSmtp:
         self.conversation.append("mail")
         self._maybe_fail("mail")
         self.sender = sender
-        return 250, b"OK"
+        return self._reply("mail", 250, b"OK")
 
     def rcpt(self, recipient: object) -> tuple[int, bytes]:
         self.conversation.append("rcpt")
@@ -424,13 +443,13 @@ class _FakeSmtp:
             self.recipients = [str(item) for item in recipient]
         else:
             self.recipients = [str(recipient)]
-        return 250, b"OK"
+        return self._reply("rcpt", 250, b"OK")
 
     def docmd(self, cmd: str) -> tuple[int, bytes]:
         self.conversation.append(cmd.lower())
         if cmd.lower() == "data":
             self._maybe_fail("data")
-            return 354, b"Start mail input"
+            return self._reply("data", 354, b"Start mail input")
         return 250, b"OK"
 
     def send(self, payload: bytes) -> None:
@@ -439,6 +458,23 @@ class _FakeSmtp:
         self._maybe_fail("body")
         self.sent.append(payload)
 
+    def quit(self) -> tuple[int, bytes]:
+        """Model ``smtplib.SMTP.quit()``: it raises when the server does not answer ``221``.
+
+        Teardown is deliberately *not* part of ``conversation``: the assertions about what was sent care
+        about the envelope, not about how the socket was closed.
+        """
+        self.quit_count += 1
+        if self.quit_reply is not None:
+            code, response = self.quit_reply
+            if code != 221:
+                raise smtplib.SMTPResponseException(code, response)
+            return code, response
+        return 221, b"Bye"
+
+    def close(self) -> None:
+        self.closed = True
+
     def getreply(self) -> tuple[int, bytes]:
         """The reply that carries the acceptance.
 
@@ -446,7 +482,7 @@ class _FakeSmtp:
         """
         self.conversation.append("final_reply")
         self._maybe_fail("final_reply")
-        return 250, b"OK queued"
+        return self._reply("final_reply", 250, b"OK queued")
 
 
 def _message() -> EmailMessageData:
@@ -469,9 +505,13 @@ def _build_message_with_body(body: str) -> EmailMessage:
 
 
 def _transport_with(
-    exc: BaseException | None, *, fail_on: str = "body"
+    exc: BaseException | None = None,
+    *,
+    fail_on: str = "body",
+    replies: dict[str, tuple[int, bytes]] | None = None,
+    quit_reply: tuple[int, bytes] | None = None,
 ) -> tuple[SmtpEmailTransport, _FakeSmtp]:
-    fake = _FakeSmtp(exc=exc, fail_on=fail_on)
+    fake = _FakeSmtp(exc=exc, fail_on=fail_on, replies=replies, quit_reply=quit_reply)
     # A login failure can only be exercised on a connection that actually authenticates.
     overrides = (
         {"email_smtp_username": "operator@example.org", "email_smtp_password": "irrelevant-secret"}
@@ -603,6 +643,100 @@ def test_smtp_temporary_and_permanent_response_codes_differ() -> None:
     assert temporary_result.error_class == "smtp_temporary_failure"
     assert permanent_result.outcome == transport.OUTCOME_TERMINAL
     assert permanent_result.error_class == "smtp_permanent_failure"
+
+
+# ── Envelope replies must be read, not assumed (P1-G) ─────────────────────────
+# ``smtplib.SMTP.mail()``/``rcpt()`` *return* ``(code, response)`` and raise nothing for an ordinary
+# refusal; only the higher-level ``sendmail()`` turns those codes into exceptions. If the transport
+# ignores the tuple again, a transient 450/451 falls through to ``DATA``, the server answers
+# ``503 bad sequence of commands``, and a retryable refusal is recorded as a permanent failure.
+
+
+@pytest.mark.parametrize("code", [450, 451])
+def test_temporary_mail_refusal_is_retryable_and_never_reaches_data(code: int) -> None:
+    sender, fake = _transport_with(replies={"mail": (code, b"try later")})
+    result = sender.send(_message())
+    assert result.outcome == transport.OUTCOME_RETRYABLE
+    assert result.error_class == "smtp_temporary_failure"
+    assert result.ambiguous is False
+    # The conversation stops at the refusal instead of provoking a ``503`` on the next command.
+    assert [step for step in fake.conversation if step != "ehlo"] == ["mail"]
+    assert fake.recipients == []
+    assert fake.sent == []
+
+
+def test_permanent_mail_refusal_is_terminal_sender_refused() -> None:
+    sender, fake = _transport_with(replies={"mail": (550, b"sender not permitted")})
+    result = sender.send(_message())
+    assert result.outcome == transport.OUTCOME_TERMINAL
+    assert result.error_class == "smtp_sender_refused"
+    assert [step for step in fake.conversation if step != "ehlo"] == ["mail"]
+    assert fake.sent == []
+
+
+@pytest.mark.parametrize("code", [450, 451])
+def test_temporary_recipient_refusal_is_retryable_and_never_reaches_data(code: int) -> None:
+    sender, fake = _transport_with(replies={"rcpt": (code, b"mailbox busy")})
+    result = sender.send(_message())
+    assert result.outcome == transport.OUTCOME_RETRYABLE
+    assert result.error_class == "smtp_temporary_failure"
+    assert result.ambiguous is False
+    assert [step for step in fake.conversation if step != "ehlo"] == ["mail", "rcpt"]
+    assert fake.sent == []
+
+
+def test_permanent_recipient_refusal_is_terminal_recipient_refused() -> None:
+    sender, fake = _transport_with(replies={"rcpt": (550, b"no such user")})
+    result = sender.send(_message())
+    assert result.outcome == transport.OUTCOME_TERMINAL
+    assert result.error_class == "smtp_recipient_refused"
+    # Classified by the *RCPT* reply, not by whatever ``DATA`` would have answered afterwards.
+    assert [step for step in fake.conversation if step != "ehlo"] == ["mail", "rcpt"]
+    assert fake.sent == []
+
+
+@pytest.mark.parametrize("code", [250, 251, 252])
+def test_accepted_recipient_replies_still_send_the_message(code: int) -> None:
+    """251 ("will forward") and 252 ("cannot verify, will accept") are success, not refusal."""
+    sender, fake = _transport_with(replies={"rcpt": (code, b"accepted")})
+    result = sender.send(_message())
+    assert result.outcome == transport.OUTCOME_ACCEPTED
+    assert result.accepted is True
+    assert [step for step in fake.conversation if step != "ehlo"] == [
+        "mail",
+        "rcpt",
+        "data",
+        "body",
+        "final_reply",
+    ]
+    assert len(fake.sent) == 1
+
+
+# ── Session teardown must not re-classify a send (P1-F family) ───────────────
+# ``smtplib.SMTP.__exit__`` sends QUIT and raises ``SMTPResponseException`` when the reply is not 221.
+# Under the old ``with`` block that exception could (a) replace the exception being handled, hiding the
+# phase that decides ambiguity, or (b) turn an accepted message into a retryable failure and re-send it.
+
+
+def test_failed_quit_never_turns_an_accepted_send_into_a_retry() -> None:
+    sender, fake = _transport_with(quit_reply=(421, b"closing connection"))
+    result = sender.send(_message())
+    assert result.outcome == transport.OUTCOME_ACCEPTED
+    assert result.accepted is True
+    assert len(fake.sent) == 1
+    assert fake.quit_count == 1
+    assert fake.closed is True
+
+
+def test_failed_quit_does_not_mask_the_ambiguous_outcome() -> None:
+    """The body-phase break is what decides the outcome; a misbehaving QUIT must not overwrite it."""
+    sender, _fake = _transport_with(
+        smtplib.SMTPServerDisconnected("garnled"), fail_on="final_reply",
+        quit_reply=(503, b"bad sequence of commands"),
+    )
+    result = sender.send(_message())
+    assert result.outcome == transport.OUTCOME_AMBIGUOUS
+    assert result.error_class == "smtp_acceptance_unconfirmed"
 
 
 def test_smtp_failures_never_log_credentials_or_recipients(caplog: pytest.LogCaptureFixture) -> None:

@@ -643,8 +643,14 @@ def test_recalculation_requires_admin_and_records_before_and_after(env: dict[str
         client, admin, definition=_calendar_definition(start="09:00", end="17:00"),
         key=f"recalc-{uuid.uuid4().hex[:6]}",
     )
+    # The budget must be *wider* than the narrowed window used below (90 > 60). With exactly 60
+    # minutes the narrowed 09:00-10:00 calendar is a perfect fit, so a stage that starts before
+    # 09:00 UTC produced 10:00 from both the wide and the narrow calendar and the "deadline moved"
+    # assertion below became a function of the wall clock rather than of the recalculation. A budget
+    # that overflows the narrow window moves the deadline into the next working day at every hour,
+    # which is what the test is actually about.
     template_id, version = _template(
-        client, env["pm"], stages=[_stage("preparation", 1, sla_minutes=60)]
+        client, env["pm"], stages=[_stage("preparation", 1, sla_minutes=90)]
     )
     client.post(
         f"/api/v1/sla/calendars/{created['calendar']['id']}/assignments",
@@ -657,8 +663,8 @@ def test_recalculation_requires_admin_and_records_before_and_after(env: dict[str
     execution = _active_execution(client, env["pm"], instance_id)
     assert execution["sla_mode"] == "business_hours"
 
-    # A *narrower* published version is the authorised target: with a single 09:00-10:00 window the
-    # 60-minute budget cannot be consumed today, so the deadline provably moves.
+    # A *narrower* published version is the authorised target: a single 09:00-10:00 window cannot
+    # absorb the 90-minute budget, so the deadline provably moves into the next working day.
     wider = client.post(
         f"/api/v1/sla/calendars/{created['calendar']['id']}/versions",
         headers=admin,

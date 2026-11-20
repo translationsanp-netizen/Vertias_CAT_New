@@ -64,6 +64,17 @@ PHASE_FINAL_REPLY = "final_reply"  # end-of-message sent, waiting for the accept
 #: ambiguous, never "nothing happened".
 AMBIGUOUS_PHASES: frozenset[str] = frozenset({PHASE_BODY, PHASE_FINAL_REPLY})
 
+# ── Envelope replies that mean "accepted" ───────────────────────────────────
+# ``smtplib.SMTP.mail()`` and ``SMTP.rcpt()`` **return** the server's ``(code, response)``; they do not
+# raise for an ordinary refusal (only ``sendmail()`` turns those codes into exceptions). Every envelope
+# reply therefore has to be inspected explicitly, or a transient ``451`` would silently fall through to
+# the next command and be misread as a permanent ``503``.
+#
+# RFC 5321 §3.3: ``MAIL`` succeeds only on 250; ``RCPT`` succeeds on 250 (accepted), 251 (user not local,
+# will forward) or 252 (cannot verify the user, but will accept the message and deliver it).
+MAIL_ACCEPTED_CODES: tuple[int, ...] = (250,)
+RCPT_ACCEPTED_CODES: tuple[int, ...] = (250, 251, 252)
+
 #: The conversation broke off *after* the server had taken responsibility for the message body, so the
 #: message may or may not have been accepted. This is **not** retryable: re-sending could duplicate a
 #: message that already arrived. The delivery becomes terminal ``unknown`` and is resolved by a person.
@@ -378,6 +389,55 @@ class SmtpEmailTransport:
         return EmailSendResult(OUTCOME_RETRYABLE, self.backend_name, error_class="email_transport_error")
 
     @staticmethod
+    def _close_quietly(client: "smtplib.SMTP | None") -> None:
+        """End the session so that teardown can never change the outcome of a send.
+
+        ``smtplib.SMTP`` is a context manager, but its ``__exit__`` sends ``QUIT`` and raises
+        ``SMTPResponseException`` when the reply is not ``221``. Both consequences are wrong here:
+
+        * a message the server already **accepted** would be re-classified as a failure if the closing
+          reply were ``421``, and a retryable class would then re-send a delivered message — the exact
+          duplicate this transport exists to avoid;
+        * during error handling the ``__exit__`` exception would *replace* the original one, hiding the
+          phase that decides whether the send was ambiguous.
+
+        A failed ``QUIT`` is therefore debug-logged and ignored: it carries no information about whether
+        the message was accepted.
+        """
+        if client is None:
+            return
+        try:
+            client.quit()
+        except Exception:  # noqa: BLE001 - teardown must never change the outcome
+            logger.debug("email.smtp_quit_failed")
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001 - already gone
+                pass
+
+    @staticmethod
+    def _envelope_refusal(
+        code: int, response: bytes, *, sender: str, recipient: str | None = None
+    ) -> smtplib.SMTPException:
+        """Build the exception for an **explicit** envelope refusal, keeping the server's code.
+
+        The class chosen is what carries the outcome to ``_classify``:
+
+        * ``4xx`` is a *temporary* refusal. It is raised as a plain ``SMTPResponseException`` so the
+          classifier maps it to retryable — ``SMTPSenderRefused``/``SMTPRecipientsRefused`` would harden
+          it into a permanent failure, which is exactly the confusion this guards against.
+        * ``5xx`` is permanent, and the sender/recipient variants preserve the distinction an operator
+          needs when reading the delivery ledger.
+
+        Nothing here is ambiguous: the server answered, so no retry can duplicate an accepted message.
+        """
+        if 400 <= code < 500:
+            return smtplib.SMTPResponseException(code, response)
+        if recipient is None:
+            return smtplib.SMTPSenderRefused(code, response, sender)
+        return smtplib.SMTPRecipientsRefused({recipient: (code, response)})
+
+    @staticmethod
     def _transmit(
         client: smtplib.SMTP, email_msg: EmailMessage, sender: str, recipient: str, phase: list[str]
     ) -> None:
@@ -393,8 +453,18 @@ class SmtpEmailTransport:
         classified by code rather than by phase.
         """
         phase[0] = PHASE_ENVELOPE
-        client.mail(sender)  # SMTPSenderRefused on an explicit refusal
-        client.rcpt(recipient)  # SMTPRecipientsRefused on an explicit refusal
+        # ``mail()``/``rcpt()`` return the reply instead of raising, so the code has to be checked here.
+        # Both refusals stop the conversation before ``DATA``: continuing would ask the server to
+        # accept a message it has just refused a party to, and its ``503`` would be misclassified as a
+        # permanent failure of the message itself.
+        code, resp = client.mail(sender)
+        if code not in MAIL_ACCEPTED_CODES:
+            raise SmtpEmailTransport._envelope_refusal(code, resp, sender=sender)
+        code, resp = client.rcpt(recipient)
+        if code not in RCPT_ACCEPTED_CODES:
+            raise SmtpEmailTransport._envelope_refusal(
+                code, resp, sender=sender, recipient=recipient
+            )
         code, resp = client.docmd("data")
         if code != 354:
             # An explicit refusal of the message: nothing was accepted, and the code decides.
@@ -427,29 +497,25 @@ class SmtpEmailTransport:
 
         tls_context = ssl.create_default_context()
         phase = [PHASE_CONNECT]
+        client: smtplib.SMTP | None = None
         try:
             if self._use_ssl:
-                with self._smtp_ssl_factory(
+                client = self._smtp_ssl_factory(
                     self._host, self._port, timeout=self._timeout, context=tls_context
-                ) as client:
-                    if self._username:
-                        client.login(self._username, self._password)
-                    self._transmit(
-                        client, email_msg, self._from_address, message.to_address, phase
-                    )
+                )
+                if self._username:
+                    client.login(self._username, self._password)
             else:
-                with self._smtp_factory(self._host, self._port, timeout=self._timeout) as client:
+                client = self._smtp_factory(self._host, self._port, timeout=self._timeout)
+                client.ehlo()
+                if self._use_starttls:
+                    client.starttls(context=tls_context)
                     client.ehlo()
-                    if self._use_starttls:
-                        client.starttls(context=tls_context)
-                        client.ehlo()
-                    elif self._require_tls:  # pragma: no cover - is_available() already refuses this
-                        raise smtplib.SMTPNotSupportedError("TLS is required in this environment.")
-                    if self._username:
-                        client.login(self._username, self._password)
-                    self._transmit(
-                        client, email_msg, self._from_address, message.to_address, phase
-                    )
+                elif self._require_tls:  # pragma: no cover - is_available() already refuses this
+                    raise smtplib.SMTPNotSupportedError("TLS is required in this environment.")
+                if self._username:
+                    client.login(self._username, self._password)
+            self._transmit(client, email_msg, self._from_address, message.to_address, phase)
         except Exception as exc:  # noqa: BLE001 - classified, never re-raised with its message
             result = self._classify(exc, phase=phase[0])
             # Only the class token is logged: no address, no subject, no body, no server banner.
@@ -457,6 +523,10 @@ class SmtpEmailTransport:
                 "email.smtp_send_failed error_class=%s outcome=%s", result.error_class, result.outcome
             )
             return result
+        finally:
+            # Session teardown is outside the classification path: a failed QUIT says nothing about
+            # whether the message was accepted, and must not re-classify an accepted send.
+            self._close_quietly(client)
         return EmailSendResult(
             outcome=OUTCOME_ACCEPTED,
             provider_name=self.backend_name,
@@ -503,6 +573,8 @@ def email_transport_status(settings: Settings, transport: EmailTransport | None 
 
 __all__ = [
     "AMBIGUOUS_PHASES",
+    "MAIL_ACCEPTED_CODES",
+    "RCPT_ACCEPTED_CODES",
     "CapturedEmail",
     "DisabledEmailTransport",
     "EmailMessageData",
