@@ -224,14 +224,24 @@ def test_locale_resolution_falls_back_to_english() -> None:
 def test_digest_template_summarises_items_without_content() -> None:
     rendered = templates.render_digest(
         items=[
-            {"category_label": "Workflow assignment", "title": "Workflow stage: Translation"},
-            {"category_label": "SLA warning", "title": "SLA warning: Review"},
+            {"category_label": "Workflow assignment"},
+            {"category_label": "SLA warning"},
         ],
         context={"link_url": "https://cat.example.org/notifications"},
     )
     assert "2 items" in rendered.subject
-    assert "Workflow assignment: Workflow stage: Translation" in rendered.text_body
+    assert "- Workflow assignment" in rendered.text_body
+    assert "- SLA warning" in rendered.text_body
     assert "https://cat.example.org/notifications" in rendered.text_body
+
+
+def test_digest_item_refuses_notification_text() -> None:
+    """A digest summarises *categories*; a title/body in an item is refused, not rendered."""
+    with pytest.raises(templates.TemplateContextRefused):
+        templates.render_digest(
+            items=[{"category_label": "Workflow assignment", "title": "The quick brown fox"}],
+            context={"link_url": "https://cat.example.org/notifications"},
+        )
 
 
 # ── Backoff and jitter ─────────────────────────────────────────────────────

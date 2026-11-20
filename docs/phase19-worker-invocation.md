@@ -87,25 +87,37 @@ Guidance:
 
 1. Load settings, validate deployment security, connect to the database (no table creation).
 2. (Cycle only) Acquire the row lock. If held, exit `3` immediately.
-3. Claim up to `batch_size` due rows: `status IN (pending, retryable_failed)`, `next_attempt_at <= now`,
+3. **Reconcile expired claims** (per organisation, before anything is claimed): a claim with no
+   write-ahead attempt marker returns to the queue (`reconciled`); a claim whose `started` marker was
+   never finalised becomes terminal `unknown` (`needs_reconciliation`) and is not re-sent.
+4. Claim up to `batch_size` due rows: `status IN (pending, retryable_failed)`, `next_attempt_at <= now`,
    and no live lease. On PostgreSQL 16 the select uses `FOR UPDATE SKIP LOCKED`; the claim itself is a
-   compare-and-set `UPDATE`, so a row can only be won once.
-4. For each claimed row, in its own transaction:
+   compare-and-set `UPDATE`, so a row can only be won once. The claim stamp is a hint, not a guarantee —
+   see step 5.
+5. For each claimed row, in its own transaction:
    * re-verify the delivery ↔ notification ↔ user binding (organisation, recipient, active, eligible);
    * resolve preferences **now** — a preference change takes effect on the next attempt;
    * suppress if the channel/category is excluded, or if the delivery is still inside a digest window;
    * defer if there is no transport or no public link base (no attempt consumed);
-   * otherwise consume an attempt, render the versioned template, send, and record exactly one attempt
-     row (accepted / retryable_failure / terminal_failure) with a sanitised error class.
-5. Write a `notification_delivery_runs` row with the counters, transport backend, whether email was
+   * otherwise: renew the lease and write attempt `N` with outcome `started` in one committed
+     transaction — but **only** if this runner still owns the row (`UPDATE … WHERE id = ? AND status =
+     'processing' AND lease_owner = ?` with `rowcount == 1`). If it does not, nothing is sent and the row
+     is counted `skipped`;
+   * render the versioned template, send, then finalise that same attempt row (accepted /
+     retryable_failure / terminal_failure) with a sanitised error class.
+6. Write a `notification_delivery_runs` row with the counters, transport backend, whether email was
    configured, and the duration.
-6. Print a one-line (or JSON) summary; exit `0` or `1`.
+7. Print a one-line (or JSON) summary; exit `0` or `1`.
 
 The run summary's counters always add up:
-`delivered + suppressed + deferred + retried + failed + skipped == claimed`.
+`delivered + suppressed + deferred + retried + failed + skipped == claimed`. Two extra figures describe
+recovery, not delivery: `reconciled` and `needs_reconciliation`.
 
-An invocation is safe to kill: a row is only marked `delivered` after the transport accepted it, and a
-lease abandoned by a dead process is recovered once it expires.
+An invocation is safe to kill. A row is marked `delivered` only after the transport accepted it. If the
+process dies **before** the send, the claim expires and the next run re-queues it. If it dies **during**
+the send, the attempt stays `started`, the next run moves the delivery to terminal `unknown`, and it is
+never sent again automatically — because SMTP cannot tell us whether the server accepted it. That is the
+at-least-once window, and it is resolved by an administrator, not by a retry (operations guide §6.1).
 
 ---
 
@@ -132,9 +144,11 @@ curl -s -H "Authorization: Bearer <admin token>" \
 | Exit `2` | `--once` omitted | Fix the scheduler command |
 | Exit `3` every time | A stale cycle holds the lock, or interval < lock TTL | Wait for the TTL, then check for a long-running process |
 | Exit `1`, `deferred` high | No transport or no `TMU_CAT_PUBLIC_APP_BASE_URL` | Configure email (operations guide §4) |
+| Rows `skipped` with `lease_lost` | A claim expired before this runner reached the send (large batch, slow provider) | Expected and safe: nothing was sent, the row belongs to another runner |
 | `delivered` never increases | Transport not configured, or no due rows | Check `counts.queued` and `counts.retrying` |
-| Rows stuck in `processing` | Runner died | Wait for `TMU_CAT_NOTIFICATION_DELIVERY_LEASE_SECONDS`; the next run recovers them |
-| Duplicate emails suspected | Check the attempt history and `provider_message_id`; the Message-ID is derived from the delivery id, so a duplicate would carry the same id | Investigate; do not delete rows |
+| Rows stuck in `processing` | Runner died | Wait for the lease to expire; the next run reconciles them (re-queued or `unknown`) |
+| `needs_reconciliation` above zero | A process died inside a send | Open the row, decide with evidence, use **Record resolution** (operations guide §6.1). Never hand-edit `status` |
+| Duplicate emails suspected | Possible if an operator chose `requeue` on an `unknown` delivery | Read the attempt history and the `notification.delivery_reconciled` audit event. Message-ID is traceability only, not de-duplication |
 
 Full failure taxonomy and the administrative re-queue procedure:
 [`phase19-notification-operations.md`](phase19-notification-operations.md).

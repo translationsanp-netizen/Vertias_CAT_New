@@ -20,6 +20,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.api.schemas import (
+    NotificationDeliveryResolveRequest,
     NotificationDeliveryRetryRequest,
     NotificationPreferencesUpdateRequest,
 )
@@ -153,6 +154,28 @@ def build_notification_router(
             notification_service.retry_delivery,
             actor=actor,
             delivery_id=delivery_id,
+            reason=payload.reason,
+        )
+
+    @router.post("/api/v1/notifications/operations/deliveries/{delivery_id}/resolve")
+    def resolve_unconfirmed_delivery(
+        delivery_id: str,
+        payload: NotificationDeliveryResolveRequest,
+        session: Session = DB_DEPENDENCY,
+        actor: ActorContext = ACTOR_DEPENDENCY,
+    ) -> dict[str, Any]:
+        """Resolve an ``unknown`` delivery explicitly — the only way such a row leaves that state.
+
+        Ambiguous acceptance is terminal and never retried automatically, so this endpoint is the
+        audited human decision point; ``confirm_delivered`` sends nothing, and ``requeue`` records that
+        the operator accepted the possibility of a duplicate.
+        """
+        return _execute(
+            session,
+            notification_service.resolve_unknown_delivery,
+            actor=actor,
+            delivery_id=delivery_id,
+            resolution=payload.resolution,
             reason=payload.reason,
         )
 

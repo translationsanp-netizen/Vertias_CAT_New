@@ -113,7 +113,8 @@ def upgrade() -> None:
             "channel IN ('in_app','email')", name="ck_notification_delivery_channel"
         ),
         sa.CheckConstraint(
-            "status IN ('pending','processing','delivered','retryable_failed','failed','suppressed')",
+            "status IN ('pending','processing','delivered','retryable_failed','failed',"
+            "'suppressed','unknown')",
             name="ck_notification_delivery_status",
         ),
         sa.CheckConstraint("attempt_count >= 0", name="ck_notification_delivery_attempts_nonneg"),
@@ -174,7 +175,10 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint("attempt_number >= 1", name="ck_notification_attempt_number"),
         sa.CheckConstraint(
-            "outcome IN ('accepted','retryable_failure','terminal_failure','suppressed')",
+            # ``started`` is a write-ahead marker persisted before an external send; ``unknown``
+            # records an attempt whose acceptance could not be established (never auto-retried).
+            "outcome IN ('accepted','retryable_failure','terminal_failure','suppressed',"
+            "'started','unknown')",
             name="ck_notification_attempt_outcome",
         ),
     )

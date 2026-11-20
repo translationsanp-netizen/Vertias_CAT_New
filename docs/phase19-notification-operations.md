@@ -56,6 +56,7 @@ Every delivery row has exactly one of these states:
 | `retryable_failed` | Attempt failed temporarily; `next_attempt_at` says when | "Retrying" |
 | `failed` | Permanent failure or attempt budget exhausted | "Failed" |
 | `suppressed` | The recipient's preference excluded this channel/category | "Not sent — preference" |
+| `unknown` | **Acceptance could not be confirmed** (the process died inside the SMTP call). Terminal, never retried automatically; an administrator must resolve it | "Unconfirmed — needs review" |
 
 Rules that must not be violated when writing runbooks or on-call notes:
 
@@ -64,6 +65,34 @@ Rules that must not be violated when writing runbooks or on-call notes:
 * `suppressed` is a legitimate outcome, not an error: the user chose it.
 * A `deferred` count in a run summary means the row was not attempted at all (no transport configured,
   or a digest window still open). No attempt number was consumed.
+* `unknown` is **not** "probably delivered" and **not** "failed". It is the honest statement that the
+  platform does not know. Never clear it by marking rows `delivered` by hand: use the audited
+  resolution endpoint (section 6.1).
+* A run summary reports `reconciled` (expired claims returned to the queue — provably nothing was sent)
+  and `needs_reconciliation` (claims that died mid-send and became `unknown`) separately. They are never
+  folded into `delivered` or `failed`.
+
+### 3.1 Delivery semantics you may promise a customer
+
+Email delivery is **at-least-once**. If a process dies between the mail server accepting a message and
+the platform storing that outcome, the message may already have arrived and the platform cannot tell.
+The design contains that window instead of pretending it away: such a delivery stops in `unknown` and is
+never retried automatically, so a duplicate can only happen if an operator explicitly re-queues it
+(audited, with `duplicate_risk_accepted: true`). Do not promise exactly-once email delivery.
+
+Message-ID is derived from the delivery id for traceability only. It is **not** a de-duplication
+guarantee and must not be used as one in customer communication.
+
+### 3.2 In-app notifications and preferences
+
+In-app is a pull channel, so the recipient's preference is applied where they read:
+
+* a muted category (globally or per category) disappears from the notification list, the unread count
+  and "mark all read";
+* a muted notification cannot be read or marked read by id — the API returns the same 404 as for
+  somebody else's notification;
+* re-enabling the channel makes the notification visible again, still unread (nothing is destroyed);
+* `security` notifications are never hidden.
 
 ### Where to look
 
@@ -158,9 +187,17 @@ guessed message. Escalate to engineering; do not hand-edit rows.
 
 ### 5.7 Stuck `processing`
 
-A runner died between claim and send. The lease
-(`TMU_CAT_NOTIFICATION_DELIVERY_LEASE_SECONDS`, default 120) expires and the next run recovers the row
-automatically. There is no manual unlock; do not edit `status` or `lease_owner` by hand.
+A runner died. When the lease expires, the next run's reconciliation pass decides between two outcomes,
+using the write-ahead attempt marker:
+
+* **no `started` attempt marker** — the runner died before touching the mail server. The row returns to
+  the queue (`reconciled` in the summary) and is delivered normally.
+* **unfinalised `started` marker** — the runner died during the send. The row becomes `unknown`
+  (`needs_reconciliation` in the summary) and the message is **not** sent again.
+
+There is no manual unlock; do not edit `status` or `lease_owner` by hand. The lease
+(`TMU_CAT_NOTIFICATION_DELIVERY_LEASE_SECONDS`, default 120, and never shorter than twice the SMTP
+timeout plus the margin) exists so a slow-but-successful send cannot be stolen by a second runner.
 
 ### 5.8 Exit code `3` from the cycle
 
@@ -185,6 +222,26 @@ Requirements: role `admin`, and a written reason of at least 4 characters.
 
 Console path: **Delivery Operations → Inspect a failed row → Re-queue delivery**.
 
+### 6.1 Resolving an unconfirmed (`unknown`) delivery (audited)
+
+Requirements: role `admin`, a written reason of at least 4 characters, and a delivery in `unknown`.
+
+```
+POST /api/v1/notifications/operations/deliveries/{delivery_id}/resolve
+{ "resolution": "confirm_delivered" | "requeue", "reason": "…" }
+```
+
+* `confirm_delivered` — you have evidence the message arrived (provider log, recipient confirmation). The
+  delivery becomes `delivered`; **nothing is sent**. The attempt stays `unknown` in the history.
+* `requeue` — you have evidence it did not arrive. The row goes back to `pending` with a fresh budget and
+  **may be sent again**: this is the documented duplicate window, and the audit event records
+  `duplicate_risk_accepted: true`.
+* Refused (HTTP 409) for any state other than `unknown`, so an ordinary failure cannot be laundered into
+  "delivered" and a successful delivery cannot be re-sent through this path.
+* Audit event `notification.delivery_reconciled` records the reason, the resolution and the operator.
+
+Console path: **Delivery Operations → filter "Unconfirmed — needs review" → Inspect → Record resolution**.
+
 ---
 
 ## 7. Volume, limits and known limitations
@@ -192,7 +249,10 @@ Console path: **Delivery Operations → Inspect a failed row → Re-queue delive
 * `TMU_CAT_NOTIFICATION_DELIVERY_BATCH_SIZE` (default 100) bounds one pass. A backlog needs repeated
   invocations or several workers; there is no infinite drain.
 * Two workers may run concurrently (each claims disjoint rows via `SKIP LOCKED` on PostgreSQL 16 and a
-  compare-and-set `UPDATE` on SQLite). Leases are 120 s by default.
+  compare-and-set `UPDATE` on SQLite). A batch-wide claim stamp is only a hint: ownership is re-proved
+  with an owner-scoped compare-and-set immediately before every send, so a runner whose claim went stale
+  sends nothing. Leases are 120 s by default and never shorter than twice the SMTP timeout plus
+  `TMU_CAT_NOTIFICATION_DELIVERY_LEASE_MARGIN_SECONDS`.
 * Digest mode sends **one email per recipient per run** over the rows that same runner claimed, capped
   at 50 items. A very large volume can therefore produce more than one digest per window — it is not a
   single global batch.

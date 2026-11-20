@@ -46,6 +46,11 @@ STATUS_DELIVERED = "delivered"
 STATUS_RETRYABLE_FAILED = "retryable_failed"
 STATUS_FAILED = "failed"
 STATUS_SUPPRESSED = "suppressed"
+#: The attempt's fate could not be established (a send was started and its outcome was never
+#: persisted). SMTP has no transaction to roll back, so the message *may* have been accepted.
+#: This state is **never retried automatically**: re-sending could duplicate a message that was in
+#: fact delivered. It is resolved by an authorised operator, with an audit trail.
+STATUS_UNKNOWN = "unknown"
 
 DELIVERY_STATUSES: tuple[str, ...] = (
     STATUS_PENDING,
@@ -54,17 +59,20 @@ DELIVERY_STATUSES: tuple[str, ...] = (
     STATUS_RETRYABLE_FAILED,
     STATUS_FAILED,
     STATUS_SUPPRESSED,
+    STATUS_UNKNOWN,
 )
 
-#: Statuses a worker may still claim. ``delivered``, ``failed`` and ``suppressed`` are terminal: this
-#: is the invariant that makes "a successful delivery can never be sent again" structural instead of
-#: a promise.
+#: Statuses a worker may still claim. ``delivered``, ``failed``, ``suppressed`` and ``unknown`` are
+#: terminal: this is the invariant that makes "a successful delivery can never be sent again"
+#: structural instead of a promise, and keeps an ambiguous send from being blindly retried.
 CLAIMABLE_STATUSES: frozenset[str] = frozenset(
     {STATUS_PENDING, STATUS_RETRYABLE_FAILED, STATUS_PROCESSING}
 )
 TERMINAL_STATUSES: frozenset[str] = frozenset(
-    {STATUS_DELIVERED, STATUS_FAILED, STATUS_SUPPRESSED}
+    {STATUS_DELIVERED, STATUS_FAILED, STATUS_SUPPRESSED, STATUS_UNKNOWN}
 )
+#: Terminal states an operator may resolve explicitly (ambiguous acceptance only).
+RESOLVABLE_STATUSES: frozenset[str] = frozenset({STATUS_UNKNOWN})
 
 STATUS_LABELS: dict[str, str] = {
     STATUS_PENDING: "Queued",
@@ -73,13 +81,27 @@ STATUS_LABELS: dict[str, str] = {
     STATUS_RETRYABLE_FAILED: "Retrying",
     STATUS_FAILED: "Failed",
     STATUS_SUPPRESSED: "Not sent (preference)",
+    STATUS_UNKNOWN: "Unconfirmed (needs review)",
 }
 
-#: Attempt outcomes recorded in the immutable attempt history.
+#: Attempt outcomes recorded in the attempt history. ``started`` is a **write-ahead** marker: it is
+#: persisted before the external send so a process that dies mid-send leaves evidence that an attempt
+#: was in flight. It is finalised exactly once; ``unknown`` records an attempt whose acceptance could
+#: not be established.
 OUTCOME_ACCEPTED = "accepted"
 OUTCOME_RETRYABLE_FAILURE = "retryable_failure"
 OUTCOME_TERMINAL_FAILURE = "terminal_failure"
 OUTCOME_SUPPRESSED = "suppressed"
+OUTCOME_STARTED = "started"
+OUTCOME_UNKNOWN = "unknown"
+ATTEMPT_OUTCOMES: tuple[str, ...] = (
+    OUTCOME_ACCEPTED,
+    OUTCOME_RETRYABLE_FAILURE,
+    OUTCOME_TERMINAL_FAILURE,
+    OUTCOME_SUPPRESSED,
+    OUTCOME_STARTED,
+    OUTCOME_UNKNOWN,
+)
 
 
 # ── Category catalogue ───────────────────────────────────────────────────────
@@ -190,6 +212,20 @@ EMAIL_ELIGIBLE_ROLES: frozenset[str] = frozenset(
 )
 
 
+def in_app_visible(category: str, *, preferences: Any) -> bool:
+    """Whether an in-app notification in ``category`` may be shown to its recipient.
+
+    In-app is not "delivered by definition": the user can turn the channel off globally or per
+    category, so the read path has to ask the same effective-preferences resolver the worker uses.
+    Mandatory categories (security/administrative) are always visible — ``allows`` already forces
+    them on, and this helper adds an explicit belt-and-braces check so a future change to the
+    resolver cannot silently hide a security notice.
+    """
+    if category in MANDATORY_CATEGORIES:
+        return True
+    return bool(preferences.allows(category, CHANNEL_IN_APP))
+
+
 # Mapping of the Phase 17/18 ``notifications.kind`` values onto delivery categories. This is a
 # *derivation* for rows written before the additive `category` column existed — no row is rewritten.
 _KIND_TO_CATEGORY: dict[str, str] = {
@@ -205,6 +241,13 @@ _KIND_TO_CATEGORY: dict[str, str] = {
     "security": "security",
     "account_security": "security",
 }
+
+
+def kinds_for_categories(categories: frozenset[str] | set[str]) -> tuple[str, ...]:
+    """Legacy ``kind`` values that derive into ``categories`` (used to filter pre-Phase-19 rows)."""
+    return tuple(
+        sorted(kind for kind, category in _KIND_TO_CATEGORY.items() if category in categories)
+    )
 
 
 def category_for_kind(kind: str | None) -> str:
@@ -273,10 +316,14 @@ __all__ = [
     "DELIVERY_STATUSES",
     "EMAIL_ELIGIBLE_ROLES",
     "MANDATORY_CATEGORIES",
+    "ATTEMPT_OUTCOMES",
     "OUTCOME_ACCEPTED",
     "OUTCOME_RETRYABLE_FAILURE",
+    "OUTCOME_STARTED",
     "OUTCOME_SUPPRESSED",
     "OUTCOME_TERMINAL_FAILURE",
+    "OUTCOME_UNKNOWN",
+    "RESOLVABLE_STATUSES",
     "STATUS_DELIVERED",
     "STATUS_FAILED",
     "STATUS_LABELS",
@@ -284,6 +331,7 @@ __all__ = [
     "STATUS_PROCESSING",
     "STATUS_RETRYABLE_FAILED",
     "STATUS_SUPPRESSED",
+    "STATUS_UNKNOWN",
     "TERMINAL_STATUSES",
     "URGENT_CATEGORIES",
     "CategorySpec",
@@ -292,6 +340,7 @@ __all__ = [
     "category_spec",
     "is_mandatory",
     "is_urgent",
+    "kinds_for_categories",
     "resolve_category",
     "template_key_for_category",
 ]

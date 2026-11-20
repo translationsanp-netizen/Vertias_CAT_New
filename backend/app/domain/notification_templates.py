@@ -32,7 +32,10 @@ from typing import Any
 
 DEFAULT_LOCALE = "en-US"
 
-#: Keys that must never reach a rendered email body. Checked defensively on every render.
+#: Keys that must never reach a rendered email body. Named explicitly so the refusal is obvious, but
+#: the *enforced* rule is :data:`ALLOWED_CONTEXT_KEYS`: a renderer may only ever see structured,
+#: non-confidential metadata, and anything not on that list is refused. A blocklist alone is not a
+#: guard — it only rejects the names somebody remembered.
 FORBIDDEN_CONTEXT_KEYS: frozenset[str] = frozenset(
     {
         "source_text",
@@ -48,8 +51,40 @@ FORBIDDEN_CONTEXT_KEYS: frozenset[str] = frozenset(
         "translation",
         "translations",
         "body",
+        "summary",
+        "notification_body",
     }
 )
+
+#: The **only** keys a renderer may receive. Every one is structured metadata produced by the
+#: platform (a fixed category label, a bounded state name, a timestamp, a user display name or an
+#: absolute link). No free-text field from a notification row is on this list, so a producer cannot
+#: smuggle translation content into an email by relabelling it.
+ALLOWED_CONTEXT_KEYS: frozenset[str] = frozenset(
+    {
+        "app_name",
+        "category_label",
+        "delivery_reference",
+        "due_at",
+        "escalation_state",
+        "items",
+        "level",
+        "link_url",
+        "note",
+        "preferences_url",
+        "project_name",
+        "reason",
+        "recipient_display_name",
+        "severity",
+        "sla_state",
+        "stage_name",
+        "trigger",
+    }
+)
+
+#: Keys permitted inside a digest ``items`` entry. A digest is a list of category labels, never of
+#: notification text.
+ALLOWED_DIGEST_ITEM_KEYS: frozenset[str] = frozenset({"category_label"})
 
 
 class NotificationTemplateError(RuntimeError):
@@ -107,15 +142,34 @@ def _signature(context: Mapping[str, Any]) -> str:
     return "\n".join(footer)
 
 
-def _assignment(context: Mapping[str, Any]) -> tuple[str, str]:
-    project = _clean(context.get("project_name"), limit=120) or "a project"
-    stage = _clean(context.get("stage_name"), limit=120) or "a workflow stage"
-    assignee = _clean(context.get("recipient_display_name"), limit=120) or "there"
-    subject = f"Workflow stage assigned: {stage}"
-    body = (
-        f"Hello {assignee},\n\n"
-        f"The stage '{stage}' on project '{project}' has been assigned to you.\n"
+def _target(context: Mapping[str, Any]) -> tuple[str, str]:
+    """Bounded, structured project/stage names for the workflow-family templates.
+
+    Both values are optional **structured** metadata. Notification free text (``title``/``body``) is
+    never read: it is producer-supplied arbitrary text and is exactly the channel a confidential
+    source/target string would travel along. When a name is absent the clause is dropped rather than
+    filled with a placeholder, so an email stays truthful instead of saying "a project".
+    """
+    return (
+        _clean(context.get("project_name"), limit=120),
+        _clean(context.get("stage_name"), limit=120),
     )
+
+
+def _subject_suffix(*parts: str) -> str:
+    """``' (a, b)'`` for the non-empty parts, else ``''`` — keeps subjects free of empty brackets."""
+    present = [part for part in parts if part]
+    return f" ({', '.join(present)})" if present else ""
+
+
+def _assignment(context: Mapping[str, Any]) -> tuple[str, str]:
+    project, stage = _target(context)
+    assignee = _clean(context.get("recipient_display_name"), limit=120) or "there"
+    subject = "Workflow stage assigned" + _subject_suffix(stage)
+    where = f"The stage '{stage}'" if stage else "A workflow stage"
+    if project:
+        where += f" on project '{project}'"
+    body = f"Hello {assignee},\n\n{where} has been assigned to you.\n"
     link = _link(context)
     if link:
         body += f"\nOpen the workflow to review it: {link}\n"
@@ -123,13 +177,15 @@ def _assignment(context: Mapping[str, Any]) -> tuple[str, str]:
 
 
 def _reassignment(context: Mapping[str, Any]) -> tuple[str, str]:
-    project = _clean(context.get("project_name"), limit=120) or "a project"
-    stage = _clean(context.get("stage_name"), limit=120) or "a workflow stage"
+    project, stage = _target(context)
     assignee = _clean(context.get("recipient_display_name"), limit=120) or "there"
-    subject = f"Workflow stage reassigned: {stage}"
+    subject = "Workflow stage reassigned" + _subject_suffix(stage)
+    where = f"The stage '{stage}'" if stage else "A workflow stage"
+    if project:
+        where += f" on project '{project}'"
     body = (
         f"Hello {assignee},\n\n"
-        f"The stage '{stage}' on project '{project}' has been reassigned to you.\n"
+        f"{where} has been reassigned to you.\n"
         "If you were not expecting this, contact your project manager.\n"
     )
     link = _link(context)
@@ -139,17 +195,14 @@ def _reassignment(context: Mapping[str, Any]) -> tuple[str, str]:
 
 
 def _returned(context: Mapping[str, Any]) -> tuple[str, str]:
-    project = _clean(context.get("project_name"), limit=120) or "a project"
-    stage = _clean(context.get("stage_name"), limit=120) or "a workflow stage"
+    project, stage = _target(context)
     assignee = _clean(context.get("recipient_display_name"), limit=120) or "there"
     reason = _clean(context.get("reason"), limit=240)
-    subject = f"Workflow stage returned: {stage}"
-    body = (
-        f"Hello {assignee},\n\n"
-        f"The stage '{stage}' on project '{project}' was returned to you"
-        + (f": {reason}" if reason else ".")
-        + "\n"
-    )
+    subject = "Workflow stage returned" + _subject_suffix(stage)
+    where = f"The stage '{stage}'" if stage else "A workflow stage"
+    if project:
+        where += f" on project '{project}'"
+    body = f"Hello {assignee},\n\n{where} was returned to you" + (f": {reason}" if reason else ".") + "\n"
     link = _link(context)
     if link:
         body += f"\nOpen the workflow to review it: {link}\n"
@@ -157,14 +210,15 @@ def _returned(context: Mapping[str, Any]) -> tuple[str, str]:
 
 
 def _sla_warning(context: Mapping[str, Any]) -> tuple[str, str]:
-    project = _clean(context.get("project_name"), limit=120) or "a project"
-    stage = _clean(context.get("stage_name"), limit=120) or "a workflow stage"
+    project, stage = _target(context)
     due = _clean(context.get("due_at"), limit=64)
     state = _clean(context.get("sla_state"), limit=32) or "warning"
-    subject = f"SLA warning: {stage} ({project})"
+    subject = "SLA warning" + _subject_suffix(stage, project)
+    where = f"The stage '{stage}'" if stage else "A workflow stage"
+    if project:
+        where += f" on project '{project}'"
     body = (
-        f"The stage '{stage}' on project '{project}' is at its SLA warning threshold "
-        f"(state: {state}).\n"
+        f"{where} is at its SLA warning threshold (state: {state}).\n"
     )
     if due:
         body += f"Target: {due}\n"
@@ -176,13 +230,13 @@ def _sla_warning(context: Mapping[str, Any]) -> tuple[str, str]:
 
 
 def _sla_overdue(context: Mapping[str, Any]) -> tuple[str, str]:
-    project = _clean(context.get("project_name"), limit=120) or "a project"
-    stage = _clean(context.get("stage_name"), limit=120) or "a workflow stage"
+    project, stage = _target(context)
     due = _clean(context.get("due_at"), limit=64)
-    subject = f"SLA overdue: {stage} ({project})"
-    body = (
-        f"The stage '{stage}' on project '{project}' has passed its SLA target.\n"
-    )
+    subject = "SLA overdue" + _subject_suffix(stage, project)
+    where = f"The stage '{stage}'" if stage else "A workflow stage"
+    if project:
+        where += f" on project '{project}'"
+    body = f"{where} has passed its SLA target.\n"
     if due:
         body += f"Target was: {due}\n"
     body += "This notice only informs you; it does not advance or approve anything.\n"
@@ -193,15 +247,17 @@ def _sla_overdue(context: Mapping[str, Any]) -> tuple[str, str]:
 
 
 def _escalation(context: Mapping[str, Any]) -> tuple[str, str]:
-    project = _clean(context.get("project_name"), limit=120) or "a project"
-    stage = _clean(context.get("stage_name"), limit=120) or "a workflow stage"
+    project, stage = _target(context)
     severity = _clean(context.get("severity"), limit=24) or "medium"
     trigger = _clean(context.get("trigger"), limit=24) or "sla"
     level = _clean(context.get("level"), limit=8) or "1"
-    subject = f"SLA escalation ({severity}): {project}"
+    subject = f"SLA escalation ({severity})" + _subject_suffix(project)
+    where = f"stage '{stage}'" if stage else "a workflow stage"
+    if project:
+        where += f" on project '{project}'"
     body = (
-        f"A level {level} SLA escalation ({trigger}) was raised for stage '{stage}' on project "
-        f"'{project}' with severity '{severity}'.\n\n"
+        f"A level {level} SLA escalation ({trigger}) was raised for {where} "
+        f"with severity '{severity}'.\n\n"
         "This alert notifies only. It does not change, advance, approve or deliver anything, and it "
         "does not bypass any review, QA or delivery approval.\n"
     )
@@ -212,15 +268,14 @@ def _escalation(context: Mapping[str, Any]) -> tuple[str, str]:
 
 
 def _escalation_update(context: Mapping[str, Any]) -> tuple[str, str]:
-    project = _clean(context.get("project_name"), limit=120) or "a project"
-    stage = _clean(context.get("stage_name"), limit=120) or "a workflow stage"
+    project, stage = _target(context)
     state = _clean(context.get("escalation_state"), limit=24) or "updated"
     note = _clean(context.get("note"), limit=240)
-    subject = f"Escalation {state}: {stage} ({project})"
-    body = (
-        f"The escalation for stage '{stage}' on project '{project}' is now '{state}'.\n"
-        + (f"Note: {note}\n" if note else "")
-    )
+    subject = f"Escalation {state}" + _subject_suffix(stage, project)
+    where = f"stage '{stage}'" if stage else "a workflow stage"
+    if project:
+        where += f" on project '{project}'"
+    body = f"The escalation for {where} is now '{state}'.\n" + (f"Note: {note}\n" if note else "")
     link = _link(context)
     if link:
         body += f"\nOpen the escalation console: {link}\n"
@@ -228,12 +283,12 @@ def _escalation_update(context: Mapping[str, Any]) -> tuple[str, str]:
 
 
 def _delivery_available(context: Mapping[str, Any]) -> tuple[str, str]:
-    project = _clean(context.get("project_name"), limit=120) or "your project"
+    project, _stage = _target(context)
     reference = _clean(context.get("delivery_reference"), limit=64)
-    subject = "A delivery package is available" + (f" ({reference})" if reference else "")
+    subject = "A delivery package is available" + _subject_suffix(reference)
     body = (
-        f"A delivery package for '{project}' is available in the authenticated handover "
-        "workspace.\n\n"
+        (f"A delivery package for '{project}' is available" if project else "A delivery package is available")
+        + " in the authenticated handover workspace.\n\n"
         "Sign in to view and acknowledge it. Delivery contents are never included in email.\n"
     )
     link = _link(context)
@@ -244,10 +299,14 @@ def _delivery_available(context: Mapping[str, Any]) -> tuple[str, str]:
 
 def _security(context: Mapping[str, Any]) -> tuple[str, str]:
     subject = "Security notice for your account"
-    what = _clean(context.get("summary"), limit=240) or "A security event affected your account."
-    body = (
-        f"{what}\n\n"
-        "If you did not expect this, contact your administrator immediately.\n"
+    # The category label comes from the fixed catalogue, never from a notification row: an email
+    # says *what kind* of event occurred and links to the authenticated workspace for the detail.
+    label = _clean(context.get("category_label"), limit=64)
+    body = "A security or administrative event affected your account.\n"
+    if label:
+        body += f"Category: {label}\n"
+    body += (
+        "\nIf you did not expect this, contact your administrator immediately.\n"
         "This notice cannot be turned off because it concerns account security.\n"
     )
     link = _link(context)
@@ -257,13 +316,16 @@ def _security(context: Mapping[str, Any]) -> tuple[str, str]:
 
 
 def _generic(context: Mapping[str, Any]) -> tuple[str, str]:
-    title = _clean(context.get("title"), limit=160) or "Platform notification"
-    summary = _clean(context.get("summary"), limit=400)
-    body = (summary + "\n") if summary else ""
+    subject = "You have a new notification"
+    label = _clean(context.get("category_label"), limit=64) or "Platform notice"
+    body = (
+        f"You have a new notification ({label}) in the platform.\n\n"
+        "For confidentiality, message details are never included in email; sign in to read it.\n"
+    )
     link = _link(context)
     if link:
         body += f"\nOpen it here: {link}\n"
-    return title, body
+    return subject, body
 
 
 def _digest(context: Mapping[str, Any]) -> tuple[str, str]:
@@ -277,8 +339,7 @@ def _digest(context: Mapping[str, Any]) -> tuple[str, str]:
             if not isinstance(item, Mapping):
                 continue
             label = _clean(item.get("category_label"), limit=64) or "Notification"
-            title = _clean(item.get("title"), limit=160) or "(no title)"
-            lines.append(f"- {label}: {title}")
+            lines.append(f"- {label}")
     lines.append("")
     link = _link(context)
     if link:
@@ -330,13 +391,38 @@ def resolve_locale(locale: str | None, available: Mapping[str, Any] | None = Non
 
 
 def _assert_no_forbidden_context(context: Mapping[str, Any]) -> None:
+    """Refuse anything that is not allowlisted structured metadata.
+
+    Two rules, both enforced: a forbidden key name is rejected with its own message (so the reason is
+    unambiguous), and *any* key outside :data:`ALLOWED_CONTEXT_KEYS` is rejected. The second rule is
+    what makes this a guard rather than a reminder: a new caller cannot pass notification free text
+    to a template by giving it an innocuous name.
+    """
     for key in context:
-        if str(key).strip().lower() in FORBIDDEN_CONTEXT_KEYS:
+        normalised = str(key).strip().lower()
+        if normalised in FORBIDDEN_CONTEXT_KEYS:
             # Deliberately names only the key, never its value.
             raise TemplateContextRefused(
                 "Refusing to render a notification email from a context that contains "
                 "confidential translation content."
             )
+        if normalised not in ALLOWED_CONTEXT_KEYS:
+            raise TemplateContextRefused(
+                f"Refusing to render a notification email from an unknown context field {normalised!r}: "
+                "only structured, non-confidential metadata may reach a template."
+            )
+    items = context.get("items")
+    if items is not None:
+        if not isinstance(items, (list, tuple)):
+            raise TemplateContextRefused("Digest items must be a sequence of metadata mappings.")
+        for item in items:
+            if not isinstance(item, Mapping):
+                raise TemplateContextRefused("Digest items must be metadata mappings.")
+            for key in item:
+                if str(key).strip().lower() not in ALLOWED_DIGEST_ITEM_KEYS:
+                    raise TemplateContextRefused(
+                        "Refusing a digest item field that is not structured category metadata."
+                    )
 
 
 def render_notification_email(
@@ -414,6 +500,8 @@ __all__ = [
     "DEFAULT_LOCALE",
     "DIGEST_TEMPLATE_KEY",
     "DIGEST_TEMPLATE_VERSION",
+    "ALLOWED_CONTEXT_KEYS",
+    "ALLOWED_DIGEST_ITEM_KEYS",
     "FORBIDDEN_CONTEXT_KEYS",
     "LATEST_VERSIONS",
     "NotificationTemplateError",

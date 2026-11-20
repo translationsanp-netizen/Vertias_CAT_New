@@ -17,9 +17,18 @@ guarantees are enforced in code (with the tests that pin them) rather than promi
 Enforcement:
 
 * `emit_org_notification()` only ever receives copy written by the platform's own services.
-* The template layer **refuses** a context containing any of `source_text`, `target_text`,
-  `segment_text`, `document_content`, `body`
-  (`test_template_refuses_a_context_containing_translation_content`).
+* The template layer is a **strict allowlist**: `ALLOWED_CONTEXT_KEYS` names every field a renderer may
+  receive (category label, bounded state names, timestamps, display name, absolute links) and anything
+  else is refused with `TemplateContextRefused`. The historic key blocklist remains as an explicit,
+  separately-tested refusal (`body`, `summary`, `source_text`, …), but it is no longer the guard: a
+  blocklist can only reject the names somebody remembered.
+* The worker **does not forward notification text at all**. `_template_context()` no longer reads
+  `notifications.title` or `notifications.body`, and digest items may carry a category label only. This
+  is the fix for the review finding that `notification.body` was mapped to a template `summary` and
+  rendered: producer-supplied free text is precisely the route a confidential source/target string would
+  take (`test_generic_email_never_carries_notification_text`,
+  `test_security_email_never_carries_notification_text`,
+  `test_worker_forwards_no_free_text_into_the_template_context`).
 * Subjects are stripped of CR/LF, and a link that is not absolute `http(s)` is dropped rather than
   embedded (header-injection and `javascript:` defence).
 * The delivery ledger stores `template_key`/`template_version`, never the message body.
@@ -32,6 +41,7 @@ Enforcement:
 | Change own preferences | same internal roles; **never** `client` |
 | Read the organisation delivery ledger and attempt history | `admin`, `pm` |
 | Re-queue a failed delivery (audited, written reason) | `admin`, `platform_admin` (not `pm`) |
+| Resolve an unconfirmed (`unknown`) delivery (audited, written reason) | `admin`, `platform_admin` (not `pm`) |
 | Configure SMTP | deployment operator (environment access), outside the application |
 
 `client` accounts are refused by **every** Phase 19 service entry point with `403 AUTHORIZATION_DENIED`,

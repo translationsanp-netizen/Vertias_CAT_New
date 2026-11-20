@@ -421,7 +421,12 @@ export type NotificationDeliveryStatus =
   | "delivered"
   | "retryable_failed"
   | "failed"
-  | "suppressed";
+  | "suppressed"
+  /**
+   * The send may have been accepted but its outcome was never stored. SMTP cannot resolve that, so the
+   * delivery is terminal and never retried automatically: an administrator must confirm or re-queue it.
+   */
+  | "unknown";
 
 export interface NotificationDeliveryState {
   id: string;

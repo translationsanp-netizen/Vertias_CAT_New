@@ -893,6 +893,16 @@ export const api = {
       { method: "POST", body: JSON.stringify({ reason }) }
     ),
 
+  resolveNotificationDelivery: (deliveryId: string, resolution: string, reason: string) =>
+    requestJson<{
+      delivery: NotificationDeliveryOperationRow;
+      resolution: string;
+      requeued: boolean;
+    }>(
+      `/api/v1/notifications/operations/deliveries/${encodeURIComponent(deliveryId)}/resolve`,
+      { method: "POST", body: JSON.stringify({ resolution, reason }) }
+    ),
+
   getNotificationDeliveryHealth: () =>
     requestJson<NotificationDeliveryHealthResponse>("/api/v1/notifications/operations/health"),
 

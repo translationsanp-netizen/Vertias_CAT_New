@@ -39,9 +39,19 @@ Consequences, all of them tested:
 * a committed notification can never lose its delivery intent (atomic commit);
 * a rollback leaves neither the notification nor a delivery row (atomic rollback);
 * there is no "publish then persist" window, no broker, no message id to lose;
-* the in-app channel row is `delivered` at insert time, because the notification row *is* the in-app
-  delivery. The attempt ledger records that fact (`in_app` provider, outcome `accepted`);
+* the in-app channel row is written **at insert time in the same transaction**, and its state is the
+  recipient's real preference decision: `delivered` (with an `accepted` attempt, `provider=in_app`) when
+  the category is visible in-app, `suppressed` (reason `preference_disabled`) when the user muted the
+  channel or that category. It is never `delivered` merely because a notification exists;
 * the email channel row is `pending` and can only be moved by the run-once worker.
+
+**In-app is a pull channel, so the read path enforces preferences too.** The notification list, the
+unread count (`/api/v1/auth/me`), the single-notification read and "mark all read" all apply
+`notification_service.in_app_visibility_predicate()`, which resolves the same effective preferences the
+worker uses. A muted category disappears from all four; a muted row returns the same 404 as somebody
+else's row when addressed by id; "mark all read" leaves it untouched so it is still unread when the
+user re-enables the channel. Mandatory categories (`security`) are never hidden. Without this the
+in-app switch would be cosmetic, which is exactly the defect this revision fixes.
 
 **Why not duplicate the in-app notification?** The `notifications` table remains the single record of
 "what the user is told". `notification_deliveries` rows carry *delivery* state (channel, status,
@@ -51,23 +61,62 @@ attempts, lease, next attempt) and no user-facing copy, so the two cannot disagr
 
 ```
 (insert, same txn as the notification)
-   in_app ─────────────────────────► delivered          (attempt #1 recorded, provider=in_app)
+   in_app ──► delivered          (preference allows; attempt #1 provider=in_app, outcome accepted)
+          └─► suppressed         (user muted the channel/category; reason preference_disabled)
 
    email ──► pending ──claim──► processing ──accepted──► delivered
                 ▲                  │  │
-                │                  │  └─retryable failure & budget left─► retryable_failed ──► (due) pending
-                │                  └─permanent failure or budget exhausted─► failed   (terminal)
-                └────── preference disallows (checked at delivery time) ───► suppressed (terminal)
+                │                  │  ├─retryable failure & budget left─► retryable_failed ──► (due) pending
+                │                  │  ├─permanent failure or budget exhausted─► failed   (terminal)
+                │                  │  └─process died during the send─► unknown (terminal, operator-resolved)
+                └── preference disallows (checked at delivery time) ───► suppressed (terminal)
 ```
 
 * `pending` → `processing` happens only through `claim_deliveries()` (SKIP LOCKED on PostgreSQL 16,
   compare-and-set `UPDATE … WHERE status IN (…) AND next_attempt_at <= now AND (lease_expires_at IS NULL
   OR lease_expires_at <= now)` on SQLite), which returns the rows the caller actually won.
 * A claim alone never consumes an attempt number. Attempt numbers are consumed by
-  `begin_attempt()` at the moment a real attempt is recorded, so `(delivery_id, attempt_number)` can
-  never collide — including when a suppressed delivery follows a retried one.
-* Terminal states: `delivered`, `failed`, `suppressed`. Nothing moves out of them except an
-  administrative re-queue (decision 6).
+  `begin_send_attempt()` (email) or `begin_attempt()` (in-app/suppression) at the moment a real attempt
+  is recorded, so `(delivery_id, attempt_number)` can never collide — including when a suppressed
+  delivery follows a retried one.
+* Terminal states: `delivered`, `failed`, `suppressed`, `unknown`. Nothing moves out of them except an
+  audited administrative action (decisions 6 and 7).
+
+### 1.1.1 Ownership is re-established immediately before every send
+
+A batch-wide lease stamp is a *hint*, not a guarantee: a batch of 100 rows with one expiry can go stale
+while the runner is still working through it. Two mechanisms make that harmless:
+
+1. **Renewal, not renewal-by-hope.** Immediately before the transport call,
+   `begin_send_attempt()` runs `UPDATE notification_deliveries SET lease_expires_at = now + ttl WHERE id
+   = :row AND status = 'processing' AND lease_owner = :me` and requires `rowcount == 1`. A worker whose
+   claim was taken over fails the compare-and-set, sends nothing, consumes no attempt and returns
+   `skipped`/`lease_lost`. The check reads the database, never the runner's possibly stale ORM object.
+2. **A lease that outlives the transport.** `Settings.effective_delivery_lease_seconds()` is
+   `max(configured, 2 × SMTP timeout + margin)`, so a slow-but-successful SMTP exchange cannot outlive
+   its own lease. `TMU_CAT_NOTIFICATION_DELIVERY_LEASE_MARGIN_SECONDS` is the margin (default 60 s).
+3. **Owner-scoped abandonment.** `_abandon_lease()` will only clear a lease it still owns
+   (`lease_owner == worker_id`), so a stale runner cannot hand a newer owner's row to a third runner.
+
+### 1.1.2 Semantics: at-least-once, never silently exactly-once
+
+SMTP has no transaction to roll back and no way to ask a server "did you accept message X?" after the
+fact. If the server accepts a message and the process dies before storing the outcome, the platform
+cannot distinguish "sent" from "not sent". Phase 19 therefore states **at-least-once**, and closes the
+dangerous side of that window:
+
+* Before the external send, attempt `N` is persisted with outcome `started` (a *write-ahead* marker) in
+  the same committed transaction as the lease renewal.
+* Any claim that expires with an unfinalised marker is moved to `unknown` by
+  `reconcile_expired_claims()`, which runs before every claim pass. `unknown` is **terminal and never
+  retried automatically** — the possible duplicate cannot be produced by a retry loop.
+* An administrator resolves it explicitly through
+  `POST /api/v1/notifications/operations/deliveries/{id}/resolve` with a written reason and an audit
+  event (`notification.delivery_reconciled`): `confirm_delivered` records that the message arrived and
+  sends nothing; `requeue` deliberately accepts the duplicate risk, and the audit metadata says so
+  (`duplicate_risk_accepted: true`).
+* Message-ID is *not* a de-duplication mechanism and is not described as one: it is derived from the
+  delivery id for traceability only. Servers are not obliged to honour it.
 
 ### 1.2 What is stored
 
@@ -138,9 +187,18 @@ The delivery row stores `(template_key, template_version)`, so an already-queued
 wording it was queued with. Rendering is deterministic (no clock, no locale drift), resolves `en-US` for
 every locale in this release and falls back explicitly, refuses unknown versions instead of
 substituting, strips CR/LF from the subject, and refuses any context carrying translation content
-(`source_text`, `target_text`, `segment_text`, `document_content`, `body`). An email contains metadata
-only: category label, project/stage names already present in the in-app title, and an absolute
+(see below). An email contains structured metadata only: the category label, the recipient's display
+name, an optional project/stage name *when a structured field supplies it*, and an absolute
 authenticated link.
+
+**The guard is an allowlist, and no notification text is forwarded at all.** `ALLOWED_CONTEXT_KEYS`
+enumerates every field a renderer may receive (labels, bounded state names, timestamps, display name,
+absolute links); anything else is refused with `TemplateContextRefused`, and digest items may carry a
+category label only. `notification_worker._template_context()` no longer reads `notifications.title` or
+`notifications.body`: producer-supplied free text is exactly the channel confidential source/target
+strings would travel along, and a key-name blocklist cannot reason about *values*. Because the email no
+longer carries project/stage names, the workflow templates drop those clauses when the metadata is
+absent instead of filling in "a project". Detail stays behind the login.
 
 ---
 
@@ -153,7 +211,11 @@ authenticated link.
 * Defaults: in-app **on**, email **off**, `immediate`. Nothing starts emailing on upgrade.
 * Mandatory categories (`security`) can never be disabled or overridden — refused by the API (422
   `NOTIFICATION_PREFERENCE_INVALID`) *and* ignored by the resolver, so a hand-edited row cannot silence
-  a security notice.
+  a security notice. The read path repeats the check (`channels.in_app_visible()`), so a security
+  notice stays visible even with every switch off.
+* The in-app switch is enforced in three places, and each is tested: the enqueue status
+  (`delivered` vs `suppressed`), the read path (list, unread count, read, read-all), and the worker's
+  in-app branch for rows that are still queued.
 * Urgent categories (`sla_warning`, `sla_overdue`, `escalation`, `escalation_update`, `security`) are
   never held for a digest.
 * `daily_digest` holds non-urgent email until `created_at + digest_window_seconds` (a fixed instant
@@ -208,12 +270,17 @@ python -m app.workers.operational_cycle     --once [--sla-batch-size N] [--deliv
   email delivery row at all, so email can never become an alternate route around handover/download
   authorisation.
 * **Administrative operations**: reading the organisation ledger requires `admin`/`pm`; re-queueing a
-  failed delivery requires `admin` plus a written reason (4–500 characters) and is audited.
+  failed delivery and resolving an unconfirmed (`unknown`) delivery both require `admin` plus a written
+  reason (4–500 characters) and are audited (`notification.delivery_retried`,
+  `notification.delivery_reconciled`). Neither path can turn an ordinary failure into "delivered", and
+  neither can re-send a delivery that already succeeded.
 * **No credential leakage**: credentials live only in the process environment, are never stored, never
   returned by an API and never logged. The health endpoint reports booleans and a sanitised note, not a
   host, user or password. `mask_recipient()` keeps only the domain for any diagnostics.
-* **No content leakage**: templates refuse translation content, and the attempt/ledger payloads carry
-  error *classes* only. Ordinary recipients never see the sanitised error class; managers do.
+* **No content leakage**: templates accept allowlisted structured metadata only and the worker forwards
+  no notification title/body text at all, so a confidential source/target string has no route into an
+  email even if a producer writes it into the notification. The attempt/ledger payloads carry error
+  *classes* only. Ordinary recipients never see the sanitised error class; managers do.
 
 ---
 
@@ -232,6 +299,14 @@ python -m app.workers.operational_cycle     --once [--sla-batch-size N] [--deliv
   for `suppressed` (409 — the preference was the user's decision), and for in-app rows.
 * Audit event: `notification.delivery_retried` with the reason, the previous status and the previous
   error class.
+* **Ambiguous acceptance** (`unknown`) is never auto-retried. It is resolved through
+  `POST /api/v1/notifications/operations/deliveries/{id}/resolve` with `confirm_delivered` (records that
+  the message arrived; nothing is sent) or `requeue` (returns it to the queue and records
+  `duplicate_risk_accepted: true`). Audit event: `notification.delivery_reconciled`.
+* A run that reconciles rows reports `reconciled` (returned to the queue, nothing was sent) and
+  `needs_reconciliation` (moved to `unknown`) separately in its summary and CLI line, so a run can never
+  imply a delivery that was not attempted. `GET /api/v1/notifications/operations/health` counts
+  `needs_reconciliation` next to the other states.
 
 ---
 
@@ -246,6 +321,11 @@ python -m app.workers.operational_cycle     --once [--sla-batch-size N] [--deliv
   `category`, `category_label` and `deliveries`.
 * Phase 17/18 behaviour is unchanged: the Phase 17 workflow and Phase 18 SLA suites must stay green
   (they do; see the implementation report for exact counts).
+* Two behaviour changes are deliberate and are the point of this revision: a recipient who muted in-app
+  no longer sees that category in the list/unread count (previously the switch was cosmetic), and email
+  bodies no longer include notification text (previously the notification body was forwarded as a
+  template `summary`). Both are narrower than before — no notification is lost, and the authoritative
+  `notifications` row is untouched.
 * Downgrade **fails closed**: if any delivery, attempt, preference, run or lock row exists, `0032 →
   0031` raises before dropping anything, because the ledger is the evidence of what was sent, to whom,
   when and with which attempt outcome. An operator may archive the ledger explicitly and then proceed.
@@ -262,3 +342,8 @@ python -m app.workers.operational_cycle     --once [--sla-batch-size N] [--deliv
 * No digest of *urgent* alerts; no user-suppressible security notifications.
 * No claim that SMTP works: it is "configuration-dependent" until an authorised operator configures a
   real provider and observes an accepted message in a completed run.
+* No claim of exactly-once email delivery: the contract is **at-least-once**, with an ambiguous
+  acceptance isolated in the terminal `unknown` state and never retried automatically.
+* No structured per-notification metadata channel in this release, so workflow/SLA emails identify the
+  notification by category and link rather than by project/stage name. Adding a structured, allowlisted
+  metadata field to `notifications` is the documented follow-up.

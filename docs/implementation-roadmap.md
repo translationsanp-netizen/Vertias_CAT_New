@@ -933,18 +933,34 @@ never silently drops a message.
 **Delivery is honest.** A delivery is recorded `delivered` only when the SMTP server accepted it during
 an attempt. Queueing, leasing and retrying never imply delivery. With no provider configured the worker
 **defers** rows: no attempt is consumed, nothing is marked sent, and the run summary says `deferred`.
+The contract is **at-least-once**, not exactly-once: a write-ahead `started` attempt marker is committed
+before every external send, and a claim that dies inside a send becomes terminal `unknown` — never
+retried automatically — resolved only through an audited administrator endpoint
+(`POST …/operations/deliveries/{id}/resolve`). Message-ID is traceability, not de-duplication.
+
+**Ownership before send.** A batch-wide lease is only a hint: immediately before each send the worker
+re-proves ownership with an owner-scoped compare-and-set (`WHERE status='processing' AND lease_owner=:me`)
+and sends nothing if it lost the claim. Leases are floored at `2 × SMTP timeout + margin`, and lease
+abandonment is owner-scoped, so a stale runner can neither send a stolen row nor clear a newer owner's
+lease. Expired claims are reconciled *before* claiming: no marker → back to the queue; unfinalised
+marker → `unknown`.
 
 **Email provider abstraction.** `smtp` (TLS or STARTTLS, explicit connection/operation timeouts, never
 disabling certificate validation), `dev_log`, `memory_test` (both refused in hardened environments) and
 `disabled` (fail-closed). Auth, transient, permanent-recipient, sender, TLS-unsupported and
 connection failures are classified into eight sanitised error classes. Versioned, reproducible,
-localisation-ready templates render metadata only and refuse any context carrying translation content.
+localisation-ready templates render an **allowlisted** set of structured metadata and refuse every other
+field (`ALLOWED_CONTEXT_KEYS`); no notification title or body text is forwarded at all, so a confidential
+source/target string written by a producer cannot reach an email.
 No credential, address or body is ever stored, returned or logged.
 
-**Preferences (org-safe).** Per user within an organisation, applied at *delivery time*, defaults
-in-app on / email off / immediate, per-category overrides, optional digest (urgent alerts are never
-digested), mandatory `security` notifications unsuppressable in both the API and the resolver, every
-change audited with before/after state.
+**Preferences (org-safe, and actually enforced).** Per user within an organisation, applied at *delivery
+time*, defaults in-app on / email off / immediate, per-category overrides, optional digest (urgent alerts
+are never digested), mandatory `security` notifications unsuppressable in both the API and the resolver,
+every change audited with before/after state. The in-app switch is enforced in three places: the enqueue
+records `suppressed` (never a false `delivered`), the read path filters the list / unread count / read /
+"mark all read" through the same effective-preferences resolver, and the worker re-evaluates queued
+in-app rows. Re-enabling the channel makes a notification visible again; nothing is destroyed.
 
 **Run-once workers, no scheduler.** `python -m app.workers.notification_delivery --once`,
 `python -m app.workers.sla_scheduler --once` (Phase 18) and
@@ -956,7 +972,8 @@ change to `render.yaml`.
 **API + UI.** `GET /api/v1/notifications/{catalogue,preferences,deliveries,{id}}`,
 `GET|PUT /api/v1/notifications/preferences`, and the administrative
 `GET /api/v1/notifications/operations/{deliveries,deliveries/{id}/attempts,health,topology}` plus
-`POST …/operations/deliveries/{id}/retry`. Literal paths are registered before the dynamic id segment.
+`POST …/operations/deliveries/{id}/retry` and the audited
+`POST …/operations/deliveries/{id}/resolve` (unconfirmed acceptances only). Literal paths are registered before the dynamic id segment.
 The Phase 17 `GET /api/v1/notifications` keeps its path, order, 40-row bound and existing keys, gaining
 `category`, `category_label` and per-channel `deliveries`. Frontend: a notification centre with delivery
 state, a preferences screen with locked mandatory categories, and an administrative delivery-operations
