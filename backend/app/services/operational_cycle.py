@@ -148,19 +148,26 @@ def renew_lock(
     now: datetime,
     ttl_seconds: int,
 ) -> bool:
-    """Extend a lock **this caller still owns**. Owner-fenced, conditional, single statement.
+    """Extend a lock **this caller still owns and that has not expired**. Owner-fenced, single statement.
 
     ``acquire_lock`` hands out a *leased* row, so a lock that is not renewed expires and may legitimately
     be taken by the next invocation. A holder that outlives its TTL therefore has to keep its lease alive,
-    and the only way to do that is a conditional renewal that matches on ownership:
+    and the only way to do that is a conditional renewal that matches on ownership **and** on the lease
+    still being live:
 
     * ``lock_key = :key``: it renews the exact row it holds;
     * ``owner = :owner``: it can never extend (or resurrect) a lock some later owner took;
     * ``released_at IS NULL``: a released lock is not renewed back into existence;
+    * ``expires_at > :now``: an **expired** lease is never renewable, even when the ``owner`` column still
+      matches. Expiry is what makes the lock a lease: a process paused beyond its TTL has genuinely lost
+      ownership, whether or not a challenger has already taken the row. Without this predicate a frozen
+      holder could resume and "renew" a dead lease, quietly breaking the guarantee that ownership ends
+      when the TTL does;
     * ``acquired_at <= :now``: renewal only moves the deadline *forward*, so the
       ``expires_at >= acquired_at`` check constraint can never be violated by a clock that stepped back.
 
-    Returns ``True`` only when this statement matched the row, i.e. this owner still holds the lock.
+    Returns ``True`` only when this statement matched the row, i.e. this owner still holds a live lease.
+    ``False`` means the caller has lost the lock and must stop acting under it.
     """
     deadline = now + timedelta(seconds=max(30, int(ttl_seconds)))
     result = session.execute(
@@ -170,6 +177,10 @@ def renew_lock(
             OperationalJobLock.owner == owner,
             OperationalJobLock.released_at.is_(None),
             OperationalJobLock.acquired_at <= now,
+            # A lease that has already expired is gone: renewal may extend a live lock, never resurrect a
+            # dead one. This is the predicate that makes "frozen longer than the TTL loses ownership" true
+            # instead of merely documented.
+            OperationalJobLock.expires_at > now,
         )
         .values(expires_at=deadline)
         .execution_options(synchronize_session=False)

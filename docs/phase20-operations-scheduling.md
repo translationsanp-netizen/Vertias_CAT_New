@@ -396,8 +396,10 @@ verified — so running `--dry-run` made the platform look operational while not
 
 **Correction — mode is part of the evidence.**
 
-* A dry run still takes the lock (it is read-only, so it cannot block real work) and still writes a
-  heartbeat, now explicitly `mode=dry_run`. Invocation evidence is preserved: something really did run.
+* A dry run still takes the scope gate key while it plans and still writes a heartbeat, now explicitly
+  `mode=dry_run`. Invocation evidence is preserved: something really did run. It is **non-mutating, not
+  side-effect free**: because it holds the gate, it can temporarily exclude a concurrent invocation on the
+  same scope (§12).
 * `heartbeat.verified` (and therefore `provider.verified`) is computed **only** from non-dry-run
   heartbeats. `heartbeat` also exposes `mode`, `is_dry_run`, `has_operational_tick`,
   `operational_age_seconds` and `last_operational_tick`, and `last` carries its own `mode`/`is_dry_run`.
@@ -444,19 +446,25 @@ then believe they were the scope owner, which is the situation the lock exists t
 
 The fix has three parts, and all three are needed:
 
-1. **Owner-fenced conditional renewal** — `operational_cycle.renew_lock()` is a single statement:
+1. **Owner-fenced conditional renewal on a live lease** — `operational_cycle.renew_lock()` is a single
+   statement:
 
    ```sql
    UPDATE operational_job_locks SET expires_at = :now + :ttl
     WHERE lock_key = :key AND owner = :owner
       AND released_at IS NULL AND acquired_at <= :now
+      AND expires_at > :now              -- the lease must still be live
    RETURNING *  -- rowcount == 1 means "still mine"
    ```
 
-   `owner = :owner` is the fence: an owner whose lease expired and was taken over can never extend, and
+   `owner = :owner` is the fence: an owner whose lease was taken over can never extend it, and
    `released_at IS NULL` means a released lock is never renewed back into existence. `acquired_at <= :now`
    keeps the deadline monotonic, so the `expires_at >= acquired_at` check constraint cannot be violated by
-   a clock that stepped backwards.
+   a clock that stepped backwards. **`expires_at > :now` is what makes expiry mean something**: without it
+   a process paused past its TTL could resume and renew the dead lease whenever no challenger had already
+   taken the row — resurrection of an expired lock, and ownership ending "when the TTL does" would only be
+   true by luck of scheduling. With it, an expired lease is never renewable, by anyone, ever: the owner
+   column matching is not enough.
 2. **A keeper thread for the whole tick** — `_ScopeLocks.start_keeper()` renews the whole held set every
    `clamp(ttl / 3, 5 s, 300 s)`, so a long tick keeps its scope for as long as it is alive.
 3. **A renewal immediately before every claim** — `_run_tick_body()` renews before claiming each window,
@@ -469,9 +477,16 @@ release or overwrite the later owner's row — `summary.lock_released` and `summ
 exactly which keys were released and which were lost.
 
 **What this does not claim**: renewal is a *lease extension*, not a distributed fence over the whole
-database. If a tick's process is frozen for longer than the TTL, its lease genuinely expires, another
-invocation legitimately takes the scope, and the frozen tick will discover the loss at its next renewal and
-stop. Bounded by the TTL, never unbounded.
+database. If a tick's process is frozen for longer than the TTL, its lease genuinely expires — and, because
+renewal requires a live lease, it cannot take the lease back either. Any later invocation may acquire the
+scope, and the frozen tick discovers the loss at its next renewal attempt and stops
+(`error_class=scope_lock_lost`). Bounded by the TTL, never unbounded, and never resurrectable.
+
+Expiry is checked by the database, not by the application: the predicate is part of the same conditional
+`UPDATE`, so it holds under concurrency and on both supported engines (SQLite for the fast suites,
+PostgreSQL 16 for the evidence). `_ScopeLocks` propagates a refusal as a lost scope — the key joins `lost`,
+is never renewed again, is never re-acquired by that instance, and is not released (the row belongs to
+nobody, or to a later owner, and is left alone for the next invocation to lease).
 
 ### 11.2 Global and tenant ticks: exclusion per scope, not global serialisation
 
@@ -525,10 +540,19 @@ its scope stops claiming and reports `scope_lock_lost`; global-tick-defers-tenan
 busy tenant does not serialise another.
 
 PostgreSQL 16: `renew_lock` owner fencing (renew, refusal, takeover, released-lock resurrection);
-a renewed tick lock keeps a concurrent tick out across two real connections with the clock advanced 300 s
-into a 30 s lock; global-vs-tenant deferral with an abandoned execution that the global tick must *not*
-recover; tenant refusal for a scope a global tick holds; and a true race where both invocations run at once
-and produce one row, one recovery and one abandonment event.
+a renewed tick lock keeps a concurrent tick out across two real connections, with the clock advanced in
+10 s steps across a 30 s lease (each step waited on, so the renewal is observed rather than assumed);
+global-vs-tenant deferral with an abandoned execution that the global tick must *not* recover; tenant
+refusal for a scope a global tick holds; and a true race where both invocations run at once and produce one
+row, one recovery and one abandonment event.
+
+**Expiry is never resurrectable** (§11.1) has its own evidence on both engines: an owner past its deadline is
+refused however long it waits and however empty the field is, the row is left byte-for-byte unchanged, and the
+boundary is real (one second before the deadline a renewal still succeeds). PostgreSQL 16 additionally races
+the paused owner's renewal against a challenger's acquisition at the same instant: whichever statement runs
+first, exactly one live owner remains and the dead lease is never revived. At tick level, a tick whose scope
+lease expired mid-run reports `failed`/`scope_lock_lost`, claims no further window, leaves the dead lease
+unextended and unreleased, and the next invocation acquires the scope normally.
 
 ---
 

@@ -1193,11 +1193,17 @@ class _ScopeLocks:
 
     # ── acquisition ────────────────────────────────────────────────────────
     def acquire(self, key: str, *, now: datetime) -> bool:
+        """Take a key, unless this instance has already lost it.
+
+        ``lost`` wins over ``held``: a key whose renewal was refused (expired lease, or a later owner) is gone
+        for this tick, so re-acquiring it here would resurrect exactly the ownership the refusal denied. In
+        practice ``run_tick`` stops on ``any_lost()``; this makes the class itself refuse, not just its caller.
+        """
         with self._guard:
-            if key in self._held:
-                return True
             if key in self._lost:
                 return False
+            if key in self._held:
+                return True
         with self._session_factory() as session:
             acquired = operational_cycle.acquire_lock(
                 session,
@@ -1864,7 +1870,10 @@ def run_tick(
     Order of operations, and why:
 
     1. resolve the declared provider (reporting only) and refuse to pretend when it is unknown;
-    2. take the per-scope tick lock (a second concurrent tick does nothing and says so);
+    2. take the scope lock — a *lease*, renewed for the whole tick by a keeper thread and again immediately
+       before every claim. A second concurrent tick touching the same scope does nothing and says so
+       (``skipped_locked``); an invocation that loses its lease mid-run stops claiming and reports
+       ``scope_lock_lost``;
     3. **inside that lock**, recover leases that expired. Recovery is a conditional database transition, so
        it is safe even between scopes, but it belongs inside the lock so only the tick that holds the
        scope can abandon the scope's work — and so an abandoned window is requeued before this tick plans
@@ -1875,8 +1884,12 @@ def run_tick(
     6. execute the Phase 19 cycle and record per-step truth;
     7. write the heartbeat and exit.
 
-    ``dry_run`` still takes the lock (it is read-only, so it cannot block anyone) and still writes a
-    heartbeat marked ``mode=dry_run`` — but that heartbeat never makes the worker look healthy.
+    ``dry_run`` performs no recovery, claims nothing, writes no execution event and runs no cycle: it reports
+    the plan it *would* execute and writes a heartbeat marked ``mode=dry_run``, which never makes the worker
+    look healthy. It **does** take the scope gate key while it plans (so the plan it reports is one coherent
+    snapshot), which means a dry run can temporarily exclude a concurrent invocation on the same scope: a
+    global tick may legitimately answer ``skipped_locked`` because a dry run is in flight. Dry runs are
+    non-mutating, not side-effect free. See ADR §12 and the runbook.
     """
     owner = worker_id or f"scheduler-{uuid.uuid4().hex[:12]}"
     started = ensure_utc(now_fn()) or utcnow()

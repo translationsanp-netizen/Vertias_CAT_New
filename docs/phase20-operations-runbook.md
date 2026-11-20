@@ -353,16 +353,23 @@ whole run, plus immediately before every claim. You will see these fields in a t
 | --- | --- |
 | `lock_key` | The scope this tick tried to hold (`scheduler:all` for a global tick, `scheduler:<org>` for a tenant tick) |
 | `lock_ttl_seconds` / `lock_renewal_seconds` | `operations_scheduler_lock_seconds` and how often it is renewed |
-| `tick_lock_renewals` | How many successful renewals. `> 0` on a long tick is normal and healthy |
-| `tick_lock_lost` | Keys ownership moved away from. **Non-empty = this tick was superseded** |
+| `tick_lock_renewals` | How many successful renewals (counted per key). `> 0` on a long tick is normal and healthy |
+| `tick_lock_lost` | Keys this tick no longer holds — because a later owner took them, or because its own lease expired. **Non-empty = this tick was superseded or stalled** |
 | `lock_released` | Whether *this* tick released the key. `false` after a loss is correct — it must not touch the new owner's row |
 | `scopes_deferred` | (global ticks) organisations a tenant tick was working; deliberately left untouched |
 | `scope_lost` / `error_class=scope_lock_lost` | The tick stopped claiming mid-run. Its completed windows are real; the rest belong to the new owner |
 
-If you see `scope_lock_lost`, the tick did not fail because of bad data: something else took the scope (a
-stale lock expired while the process was stalled, or a lock was taken out of band). Check
-`tick_lock_renewals` and `tick_lock_lost`, confirm the newer invocation finished the scope, and only then
-investigate the windows that were left over.
+If you see `scope_lock_lost`, the tick did not fail because of bad data: it lost its scope. Two causes, and
+both are now detected rather than papered over:
+
+* another invocation took the scope (a lock expired while this process was stalled, or was taken out of
+  band);
+* this tick's own lease expired while it was stalled, and — importantly — it **cannot renew it back**: an
+  expired lease is never renewable, even by the owner whose name is still in the row. Expiry ends ownership.
+
+Check `tick_lock_renewals` and `tick_lock_lost`, confirm the newer invocation finished the scope, and only
+then investigate the windows that were left over. An expired lease left behind by a stalled tick is *not*
+released by that tick: the next invocation leases it normally, so no cleanup is needed.
 
 `scopes_deferred` on a global tick is **not** an error: it means a tenant tick held that organisation, which
 is the intended division of labour. The organisation's windows are handled by whoever holds its lock.
