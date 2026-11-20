@@ -251,6 +251,9 @@ def upgrade() -> None:
         sa.Column("retried", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("failed", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("skipped", sa.Integer(), nullable=False, server_default="0"),
+        # Deliveries whose acceptance reply was lost during the run: neither delivered nor failed, and
+        # never retried automatically. Counted explicitly so a run summary stays complete.
+        sa.Column("unconfirmed", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("error_class", sa.String(120), nullable=False, server_default=""),
         sa.Column("started_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("finished_at", sa.DateTime(timezone=True), nullable=True),

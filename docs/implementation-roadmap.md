@@ -942,8 +942,15 @@ retried automatically — resolved only through an audited administrator endpoin
 re-proves ownership with an owner-scoped compare-and-set (`WHERE status='processing' AND lease_owner=:me`)
 and sends nothing if it lost the claim. Leases are floored at `2 × SMTP timeout + margin`, and lease
 abandonment is owner-scoped, so a stale runner can neither send a stolen row nor clear a newer owner's
-lease. Expired claims are reconciled *before* claiming: no marker → back to the queue; unfinalised
-marker → `unknown`.
+lease. Every claim, renewal, attempt and transition reads the clock afresh, so a long batch never renews
+a lease to an already-expired instant. Expired claims are reconciled *before* claiming: no marker → back
+to the queue; unfinalised marker → `unknown`.
+
+**Ambiguity is detected at the protocol level.** The SMTP transport drives `MAIL`/`RCPT`/`DATA`/body/
+final-reply itself and classifies a reply-less failure by the phase reached: before the body is offered
+it is retryable, but a break after the server answered `354` (while transmitting, or while awaiting the
+accepting `250`) is `ambiguous` → terminal `unknown`, never retried. Only ambiguous sends can produce a
+duplicate, and only by an explicit audited operator decision.
 
 **Email provider abstraction.** `smtp` (TLS or STARTTLS, explicit connection/operation timeouts, never
 disabling certificate validation), `dev_log`, `memory_test` (both refused in hardened environments) and

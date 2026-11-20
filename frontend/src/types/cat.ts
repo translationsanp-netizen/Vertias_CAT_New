@@ -569,6 +569,8 @@ export interface NotificationDeliveryHealthResponse {
     retried: number;
     failed: number;
     skipped: number;
+    /** Deliveries whose acceptance reply was lost in that run: neither delivered nor failed. */
+    unconfirmed?: number;
     error_class: string;
     started_at: string | null;
     finished_at: string | null;

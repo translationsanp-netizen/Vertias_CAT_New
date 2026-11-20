@@ -7,7 +7,11 @@
 **Migration:** `0032_notification_delivery`, additive, downgrade fail-closed.
 **State:** pull request **open — not merged, not deployed**.
 
-**Revision 2 (this document).** An independent technical review of revision 1 (`5ccd01c`) raised four
+**Revision 3 (this document).** A second review of revision 2 (`c8b9b87`) found two further P1 defects —
+a stale batch timestamp (P1-E) and an ambiguous SMTP disconnect classified as retryable (P1-F). Both were
+real, both are fixed and pinned by tests that were verified to fail on the pre-fix behaviour (§5.0b).
+
+**Revision 2.** An independent technical review of revision 1 (`5ccd01c`) raised four
 P1 blockers, all of which were reproduced and fixed here; §5.0 records them and §3 lists the new tests.
 Nothing in revision 1 was merged or deployed in between, and the migration was still unreleased, so the
 two new enum values (`unknown` status, `started`/`unknown` attempt outcomes) are folded into `0032`
@@ -133,10 +137,10 @@ entry in [`implementation-roadmap.md`](implementation-roadmap.md).
 | 13 | Admin retry authorised + audited | `test_administrative_retry_is_authorized_audited_and_refuses_delivered` |
 | 14 | Successful delivery not re-sendable | `test_successful_delivery_is_never_sent_twice`, plus the 409 in 13 |
 | 15 | Interruption/restart correctness | `test_interrupted_run_leaves_work_recoverable` |
-| 16 | Phase 17/18 stay green | full-suite run below (2167 passed, 1 pre-existing clock-dependent Phase 18 failure, 1 skipped) |
+| 16 | Phase 17/18 stay green | full-suite run below (2186 passed, 1 pre-existing time-of-day-dependent Phase 18 failure, 1 skipped) |
 
-The four review blockers are covered by `tests/integration/test_phase19_delivery_review_fixes.py` (20
-cases) plus the PG16 case `test_pg16_lease_ownership_and_unconfirmed_acceptance`:
+The four revision-2 review blockers are covered by `tests/integration/test_phase19_delivery_review_fixes.py`
+(20 of its 26 cases) plus the PG16 case `test_pg16_lease_ownership_and_unconfirmed_acceptance`:
 
 | Blocker | Pinned by |
 | --- | --- |
@@ -144,6 +148,17 @@ cases) plus the PG16 case `test_pg16_lease_ownership_and_unconfirmed_acceptance`
 | Batch lease expiry / stale abandonment | `test_stale_worker_never_sends_a_row_another_runner_owns` (loads the row, steals it in another session, then attempts the send), `test_lease_renewal_is_owner_scoped`, `test_abandoning_a_lease_is_owner_scoped`, `test_expired_claim_without_send_evidence_returns_to_the_queue`, `test_expired_claim_with_a_write_ahead_marker_is_never_resent`, `test_effective_lease_outlives_the_transport_timeout`, PG16 `test_pg16_lease_ownership_and_unconfirmed_acceptance` |
 | No exactly-once claim | `test_confirm_delivered_resolution_is_audited_and_sends_nothing`, `test_requeue_resolution_records_the_duplicate_risk_and_can_resend`, `test_resolution_requires_admin_a_reason_and_an_unconfirmed_delivery`, `test_operations_health_surfaces_unconfirmed_deliveries`, `test_expired_claim_with_a_write_ahead_marker_is_never_resent` |
 | Template guard bypass via `body` | `test_generic_email_never_carries_notification_text`, `test_security_email_never_carries_notification_text`, `test_template_guard_refuses_a_value_carrying_key_and_unknown_fields`, `test_worker_forwards_no_free_text_into_the_template_context`, unit `test_digest_item_refuses_notification_text` |
+
+Revision 3 adds the two review findings of that round:
+
+| Blocker | Pinned by |
+| --- | --- |
+| P1-E stale batch timestamp | `test_slow_batch_renews_each_lease_against_a_current_clock`, `test_lease_renewed_during_a_run_outlives_the_renewal_moment`, `test_run_row_keeps_the_real_start_time` |
+| P1-F ambiguous SMTP disconnect | unit `test_lost_acceptance_reply_is_ambiguous_never_retryable`, `test_explicit_reply_after_the_body_is_not_ambiguous`, `test_body_encoding_is_crlf_and_dot_stuffed`; integration `test_lost_acceptance_reply_ends_in_unknown_and_is_never_resent`, `test_ambiguous_digest_marks_every_member_unconfirmed`, `test_ambiguous_is_not_counted_as_delivered_or_failed` |
+
+Both were verified the hard way: the P1-E tests fail when a single cached timestamp is reinstated, and
+the P1-F tests fail when the ambiguity branch is disabled — i.e. they are regression tests, not
+descriptions.
 
 Extra coverage beyond the minimum: route-ordering regression, catalogue/defaults self-description,
 preferences round-trip and "cannot write another user's preferences", invocation honesty, CLI refusal of
@@ -163,16 +178,35 @@ Every command below was run in this workspace against this branch. Nothing is in
 
 ```
 PYTHONPATH=backend:sidecar:ocr_worker backend/.venv/bin/python -m pytest backend/tests -o addopts="" -q
-1 failed, 2167 passed, 1 skipped, 3 warnings in 626.99s (0:10:26)
+1 failed, 2186 passed, 1 skipped, 3 warnings in 472.14s (0:07:52)
 FAILED backend/tests/integration/test_phase18_sla_automation.py::
        test_recalculation_requires_admin_and_records_before_and_after
 ```
 
-**The one failure is pre-existing, unrelated and clock-dependent — not caused by this phase.** That
-Phase 18 test narrows a business calendar from 09:00–17:00 to 09:00–10:00 and asserts a 60-minute SLA
-deadline moves. When the suite runs *before 09:00 UTC* both calendars start at 09:00 and both produce
-`10:00`, so the assertion cannot hold. Reproduced on the untouched revision-1 head in a throwaway
-worktree to prove it is not a regression:
+**The one failure is pre-existing, unrelated and time-of-day dependent — not caused by this phase.**
+That Phase 18 test narrows a business calendar from 09:00–17:00 to 09:00–10:00 and asserts a 60-minute
+SLA deadline moves. When the stage begins *before 09:00 UTC* on a weekday, both calendars start
+consuming at the window start of 09:00 and both finish 60 minutes later at `10:00`, so the assertion
+cannot hold. The failure text is exactly that identity:
+
+```
+E  AssertionError: assert '2026-11-20T10:00:00+00:00' != '2026-11-20T10:00:00+00:00'
+```
+
+The mechanism is business-time arithmetic, not anything this phase changed. Driving the pure business
+calendar function directly (no application state) reproduces it and shows the engine is correct when the
+budget actually exceeds the narrowed window:
+
+```
+start = Fri 2026-11-20 07:20 UTC (before the 09:00 window), UTC Mon–Fri calendars
+wide 09:00-17:00   budget=60 -> 2026-11-20 10:00   budget=90 -> 2026-11-20 10:30
+narrow 09:00-10:00 budget=60 -> 2026-11-20 10:00   budget=90 -> 2026-11-23 09:30
+```
+
+A 60-minute budget in a 60-minute window is an exact fit in both calendars; a 90-minute budget rolls
+correctly into the next working day. The test's chosen numbers, not the recalculation logic, are what
+fail. Reproduced on the untouched revision-1 head in a throwaway worktree to prove it is not a
+regression:
 
 ```
 git worktree add /tmp/base19 5ccd01c && cd /tmp/base19
@@ -193,16 +227,19 @@ The single skip is the pre-existing Phase 18 PostgreSQL-only case that skips its
 ```
 PYTHONPATH=backend backend/.venv/bin/python -m pytest backend/tests/postgres -o addopts="" -q \
   --junitxml=/tmp/pg19/pg16.xml
-35 passed, 2 warnings in 57.68s
+36 passed, 2 warnings in 43.36s
 
 backend/.venv/bin/python scripts/verify_pg16_migrations.py /tmp/pg19/pg16.xml
-PostgreSQL 16 suite: tests=35 failed=0 skipped=0
+PostgreSQL 16 suite: tests=36 failed=0 skipped=0
 0020_sdlxliff_format … 0032_notification_delivery migration evidence (…): present, executed and passing.
 ```
 
-Six of the 35 are Phase 19 cases (`test_postgresql16_notification_delivery.py`), including the new
+Seven of the 36 are Phase 19 cases (`test_postgresql16_notification_delivery.py`), including
 `test_pg16_lease_ownership_and_unconfirmed_acceptance` (owner-scoped renewal, write-ahead marker,
-reconciliation to `unknown`, no re-claim, and the extended CHECK still rejecting invented values).
+reconciliation to `unknown`, no re-claim, and the extended CHECK still rejecting invented values) and
+`test_pg16_unconfirmed_run_counter_is_stored`, which proves `notification_delivery_runs.unconfirmed` is
+`NOT NULL` with a server default on a real server, so a writer that does not know the column cannot
+produce a run row that under-reports ambiguous sends.
 
 ### 4.3 SQLite migration chain
 
@@ -217,7 +254,7 @@ PYTHONPATH=backend PATH="$PWD/backend/.venv/bin:$PATH" bash scripts/verify_migra
 ./node_modules/.bin/tsc --noEmit                                  → exit 0, no output
 ./node_modules/.bin/vitest run                                     → Test Files 19 passed | 1 skipped (20)
                                                                      Tests 129 passed | 3 skipped (132)
-npm run build                                                      → ✓ built in 5.23s
+npm run build                                                      → ✓ built in 2.95s (two consecutive clean builds)
                                                                      dist/assets/index-TPPwcBzl.js  771.52 kB │ gzip: 193.02 kB
                                                                      dist/assets/index-CWLuHa_z.css   25.00 kB │ gzip:   5.43 kB
 ```
@@ -229,7 +266,9 @@ python -m app.workers.notification_delivery                      → exit 2 ("ru
 python -m app.workers.operational_cycle --once --json            → exit 0, ordering ["sla_evaluation","notification_delivery"],
                                                                    lock_acquired true, lock_released true
 python -m app.workers.notification_delivery --once               → exit 0, status=succeeded, transport=dev_log,
-                                                                   claimed=0 … reconciled=0 needs_reconciliation=0
+                                                                   claimed=0 delivered=0 suppressed=0 deferred=0
+                                                                   retried=0 failed=0 skipped=0 unconfirmed=0
+                                                                   reconciled=0 needs_reconciliation=0 organisations=0
 ```
 
 `email_configured=True` here only because the smoke run sets `TMU_CAT_EMAIL_BACKEND=dev_log` in a
@@ -241,10 +280,10 @@ attempt.
 
 | Suite | Cases |
 | --- | --- |
-| `tests/unit/test_phase19_notification_domain.py` | 39 |
+| `tests/unit/test_phase19_notification_domain.py` | 51 |
 | `tests/integration/test_phase19_notification_delivery.py` | 35 |
-| `tests/integration/test_phase19_delivery_review_fixes.py` | 20 |
-| `tests/postgres/test_postgresql16_notification_delivery.py` | 6 |
+| `tests/integration/test_phase19_delivery_review_fixes.py` | 26 |
+| `tests/postgres/test_postgresql16_notification_delivery.py` | 7 |
 | `src/test/phase19_notification_delivery_ui.test.tsx` | 17 |
 
 ---
@@ -297,6 +336,48 @@ unknown fields are refused. `_template_context()` no longer reads `notifications
 `notifications.body` at all, and digest items carry a category label only. Templates that used to print
 "a project"/"a workflow stage" now omit those clauses when no structured name is supplied, so the email
 stays truthful; detail is behind the authenticated link.
+
+## 5.0b Review blockers found after revision 2
+
+**P1-E — the worker reused its own start timestamp for every delivery.** `run_once()` read
+`now = now_fn()` once and passed that value to every `process_delivery()`, which forwarded it to
+`begin_send_attempt()` → `renew_claim()`. A long batch therefore renewed a lease to `run_start + ttl`:
+a value that could already be in the past, leaving the row immediately claimable by another runner even
+though the first runner was mid-send. The renewal *mechanism* from revision 2 was right; its clock was
+stale.
+*Fix:* `run_once()` has a `clock()` helper and takes a **fresh reading per reconcile pass, per claim, per
+delivery, and on abandonment**, keeping the run-start value only for `started_at`/duration. Tests:
+`test_slow_batch_renews_each_lease_against_a_current_clock` (reads the lease from a separate session at
+the instant of each send and requires it to be live at the run's *current* reading),
+`test_lease_renewed_during_a_run_outlives_the_renewal_moment`,
+`test_run_row_keeps_the_real_start_time`. All three fail when a single cached timestamp is reinstated.
+
+**P1-F — `SMTPServerDisconnected` was classified as retryable.** `smtplib` raises it both before a
+message is sent and after the server has taken the message but its final `250` was lost. Treating the
+second case as retryable re-sends a message that probably already arrived.
+*Fix:* the transport now drives the SMTP conversation explicitly (`MAIL`, `RCPT`, `DATA`, body, final
+reply) and classifies a reply-less failure by the phase it had reached. Failures before the body is
+offered stay retryable; **explicit** replies are still classified by SMTP code; a break while
+transmitting the body or awaiting the final reply is `OUTCOME_AMBIGUOUS`
+(`smtp_acceptance_unconfirmed`), which the worker turns into terminal `unknown` — never retried — and
+counts as `unconfirmed` in the run summary (`notification_delivery_runs.unconfirmed`). The transport also
+encodes the body itself (CRLF, dot-stuffing, terminating `.`) because it no longer uses
+`smtplib`'s send path. Tests: unit
+`test_lost_acceptance_reply_is_ambiguous_never_retryable` (disconnect/timeout/reset at body **and** at
+final reply), `test_explicit_reply_after_the_body_is_not_ambiguous`,
+`test_body_encoding_is_crlf_and_dot_stuffed`, and integration
+`test_lost_acceptance_reply_ends_in_unknown_and_is_never_resent`,
+`test_ambiguous_digest_marks_every_member_unconfirmed`,
+`test_ambiguous_is_not_counted_as_delivered_or_failed`.
+
+**Both fixes were proved by deliberately reintroducing the defect.** With the pre-fix behaviour restored
+in a scratch edit, the pinning tests fail; with it reverted they pass, and no probe text survives in the
+committed tree (`grep -c PROBE` = 0):
+
+| Reintroduced defect | Result |
+| --- | --- |
+| Freeze the run clock again (one reading reused for every claim, renewal and transition) | 3 P1-E cases fail: `test_slow_batch_renews_each_lease_against_a_current_clock`, `test_lease_renewed_during_a_run_outlives_the_renewal_moment`, `test_run_row_keeps_the_real_start_time` |
+| Classify by exception type only (`SMTPServerDisconnected` always retryable) | 10 P1-F unit cases fail across body-phase and final-reply-phase disconnects, timeouts and resets |
 
 ## 5. Defects found and fixed during implementation
 

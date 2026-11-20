@@ -39,12 +39,14 @@ from app.db.models import (
     NotificationPreference,
     Organisation,
     User,
+    ensure_utc,
 )
 from app.domain import notification_channels as channels
 from app.domain import notification_templates as templates
 from app.main import create_app
 from app.security.auth import hash_password
 from app.services import notification_worker
+from app.services import email_transport as transport_module
 from app.services.email_transport import (
     CapturedEmail,
     InMemoryEmailTransport,
@@ -868,3 +870,259 @@ def test_worker_forwards_no_free_text_into_the_template_context() -> None:
     assert CONFIDENTIAL_TARGET not in rendered.text_body
     assert CONFIDENTIAL_SOURCE not in rendered.text_body
     assert CONFIDENTIAL_SOURCE not in rendered.subject
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# P1-E — a run must not reuse its own start timestamp for later deliveries
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def _enable_email_for(env: dict[str, Any], headers: dict[str, str]) -> None:
+    res = env["client"].put(
+        "/api/v1/notifications/preferences", headers=headers, json={"email_enabled": True}
+    )
+    assert res.status_code == 200, res.text
+
+
+class _LeaseObservingTransport(InMemoryEmailTransport):
+    """Capture transport that records the *lease still held* at the moment of each send.
+
+    This is how P1-E is observed rather than inferred: the renewal that guards a send is committed
+    before the transport is called, so a separate session can read it and compare it with the clock the
+    run is using right now.
+    """
+
+    observations: list[dict[str, Any]] = []
+
+    def __init__(self, engine: Any, clock: Any, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._engine = engine
+        self._clock = clock
+        self.observations = []
+        #: How much simulated time each slow send consumes. Advanced *after* the send, so every reading
+        #: taken during one delivery is consistent with that delivery's own renewal.
+        self.advance: Any = None
+
+    def send(self, message: Any) -> Any:
+        moment = self._clock()
+        # The Message-ID is derived from the delivery id (``<delivery-id@domain>``).
+        delivery_id = message.idempotency_key.strip().strip("<>").split("@", 1)[0]
+        with Session(self._engine) as session:
+            row = session.get(NotificationDelivery, delivery_id)
+            if row is not None:
+                self.observations.append(
+                    {
+                        "at": moment,
+                        "lease_expires_at": ensure_utc(row.lease_expires_at),
+                        "lease_owner": row.lease_owner,
+                        "status": row.status,
+                    }
+                )
+        result = super().send(message)
+        if self.advance is not None:
+            self.advance()
+        return result
+
+
+def test_slow_batch_renews_each_lease_against_a_current_clock(env: dict[str, Any]) -> None:
+    """The reviewer's P1-E, reproduced directly.
+
+    The run used to capture ``now`` once and reuse it for every delivery, so a later item renewed its
+    lease to ``run_start + ttl`` — a timestamp that was already in the past by the time the send
+    happened, which lets a second runner claim a row that is being transmitted. The clock here advances
+    10 minutes per reading (a slow batch), and every lease observed *during* a send must still be in the
+    future relative to the reading the run is using at that moment.
+    """
+    _enable_email_for(env, env["reviewer"])
+    fixed_start = _now()
+    simulated = {"offset": timedelta(0), "sends": 0}
+
+    def advancing_clock() -> datetime:
+        # Reading the clock does not move it: only a completed (slow) send does. That keeps the
+        # comparison "is this lease still live at the instant of the send?" meaningful.
+        return fixed_start + simulated["offset"]
+
+    def slow_send() -> None:
+        simulated["sends"] += 1
+        simulated["offset"] += timedelta(minutes=10)
+
+    notification_ids = [
+        _emit(env, recipient_email="reviewer@tmu.local", category="workflow_assignment")
+        for _ in range(3)
+    ]
+
+    transport = _LeaseObservingTransport(env["engine"], advancing_clock, send_delay_seconds=0.02)
+    transport.advance = slow_send
+    summary = notification_worker.run_once(
+        env["session_factory"],
+        env["settings"],
+        transport=transport,
+        organisation_id=env["org_id"],
+        now_fn=advancing_clock,
+    ).as_dict()
+    assert summary["claimed"] >= 3
+    assert simulated["sends"] >= 3, "the clock must advance during the run for this to mean anything"
+    assert len(transport.observations) >= 3, "the transport was never called"
+
+    for observation in transport.observations:
+        expiry = observation["lease_expires_at"]
+        assert expiry is not None, "a send must happen while the row is still leased"
+        # The lease is live at the instant of the send: this fails if the run reused its start time.
+        assert expiry > observation["at"], (expiry, observation["at"])
+        assert observation["lease_owner"] is not None
+
+    for notification_id in notification_ids:
+        row = _delivery(env, notification_id, channels.CHANNEL_EMAIL)
+        assert row.lease_owner is None and row.lease_expires_at is None
+
+
+def test_lease_renewed_during_a_run_outlives_the_renewal_moment(env: dict[str, Any]) -> None:
+    """A renewal must be ``renewal_time + ttl``, never ``run_start + ttl``."""
+    _enable_email_for(env, env["reviewer"])
+    run_start = _now()
+
+    def slow_clock() -> datetime:
+        # First reading is the run start; every later reading is much later.
+        slow_clock.calls += 1  # type: ignore[attr-defined]
+        return run_start + (
+            timedelta(0) if slow_clock.calls == 1 else timedelta(minutes=9) * slow_clock.calls  # type: ignore[attr-defined]
+        )
+
+    slow_clock.calls = 0  # type: ignore[attr-defined]
+    notification_id = _emit(env, recipient_email="reviewer@tmu.local", category="workflow_assignment")
+    transport = _capture(env)
+    notification_worker.run_once(
+        env["session_factory"],
+        env["settings"],
+        transport=transport,
+        organisation_id=env["org_id"],
+        now_fn=slow_clock,
+    )
+    row = _delivery(env, notification_id, channels.CHANNEL_EMAIL)
+    assert row.status == channels.STATUS_DELIVERED
+    assert row.lease_expires_at is None
+    attempt = _attempts(env, row.id)[-1]
+    assert ensure_utc(attempt.started_at) > run_start + timedelta(minutes=1)
+
+
+def test_run_row_keeps_the_real_start_time(env: dict[str, Any]) -> None:
+    """A fresh clock per delivery must not corrupt the run's own ``started_at``."""
+    from app.db.models import NotificationDeliveryRun
+
+    start = _now()
+    readings = {"n": 0}
+
+    def clock() -> datetime:
+        # First reading is the true start; every later reading is five minutes on.
+        readings["n"] += 1
+        return start if readings["n"] == 1 else start + timedelta(minutes=5)
+
+    summary = notification_worker.run_once(
+        env["session_factory"],
+        env["settings"],
+        transport=_capture(env),
+        organisation_id=env["org_id"],
+        now_fn=clock,
+    )
+    with Session(env["engine"]) as session:
+        run = session.get(NotificationDeliveryRun, summary.run_id)
+        assert run is not None
+        # started_at comes from the first reading; finished_at from the last.
+        assert ensure_utc(run.started_at) == start
+        assert run.finished_at is not None
+        assert ensure_utc(run.finished_at) >= start + timedelta(minutes=5)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# P1-F — a lost acceptance reply is ambiguous, never retried
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def test_lost_acceptance_reply_ends_in_unknown_and_is_never_resent(env: dict[str, Any]) -> None:
+    """The reviewer's P1-F, end to end through the worker.
+
+    The transport reports ``ambiguous`` (the server took the message, its final reply was lost). The
+    delivery must become terminal ``unknown`` — not ``retryable_failed`` — so no later run re-sends a
+    message that probably already arrived.
+    """
+    _enable_email_for(env, env["reviewer"])
+    notification_id = _emit(env, recipient_email="reviewer@tmu.local", category="workflow_assignment")
+    transport = _capture(
+        env, failures=[(transport_module.OUTCOME_AMBIGUOUS, "smtp_acceptance_unconfirmed")]
+    )
+
+    summary = _run_delivery(env, transport)
+    assert summary["unconfirmed"] >= 1
+    assert summary["needs_reconciliation"] >= 1
+    assert summary["retried"] == 0
+
+    row = _delivery(env, notification_id, channels.CHANNEL_EMAIL)
+    assert row.status == channels.STATUS_UNKNOWN
+    assert row.lease_owner is None
+    assert _attempts(env, row.id)[-1].outcome == channels.OUTCOME_UNKNOWN
+
+    # A retry must not happen automatically: two further runs send nothing for this delivery.
+    for _ in range(2):
+        again = _capture(env)
+        _run_delivery(env, again, now=_now() + timedelta(hours=2))
+        assert [m for m in again.sent if row.id in m.idempotency_key] == []
+    assert _reload(env, row.id).status == channels.STATUS_UNKNOWN
+
+    # Only an audited operator decision can move it.
+    unresolved = env["client"].post(
+        f"/api/v1/notifications/operations/deliveries/{row.id}/retry",
+        headers=env["admin"],
+        json={"reason": "Automatic retry attempted by mistake"},
+    )
+    assert unresolved.status_code == 409, unresolved.text
+
+
+def test_ambiguous_digest_marks_every_member_unconfirmed(env: dict[str, Any]) -> None:
+    """A digest is one send, so one lost reply leaves every covered delivery unconfirmed."""
+    headers = env["reviewer"]
+    res = env["client"].put(
+        "/api/v1/notifications/preferences",
+        headers=headers,
+        json={
+            "email_enabled": True,
+            "email_frequency": "daily_digest",
+            "digest_window_seconds": 3600,
+            "category_overrides": {"workflow_assignment": {"email": True}},
+        },
+    )
+    assert res.status_code == 200, res.text
+    first = _emit(env, recipient_email="reviewer@tmu.local", category="workflow_assignment")
+    second = _emit(env, recipient_email="reviewer@tmu.local", category="workflow_reassignment")
+    now = _now()
+    transport = _capture(
+        env, failures=[(transport_module.OUTCOME_AMBIGUOUS, "smtp_acceptance_unconfirmed")]
+    )
+    # Past the 3600 s digest window, so the held rows are released and sent as one digest.
+    _run_delivery(env, transport, now=now + timedelta(seconds=3900))
+    for notification_id in (first, second):
+        row = _delivery(env, notification_id, channels.CHANNEL_EMAIL)
+        assert row.status == channels.STATUS_UNKNOWN, row.status
+        assert _attempts(env, row.id)[-1].outcome == channels.OUTCOME_UNKNOWN
+
+
+def test_ambiguous_is_not_counted_as_delivered_or_failed(env: dict[str, Any]) -> None:
+    _enable_email_for(env, env["reviewer"])
+    _emit(env, recipient_email="reviewer@tmu.local", category="workflow_assignment")
+    transport = _capture(
+        env, failures=[(transport_module.OUTCOME_AMBIGUOUS, "smtp_acceptance_unconfirmed")]
+    )
+    summary = _run_delivery(env, transport)
+    # The arithmetic claim still holds, and "unconfirmed" is its own bucket.
+    assert (
+        summary["delivered"]
+        + summary["suppressed"]
+        + summary["deferred"]
+        + summary["retried"]
+        + summary["failed"]
+        + summary["skipped"]
+        + summary["unconfirmed"]
+        == summary["claimed"]
+    )
+    health = env["client"].get("/api/v1/notifications/operations/health", headers=env["admin"])
+    assert health.status_code == 200, health.text
+    assert health.json()["counts"]["needs_reconciliation"] >= 1

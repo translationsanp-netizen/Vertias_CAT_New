@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import smtplib
+from email.message import EmailMessage
 import ssl
 
 import pytest
@@ -368,14 +369,23 @@ def _smtp_settings(**overrides: object) -> Settings:
 
 
 class _FakeSmtp:
-    """Minimal scripted SMTP stub: records calls, raises on demand."""
+    """Scripted SMTP stub that models the real conversation, including *where* it breaks.
 
-    def __init__(self, *, exc: BaseException | None = None, fail_on: str = "send") -> None:
+    ``fail_on`` names the step that raises ``exc``: ``ehlo``/``starttls``/``login``/``mail``/``rcpt``/
+    ``data`` (before the body is offered) or ``body``/``final_reply`` (after the server accepted
+    responsibility with ``354``). That distinction is the whole point of the classification: a break
+    before ``354`` means nothing was sent; a break after it may mean the message was accepted.
+    """
+
+    def __init__(self, *, exc: BaseException | None = None, fail_on: str = "body") -> None:
         self.exc = exc
         self.fail_on = fail_on
         self.sent: list[object] = []
         self.logged_in = False
         self.starttls_used = False
+        self.conversation: list[str] = []
+        self.sender = ""
+        self.recipients: list[str] = []
 
     def __enter__(self) -> "_FakeSmtp":
         return self
@@ -383,22 +393,60 @@ class _FakeSmtp:
     def __exit__(self, *exc_info: object) -> bool:
         return False
 
+    def _maybe_fail(self, step: str) -> None:
+        if self.fail_on == step and self.exc is not None:
+            raise self.exc
+
     def ehlo(self) -> None:
-        return None
+        self.conversation.append("ehlo")
+        self._maybe_fail("ehlo")
 
     def starttls(self, *, context: ssl.SSLContext) -> None:
         assert isinstance(context, ssl.SSLContext)
         self.starttls_used = True
+        self._maybe_fail("starttls")
 
     def login(self, username: str, password: str) -> None:
         self.logged_in = True
-        if self.fail_on == "login" and self.exc is not None:
-            raise self.exc
+        self._maybe_fail("login")
 
-    def send_message(self, message: object) -> None:
-        if self.fail_on == "send" and self.exc is not None:
-            raise self.exc
-        self.sent.append(message)
+    # ``smtplib.SMTP`` API used by the transport.
+    def mail(self, sender: str) -> tuple[int, bytes]:
+        self.conversation.append("mail")
+        self._maybe_fail("mail")
+        self.sender = sender
+        return 250, b"OK"
+
+    def rcpt(self, recipient: object) -> tuple[int, bytes]:
+        self.conversation.append("rcpt")
+        self._maybe_fail("rcpt")
+        if isinstance(recipient, (list, tuple)):
+            self.recipients = [str(item) for item in recipient]
+        else:
+            self.recipients = [str(recipient)]
+        return 250, b"OK"
+
+    def docmd(self, cmd: str) -> tuple[int, bytes]:
+        self.conversation.append(cmd.lower())
+        if cmd.lower() == "data":
+            self._maybe_fail("data")
+            return 354, b"Start mail input"
+        return 250, b"OK"
+
+    def send(self, payload: bytes) -> None:
+        """Transmit the body. A failure here happens *after* the server answered ``354``."""
+        self.conversation.append("body")
+        self._maybe_fail("body")
+        self.sent.append(payload)
+
+    def getreply(self) -> tuple[int, bytes]:
+        """The reply that carries the acceptance.
+
+        When this raises, the message may already have been accepted: that is the ambiguous case.
+        """
+        self.conversation.append("final_reply")
+        self._maybe_fail("final_reply")
+        return 250, b"OK queued"
 
 
 def _message() -> EmailMessageData:
@@ -411,9 +459,26 @@ def _message() -> EmailMessageData:
     )
 
 
-def _transport_with(exc: BaseException | None, *, fail_on: str = "send") -> tuple[SmtpEmailTransport, _FakeSmtp]:
+def _build_message_with_body(body: str) -> EmailMessage:
+    message = EmailMessage()
+    message["Subject"] = "Subject"
+    message["From"] = "no-reply@example.org"
+    message["To"] = "translator@tmu.example.org"
+    message.set_content(body)
+    return message
+
+
+def _transport_with(
+    exc: BaseException | None, *, fail_on: str = "body"
+) -> tuple[SmtpEmailTransport, _FakeSmtp]:
     fake = _FakeSmtp(exc=exc, fail_on=fail_on)
-    settings = _smtp_settings()
+    # A login failure can only be exercised on a connection that actually authenticates.
+    overrides = (
+        {"email_smtp_username": "operator@example.org", "email_smtp_password": "irrelevant-secret"}
+        if fail_on == "login"
+        else {}
+    )
+    settings = _smtp_settings(**overrides)
     return SmtpEmailTransport(settings, smtp_factory=lambda *a, **k: fake), fake
 
 
@@ -422,29 +487,44 @@ def test_smtp_acceptance_is_the_only_accepted_outcome() -> None:
     result = sender.send(_message())
     assert result.outcome == transport.OUTCOME_ACCEPTED
     assert result.accepted is True
+    assert result.ambiguous is False
     assert len(fake.sent) == 1
     assert fake.starttls_used is True
-    # The logical delivery key is reused as the Message-ID so a retry is recognisable.
-    assert "<delivery-1@cat.example.org>" in str(fake.sent[0]["Message-ID"])
+    # The message went out as a real SMTP conversation, in order, ending in the acceptance reply.
+    # (STARTTLS re-issues EHLO, so the envelope steps are what the assertion pins.)
+    assert [step for step in fake.conversation if step != "ehlo"] == [
+        "mail",
+        "rcpt",
+        "data",
+        "body",
+        "final_reply",
+    ]
+    payload = bytes(fake.sent[0])
+    assert payload.endswith(b"\r\n.\r\n")
+    # The logical delivery key is reused as the Message-ID so a retry is traceable.
+    assert b"<delivery-1@cat.example.org>" in payload
 
 
 @pytest.mark.parametrize(
-    ("exc", "expected_outcome", "expected_class"),
+    ("exc", "expected_outcome", "expected_class", "fail_on"),
     [
-        (smtplib.SMTPAuthenticationError(535, b"auth failed"), "retryable", "smtp_authentication"),
-        (smtplib.SMTPRecipientsRefused({"x@example.org": (550, b"nope")}), "terminal", "smtp_recipient_refused"),
-        (smtplib.SMTPSenderRefused(550, b"nope", "no-reply@example.org"), "terminal", "smtp_sender_refused"),
-        (smtplib.SMTPNotSupportedError("no starttls"), "terminal", "smtp_tls_unsupported"),
-        (smtplib.SMTPConnectError(421, b"busy"), "retryable", "smtp_connection_failure"),
-        (smtplib.SMTPServerDisconnected("gone"), "retryable", "smtp_connection_failure"),
-        (ssl.SSLError("handshake"), "retryable", "smtp_connection_failure"),
-        (TimeoutError("timed out"), "retryable", "smtp_transport_failure"),
+        # Every case below fails *before* the body is offered (connect / EHLO / STARTTLS / login /
+        # MAIL / RCPT / the DATA command), so no message content can have reached the server. These are
+        # the failures that may legitimately be retried.
+        (smtplib.SMTPAuthenticationError(535, b"auth failed"), "retryable", "smtp_authentication", "login"),
+        (smtplib.SMTPRecipientsRefused({"x@example.org": (550, b"nope")}), "terminal", "smtp_recipient_refused", "rcpt"),
+        (smtplib.SMTPSenderRefused(550, b"nope", "no-reply@example.org"), "terminal", "smtp_sender_refused", "mail"),
+        (smtplib.SMTPNotSupportedError("no starttls"), "terminal", "smtp_tls_unsupported", "starttls"),
+        (smtplib.SMTPConnectError(421, b"busy"), "retryable", "smtp_connection_failure", "ehlo"),
+        (smtplib.SMTPServerDisconnected("gone"), "retryable", "smtp_connection_failure", "ehlo"),
+        (ssl.SSLError("handshake"), "retryable", "smtp_connection_failure", "starttls"),
+        (TimeoutError("timed out"), "retryable", "smtp_transport_failure", "data"),
     ],
 )
 def test_smtp_failures_are_classified_without_echoing_the_server(
-    exc: BaseException, expected_outcome: str, expected_class: str
+    exc: BaseException, expected_outcome: str, expected_class: str, fail_on: str
 ) -> None:
-    sender, _fake = _transport_with(exc)
+    sender, _fake = _transport_with(exc, fail_on=fail_on)
     result = sender.send(_message())
     assert result.outcome == expected_outcome
     assert result.error_class == expected_class
@@ -453,9 +533,70 @@ def test_smtp_failures_are_classified_without_echoing_the_server(
     assert "translator@tmu.example.org" not in repr(result)
 
 
+@pytest.mark.parametrize("fail_on", ["body", "final_reply"])
+@pytest.mark.parametrize(
+    "exc",
+    [
+        smtplib.SMTPServerDisconnected("Connection unexpectedly closed"),
+        smtplib.SMTPServerDisconnected("Connection reset by peer"),
+        TimeoutError("timed out"),
+        ConnectionResetError("reset"),
+        smtplib.SMTPException("protocol broke"),
+    ],
+)
+def test_lost_acceptance_reply_is_ambiguous_never_retryable(
+    exc: BaseException, fail_on: str
+) -> None:
+    """The reviewer's P1-F: a break after ``354`` may mean the server accepted the message.
+
+    ``smtplib`` raises ``SMTPServerDisconnected`` both when a connection dies before anything was sent
+    and when the final reply is lost. Treating the second case as retryable re-sends a message that
+    probably already arrived, so it must be classified as ambiguous — and ambiguity is terminal
+    ``unknown`` downstream, with no automatic retry.
+    """
+    sender, fake = _transport_with(exc, fail_on=fail_on)
+    result = sender.send(_message())
+    assert result.outcome == transport.OUTCOME_AMBIGUOUS
+    assert result.ambiguous is True
+    assert result.retryable is False
+    assert result.accepted is False
+    assert result.error_class == "smtp_acceptance_unconfirmed"
+    # The conversation really did reach the point where the server had the message.
+    envelope = [step for step in fake.conversation if step != "ehlo"]
+    assert envelope[:4] == ["mail", "rcpt", "data", "body"]
+    # ``body`` fails while transmitting; ``final_reply`` fails waiting for the acceptance, after it.
+    assert ("final_reply" in envelope) is (fail_on == "final_reply")
+
+
+def test_explicit_reply_after_the_body_is_not_ambiguous() -> None:
+    """An explicit ``5xx`` to the message content is a refusal, not an unknown: terminal, no retry."""
+    fake = _FakeSmtp()
+    fake.getreply = lambda: (554, b"rejected as spam")  # type: ignore[assignment]
+    sender = SmtpEmailTransport(_smtp_settings(), smtp_factory=lambda *a, **k: fake)
+    result = sender.send(_message())
+    assert result.outcome == transport.OUTCOME_TERMINAL
+    assert result.error_class == "smtp_permanent_failure"
+    assert result.ambiguous is False
+
+
+def test_body_encoding_is_crlf_and_dot_stuffed() -> None:
+    """Bare LFs and an unescaped leading dot are content smuggling on the SMTP wire."""
+    payload = transport._encode_message_bytes(
+        _build_message_with_body(".hidden line\nmiddle\n..already")
+    )
+    assert payload.endswith(b"\r\n.\r\n")
+    assert b"\n" not in payload.replace(b"\r\n", b"")
+    assert b"\r\n..hidden line" in payload  # dot-stuffed
+    assert b"\r\n...already" in payload
+
+
 def test_smtp_temporary_and_permanent_response_codes_differ() -> None:
-    temporary, _ = _transport_with(smtplib.SMTPResponseException(451, b"try later"))
-    permanent, _ = _transport_with(smtplib.SMTPResponseException(554, b"rejected"))
+    temporary, _ = _transport_with(
+        smtplib.SMTPDataError(451, b"try later"), fail_on="data"
+    )
+    permanent, _ = _transport_with(
+        smtplib.SMTPDataError(554, b"rejected"), fail_on="data"
+    )
     temporary_result = temporary.send(_message())
     permanent_result = permanent.send(_message())
     assert temporary_result.outcome == transport.OUTCOME_RETRYABLE
@@ -466,7 +607,10 @@ def test_smtp_temporary_and_permanent_response_codes_differ() -> None:
 
 def test_smtp_failures_never_log_credentials_or_recipients(caplog: pytest.LogCaptureFixture) -> None:
     settings = _smtp_settings(email_smtp_username="operator@example.org", email_smtp_password="hunter2-secret")
-    fake = _FakeSmtp(exc=smtplib.SMTPAuthenticationError(535, b"bad creds for operator@example.org"))
+    fake = _FakeSmtp(
+        exc=smtplib.SMTPAuthenticationError(535, b"bad creds for operator@example.org"),
+        fail_on="login",
+    )
     sender = SmtpEmailTransport(settings, smtp_factory=lambda *a, **k: fake)
     with caplog.at_level(logging.DEBUG):
         result = sender.send(_message())

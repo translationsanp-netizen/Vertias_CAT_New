@@ -110,8 +110,13 @@ Guidance:
 7. Print a one-line (or JSON) summary; exit `0` or `1`.
 
 The run summary's counters always add up:
-`delivered + suppressed + deferred + retried + failed + skipped == claimed`. Two extra figures describe
-recovery, not delivery: `reconciled` and `needs_reconciliation`.
+`delivered + suppressed + deferred + retried + failed + skipped + unconfirmed == claimed`. Two extra
+figures describe recovery, not delivery: `reconciled` and `needs_reconciliation`, plus `unconfirmed` for
+sends made during this run whose acceptance reply was lost.
+
+Every step reads the clock afresh. A long batch never reuses the run-start timestamp, so a lease renewed
+for the tenth delivery is stamped with the time of *that* renewal rather than a value that has already
+expired.
 
 An invocation is safe to kill. A row is marked `delivered` only after the transport accepted it. If the
 process dies **before** the send, the claim expires and the next run re-queues it. If it dies **during**
@@ -147,7 +152,8 @@ curl -s -H "Authorization: Bearer <admin token>" \
 | Rows `skipped` with `lease_lost` | A claim expired before this runner reached the send (large batch, slow provider) | Expected and safe: nothing was sent, the row belongs to another runner |
 | `delivered` never increases | Transport not configured, or no due rows | Check `counts.queued` and `counts.retrying` |
 | Rows stuck in `processing` | Runner died | Wait for the lease to expire; the next run reconciles them (re-queued or `unknown`) |
-| `needs_reconciliation` above zero | A process died inside a send | Open the row, decide with evidence, use **Record resolution** (operations guide §6.1). Never hand-edit `status` |
+| `needs_reconciliation` above zero | A process died inside a send, or the server's acceptance reply was lost (`smtp_acceptance_unconfirmed`) | Open the row, decide with evidence, use **Record resolution** (operations guide §6.1). Never hand-edit `status` |
+| `unconfirmed` above zero | A send in this run lost its acceptance reply | Same as above; do not re-queue on suspicion |
 | Duplicate emails suspected | Possible if an operator chose `requeue` on an `unknown` delivery | Read the attempt history and the `notification.delivery_reconciled` audit event. Message-ID is traceability only, not de-duplication |
 
 Full failure taxonomy and the administrative re-queue procedure:
