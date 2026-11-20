@@ -143,6 +143,30 @@ gets delivered twice. The completion of that conversation is also why the transp
 itself (CRLF line endings, dot-stuffing, terminating `.`), rather than relying on `smtplib`'s own
 send path that hides the phase.
 
+**Envelope replies are read, not assumed.** `smtplib.SMTP.mail()` and `SMTP.rcpt()` **return**
+`(code, response)`; they raise nothing for an ordinary refusal — only the higher-level `sendmail()`
+converts those codes into `SMTPSenderRefused` / `SMTPRecipientsRefused`. A transport that ignores the
+returned tuple would keep going after a `450`/`451`, get a `503 bad sequence of commands` from the next
+command, and record a *transient* refusal as a permanent failure. So every envelope reply is checked
+before the next command is issued:
+
+| Step | Accepted replies | Anything else |
+| --- | --- | --- |
+| `MAIL FROM` | `250` | `4xx` → retryable (`smtp_temporary_failure`); `5xx` → terminal (`smtp_sender_refused`) |
+| `RCPT TO` | `250`, `251` (will forward), `252` (cannot verify, will accept) | `4xx` → retryable (`smtp_temporary_failure`); `5xx` → terminal (`smtp_recipient_refused`) |
+| `DATA` | `354` | `4xx` → retryable; `5xx` → terminal |
+| end of body | `250`, `251` | `4xx` → retryable; `5xx` → terminal |
+
+A refusal ends the conversation immediately: `DATA` and the body are **not** sent, so the failure class
+always comes from the reply that actually refused the message. `251`/`252` are success, not refusal, and
+are recorded as an accepted send.
+
+**Teardown cannot change the outcome.** `smtplib.SMTP` used as a context manager sends `QUIT` from
+`__exit__` and raises `SMTPResponseException` when the reply is not `221`. That would either replace the
+exception being classified (hiding the phase) or fire after an accepted send and turn it into a
+retryable failure. The connection is therefore closed explicitly in a `finally:` block, and a failed
+`QUIT` is ignored: it says nothing about whether the message was accepted.
+
 ### 1.2 What is stored
 
 `organisation_id`, `notification_id`, `recipient_user_id`, `channel`, `category`, `status`,

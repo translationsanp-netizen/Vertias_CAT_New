@@ -12,7 +12,7 @@ guarantees are enforced in code (with the tests that pin them) rather than promi
 | Project name, stage name, workflow state, project/instance ids | Source text, target text, segment text |
 | Escalation trigger, severity, level, SLA timestamps | Document content, file names of confidential documents, rendered artifacts |
 | The authenticated platform link (`/workflows/instances/<id>`, `/notifications`, …) | Content in the email subject, body, Message-ID, or any DB column |
-| A sanitised error class (`smtp_recipient_refused`, `smtp_acceptance_unconfirmed`) | SMTP server responses, banners, recipient addresses, credentials |
+| A sanitised error class (`smtp_recipient_refused`, `smtp_sender_refused`, `smtp_temporary_failure`, `smtp_acceptance_unconfirmed`, …) | SMTP server responses, envelopes, banners, recipient addresses, credentials |
 
 Enforcement:
 
@@ -32,6 +32,11 @@ Enforcement:
 * Subjects are stripped of CR/LF, and a link that is not absolute `http(s)` is dropped rather than
   embedded (header-injection and `javascript:` defence).
 * The delivery ledger stores `template_key`/`template_version`, never the message body.
+* Only the **class** of an SMTP reply is retained, never its text: the `MAIL`/`RCPT`/`DATA` reply
+  bodies are inspected to choose a class and are then dropped, so a server banner or an address echoed
+  in a refusal cannot reach the database, the API or the logs
+  (`test_smtp_failures_are_classified_without_echoing_the_server`,
+  `test_temporary_mail_refusal_is_retryable_and_never_reaches_data`).
 
 ## 2. Who may do what
 

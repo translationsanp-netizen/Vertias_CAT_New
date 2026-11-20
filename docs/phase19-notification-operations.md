@@ -193,6 +193,13 @@ Wrong address, blocked recipient, unverified sender or policy rejection. The att
 class only — never the server's text or the address. Fix the underlying data (user record, sender
 verification), then re-queue. Rows reach `failed` and are visible in the console's `Failed` filter.
 
+`MAIL FROM` accepts only `250`; `RCPT TO` accepts `250`, `251` (will forward) and `252` (cannot verify,
+will accept). The reply that refuses the envelope decides the class, and the conversation stops there —
+`DATA` and the body are never sent after a refusal, so a `503` caused by continuing past a refusal can
+never be mistaken for a permanent rejection of the message. A `4xx` at `MAIL` or `RCPT` (greylisting,
+rate limiting, a full mailbox) is classified `smtp_temporary_failure` and retried with backoff; treat it
+as transient, not as a wrong address.
+
 ### 5.5 `max_attempts_exceeded`
 
 The budget (`TMU_CAT_NOTIFICATION_DELIVERY_MAX_ATTEMPTS`, default 5, or a per-row grant) is spent. Treat

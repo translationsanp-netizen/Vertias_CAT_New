@@ -7,9 +7,15 @@
 **Migration:** `0032_notification_delivery`, additive, downgrade fail-closed.
 **State:** pull request **open — not merged, not deployed**.
 
-**Revision 3 (this document).** A second review of revision 2 (`c8b9b87`) found two further P1 defects —
-a stale batch timestamp (P1-E) and an ambiguous SMTP disconnect classified as retryable (P1-F). Both were
-real, both are fixed and pinned by tests that were verified to fail on the pre-fix behaviour (§5.0b).
+**Revision 4 (this document).** A third review of revision 3 (`dc9076c`) found one further P1 defect:
+`_transmit()` ignored the `(code, response)` tuples returned by `SMTP.mail()`/`SMTP.rcpt()`, so an
+ordinary transient envelope refusal could be misread as a permanent failure (P1-G, §5.0c). It also asked
+for the Phase 18 recalculation test to be made deterministic rather than left red — a test-only change,
+justified and recorded separately (§4.1b).
+
+**Revision 3.** A second review of revision 2 (`c8b9b87`) found two further P1 defects — a stale batch
+timestamp (P1-E) and an ambiguous SMTP disconnect classified as retryable (P1-F). Both were real, both
+are fixed and pinned by tests that were verified to fail on the pre-fix behaviour (§5.0b).
 
 **Revision 2.** An independent technical review of revision 1 (`5ccd01c`) raised four
 P1 blockers, all of which were reproduced and fixed here; §5.0 records them and §3 lists the new tests.
@@ -137,7 +143,7 @@ entry in [`implementation-roadmap.md`](implementation-roadmap.md).
 | 13 | Admin retry authorised + audited | `test_administrative_retry_is_authorized_audited_and_refuses_delivered` |
 | 14 | Successful delivery not re-sendable | `test_successful_delivery_is_never_sent_twice`, plus the 409 in 13 |
 | 15 | Interruption/restart correctness | `test_interrupted_run_leaves_work_recoverable` |
-| 16 | Phase 17/18 stay green | full-suite run below (2186 passed, 1 pre-existing time-of-day-dependent Phase 18 failure, 1 skipped) |
+| 16 | Phase 17/18 stay green | full-suite run below (**2198 passed, 0 failed, 1 skipped**; the pre-existing Phase 18 time-dependence is corrected test-only in §4.1b) |
 
 The four revision-2 review blockers are covered by `tests/integration/test_phase19_delivery_review_fixes.py`
 (20 of its 26 cases) plus the PG16 case `test_pg16_lease_ownership_and_unconfirmed_acceptance`:
@@ -156,9 +162,16 @@ Revision 3 adds the two review findings of that round:
 | P1-E stale batch timestamp | `test_slow_batch_renews_each_lease_against_a_current_clock`, `test_lease_renewed_during_a_run_outlives_the_renewal_moment`, `test_run_row_keeps_the_real_start_time` |
 | P1-F ambiguous SMTP disconnect | unit `test_lost_acceptance_reply_is_ambiguous_never_retryable`, `test_explicit_reply_after_the_body_is_not_ambiguous`, `test_body_encoding_is_crlf_and_dot_stuffed`; integration `test_lost_acceptance_reply_ends_in_unknown_and_is_never_resent`, `test_ambiguous_digest_marks_every_member_unconfirmed`, `test_ambiguous_is_not_counted_as_delivered_or_failed` |
 
-Both were verified the hard way: the P1-E tests fail when a single cached timestamp is reinstated, and
-the P1-F tests fail when the ambiguity branch is disabled — i.e. they are regression tests, not
-descriptions.
+Revision 4 adds the third round's finding:
+
+| Blocker | Pinned by |
+| --- | --- |
+| P1-G ignored `MAIL`/`RCPT` reply tuples | unit `test_temporary_mail_refusal_is_retryable_and_never_reaches_data` (450, 451), `test_permanent_mail_refusal_is_terminal_sender_refused` (550), `test_temporary_recipient_refusal_is_retryable_and_never_reaches_data` (450, 451), `test_permanent_recipient_refusal_is_terminal_recipient_refused` (550), `test_accepted_recipient_replies_still_send_the_message` (250/251/252) |
+| P1-G follow-on: `QUIT` reply re-classifying a send | `test_failed_quit_never_turns_an_accepted_send_into_a_retry`, `test_failed_quit_does_not_mask_the_ambiguous_outcome` |
+
+All three rounds' fixes were verified the hard way: the P1-E tests fail when a single cached timestamp is
+reinstated, the P1-F tests fail when the ambiguity branch is disabled, and six P1-G cases fail when the
+envelope replies are ignored again — i.e. they are regression tests, not descriptions.
 
 Extra coverage beyond the minimum: route-ordering regression, catalogue/defaults self-description,
 preferences round-trip and "cannot write another user's preferences", invocation honesty, CLI refusal of
@@ -178,24 +191,31 @@ Every command below was run in this workspace against this branch. Nothing is in
 
 ```
 PYTHONPATH=backend:sidecar:ocr_worker backend/.venv/bin/python -m pytest backend/tests -o addopts="" -q
-1 failed, 2186 passed, 1 skipped, 3 warnings in 472.14s (0:07:52)
-FAILED backend/tests/integration/test_phase18_sla_automation.py::
-       test_recalculation_requires_admin_and_records_before_and_after
+2198 passed, 1 skipped, 3 warnings in 582.95s (0:09:42)
 ```
 
-**The one failure is pre-existing, unrelated and time-of-day dependent — not caused by this phase.**
-That Phase 18 test narrows a business calendar from 09:00–17:00 to 09:00–10:00 and asserts a 60-minute
-SLA deadline moves. When the stage begins *before 09:00 UTC* on a weekday, both calendars start
-consuming at the window start of 09:00 and both finish 60 minutes later at `10:00`, so the assertion
-cannot hold. The failure text is exactly that identity:
+The suite is **fully green** on this revision. Revisions 1–3 carried one red test — the Phase 18
+recalculation case — which is analysed and corrected (test-only) in §4.1b; the correction is what turned
+the suite green, and nothing else changed in that file.
+
+The single skip is the pre-existing Phase 18 PostgreSQL-only case that skips itself when run outside
+`tests/postgres`; it is executed in §4.2.
+
+### 4.1b The Phase 18 recalculation test: time-dependent premise, narrowly corrected
+
+**Diagnosis (not a Phase 19 regression).** `tests/integration/test_phase18_sla_automation.py::test_recalculation_requires_admin_and_records_before_and_after`
+created a 60-minute SLA stage on a 09:00–17:00 calendar, published a *narrowed* 09:00–10:00 version, then
+asserted the recalculated deadline moved. When the stage starts before 09:00 UTC on a weekday, both
+calendars begin consuming at 09:00 and both finish at exactly `10:00`, so the assertion was an identity:
 
 ```
 E  AssertionError: assert '2026-11-20T10:00:00+00:00' != '2026-11-20T10:00:00+00:00'
 ```
 
-The mechanism is business-time arithmetic, not anything this phase changed. Driving the pure business
-calendar function directly (no application state) reproduces it and shows the engine is correct when the
-budget actually exceeds the narrowed window:
+A 60-minute budget inside a 60-minute window is a perfect fit, so the numbers chosen could not
+distinguish the two calendars. The business-time engine itself is correct; driving the pure calendar
+function (no application state) shows the narrowed window only moves the deadline once the budget
+overflows it:
 
 ```
 start = Fri 2026-11-20 07:20 UTC (before the 09:00 window), UTC Mon–Fri calendars
@@ -203,31 +223,31 @@ wide 09:00-17:00   budget=60 -> 2026-11-20 10:00   budget=90 -> 2026-11-20 10:30
 narrow 09:00-10:00 budget=60 -> 2026-11-20 10:00   budget=90 -> 2026-11-23 09:30
 ```
 
-A 60-minute budget in a 60-minute window is an exact fit in both calendars; a 90-minute budget rolls
-correctly into the next working day. The test's chosen numbers, not the recalculation logic, are what
-fail. Reproduced on the untouched revision-1 head in a throwaway worktree to prove it is not a
-regression:
+Reproduced on the untouched revision-1 head in a throwaway worktree at 06:29 UTC (`git worktree add
+/tmp/base19 5ccd01c` → `1 failed, 42 deselected`), and observed in CI at `dc9076c` (job `136161915726`),
+so it is pre-existing rather than caused by this phase.
 
-```
-git worktree add /tmp/base19 5ccd01c && cd /tmp/base19
-… pytest backend/tests/integration/test_phase18_sla_automation.py -k test_recalculation_requires_admin
-1 failed, 42 deselected  (run at Fri Nov 20 06:29:01 UTC 2026)
-```
+**Correction (test-only, one parameter).** The stage budget in that test is now **90 minutes** instead of
+60 (`sla_minutes=90`, with a comment stating why), so the narrowed 09:00–10:00 window *cannot* absorb the
+budget and the deadline provably moves into the next working day at any hour. Nothing else in the test
+changed: the 403 for the project manager, the 422 for a short reason, the 200 recalculation, the
+before/after difference, the audit event, its reason and its calendar-version id are all still asserted.
+The test was **not** skipped, marked xfail, weakened or deleted, and no production code changed.
 
-It passed in revision 1 only because that run happened after 09:00 UTC. It was **not** modified, skipped
-or marked xfail: manufacturing green by editing an unrelated Phase 18 test is exactly what must not
-happen here. CI runs the same suite and will show the same result while the runner clock is before 09:00
-UTC.
+Proof that the corrected test is deterministic and still has teeth:
 
-The single skip is the pre-existing Phase 18 PostgreSQL-only case that skips itself when run outside
-`tests/postgres`; it is executed in 4.2.
+| Check | Result |
+| --- | --- |
+| Clock pinned to 07:00, 09:30, 13:00, 18:30 UTC on the working Friday, and 11:00 UTC on the Saturday | **1 passed** in all five (a throwaway pytest plugin pins `sla_service._now`; nothing in the repo was modified) |
+| Same test reverted to a 60-minute budget with the clock pinned to 07:00 UTC | **1 failed** — the original assertion, i.e. the test still detects a deadline that does *not* move |
+| Required backend workflow at this head (`24d6894`, run `44706083166`, job `136185915997`) | **success** — step 6 "Full backend suite" success, and for the first time in this phase the conditional steps 8 "PostgreSQL 16 migration chain (0001 → 0032)" and 9 "Verify reversible migration chain" actually **ran and passed** |
 
 ### 4.2 Live PostgreSQL 16 suite
 
 ```
 PYTHONPATH=backend backend/.venv/bin/python -m pytest backend/tests/postgres -o addopts="" -q \
   --junitxml=/tmp/pg19/pg16.xml
-36 passed, 2 warnings in 43.36s
+36 passed, 2 warnings in 50.69s
 
 backend/.venv/bin/python scripts/verify_pg16_migrations.py /tmp/pg19/pg16.xml
 PostgreSQL 16 suite: tests=36 failed=0 skipped=0
@@ -254,7 +274,7 @@ PYTHONPATH=backend PATH="$PWD/backend/.venv/bin:$PATH" bash scripts/verify_migra
 ./node_modules/.bin/tsc --noEmit                                  → exit 0, no output
 ./node_modules/.bin/vitest run                                     → Test Files 19 passed | 1 skipped (20)
                                                                      Tests 129 passed | 3 skipped (132)
-npm run build                                                      → ✓ built in 2.95s (two consecutive clean builds)
+npm run build                                                      → ✓ built in 4.88s (three consecutive clean builds)
                                                                      dist/assets/index-TPPwcBzl.js  771.52 kB │ gzip: 193.02 kB
                                                                      dist/assets/index-CWLuHa_z.css   25.00 kB │ gzip:   5.43 kB
 ```
@@ -280,7 +300,7 @@ attempt.
 
 | Suite | Cases |
 | --- | --- |
-| `tests/unit/test_phase19_notification_domain.py` | 51 |
+| `tests/unit/test_phase19_notification_domain.py` | 62 |
 | `tests/integration/test_phase19_notification_delivery.py` | 35 |
 | `tests/integration/test_phase19_delivery_review_fixes.py` | 26 |
 | `tests/postgres/test_postgresql16_notification_delivery.py` | 7 |
@@ -378,6 +398,47 @@ committed tree (`grep -c PROBE` = 0):
 | --- | --- |
 | Freeze the run clock again (one reading reused for every claim, renewal and transition) | 3 P1-E cases fail: `test_slow_batch_renews_each_lease_against_a_current_clock`, `test_lease_renewed_during_a_run_outlives_the_renewal_moment`, `test_run_row_keeps_the_real_start_time` |
 | Classify by exception type only (`SMTPServerDisconnected` always retryable) | 10 P1-F unit cases fail across body-phase and final-reply-phase disconnects, timeouts and resets |
+
+## 5.0c Review blocker found after revision 3 (P1-G)
+
+**P1-G — the SMTP envelope replies were ignored.** `_transmit()` called `client.mail(sender)` and
+`client.rcpt(recipient)` and discarded both returned `(code, response)` tuples. Standard `smtplib` does
+**not** raise `SMTPSenderRefused` / `SMTPRecipientsRefused` from those methods — they return the reply,
+and only the higher-level `sendmail()` inspects it. So a real server answering `451` to `MAIL` (or `450`
+to `RCPT`) was not classified at all: the transport went on to issue `DATA`, most servers answered `503
+bad sequence of commands`, and that `503` was recorded as a **permanent** failure of a message the
+provider had only temporarily refused. A permanent recipient refusal was likewise attributed to whatever
+`DATA` said rather than to the `RCPT` reply that actually refused it. The revision-3 test double could
+not catch this because it simulated envelope refusals by **raising** exceptions, which real `smtplib`
+does not do at that boundary.
+
+*Fix:* every envelope reply is inspected before the next command is issued — `MAIL` accepts `250`,
+`RCPT` accepts `250`/`251`/`252`, `DATA` requires `354`. A refusal raises immediately with the server's
+own code, in a class that carries the right outcome: `4xx` becomes a plain `SMTPResponseException`
+(retryable, `smtp_temporary_failure`), `5xx` becomes `SMTPSenderRefused` / `SMTPRecipientsRefused`
+(terminal). Nothing is sent after a refusal, so `DATA` and the body are never reached and the `503`
+cannot appear. `251` ("user not local, will forward") and `252` ("cannot verify, will accept") are
+treated as success, not refusal.
+
+**Session teardown is now outside the outcome.** Reviewing the same code path exposed a second way an
+accepted message could be reclassified: `smtplib.SMTP` used as a context manager sends `QUIT` from
+`__exit__` and raises `SMTPResponseException` when the reply is not `221`. That exception either replaced
+the exception being handled (hiding the phase that decides ambiguity) or fired **after** a successful
+acceptance, turning a delivered message into a retryable failure. The connection is now closed explicitly
+by `_close_quietly()` in a `finally:` block: a failed `QUIT` is debug-logged and ignored, because it says
+nothing about whether the server accepted the message. Pinned by
+`test_failed_quit_never_turns_an_accepted_send_into_a_retry` and
+`test_failed_quit_does_not_mask_the_ambiguous_outcome`; both fail if teardown is allowed to propagate.
+
+Tests: the double now scripts **reply tuples** (`replies={"mail": (451, b"…")}`), matching the real
+`smtplib` API at this boundary, and five test functions (nine parametrised cases) pin the behaviour —
+`test_temporary_mail_refusal_is_retryable_and_never_reaches_data` (450, 451),
+`test_permanent_mail_refusal_is_terminal_sender_refused` (550),
+`test_temporary_recipient_refusal_is_retryable_and_never_reaches_data` (450, 451),
+`test_permanent_recipient_refusal_is_terminal_recipient_refused` (550) and
+`test_accepted_recipient_replies_still_send_the_message` (250, 251, 252). Each refusal case asserts the
+recorded class **and** that `rcpt`/`data`/body were never reached. Reverting the fix (ignoring the
+returned tuples again) fails six of them; letting teardown propagate again fails the two `QUIT` cases.
 
 ## 5. Defects found and fixed during implementation
 

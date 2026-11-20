@@ -952,6 +952,14 @@ it is retryable, but a break after the server answered `354` (while transmitting
 accepting `250`) is `ambiguous` → terminal `unknown`, never retried. Only ambiguous sends can produce a
 duplicate, and only by an explicit audited operator decision.
 
+**Envelope replies are checked, not assumed.** `smtplib` returns `(code, response)` from `mail()` and
+`rcpt()` and raises nothing for an ordinary refusal, so the transport inspects every reply before issuing
+the next command: `MAIL` requires `250`; `RCPT` accepts `250`/`251`/`252`; `DATA` requires `354`. A `4xx`
+is retryable, a `5xx` terminal, and nothing is sent after a refusal — so a transient `450`/`451` can no
+longer be turned into a permanent failure by the `503` that continuing past it would provoke. The
+session is closed explicitly rather than through `smtplib`'s context manager, whose non-`221` `QUIT`
+reply would otherwise reclassify an already-accepted message.
+
 **Email provider abstraction.** `smtp` (TLS or STARTTLS, explicit connection/operation timeouts, never
 disabling certificate validation), `dev_log`, `memory_test` (both refused in hardened environments) and
 `disabled` (fail-closed). Auth, transient, permanent-recipient, sender, TLS-unsupported and
