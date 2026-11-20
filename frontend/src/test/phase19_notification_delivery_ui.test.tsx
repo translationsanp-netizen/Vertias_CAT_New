@@ -198,7 +198,16 @@ const health: NotificationDeliveryHealthResponse = {
     from_address_configured: false,
     note: "Email delivery is NOT configured; email deliveries stay queued and are never reported as sent.",
   },
-  counts: { queued: 4, in_flight: 0, delivered: 9, retrying: 1, failed: 2, suppressed: 0, due_now: 4 },
+  counts: {
+    queued: 4,
+    in_flight: 0,
+    delivered: 9,
+    retrying: 1,
+    failed: 2,
+    suppressed: 0,
+    needs_reconciliation: 1,
+    due_now: 4,
+  },
   limitations: [
     "The platform does not run a scheduler. Queued notifications are delivered only when the run-once command above is invoked by an operator or an external scheduler.",
   ],
@@ -244,9 +253,29 @@ const failedDelivery = {
   lease_owner_active: false,
 };
 
+const unconfirmedDelivery = {
+  id: "delivery-unconfirmed",
+  notification_id: "note-4",
+  channel: "email" as const,
+  channel_label: "Email",
+  category: "escalation",
+  status: "unknown" as const,
+  status_label: "Unconfirmed (needs review)",
+  delivered_at: null,
+  created_at: "2026-11-27T08:10:00+00:00",
+  attempt_count: 1,
+  max_attempts: 0,
+  effective_max_attempts: 3,
+  next_attempt_at: null,
+  last_error_class: "acceptance_unconfirmed",
+  suppressed_reason: "",
+  lease_owner_active: false,
+};
+
 const deliveries: NotificationDeliveryOperationsResponse = {
   items: [
     failedDelivery,
+    unconfirmedDelivery,
     {
       id: "delivery-queued",
       notification_id: "note-3",
@@ -291,11 +320,17 @@ describe("Phase 19 delivery presentation helpers", () => {
     expect(deliveryStatusLabel("retryable_failed")).toBe("Retrying");
     expect(deliveryStatusLabel("failed")).toBe("Failed");
     expect(deliveryStatusLabel("suppressed")).toBe("Not sent — preference");
+    // An ambiguous acceptance is never presented as delivered, nor as failed.
+    expect(deliveryStatusLabel("unknown")).toBe("Unconfirmed — needs review");
     expect(deliveryStatusDescription({ status: "pending" } as never)).toMatch(/Nothing has been sent yet/);
     expect(deliveryStatusDescription({ status: "delivered", channel: "email" } as never)).toMatch(
       /mail server accepted/i
     );
     expect(deliveryStatusDescription({ status: "suppressed" } as never)).toMatch(/preferences/i);
+    const unconfirmed = deliveryStatusDescription({ status: "unknown", channel: "email" } as never);
+    expect(unconfirmed).toMatch(/may have accepted/i);
+    expect(unconfirmed).toMatch(/not retried automatically/i);
+    expect(unconfirmed).not.toMatch(/^The mail server accepted/);
   });
 
   it("maps states onto distinct badge styles", () => {
@@ -303,6 +338,7 @@ describe("Phase 19 delivery presentation helpers", () => {
     expect(deliveryStatusBadgeClass("failed")).toContain("badge-danger");
     expect(deliveryStatusBadgeClass("retryable_failed")).toContain("badge-warning");
     expect(deliveryStatusBadgeClass("processing")).toContain("badge-blue");
+    expect(deliveryStatusBadgeClass("unknown")).toContain("badge-danger");
   });
 
   it("states worker and transport truth instead of implying a running scheduler", () => {
@@ -516,6 +552,29 @@ function mockOps(overrides?: {
         ? overrides.retryResponse()
         : jsonResponse({ delivery: failedDelivery, requeued: true, granted_max_attempts: 4 });
     }
+    if (url.includes("/api/v1/notifications/operations/deliveries/delivery-unconfirmed/resolve")) {
+      return jsonResponse({
+        delivery: unconfirmedDelivery,
+        resolution: "confirm_delivered",
+        requeued: false,
+      });
+    }
+    if (url.includes("/api/v1/notifications/operations/deliveries/delivery-unconfirmed/attempts")) {
+      return jsonResponse({
+        delivery: unconfirmedDelivery,
+        attempts: [
+          {
+            attempt_number: 1,
+            channel: "email",
+            outcome: "unknown",
+            error_class: "acceptance_unconfirmed",
+            retry_delay_seconds: 0,
+            started_at: "2026-11-27T08:10:00+00:00",
+            finished_at: "2026-11-27T08:20:00+00:00",
+          },
+        ],
+      });
+    }
     if (url.includes("/api/v1/notifications/operations/deliveries")) {
       return jsonResponse(overrides?.deliveries || deliveries);
     }
@@ -613,6 +672,67 @@ describe("Phase 19 delivery operations console", () => {
     expect(await screen.findByTestId("delivery-ops-error")).toHaveTextContent(
       /Only a failed or retrying delivery/i
     );
+  });
+
+  it("never offers a plain retry for an unconfirmed delivery", async () => {
+    mockOps();
+    render(
+      <RouterProvider>
+        <NotificationDeliveryOperationsView currentRole="admin" />
+      </RouterProvider>
+    );
+
+    await screen.findByTestId("delivery-ops-table");
+    await userEvent.click(screen.getByTestId("delivery-inspect-delivery-unconfirmed"));
+    expect(await screen.findByTestId("delivery-unconfirmed-note")).toHaveTextContent(
+      /will not be retried automatically/i
+    );
+    // An ambiguous send is resolved, not re-queued blindly: the ordinary retry form is not offered.
+    expect(screen.queryByTestId("delivery-retry-form")).toBeNull();
+    expect(await screen.findByTestId("delivery-resolve-form")).toBeInTheDocument();
+  });
+
+  it("requires a written reason before an administrator can resolve a delivery", async () => {
+    const calls = mockOps();
+    render(
+      <RouterProvider>
+        <NotificationDeliveryOperationsView currentRole="admin" />
+      </RouterProvider>
+    );
+
+    await screen.findByTestId("delivery-ops-table");
+    await userEvent.click(screen.getByTestId("delivery-inspect-delivery-unconfirmed"));
+    const submit = await screen.findByTestId("delivery-resolve-submit");
+    expect(submit).toBeDisabled();
+    await userEvent.type(
+      screen.getByTestId("delivery-resolve-reason"),
+      "Mail server log confirms delivery"
+    );
+    expect(submit).not.toBeDisabled();
+    await userEvent.click(submit);
+
+    expect(await screen.findByTestId("delivery-ops-notice")).toHaveTextContent(/recorded as delivered/i);
+    expect(
+      calls.some(
+        (call) => call.includes("POST") && call.includes("/delivery-unconfirmed/resolve")
+      )
+    ).toBe(true);
+  });
+
+  it("does not let a non-administrator resolve an unconfirmed delivery", async () => {
+    mockOps();
+    render(
+      <RouterProvider>
+        <NotificationDeliveryOperationsView currentRole="pm" />
+      </RouterProvider>
+    );
+
+    await screen.findByTestId("delivery-ops-table");
+    await userEvent.click(screen.getByTestId("delivery-inspect-delivery-unconfirmed"));
+    expect(await screen.findByTestId("delivery-resolve-readonly")).toHaveTextContent(
+      /Only an administrator/i
+    );
+    expect(screen.queryByTestId("delivery-resolve-submit")).toBeNull();
   });
 
   it("shows an empty state for a filter with no matches", async () => {

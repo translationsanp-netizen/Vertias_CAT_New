@@ -51,6 +51,8 @@ export function deliveryStatusLabel(status: NotificationDeliveryStatus | string 
       return "Failed";
     case "suppressed":
       return "Not sent — preference";
+    case "unknown":
+      return "Unconfirmed — needs review";
     default:
       return "Unknown";
   }
@@ -63,6 +65,7 @@ export function deliveryStatusBadgeClass(status: NotificationDeliveryStatus | st
     case "retryable_failed":
       return "badge badge-warning";
     case "failed":
+    case "unknown":
       return "badge badge-danger";
     case "processing":
       return "badge badge-blue";
@@ -106,6 +109,10 @@ export function deliveryStatusDescription(
       return "Delivery failed permanently. An administrator can review it.";
     case "suppressed":
       return "Not sent because of your notification preferences.";
+    case "unknown":
+      // Never claims the message arrived, and never claims it did not: the platform genuinely does not
+      // know, and saying so is the only honest option.
+      return "The mail server may have accepted this message, but the outcome was never recorded. It is not retried automatically; an administrator must confirm or re-queue it.";
     default:
       return "Delivery state unavailable.";
   }
@@ -594,6 +601,7 @@ const STATUS_FILTERS: { key: string; label: string }[] = [
   { key: "failed", label: "Failed" },
   { key: "delivered", label: "Delivered" },
   { key: "suppressed", label: "Suppressed" },
+  { key: "unknown", label: "Unconfirmed — needs review" },
 ];
 
 export const NotificationDeliveryOperationsView: React.FC<{ currentRole: string }> = ({
@@ -608,6 +616,8 @@ export const NotificationDeliveryOperationsView: React.FC<{ currentRole: string 
   const [selected, setSelected] = useState<NotificationDeliveryOperationRow | null>(null);
   const [attempts, setAttempts] = useState<NotificationDeliveryAttempt[] | null>(null);
   const [retryReason, setRetryReason] = useState("");
+  const [resolution, setResolution] = useState<"confirm_delivered" | "requeue">("confirm_delivered");
+  const [resolveReason, setResolveReason] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -647,6 +657,8 @@ export const NotificationDeliveryOperationsView: React.FC<{ currentRole: string 
     setSelected(row);
     setAttempts(null);
     setRetryReason("");
+    setResolveReason("");
+    setResolution("confirm_delivered");
     try {
       const res = await api.getNotificationDeliveryAttempts(row.id);
       setAttempts(res.attempts);
@@ -673,8 +685,37 @@ export const NotificationDeliveryOperationsView: React.FC<{ currentRole: string 
     }
   };
 
+  const resolve = async () => {
+    if (!selected) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.resolveNotificationDelivery(
+        selected.id,
+        resolution,
+        resolveReason.trim()
+      );
+      setNotice(
+        res.requeued
+          ? "Delivery re-queued. This accepts that the original message may already have arrived — a duplicate is possible."
+          : "Delivery recorded as delivered. Nothing was sent."
+      );
+      setSelected(null);
+      setAttempts(null);
+      await load();
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const retryable = (row: NotificationDeliveryOperationRow) =>
     row.channel === "email" && (row.status === "failed" || row.status === "retryable_failed");
+
+  /** A delivery whose acceptance could not be confirmed: never auto-retried, resolved by a person. */
+  const unconfirmed = (row: NotificationDeliveryOperationRow) => row.status === "unknown";
 
   const totalPages = Math.max(1, Math.ceil(total / 25));
 
@@ -743,6 +784,11 @@ export const NotificationDeliveryOperationsView: React.FC<{ currentRole: string 
                 <dt className="kpi-label">Failed</dt>
                 <dd className="kpi-value">{health.counts.failed ?? 0}</dd>
                 <div className="kpi-meta">Permanent; needs an administrator</div>
+              </div>
+              <div className="kpi-card">
+                <dt className="kpi-label">Needs review</dt>
+                <dd className="kpi-value">{health.counts.needs_reconciliation ?? 0}</dd>
+                <div className="kpi-meta">Acceptance unconfirmed; never retried automatically</div>
               </div>
               <div className="kpi-card">
                 <dt className="kpi-label">Last successful run</dt>
@@ -945,6 +991,58 @@ export const NotificationDeliveryOperationsView: React.FC<{ currentRole: string 
             {!canRetry && retryable(selected) && (
               <p className="kpi-meta" data-testid="delivery-retry-readonly">
                 Only an administrator can re-queue a failed delivery.
+              </p>
+            )}
+
+            {unconfirmed(selected) && (
+              <p className="kpi-meta" data-testid="delivery-unconfirmed-note">
+                The message may have been accepted by the mail server before the outcome was stored.
+                It will not be retried automatically.
+              </p>
+            )}
+            {canRetry && unconfirmed(selected) && (
+              <div style={{ marginTop: 12 }} data-testid="delivery-resolve-form">
+                <label htmlFor="resolve-action" className="kpi-label">
+                  Resolution (required, recorded in the audit log)
+                </label>
+                <select
+                  id="resolve-action"
+                  className="input"
+                  value={resolution}
+                  onChange={(event) =>
+                    setResolution(event.target.value as "confirm_delivered" | "requeue")
+                  }
+                  data-testid="delivery-resolve-action"
+                >
+                  <option value="confirm_delivered">The message arrived — mark delivered</option>
+                  <option value="requeue">The message did not arrive — re-queue (duplicate risk)</option>
+                </select>
+                <label htmlFor="resolve-reason" className="kpi-label">
+                  Reason (at least 4 characters)
+                </label>
+                <input
+                  id="resolve-reason"
+                  className="input"
+                  value={resolveReason}
+                  maxLength={500}
+                  onChange={(event) => setResolveReason(event.target.value)}
+                  data-testid="delivery-resolve-reason"
+                />
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ marginTop: 8 }}
+                  disabled={busy || resolveReason.trim().length < 4}
+                  onClick={() => void resolve()}
+                  data-testid="delivery-resolve-submit"
+                >
+                  <CheckCircle2 size={14} aria-hidden="true" /> Record resolution
+                </button>
+              </div>
+            )}
+            {!canRetry && unconfirmed(selected) && (
+              <p className="kpi-meta" data-testid="delivery-resolve-readonly">
+                Only an administrator can resolve an unconfirmed delivery.
               </p>
             )}
           </div>

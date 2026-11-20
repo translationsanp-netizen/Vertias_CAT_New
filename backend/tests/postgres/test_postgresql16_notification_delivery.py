@@ -534,6 +534,128 @@ def test_pg16_concurrent_workers_claim_each_delivery_once(
         engine.dispose()
 
 
+def test_pg16_lease_ownership_and_unconfirmed_acceptance(
+    pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix evidence for the review findings, on a real PostgreSQL 16 server.
+
+    * the ownership compare-and-set that guards every send is a single statement, so only the current
+      owner can renew a claim — a runner whose lease was reclaimed cannot send;
+    * the extended CHECK constraints accept the two new values (``unknown`` status,
+      ``started``/``unknown`` attempt outcomes) and still reject everything else;
+    * reconciling a claim that died inside a send produces terminal ``unknown``, and a second pass
+      neither re-sends nor re-claims it.
+    """
+    pg_url = _create_database(pg16_admin_url, "p19_lease")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    command.upgrade(cfg, "head")
+    engine = create_engine(pg_url, future=True)
+    try:
+        with Session(engine) as session:
+            member = _seed_member(session, "lease@pg16.local")
+            _seed_notification(session, member, key=f"lease-{uuid.uuid4().hex[:8]}")
+            session.commit()
+
+        now = datetime.now(UTC)
+        with Session(engine) as session:
+            claimed = notification_worker.claim_deliveries(
+                session,
+                worker_id="pg16-owner-a",
+                now=now,
+                batch_size=10,
+                organisation_id=ORG_ID,
+                lease_ttl_seconds=60,
+            )
+        assert len(claimed) == 1
+        delivery_id = claimed[0]
+
+        # Only the owner may renew. A different runner fails the compare-and-set on the live row.
+        with Session(engine) as session:
+            row = session.get(NotificationDelivery, delivery_id)
+            assert row is not None
+            assert (
+                notification_worker.renew_claim(
+                    session, row, worker_id="pg16-intruder", now=now, lease_seconds=600
+                )
+                is False
+            )
+        with Session(engine) as session:
+            assert (
+                session.execute(
+                    text("SELECT lease_owner FROM notification_deliveries WHERE id = :id"),
+                    {"id": delivery_id},
+                ).scalar_one()
+                == "pg16-owner-a"
+            )
+
+        # Write-ahead marker committed before the send, then the owner "dies".
+        with Session(engine) as session:
+            row = session.get(NotificationDelivery, delivery_id)
+            assert row is not None
+            assert (
+                notification_worker.begin_send_attempt(
+                    session,
+                    row,
+                    worker_id="pg16-owner-a",
+                    now=now,
+                    lease_seconds=60,
+                    provider_name="memory_test",
+                )
+                == 1
+            )
+
+        later = now + timedelta(seconds=600)
+        with Session(engine) as session:
+            reconciled = notification_worker.reconcile_expired_claims(
+                session, now=later, organisation_id=ORG_ID
+            )
+        assert reconciled["needs_reconciliation"] == 1
+        assert reconciled["released"] == 0
+
+        with Session(engine) as session:
+            status, owner, lease = session.execute(
+                text(
+                    "SELECT status, lease_owner, lease_expires_at FROM notification_deliveries "
+                    "WHERE id = :id"
+                ),
+                {"id": delivery_id},
+            ).one()
+            assert status == channels.STATUS_UNKNOWN
+            assert owner is None and lease is None
+            outcome = session.execute(
+                text(
+                    "SELECT outcome FROM notification_delivery_attempts WHERE delivery_id = :id "
+                    "ORDER BY attempt_number"
+                ),
+                {"id": delivery_id},
+            ).scalars().all()
+            assert outcome == [channels.OUTCOME_UNKNOWN]
+
+        # Terminal: a later claim pass does not pick it up again, so it cannot be re-sent.
+        with Session(engine) as session:
+            again = notification_worker.claim_deliveries(
+                session,
+                worker_id="pg16-owner-b",
+                now=later + timedelta(seconds=600),
+                batch_size=100,
+                organisation_id=ORG_ID,
+                lease_ttl_seconds=600,
+            )
+        assert delivery_id not in again
+
+        # The new CHECK values are accepted, and an invented one is still rejected by the database.
+        with Session(engine) as session:
+            row = session.get(NotificationDelivery, delivery_id)
+            assert row is not None
+            row.status = "unconfirmed_maybe"
+            with pytest.raises(IntegrityError) as exc:
+                session.commit()
+            assert "ck_notification_delivery_status" in str(exc.value)
+            session.rollback()
+    finally:
+        engine.dispose()
+
+
 def test_pg16_operational_lock_prevents_overlapping_cycles(
     pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

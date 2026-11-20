@@ -55,7 +55,8 @@ without this variable yields `deferred`, not `failed`.
 | --- | --- | --- |
 | `TMU_CAT_NOTIFICATION_DELIVERY_BATCH_SIZE` | `100` | `1..1000` — rows claimed per pass |
 | `TMU_CAT_NOTIFICATION_DELIVERY_MAX_ATTEMPTS` | `5` | `1..20` — attempt budget per delivery when the row says "deployment policy" (`max_attempts = 0`) |
-| `TMU_CAT_NOTIFICATION_DELIVERY_LEASE_SECONDS` | `120` | `5..3600` — how long a claim is valid before another runner may recover it |
+| `TMU_CAT_NOTIFICATION_DELIVERY_LEASE_SECONDS` | `120` | `10..86400` — how long a claim is valid before another runner may recover it. The **effective** lease is `max(this, 2 × TMU_CAT_EMAIL_SMTP_TIMEOUT_SECONDS + margin)`, so it always outlives a bounded SMTP operation. Reported nowhere as a raw guess: the worker uses the resolved value |
+| `TMU_CAT_NOTIFICATION_DELIVERY_LEASE_MARGIN_SECONDS` | `60` | `0..3600` — slack added to twice the SMTP timeout when computing the effective lease |
 | `TMU_CAT_NOTIFICATION_DELIVERY_RETRY_BASE_SECONDS` | `60` | `1..86400` — first retry delay |
 | `TMU_CAT_NOTIFICATION_DELIVERY_RETRY_MAX_SECONDS` | `3600` | `>= base`, `<= 604800` — cap for exponential backoff |
 | `TMU_CAT_NOTIFICATION_DELIVERY_JITTER_RATIO` | `0.25` | `0.0..1.0` — deterministic spread around the nominal delay |
@@ -64,6 +65,12 @@ without this variable yields `deferred`, not `failed`.
 
 Per-user digest windows are stored with the user's preferences (bounded `900..604800`); the environment
 value is the default for accounts that never opened the preferences screen.
+
+Why the lease floor exists: the worker renews its claim with an owner-scoped compare-and-set immediately
+before each send, so an expired claim means "send nothing". A lease that could expire *during* a
+successful SMTP exchange would let a second runner claim a row that is already in flight, which is why
+`effective_delivery_lease_seconds()` refuses to go below `2 × SMTP timeout + margin`. Lowering
+`TMU_CAT_EMAIL_SMTP_TIMEOUT_SECONDS` is the supported way to shorten leases.
 
 ## 5. Interaction with the hardened-environment check
 

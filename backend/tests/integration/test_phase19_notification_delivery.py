@@ -760,8 +760,11 @@ def test_digest_batches_held_notifications_into_one_email(env: dict[str, Any]) -
     # One email for the batch — not one per held notification. (Earlier tests in this module may have
     # left held rows for the same recipient, which legitimately join the same batch.)
     assert len(digest_mail) == 1, [mail.subject for mail in transport.sent]
-    assert "Workflow stage: Translation" in digest_mail[0].text_body
-    assert "Workflow stage: Review" in digest_mail[0].text_body
+    # The digest names the *category*, never the notification text: a title can carry project/stage
+    # wording the email channel is not allowed to forward.
+    assert "Workflow assignment" in digest_mail[0].text_body
+    assert "Workflow stage: Translation" not in digest_mail[0].text_body
+    assert "Workflow stage: Review" not in digest_mail[0].text_body
     with Session(env["engine"]) as session:
         for notification_id in (first, second):
             row = session.get(NotificationDelivery, _email_delivery(env, notification_id).id)

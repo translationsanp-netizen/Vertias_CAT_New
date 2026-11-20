@@ -604,3 +604,14 @@ class NotificationDeliveryRetryRequest(BaseModel):
     """Administrative re-queue of a failed delivery. A written reason is mandatory."""
 
     reason: str = Field(min_length=4, max_length=500)
+
+
+class NotificationDeliveryResolveRequest(BaseModel):
+    """Administrative resolution of a delivery whose acceptance could not be confirmed.
+
+    ``confirm_delivered`` records that the message did arrive (no send happens); ``requeue`` accepts
+    the documented duplicate risk explicitly. Both require a written reason and are audited.
+    """
+
+    resolution: str = Field(min_length=4, max_length=32)
+    reason: str = Field(min_length=4, max_length=500)

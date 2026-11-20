@@ -301,6 +301,10 @@ class Settings(BaseSettings):
     notification_delivery_batch_size: int = 100
     notification_delivery_max_attempts: int = 5
     notification_delivery_lease_seconds: int = 120
+    #: A lease is only trusted to outlive a *completed* transport operation, so a second runner never
+    #: steals a row while the first is inside SMTP. Must exceed the SMTP timeout plus the SMTP
+    #: handshake budget; validated below rather than assumed.
+    notification_delivery_lease_margin_seconds: int = 60
     notification_delivery_retry_base_seconds: int = 60
     notification_delivery_retry_max_seconds: int = 3600
     notification_delivery_jitter_ratio: float = 0.25
@@ -702,6 +706,18 @@ class Settings(BaseSettings):
             return "disabled" if self.is_hardened_environment() else "dev_log"
         return raw
 
+    def effective_delivery_lease_seconds(self) -> int:
+        """Lease granted for one attempt.
+
+        The lease is renewed immediately before each send and must outlive the transport's own bound,
+        otherwise a slow-but-successful SMTP operation could be re-claimed by another runner and the
+        message sent twice. The floor is therefore ``smtp timeout + margin``, never a bare default.
+        """
+        transport_bound = int(self.email_smtp_timeout_seconds) * 2 + int(
+            self.notification_delivery_lease_margin_seconds
+        )
+        return max(int(self.notification_delivery_lease_seconds), transport_bound, 30)
+
     def email_link_base(self) -> str:
         """Trimmed public origin used to build authenticated links (``""`` when unset)."""
         return self.public_app_base_url.strip().rstrip("/")
@@ -720,6 +736,12 @@ class Settings(BaseSettings):
             ("TMU_CAT_NOTIFICATION_DELIVERY_BATCH_SIZE", self.notification_delivery_batch_size, 1, 1_000),
             ("TMU_CAT_NOTIFICATION_DELIVERY_MAX_ATTEMPTS", self.notification_delivery_max_attempts, 1, 20),
             ("TMU_CAT_NOTIFICATION_DELIVERY_LEASE_SECONDS", self.notification_delivery_lease_seconds, 10, 86_400),
+            (
+                "TMU_CAT_NOTIFICATION_DELIVERY_LEASE_MARGIN_SECONDS",
+                self.notification_delivery_lease_margin_seconds,
+                0,
+                3_600,
+            ),
             (
                 "TMU_CAT_NOTIFICATION_DELIVERY_RETRY_BASE_SECONDS",
                 self.notification_delivery_retry_base_seconds,

@@ -126,6 +126,54 @@ def delivery_catalogue(session: Session, *, actor: ActorContext) -> dict[str, An
 # ══════════════════════════════════════════════════════════════════════════════
 
 
+def in_app_visibility_predicate(
+    session: Session, *, organisation_id: str, user_id: str
+) -> Any:
+    """SQL predicate selecting the notifications this user may currently see in-app.
+
+    The Phase 19 preference screen offers an in-app switch (global and per category), so the read path
+    has to *apply* it: a muted category disappears from the list, from the unread count and from
+    "mark all read". Mandatory categories are never hidden, and phrases are evaluated against the same
+    effective-preferences resolver the worker uses, so the screen and the delivery ledger cannot
+    disagree about what a preference means.
+
+    Rows written before the additive ``category`` column carry ``NULL``; their category is derived from
+    the legacy ``kind``, which is what :func:`channels.kinds_for_categories` translates back into SQL.
+    ``None`` means "no filtering needed" (every in-app category is enabled).
+    """
+    preferences = outbox.effective_preferences(
+        session, organisation_id=organisation_id, user_id=user_id
+    )
+    hidden = frozenset(
+        key
+        for key in channels.CATEGORY_KEYS
+        if not channels.in_app_visible(key, preferences=preferences)
+    )
+    if not hidden:
+        return None
+    visible = tuple(key for key in channels.CATEGORY_KEYS if key not in hidden)
+    hidden_kinds = channels.kinds_for_categories(hidden)
+    if not hidden_kinds:
+        return Notification.category.in_(visible)
+    return or_(
+        Notification.category.in_(visible),
+        and_(Notification.category.is_(None), Notification.kind.not_in(hidden_kinds)),
+    )
+
+
+def notification_is_visible(
+    session: Session, *, notification: Notification
+) -> bool:
+    """Single-row form of :func:`in_app_visibility_predicate` (404 rather than a silent no-op)."""
+    preferences = outbox.effective_preferences(
+        session,
+        organisation_id=notification.organisation_id,
+        user_id=notification.recipient_user_id,
+    )
+    category = channels.resolve_category(notification.category, notification.kind)
+    return channels.in_app_visible(category, preferences=preferences)
+
+
 def _deliveries_for_notifications(
     session: Session, *, notification_ids: list[str]
 ) -> dict[str, list[NotificationDelivery]]:
@@ -190,12 +238,31 @@ def _own_notification(
     return row
 
 
+def visible_own_notification(
+    session: Session, *, actor: ActorContext, notification_id: str
+) -> Notification:
+    """Own notification that the viewer may actually see.
+
+    A muted category is hidden from the list, so reading or marking it read by id must behave the same
+    way: the same 404 as a notification that does not exist. That keeps "in-app off" a real boundary
+    rather than a cosmetic filter, while mandatory security notices stay reachable.
+    """
+    row = _own_notification(session, actor=actor, notification_id=notification_id)
+    if not notification_is_visible(session, notification=row):
+        raise CatDomainError(
+            DiagnosticErrorCode.RESOURCE_NOT_FOUND,
+            "Notification not found.",
+            http_status=404,
+        )
+    return row
+
+
 def notification_detail(
     session: Session, *, actor: ActorContext, notification_id: str
 ) -> dict[str, Any]:
     """One notification with its per-channel delivery state and attempt history."""
     _require_internal(actor, "read a notification")
-    row = _own_notification(session, actor=actor, notification_id=notification_id)
+    row = visible_own_notification(session, actor=actor, notification_id=notification_id)
     deliveries = session.scalars(
         select(NotificationDelivery)
         .where(NotificationDelivery.notification_id == row.id)
@@ -629,6 +696,11 @@ def operations_health(
             "retrying": _count(NotificationDelivery.status == channels.STATUS_RETRYABLE_FAILED),
             "failed": _count(NotificationDelivery.status == channels.STATUS_FAILED),
             "suppressed": _count(NotificationDelivery.status == channels.STATUS_SUPPRESSED),
+            # Acceptance could not be established: terminal, never retried automatically, and waiting
+            # for an operator decision. Surfaced next to the other counts so it cannot go unnoticed.
+            "needs_reconciliation": _count(
+                NotificationDelivery.status == channels.STATUS_UNKNOWN
+            ),
             "due_now": due_queued,
         },
         "limitations": [
@@ -644,6 +716,12 @@ def operations_health(
             (
                 "A message counts as delivered only when the SMTP server accepted it. Queueing, "
                 "leasing and retrying never imply delivery."
+            ),
+            (
+                "Email delivery is at-least-once. If a process dies between an SMTP accept and the "
+                "outcome being stored, the delivery becomes 'unknown' (needs reconciliation) and is "
+                "never retried automatically; an administrator must confirm it as delivered or "
+                "deliberately re-queue it, accepting a possible duplicate."
             ),
         ],
     }
@@ -745,6 +823,121 @@ def retry_delivery(
     }
 
 
+#: Resolutions an operator may apply to an ``unknown`` delivery. ``confirm_delivered`` records that the
+#: message did reach the recipient (no new attempt); ``requeue`` deliberately accepts the risk of a
+#: duplicate because the operator judged the message was not sent.
+RECONCILIATION_CONFIRM_DELIVERED = "confirm_delivered"
+RECONCILIATION_REQUEUE = "requeue"
+RECONCILIATION_ACTIONS: tuple[str, ...] = (
+    RECONCILIATION_CONFIRM_DELIVERED,
+    RECONCILIATION_REQUEUE,
+)
+
+
+def resolve_unknown_delivery(
+    session: Session,
+    *,
+    actor: ActorContext,
+    delivery_id: str,
+    resolution: str,
+    reason: str,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """Administrator-only, reasoned, audited resolution of an ambiguous acceptance.
+
+    ``unknown`` exists because SMTP cannot tell us whether the server accepted a message whose outcome
+    we never persisted. Such a row is terminal and **never retried automatically**; it is resolved here,
+    deliberately, by a person who knows what happened:
+
+    * ``confirm_delivered`` — the message arrived. The delivery becomes ``delivered``; no send occurs.
+    * ``requeue`` — the message did not arrive. The delivery returns to the queue and **may** be sent
+      again (the documented at-least-once window); the audit metadata records that the operator
+      accepted that risk.
+
+    Nothing else is resolvable, so an ordinary failure cannot be laundered into "delivered" and a
+    successful delivery can never be re-sent through this path.
+    """
+    _require_operations_admin(actor, "resolve an unconfirmed notification delivery")
+    resolved_settings = settings if settings is not None else get_settings()
+    clean_reason = (reason or "").strip()
+    if len(clean_reason) < 4:
+        raise CatDomainError(
+            DiagnosticErrorCode.NOTIFICATION_DELIVERY_RETRY_REFUSED,
+            "A written reason (at least 4 characters) is required to resolve a delivery.",
+            http_status=422,
+        )
+    if resolution not in RECONCILIATION_ACTIONS:
+        raise CatDomainError(
+            DiagnosticErrorCode.NOTIFICATION_DELIVERY_RETRY_REFUSED,
+            (
+                "Unsupported resolution: expected one of "
+                + ", ".join(RECONCILIATION_ACTIONS)
+                + "."
+            ),
+            http_status=422,
+            diagnostics={"supported": list(RECONCILIATION_ACTIONS)},
+        )
+    delivery = session.get(NotificationDelivery, delivery_id)
+    if delivery is None or delivery.organisation_id != actor.organisation_id:
+        raise CatDomainError(
+            DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Delivery not found.", http_status=404
+        )
+    if delivery.status not in channels.RESOLVABLE_STATUSES:
+        raise CatDomainError(
+            DiagnosticErrorCode.NOTIFICATION_DELIVERY_RETRY_REFUSED,
+            (
+                "Only a delivery whose acceptance is unconfirmed can be resolved; this delivery is "
+                f"'{delivery.status}'."
+            ),
+            http_status=409,
+            diagnostics={"status": delivery.status},
+        )
+    now = utcnow()
+    if resolution == RECONCILIATION_CONFIRM_DELIVERED:
+        delivery.status = channels.STATUS_DELIVERED
+        delivery.delivered_at = delivery.delivered_at or now
+        delivery.last_error_class = ""
+        delivery.last_error_at = None
+    else:
+        budget = max(1, int(resolved_settings.notification_delivery_max_attempts))
+        delivery.status = channels.STATUS_PENDING
+        delivery.next_attempt_at = now
+        # A fresh budget above the current count: history is never rewritten, so the attempt counter
+        # cannot be reset and the row still shows how many times delivery was actually tried.
+        delivery.max_attempts = int(delivery.attempt_count or 0) + budget
+        delivery.last_error_class = "operator_requeued_unconfirmed"
+    delivery.lease_owner = None
+    delivery.lease_expires_at = None
+    delivery.updated_at = now
+    record_audit_event(
+        session,
+        organisation_id=actor.organisation_id,
+        project_id=None,
+        actor_id=actor.user_id,
+        action="notification.delivery_reconciled",
+        entity_type="notification_delivery",
+        entity_id=delivery.id,
+        summary=(
+            f"Delivery {delivery.channel} unconfirmed acceptance resolved as '{resolution}' "
+            "by an administrator."
+        ),
+        metadata={
+            "reason": clean_reason[:500],
+            "resolution": resolution,
+            "previous_status": channels.STATUS_UNKNOWN,
+            "channel": delivery.channel,
+            "attempt_count": int(delivery.attempt_count or 0),
+            "duplicate_risk_accepted": resolution == RECONCILIATION_REQUEUE,
+        },
+    )
+    session.commit()
+    return {
+        "delivery": outbox.delivery_payload(delivery, include_internal=True),
+        "resolution": resolution,
+        "requeued": resolution == RECONCILIATION_REQUEUE,
+    }
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Invocation topology (documented in the operations guide, surfaced in the UI)
 # ══════════════════════════════════════════════════════════════════════════════
@@ -796,15 +989,22 @@ def invocation_topology(session: Session, *, actor: ActorContext) -> dict[str, A
 
 __all__ = [
     "DEFAULT_PAGE_SIZE",
+    "RECONCILIATION_ACTIONS",
+    "RECONCILIATION_CONFIRM_DELIVERED",
+    "RECONCILIATION_REQUEUE",
     "delivery_attempts",
     "delivery_catalogue",
     "get_preferences",
+    "in_app_visibility_predicate",
     "invocation_topology",
     "my_deliveries",
     "notification_detail",
+    "notification_is_visible",
     "notification_items_payload",
     "operations_deliveries",
     "operations_health",
+    "resolve_unknown_delivery",
     "retry_delivery",
     "update_preferences",
+    "visible_own_notification",
 ]

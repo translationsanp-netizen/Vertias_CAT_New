@@ -5,11 +5,17 @@ Model
 The database *is* the queue: the outbox rows written by :mod:`app.services.notification_outbox` are the
 work items. One invocation of :func:`run_once` performs
 
+0. **reconcile** — release claims whose owner vanished, and turn a claim that died *during* a send
+   into ``unknown`` (see the honesty rules below). This runs before claiming, so a crashed runner's
+   rows are resolved rather than blindly re-sent.
 1. **claim** — take a bounded batch of due deliveries. PostgreSQL uses
    ``SELECT … FOR UPDATE SKIP LOCKED`` so concurrent runners skip each other's rows instead of
    duplicating work; SQLite uses a guarded ``UPDATE … WHERE id = ? AND (lease is free or expired)`` with
    a ``rowcount == 1`` check. Both paths set ``lease_owner``/``lease_expires_at``, so a process killed
    mid-attempt leaves a lease that simply expires and is re-claimable with its attempt count intact.
+   A batch-wide stamp is only a *hint*: immediately before every external send the row is renewed with
+   an owner-scoped compare-and-set (``WHERE lease_owner = :me AND status = processing``), so a worker
+   whose claim went stale skips the row instead of sending something another runner now owns.
 2. **deliver** — one transaction per delivery, so a poisoned row cannot roll back a batch.
 3. **summarise** — write a ``notification_delivery_runs`` row with truthful counters.
 
@@ -19,8 +25,18 @@ Honesty rules baked into this module
   that is merely queued stays ``pending``; a row whose transport is not configured stays ``pending``
   and is counted as ``deferred`` — it is never marked delivered, never failed, and never silently
   dropped.
-* Terminal statuses (``delivered``/``failed``/``suppressed``) are excluded from the claim query, so a
-  successful delivery can never be sent again, and retrying a failure can never duplicate a send.
+* **At-least-once, not exactly-once.** SMTP has no transaction to commit and no way to ask a server
+  "did you accept message X?" after the fact. A send that is accepted by the server and then lost
+  before its outcome is persisted cannot be distinguished from a send that never happened. This
+  module therefore never *retries* such a send: a write-ahead ``started`` attempt marker is persisted
+  before the transport is called, and any claim that expires with an unfinalised marker is moved to
+  ``unknown`` — terminal, never auto-retried, resolved only by an authorised operator with an audit
+  trail. The duplicate window is therefore "an operator explicitly chooses to re-send", documented in
+  the ADR and the operations guide, rather than a silent retry loop. (``provider_message_id`` is not a
+  de-duplication mechanism: servers are not obliged to honour it and we never rely on it.)
+* Terminal statuses (``delivered``/``failed``/``suppressed``/``unknown``) are excluded from the claim
+  query, so a successful delivery can never be sent again, and retrying a failure can never duplicate
+  a send.
 * Only a sanitised exception **class** is persisted or logged. No recipient address, subject, body,
   SMTP banner or credential is written anywhere.
 * Preferences are evaluated at delivery time. A suppressed delivery is recorded as ``suppressed`` with
@@ -85,6 +101,8 @@ class DeliveryRunSummary:
         "retried",
         "failed",
         "skipped",
+        "reconciled",
+        "needs_reconciliation",
         "error_class",
         "started_at",
         "finished_at",
@@ -105,6 +123,11 @@ class DeliveryRunSummary:
         self.retried = 0
         self.failed = 0
         self.skipped = 0
+        #: Expired claims resolved to the queue (nothing was sent) / to terminal ``unknown`` (a send
+        #: may have been accepted and must be resolved by an operator). Reported separately so a run
+        #: summary never implies a delivery that was not attempted.
+        self.reconciled = 0
+        self.needs_reconciliation = 0
         self.error_class = ""
         self.started_at = started_at
         self.finished_at: datetime | None = None
@@ -125,6 +148,8 @@ class DeliveryRunSummary:
             "retried": self.retried,
             "failed": self.failed,
             "skipped": self.skipped,
+            "reconciled": self.reconciled,
+            "needs_reconciliation": self.needs_reconciliation,
             "error_class": self.error_class,
             "organisations": len(self.organisations),
             "started_at": self.started_at.isoformat(),
@@ -140,6 +165,16 @@ def _now() -> datetime:
 def sanitize_error_class(exc: BaseException) -> str:
     """Only the exception *class* — never a message, SQL fragment, address or server banner."""
     return type(exc).__name__[:120]
+
+
+def _lease_seconds(settings: Settings) -> int:
+    """Lease granted to one attempt: long enough to outlive a bounded transport operation.
+
+    A lease that can expire *during* a successful SMTP exchange is what lets a second runner claim a
+    row that is already being sent. ``Settings.effective_delivery_lease_seconds`` enforces the floor
+    (twice the SMTP timeout plus a margin), so the value is a deployment floor, not a guess.
+    """
+    return int(settings.effective_delivery_lease_seconds())
 
 
 def effective_max_attempts(delivery: NotificationDelivery, settings: Settings) -> int:
@@ -233,6 +268,40 @@ def release_lease(
     delivery.updated_at = now
 
 
+def renew_claim(
+    session: Session,
+    delivery: NotificationDelivery,
+    *,
+    worker_id: str,
+    now: datetime,
+    lease_seconds: int,
+) -> bool:
+    """Atomically extend this worker's lease; ``False`` means another runner owns the row.
+
+    The predicate is the whole point: ``lease_owner = worker_id AND status = processing``. A worker
+    whose claim expired while it was still working — because the batch was large or the transport was
+    slow — fails this check and therefore never sends. The same statement is reused immediately before
+    every external send, so "I still own this row" is a database fact, not a local assumption.
+    """
+    if delivery.id is None:  # pragma: no cover - defensive: unpersisted row cannot be claimed
+        return False
+    expiry = now + timedelta(seconds=max(5, int(lease_seconds)))
+    result = session.execute(
+        update(NotificationDelivery)
+        .where(
+            NotificationDelivery.id == delivery.id,
+            NotificationDelivery.status == channels.STATUS_PROCESSING,
+            NotificationDelivery.lease_owner == worker_id,
+        )
+        .values(lease_expires_at=expiry, updated_at=now)
+    )
+    if result.rowcount != 1:
+        return False
+    delivery.lease_expires_at = expiry
+    delivery.updated_at = now
+    return True
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Attempt bookkeeping
 # ══════════════════════════════════════════════════════════════════════════════
@@ -281,6 +350,126 @@ def record_attempt(
     return attempt
 
 
+def begin_send_attempt(
+    session: Session,
+    delivery: NotificationDelivery,
+    *,
+    worker_id: str,
+    now: datetime,
+    lease_seconds: int,
+    provider_name: str,
+) -> int | None:
+    """Ownership check + write-ahead attempt marker, committed **before** the transport is called.
+
+    Two effects, both in one transaction:
+
+    * the lease is renewed with an owner-scoped compare-and-set, so a stale worker cannot send;
+    * attempt ``N`` is persisted with outcome ``started`` *before* the external side effect, so a
+      process that dies inside ``transport.send`` leaves evidence that a send may have happened.
+
+    Returns the attempt number, or ``None`` when ownership was lost (nothing was sent, no attempt was
+    consumed, and the caller must not touch the transport).
+    """
+    if not renew_claim(session, delivery, worker_id=worker_id, now=now, lease_seconds=lease_seconds):
+        session.rollback()
+        return None
+    number = begin_attempt(delivery)
+    record_attempt(
+        session,
+        delivery=delivery,
+        outcome=channels.OUTCOME_STARTED,
+        error_class="",
+        provider_name=provider_name,
+        provider_message_id="",
+        started_at=now,
+        finished_at=now,
+    )
+    session.commit()
+    return number
+
+
+def abort_send_attempt(
+    session: Session, delivery: NotificationDelivery, *, attempt_number: int
+) -> None:
+    """Undo a write-ahead marker when the transport turned out to be unavailable.
+
+    Nothing was sent, so the attempt must not be spent: the marker is deleted and the counter rolled
+    back, keeping the ledger honest ("no attempt was made") instead of showing a fabricated failure.
+    """
+    marker = session.scalar(
+        select(NotificationDeliveryAttempt).where(
+            NotificationDeliveryAttempt.delivery_id == delivery.id,
+            NotificationDeliveryAttempt.attempt_number == attempt_number,
+            NotificationDeliveryAttempt.outcome == channels.OUTCOME_STARTED,
+        )
+    )
+    if marker is not None:
+        session.delete(marker)
+    delivery.attempt_count = max(0, int(delivery.attempt_count or 0) - 1)
+
+
+def _pending_started_attempt(
+    session: Session, delivery_id: str
+) -> NotificationDeliveryAttempt | None:
+    """The unfinalised write-ahead marker for a delivery, if any."""
+    return session.scalar(
+        select(NotificationDeliveryAttempt)
+        .where(
+            NotificationDeliveryAttempt.delivery_id == delivery_id,
+            NotificationDeliveryAttempt.outcome == channels.OUTCOME_STARTED,
+        )
+        .order_by(NotificationDeliveryAttempt.attempt_number.desc())
+        .limit(1)
+    )
+
+
+def finalize_attempt(
+    session: Session,
+    *,
+    delivery: NotificationDelivery,
+    outcome: str,
+    error_class: str,
+    provider_name: str,
+    provider_message_id: str,
+    started_at: datetime,
+    finished_at: datetime,
+    retry_delay_seconds: int = 0,
+) -> NotificationDeliveryAttempt:
+    """Close the write-ahead marker for the current attempt, or append one when there is none.
+
+    One attempt row per attempt, always: the status transition and its history entry are written in
+    the same transaction, so the ledger can never show a ``delivered`` delivery without an
+    ``accepted`` attempt (or a retry without its cause).
+    """
+    marker = session.scalar(
+        select(NotificationDeliveryAttempt).where(
+            NotificationDeliveryAttempt.delivery_id == delivery.id,
+            NotificationDeliveryAttempt.attempt_number == max(1, int(delivery.attempt_count or 1)),
+            NotificationDeliveryAttempt.outcome == channels.OUTCOME_STARTED,
+        )
+    )
+    if marker is None:
+        return record_attempt(
+            session,
+            delivery=delivery,
+            outcome=outcome,
+            error_class=error_class,
+            provider_name=provider_name,
+            provider_message_id=provider_message_id,
+            started_at=started_at,
+            finished_at=finished_at,
+            retry_delay_seconds=retry_delay_seconds,
+        )
+    marker.outcome = outcome
+    marker.error_class = (error_class or "")[:120]
+    marker.provider_name = (provider_name or "")[:32]
+    marker.provider_message_id = (provider_message_id or "")[:255]
+    marker.retry_delay_seconds = max(0, int(retry_delay_seconds))
+    marker.finished_at = finished_at
+    marker.duration_ms = max(0, int((finished_at - started_at).total_seconds() * 1000))
+    return marker
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Processing one delivery
 # ══════════════════════════════════════════════════════════════════════════════
@@ -307,21 +496,22 @@ def _template_context(
     delivery: NotificationDelivery,
     notification: Notification,
     recipient: User,
-    instance_meta: dict[str, Any],
     settings: Settings,
 ) -> dict[str, Any]:
-    """Minimum necessary metadata for an email — never source, target or segment content."""
+    """Minimum necessary metadata for an email — never source, target, segment or notification text.
+
+    Only allowlisted, platform-generated fields are passed. ``notification.title``/``body`` are producer
+    -supplied free text and are deliberately *not* forwarded: an email carries the category label, the
+    recipient's display name and an authenticated link, and the detail stays behind the login. The
+    template guard enforces the same allowlist, so this is belt and braces rather than the only check.
+    """
     context: dict[str, Any] = {
         "recipient_display_name": recipient.display_name,
-        "category": delivery.category,
         "category_label": channels.category_spec(delivery.category).label,
-        "title": notification.title,
-        "summary": "",
         "link_url": _link_url(settings, notification.link_path),
         "preferences_url": _link_url(settings, "/settings/notifications"),
         "app_name": "TMU VeritasCAT",
     }
-    context.update({k: v for k, v in instance_meta.items() if v is not None})
     return context
 
 
@@ -486,13 +676,11 @@ def process_delivery(
                 transport=transport,
             )
 
-    attempt_number = begin_attempt(delivery)
     rendered = None
     context = _template_context(
         delivery=delivery,
         notification=notification,
         recipient=recipient,
-        instance_meta=_delivery_metadata(notification),
         settings=settings,
     )
     try:
@@ -534,13 +722,27 @@ def process_delivery(
         text_body=rendered.text_body,
         idempotency_key=f"<{delivery.id}@{_message_id_domain(settings)}>",
     )
+    # ── Ownership + write-ahead, immediately before the external send ────────
+    # The lease is renewed with an owner-scoped compare-and-set and the attempt is persisted as
+    # ``started`` in the *same* committed transaction. A worker that lost its claim stops here, and a
+    # process that dies inside ``send`` leaves evidence instead of a silently lost attempt.
+    attempt_number = begin_send_attempt(
+        session,
+        delivery,
+        worker_id=worker_id,
+        now=now,
+        lease_seconds=_lease_seconds(settings),
+        provider_name=transport.backend_name,
+    )
+    if attempt_number is None:
+        return DeliveryOutcome(kind="skipped", error_class="lease_lost")
     started_at = utcnow()
     try:
         result = transport.send(message)
     except transport_module.EmailTransportUnavailable as exc:
         # Losing the transport between the availability check and the send is a configuration problem,
-        # not a failed attempt: release the lease and keep the message queued.
-        delivery.attempt_count = max(0, attempt_number - 1)
+        # not a failed attempt: drop the marker, release the lease and keep the message queued.
+        abort_send_attempt(session, delivery, attempt_number=attempt_number)
         release_lease(session, delivery, worker_id=worker_id, now=now)
         session.commit()
         return DeliveryOutcome(kind="deferred", error_class=sanitize_error_class(exc))
@@ -561,7 +763,7 @@ def process_delivery(
         delivery.lease_owner = None
         delivery.lease_expires_at = None
         delivery.updated_at = now
-        record_attempt(
+        finalize_attempt(
             session,
             delivery=delivery,
             outcome=channels.OUTCOME_ACCEPTED,
@@ -590,7 +792,7 @@ def process_delivery(
         delivery.lease_owner = None
         delivery.lease_expires_at = None
         delivery.updated_at = now
-        record_attempt(
+        finalize_attempt(
             session,
             delivery=delivery,
             outcome=channels.OUTCOME_RETRYABLE_FAILURE,
@@ -605,7 +807,7 @@ def process_delivery(
         return DeliveryOutcome(kind="retried", error_class=result.error_class)
 
     # Permanent, or the budget is exhausted: terminal. The attempt row records which.
-    record_attempt(
+    finalize_attempt(
         session,
         delivery=delivery,
         outcome=channels.OUTCOME_TERMINAL_FAILURE,
@@ -687,13 +889,8 @@ def _send_digest(
     started_at = utcnow()
     items: list[dict[str, str]] = []
     for row in group:
-        notification = session.get(Notification, row.notification_id)
-        items.append(
-            {
-                "category_label": channels.category_spec(row.category).label,
-                "title": (notification.title if notification is not None else "")[:200],
-            }
-        )
+        # Category label only: a digest is a list of *kinds* of notification, never of their text.
+        items.append({"category_label": channels.category_spec(row.category).label})
     rendered = templates.render_digest(
         items=items,
         context={
@@ -704,6 +901,25 @@ def _send_digest(
         },
         locale=recipient.locale_preference,
     )
+    # Ownership + write-ahead for every member *before* the single send. A row this worker no longer
+    # owns is dropped from the group (it will be delivered by its new owner), so a digest can never
+    # claim a notification another runner is sending.
+    attempted: list[NotificationDelivery] = []
+    for row in group:
+        number = begin_send_attempt(
+            session,
+            row,
+            worker_id=worker_id,
+            now=now,
+            lease_seconds=_lease_seconds(settings),
+            provider_name="digest",
+        )
+        if number is not None:
+            attempted.append(row)
+    if not attempted:
+        return DeliveryOutcome(kind="skipped", error_class="lease_lost")
+    group = attempted
+
     message = EmailMessageData(
         to_address=recipient.email,
         to_display_name=recipient.display_name,
@@ -715,6 +931,7 @@ def _send_digest(
         result = transport.send(message)
     except transport_module.EmailTransportUnavailable as exc:
         for row in group:
+            abort_send_attempt(session, row, attempt_number=max(1, int(row.attempt_count or 1)))
             release_lease(session, row, worker_id=worker_id, now=now)
         session.commit()
         return DeliveryOutcome(kind="deferred", error_class=sanitize_error_class(exc))
@@ -728,7 +945,6 @@ def _send_digest(
 
     if result.accepted:
         for row in group:
-            begin_attempt(row)
             row.status = channels.STATUS_DELIVERED
             row.delivered_at = now
             row.provider_message_id = result.provider_message_id[:255]
@@ -737,7 +953,7 @@ def _send_digest(
             row.lease_owner = None
             row.lease_expires_at = None
             row.updated_at = now
-            record_attempt(
+            finalize_attempt(
                 session,
                 delivery=row,
                 outcome=channels.OUTCOME_ACCEPTED,
@@ -752,7 +968,7 @@ def _send_digest(
 
     retryable = result.retryable
     for row in group:
-        attempt_number = begin_attempt(row)
+        attempt_number = max(1, int(row.attempt_count or 1))
         limit = effective_max_attempts(row, settings)
         if retryable and attempt_number < limit:
             delay = outbox.backoff_seconds(
@@ -769,7 +985,7 @@ def _send_digest(
             row.lease_owner = None
             row.lease_expires_at = None
             row.updated_at = now
-            record_attempt(
+            finalize_attempt(
                 session,
                 delivery=row,
                 outcome=channels.OUTCOME_RETRYABLE_FAILURE,
@@ -781,7 +997,7 @@ def _send_digest(
                 retry_delay_seconds=delay,
             )
             continue
-        record_attempt(
+        finalize_attempt(
             session,
             delivery=row,
             outcome=channels.OUTCOME_TERMINAL_FAILURE,
@@ -804,16 +1020,6 @@ def _send_digest(
     return DeliveryOutcome(
         kind="retried" if retryable else "failed", error_class=result.error_class
     )
-
-
-def _delivery_metadata(notification: Notification) -> dict[str, Any]:
-    """Metadata safe to include in an email, taken from the notification body itself.
-
-    The notification body is written by the platform's own services and contains project/stage labels
-    and state names only (Phase 17/18 invariant). It is passed through as ``summary`` so a generic
-    template still says something useful without reading any document content.
-    """
-    return {"summary": (notification.body or "").strip()[:400]}
 
 
 def _message_id_domain(settings: Settings) -> str:
@@ -967,13 +1173,21 @@ def run_once(
         summary.organisations = tuple(organisation_ids)
         for org_id in organisation_ids:
             with session_factory() as session:
+                # Recover before claiming: a claim that died inside a send must become ``unknown``
+                # rather than being re-sent, and one that died before any send returns to the queue.
+                reconciled = reconcile_expired_claims(
+                    session, now=ensure_utc(now_fn()) or now, organisation_id=org_id
+                )
+                summary.reconciled += reconciled["released"]
+                summary.needs_reconciliation += reconciled["needs_reconciliation"]
+            with session_factory() as session:
                 claimed_ids = claim_deliveries(
                     session,
                     worker_id=worker_id,
                     now=now,
                     batch_size=resolved_batch,
                     organisation_id=org_id,
-                    lease_ttl_seconds=int(settings.notification_delivery_lease_seconds),
+                    lease_ttl_seconds=_lease_seconds(settings),
                 )
             summary.claimed += len(claimed_ids)
             for delivery_id in claimed_ids:
@@ -991,7 +1205,9 @@ def run_once(
                         session.rollback()
                         summary.failed += 1
                         summary.error_class = summary.error_class or sanitize_error_class(exc)
-                        _abandon_lease(session_factory, delivery_id, now=now)
+                        _abandon_lease(
+                            session_factory, delivery_id, worker_id=worker_id, now=now
+                        )
                         continue
                 if outcome.kind == "delivered":
                     summary.delivered += 1
@@ -1039,19 +1255,127 @@ def run_once(
 
 
 def _abandon_lease(
-    session_factory: Callable[[], Session], delivery_id: str, *, now: datetime
+    session_factory: Callable[[], Session],
+    delivery_id: str,
+    *,
+    worker_id: str,
+    now: datetime,
 ) -> None:
-    """Never leave a claimed row leased by a run that crashed: clear the lease so it is re-claimable."""
+    """Give up a claim **this run still owns** after an unexpected error.
+
+    The predicate includes ``lease_owner == worker_id``: a stale worker must never clear a lease a
+    newer owner is holding, or it would hand the same row to a third runner while the second is
+    sending it. If this run had already persisted a write-ahead marker, the send may have happened, so
+    the row becomes ``unknown`` instead of returning to the queue.
+    """
     with session_factory() as session:
-        session.execute(
-            update(NotificationDelivery)
-            .where(
-                NotificationDelivery.id == delivery_id,
-                NotificationDelivery.status == channels.STATUS_PROCESSING,
+        delivery = session.get(NotificationDelivery, delivery_id)
+        if delivery is None:
+            session.rollback()
+            return
+        if delivery.status != channels.STATUS_PROCESSING or delivery.lease_owner != worker_id:
+            session.rollback()
+            return
+        marker = _pending_started_attempt(session, delivery_id)
+        if marker is not None:
+            _mark_acceptance_unknown(
+                session, delivery, marker=marker, now=now, error_class="acceptance_unconfirmed"
             )
-            .values(lease_owner=None, lease_expires_at=None, updated_at=now)
-        )
+        else:
+            delivery.lease_owner = None
+            delivery.lease_expires_at = None
+            delivery.updated_at = now
         session.commit()
+
+
+def _mark_acceptance_unknown(
+    session: Session,
+    delivery: NotificationDelivery,
+    *,
+    marker: NotificationDeliveryAttempt,
+    now: datetime,
+    error_class: str,
+) -> None:
+    """Close a write-ahead marker whose send may have been accepted: terminal, never auto-retried."""
+    marker.outcome = channels.OUTCOME_UNKNOWN
+    marker.error_class = error_class[:120]
+    marker.finished_at = now
+    started = ensure_utc(marker.started_at) or now
+    marker.duration_ms = max(0, int((now - started).total_seconds() * 1000))
+    delivery.status = channels.STATUS_UNKNOWN
+    delivery.last_error_class = error_class[:120]
+    delivery.last_error_at = now
+    delivery.lease_owner = None
+    delivery.lease_expires_at = None
+    delivery.updated_at = now
+
+
+def reconcile_expired_claims(
+    session: Session,
+    *,
+    now: datetime,
+    organisation_id: str | None = None,
+    limit: int = 500,
+) -> dict[str, int]:
+    """Resolve claims whose owner disappeared, before this run claims anything.
+
+    Two outcomes, and the distinction is the whole honesty story:
+
+    * **No write-ahead marker** — the process died before touching the transport. Nothing was sent, so
+      the lease is released and the row returns to the queue with its attempt count intact
+      (``released``).
+    * **Unfinalised ``started`` marker** — the process died *inside* the send. SMTP cannot tell us
+      whether the server accepted the message, and re-sending could duplicate it, so the attempt is
+      closed as ``unknown`` and the delivery becomes terminal ``unknown`` (``needs_reconciliation``).
+      Only an authorised operator can resolve it, with an audit trail.
+
+    Running this before claiming is what keeps "expired lease recovery" from silently re-sending.
+    """
+    conditions: list[Any] = [
+        NotificationDelivery.status == channels.STATUS_PROCESSING,
+        NotificationDelivery.lease_expires_at.is_not(None),
+        NotificationDelivery.lease_expires_at <= now,
+    ]
+    if organisation_id:
+        conditions.append(NotificationDelivery.organisation_id == organisation_id)
+    rows = list(
+        session.scalars(
+            select(NotificationDelivery)
+            .where(*conditions)
+            .order_by(NotificationDelivery.lease_expires_at.asc())
+            .limit(max(1, int(limit)))
+        ).all()
+    )
+    released = 0
+    needs_reconciliation = 0
+    for delivery in rows:
+        marker = _pending_started_attempt(session, delivery.id)
+        if marker is not None:
+            _mark_acceptance_unknown(
+                session,
+                delivery,
+                marker=marker,
+                now=now,
+                error_class="acceptance_unconfirmed",
+            )
+            needs_reconciliation += 1
+        else:
+            delivery.lease_owner = None
+            delivery.lease_expires_at = None
+            delivery.status = (
+                channels.STATUS_RETRYABLE_FAILED
+                if int(delivery.attempt_count or 0) > 0
+                else channels.STATUS_PENDING
+            )
+            delivery.updated_at = now
+            released += 1
+    if rows:
+        session.commit()
+    return {
+        "released": released,
+        "needs_reconciliation": needs_reconciliation,
+        "scanned": len(rows),
+    }
 
 
 def run_cli(argv: Sequence[str] | None = None) -> int:  # pragma: no cover - exercised via subprocess
@@ -1103,7 +1427,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:  # pragma: no cover - exe
         "notification_delivery run_id={run_id} status={status} transport={transport_backend} "
         "email_configured={email_configured} claimed={claimed} delivered={delivered} "
         "suppressed={suppressed} deferred={deferred} retried={retried} failed={failed} "
-        "skipped={skipped} organisations={organisations} duration_ms={duration_ms}\n".format(**payload)
+        "skipped={skipped} reconciled={reconciled} needs_reconciliation={needs_reconciliation} "
+        "organisations={organisations} duration_ms={duration_ms}\n".format(**payload)
     )
     return 0 if summary.status == "succeeded" else 1
 
@@ -1112,7 +1437,12 @@ __all__ = [
     "DEFAULT_BATCH_SIZE",
     "DeliveryOutcome",
     "DeliveryRunSummary",
+    "abort_send_attempt",
+    "begin_send_attempt",
     "claim_deliveries",
+    "finalize_attempt",
+    "reconcile_expired_claims",
+    "renew_claim",
     "effective_max_attempts",
     "process_delivery",
     "record_attempt",

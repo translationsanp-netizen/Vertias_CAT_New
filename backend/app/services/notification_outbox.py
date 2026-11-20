@@ -60,6 +60,10 @@ DEPLOYMENT_POLICY_ATTEMPTS = 0
 
 #: Provider label recorded on the in-app attempt row (no transport is involved).
 IN_APP_PROVIDER = "in_app"
+#: Stored in ``suppressed_reason`` when the recipient muted the channel/category. Kept identical to
+#: the reason the worker writes, so the ledger reads the same whether the decision happened at enqueue
+#: or at delivery time.
+PREFERENCE_SUPPRESSED_REASON = "preference_disabled"
 
 
 class NotificationDeliveryError(RuntimeError):
@@ -219,15 +223,20 @@ def _insert_row(session: Session, model: Any, values: dict[str, Any], conflict_c
 
 
 def _in_app_attempt_values(
-    *, organisation_id: str, delivery_id: str, now: datetime
+    *,
+    organisation_id: str,
+    delivery_id: str,
+    now: datetime,
+    outcome: str = channels.OUTCOME_ACCEPTED,
+    error_class: str = "",
 ) -> dict[str, Any]:
     return {
         "organisation_id": organisation_id,
         "delivery_id": delivery_id,
         "attempt_number": 1,
         "channel": channels.CHANNEL_IN_APP,
-        "outcome": channels.OUTCOME_ACCEPTED,
-        "error_class": "",
+        "outcome": outcome,
+        "error_class": error_class,
         "provider_name": IN_APP_PROVIDER,
         "provider_message_id": "",
         "retry_delay_seconds": 0,
@@ -270,8 +279,14 @@ def enqueue_notification_deliveries(
 
     ``allow_email`` defaults to "the recipient is an active internal member": client portal accounts
     never receive email in this release, so email can never become an alternative route around the
-    handover/download authorisation checks. The in-app row is written unconditionally — the
-    notification already exists, and the ledger must be able to say so.
+    handover/download authorisation checks.
+
+    The in-app row is written unconditionally — the notification already exists, and the ledger must be
+    able to say so — but its *status* is decided by the recipient's effective preferences, evaluated
+    here in the caller's transaction. A user who turned in-app off (globally or for this category)
+    gets a ``suppressed`` row with an attempt row explaining why, never a false ``delivered``. The
+    notification itself stays in the authoritative table and the read path re-evaluates preferences,
+    so nothing is destroyed and re-enabling the channel makes it visible again.
     """
     moment = ensure_utc(now) or utcnow()
     resolved_category = channels.resolve_category(category or notification.category, notification.kind)
@@ -282,7 +297,13 @@ def enqueue_notification_deliveries(
     )
     created: list[NotificationDelivery] = []
 
-    def _enqueue(channel: str, *, delivered: bool) -> None:
+    preferences = effective_preferences(
+        session,
+        organisation_id=notification.organisation_id,
+        user_id=notification.recipient_user_id,
+    )
+
+    def _enqueue(channel: str, *, delivered: bool, suppressed_reason: str = "") -> None:
         key = _scoped_idempotency_key(
             idempotency_key or default_idempotency_key(notification.id, channel), channel
         )
@@ -293,17 +314,23 @@ def enqueue_notification_deliveries(
             "recipient_user_id": notification.recipient_user_id,
             "channel": channel,
             "category": resolved_category,
-            "status": channels.STATUS_DELIVERED if delivered else channels.STATUS_PENDING,
+            "status": (
+                channels.STATUS_DELIVERED
+                if delivered
+                else channels.STATUS_SUPPRESSED
+                if suppressed_reason
+                else channels.STATUS_PENDING
+            ),
             "idempotency_key": key,
             "template_key": template_key,
             "template_version": LATEST_VERSIONS.get(template_key, 1),
-            "attempt_count": 1 if delivered else 0,
+            "attempt_count": 1 if (delivered or suppressed_reason) else 0,
             "max_attempts": DEPLOYMENT_POLICY_ATTEMPTS,
             "next_attempt_at": moment,
-            "last_error_class": "",
+            "last_error_class": suppressed_reason[:120],
             "provider_message_id": "",
             "delivered_at": moment if delivered else None,
-            "suppressed_reason": "",
+            "suppressed_reason": suppressed_reason[:64],
             "created_at": moment,
             "updated_at": moment,
         }
@@ -315,7 +342,7 @@ def enqueue_notification_deliveries(
         )
         if delivery_id is None:
             return
-        if delivered:
+        if delivered or suppressed_reason:
             _insert_row(
                 session,
                 NotificationDeliveryAttempt,
@@ -323,12 +350,23 @@ def enqueue_notification_deliveries(
                     organisation_id=notification.organisation_id,
                     delivery_id=delivery_id,
                     now=moment,
+                    outcome=(
+                        channels.OUTCOME_ACCEPTED if delivered else channels.OUTCOME_SUPPRESSED
+                    ),
+                    error_class=suppressed_reason,
                 ),
                 ["delivery_id", "attempt_number"],
             )
         created.append(session.get(NotificationDelivery, delivery_id))
 
-    _enqueue(channels.CHANNEL_IN_APP, delivered=True)
+    # In-app delivery is evaluated like any other channel: a category the user muted in-app is
+    # recorded as ``suppressed`` (with the reason) instead of being reported as delivered.
+    in_app_allowed = channels.in_app_visible(resolved_category, preferences=preferences)
+    _enqueue(
+        channels.CHANNEL_IN_APP,
+        delivered=in_app_allowed,
+        suppressed_reason="" if in_app_allowed else PREFERENCE_SUPPRESSED_REASON,
+    )
     if email_allowed:
         _enqueue(channels.CHANNEL_EMAIL, delivered=False)
     session.flush()
@@ -443,6 +481,7 @@ def backoff_seconds(
 __all__ = [
     "DEPLOYMENT_POLICY_ATTEMPTS",
     "IN_APP_PROVIDER",
+    "PREFERENCE_SUPPRESSED_REASON",
     "EffectivePreferences",
     "NotificationDeliveryError",
     "attempt_payload",

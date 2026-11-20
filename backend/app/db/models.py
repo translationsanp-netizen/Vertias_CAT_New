@@ -2953,7 +2953,8 @@ class NotificationDelivery(Base):
             "channel IN ('in_app','email')", name="ck_notification_delivery_channel"
         ),
         CheckConstraint(
-            "status IN ('pending','processing','delivered','retryable_failed','failed','suppressed')",
+            "status IN ('pending','processing','delivered','retryable_failed','failed',"
+            "'suppressed','unknown')",
             name="ck_notification_delivery_status",
         ),
         CheckConstraint("attempt_count >= 0", name="ck_notification_delivery_attempts_nonneg"),
@@ -3037,7 +3038,11 @@ class NotificationDeliveryAttempt(Base):
         UniqueConstraint("delivery_id", "attempt_number", name="uq_notification_attempt_number"),
         CheckConstraint("attempt_number >= 1", name="ck_notification_attempt_number"),
         CheckConstraint(
-            "outcome IN ('accepted','retryable_failure','terminal_failure','suppressed')",
+            # ``started`` is a write-ahead marker persisted *before* an external send, so a process
+            # that dies mid-send leaves evidence; ``unknown`` records an attempt whose acceptance
+            # could never be established (such a delivery is never retried automatically).
+            "outcome IN ('accepted','retryable_failure','terminal_failure','suppressed',"
+            "'started','unknown')",
             name="ck_notification_attempt_outcome",
         ),
         Index("ix_notification_attempt_delivery", "delivery_id"),

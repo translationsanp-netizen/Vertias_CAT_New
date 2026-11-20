@@ -7,6 +7,12 @@
 **Migration:** `0032_notification_delivery`, additive, downgrade fail-closed.
 **State:** pull request **open — not merged, not deployed**.
 
+**Revision 2 (this document).** An independent technical review of revision 1 (`5ccd01c`) raised four
+P1 blockers, all of which were reproduced and fixed here; §5.0 records them and §3 lists the new tests.
+Nothing in revision 1 was merged or deployed in between, and the migration was still unreleased, so the
+two new enum values (`unknown` status, `started`/`unknown` attempt outcomes) are folded into `0032`
+rather than added as a `0033`.
+
 ---
 
 ## 1. Problem statement
@@ -75,6 +81,7 @@ Modified (additive): `db/models.py`, `config.py`, `domain/diagnostics.py`, `api/
 | GET | `/api/v1/notifications/operations/deliveries` | `admin`, `pm` |
 | GET | `/api/v1/notifications/operations/deliveries/{id}/attempts` | `admin`, `pm` |
 | POST | `/api/v1/notifications/operations/deliveries/{id}/retry` | `admin` (+ written reason) |
+| POST | `/api/v1/notifications/operations/deliveries/{id}/resolve` | `admin` (+ written reason) — resolves `unknown` only |
 | GET | `/api/v1/notifications/operations/health` | `admin`, `pm` |
 | GET | `/api/v1/notifications/operations/topology` | `admin`, `pm` |
 
@@ -88,7 +95,9 @@ and keys. Literal segments are registered before `/{notification_id}`; a regress
 state, honest "queued is not sent" notice, empty + error states), **Preferences** (channel toggles,
 frequency, per-category matrix with locked mandatory rows, audited change note), **Delivery operations**
 (worker health with the "no scheduler / installed is not invoked" disclaimer, sanitised transport status,
-queue/retry/failed KPIs, filterable ledger, attempt history, admin-only audited re-queue). Routing in
+queue/retry/failed/**needs-review** KPIs, filterable ledger, attempt history, admin-only audited
+re-queue, and an admin-only resolution form for `unknown` deliveries that states the duplicate risk in
+the confirmation). Routing in
 `App.tsx` (`/notifications`, `/settings/notifications`, `/admin/notification-delivery`), nav entries and
 a previews/preferences affordance in the shell bell, and Phase 19 shapes in `types/cat.ts` /
 `api/client.ts`. Keyboard-operable buttons and labelled inputs throughout; responsive via the existing
@@ -124,14 +133,25 @@ entry in [`implementation-roadmap.md`](implementation-roadmap.md).
 | 13 | Admin retry authorised + audited | `test_administrative_retry_is_authorized_audited_and_refuses_delivered` |
 | 14 | Successful delivery not re-sendable | `test_successful_delivery_is_never_sent_twice`, plus the 409 in 13 |
 | 15 | Interruption/restart correctness | `test_interrupted_run_leaves_work_recoverable` |
-| 16 | Phase 17/18 stay green | full-suite run below (2146 passed, 1 skipped) |
+| 16 | Phase 17/18 stay green | full-suite run below (2167 passed, 1 pre-existing clock-dependent Phase 18 failure, 1 skipped) |
+
+The four review blockers are covered by `tests/integration/test_phase19_delivery_review_fixes.py` (20
+cases) plus the PG16 case `test_pg16_lease_ownership_and_unconfirmed_acceptance`:
+
+| Blocker | Pinned by |
+| --- | --- |
+| In-app preference was cosmetic | `test_in_app_disable_hides_the_notification_from_the_list_and_unread_count`, `test_in_app_disable_is_recorded_as_suppressed_not_delivered`, `test_per_category_in_app_disable_only_hides_that_category`, `test_mandatory_security_notification_survives_in_app_disable`, `test_muted_notification_cannot_be_read_or_marked_read_by_id`, `test_read_all_does_not_consume_hidden_notifications` |
+| Batch lease expiry / stale abandonment | `test_stale_worker_never_sends_a_row_another_runner_owns` (loads the row, steals it in another session, then attempts the send), `test_lease_renewal_is_owner_scoped`, `test_abandoning_a_lease_is_owner_scoped`, `test_expired_claim_without_send_evidence_returns_to_the_queue`, `test_expired_claim_with_a_write_ahead_marker_is_never_resent`, `test_effective_lease_outlives_the_transport_timeout`, PG16 `test_pg16_lease_ownership_and_unconfirmed_acceptance` |
+| No exactly-once claim | `test_confirm_delivered_resolution_is_audited_and_sends_nothing`, `test_requeue_resolution_records_the_duplicate_risk_and_can_resend`, `test_resolution_requires_admin_a_reason_and_an_unconfirmed_delivery`, `test_operations_health_surfaces_unconfirmed_deliveries`, `test_expired_claim_with_a_write_ahead_marker_is_never_resent` |
+| Template guard bypass via `body` | `test_generic_email_never_carries_notification_text`, `test_security_email_never_carries_notification_text`, `test_template_guard_refuses_a_value_carrying_key_and_unknown_fields`, `test_worker_forwards_no_free_text_into_the_template_context`, unit `test_digest_item_refuses_notification_text` |
 
 Extra coverage beyond the minimum: route-ordering regression, catalogue/defaults self-description,
 preferences round-trip and "cannot write another user's preferences", invocation honesty, CLI refusal of
 a loop, run-summary arithmetic, email metadata/link content, digest batching, PG16 fail-closed
 downgrade, PG16 chain from the Phase 18 head with pre-existing rows preserved, PG16 constraint
-enforcement, PG16 concurrent claim disjointness, PG16 operational lock compare-and-set, and 14 frontend
-cases (states, empty, error, permission refusal, retry reason gate).
+enforcement, PG16 concurrent claim disjointness, PG16 operational lock compare-and-set, PG16 lease
+ownership, and 17 frontend cases (states, empty, error, permission refusal, retry reason gate, the
+unconfirmed state, resolution reason gate, non-administrator refusal).
 
 ---
 
@@ -143,8 +163,27 @@ Every command below was run in this workspace against this branch. Nothing is in
 
 ```
 PYTHONPATH=backend:sidecar:ocr_worker backend/.venv/bin/python -m pytest backend/tests -o addopts="" -q
-2146 passed, 1 skipped, 3 warnings in 566.80s (0:09:26)
+1 failed, 2167 passed, 1 skipped, 3 warnings in 626.99s (0:10:26)
+FAILED backend/tests/integration/test_phase18_sla_automation.py::
+       test_recalculation_requires_admin_and_records_before_and_after
 ```
+
+**The one failure is pre-existing, unrelated and clock-dependent — not caused by this phase.** That
+Phase 18 test narrows a business calendar from 09:00–17:00 to 09:00–10:00 and asserts a 60-minute SLA
+deadline moves. When the suite runs *before 09:00 UTC* both calendars start at 09:00 and both produce
+`10:00`, so the assertion cannot hold. Reproduced on the untouched revision-1 head in a throwaway
+worktree to prove it is not a regression:
+
+```
+git worktree add /tmp/base19 5ccd01c && cd /tmp/base19
+… pytest backend/tests/integration/test_phase18_sla_automation.py -k test_recalculation_requires_admin
+1 failed, 42 deselected  (run at Fri Nov 20 06:29:01 UTC 2026)
+```
+
+It passed in revision 1 only because that run happened after 09:00 UTC. It was **not** modified, skipped
+or marked xfail: manufacturing green by editing an unrelated Phase 18 test is exactly what must not
+happen here. CI runs the same suite and will show the same result while the runner clock is before 09:00
+UTC.
 
 The single skip is the pre-existing Phase 18 PostgreSQL-only case that skips itself when run outside
 `tests/postgres`; it is executed in 4.2.
@@ -154,14 +193,16 @@ The single skip is the pre-existing Phase 18 PostgreSQL-only case that skips its
 ```
 PYTHONPATH=backend backend/.venv/bin/python -m pytest backend/tests/postgres -o addopts="" -q \
   --junitxml=/tmp/pg19/pg16.xml
-34 passed, 2 warnings in 47.09s
+35 passed, 2 warnings in 57.68s
 
 backend/.venv/bin/python scripts/verify_pg16_migrations.py /tmp/pg19/pg16.xml
-PostgreSQL 16 suite: tests=34 failed=0 skipped=0
+PostgreSQL 16 suite: tests=35 failed=0 skipped=0
 0020_sdlxliff_format … 0032_notification_delivery migration evidence (…): present, executed and passing.
 ```
 
-Five of the 34 are new Phase 19 cases (`test_postgresql16_notification_delivery.py`).
+Six of the 35 are Phase 19 cases (`test_postgresql16_notification_delivery.py`), including the new
+`test_pg16_lease_ownership_and_unconfirmed_acceptance` (owner-scoped renewal, write-ahead marker,
+reconciliation to `unknown`, no re-claim, and the extended CHECK still rejecting invented values).
 
 ### 4.3 SQLite migration chain
 
@@ -175,9 +216,9 @@ PYTHONPATH=backend PATH="$PWD/backend/.venv/bin:$PATH" bash scripts/verify_migra
 ```
 ./node_modules/.bin/tsc --noEmit                                  → exit 0, no output
 ./node_modules/.bin/vitest run                                     → Test Files 19 passed | 1 skipped (20)
-                                                                     Tests 126 passed | 3 skipped (129)
-npm run build                                                      → ✓ built in 3.48s
-                                                                     dist/assets/index-DpgXGVGR.js  768.90 kB │ gzip: 192.52 kB
+                                                                     Tests 129 passed | 3 skipped (132)
+npm run build                                                      → ✓ built in 5.23s
+                                                                     dist/assets/index-TPPwcBzl.js  771.52 kB │ gzip: 193.02 kB
                                                                      dist/assets/index-CWLuHa_z.css   25.00 kB │ gzip:   5.43 kB
 ```
 
@@ -188,22 +229,74 @@ python -m app.workers.notification_delivery                      → exit 2 ("ru
 python -m app.workers.operational_cycle --once --json            → exit 0, ordering ["sla_evaluation","notification_delivery"],
                                                                    lock_acquired true, lock_released true
 python -m app.workers.notification_delivery --once               → exit 0, status=succeeded, transport=dev_log,
-                                                                   email_configured=False, claimed=0
+                                                                   claimed=0 … reconciled=0 needs_reconciliation=0
 ```
 
-`email_configured=False` is the honest result of an unconfigured environment: nothing was pretended to
-be sent.
+`email_configured=True` here only because the smoke run sets `TMU_CAT_EMAIL_BACKEND=dev_log` in a
+development environment, which logs instead of sending; no message is claimed as delivered. The summary
+now also reports `reconciled` and `needs_reconciliation`, so a run can never imply a delivery it did not
+attempt.
 
 ### 4.6 New test counts on this branch
 
 | Suite | Cases |
 | --- | --- |
-| `tests/unit/test_phase19_notification_domain.py` | 38 |
+| `tests/unit/test_phase19_notification_domain.py` | 39 |
 | `tests/integration/test_phase19_notification_delivery.py` | 35 |
-| `tests/postgres/test_postgresql16_notification_delivery.py` | 5 |
-| `src/test/phase19_notification_delivery_ui.test.tsx` | 14 |
+| `tests/integration/test_phase19_delivery_review_fixes.py` | 20 |
+| `tests/postgres/test_postgresql16_notification_delivery.py` | 6 |
+| `src/test/phase19_notification_delivery_ui.test.tsx` | 17 |
 
 ---
+
+## 5.0 Review blockers found after revision 1, and how each was fixed
+
+An independent review of `5ccd01c` rejected the phase on four P1 findings. Every one was a real defect;
+green CI did not cover them because no test asserted the property. All four are now fixed and pinned.
+
+**P1-A — the in-app preference was cosmetic.** `enqueue_notification_deliveries()` wrote the in-app row
+as `delivered` at enqueue (`_enqueue(..., delivered=True)`), so `in_app_enabled` was never consulted, and
+`GET /api/v1/notifications` returned every notification for the recipient regardless of preference.
+*Fix:* the enqueue now evaluates the recipient's effective preferences and records either `delivered`
+(attempt `accepted`) or `suppressed` (reason `preference_disabled`, attempt `suppressed`); the read path
+(`notification_service.in_app_visibility_predicate()` / `notification_is_visible()`) filters the list,
+the `/auth/me` unread count, single read/detail and "mark all read", with mandatory `security`
+notifications always visible. A muted row addressed by id returns the same 404 as somebody else's, and
+"mark all read" leaves it unread so it reappears after the user re-enables the channel. Nothing in the
+authoritative `notifications` table is deleted or rewritten.
+
+**P1-B — one batch-wide lease expiry, and abandonment that was not owner-scoped.** `claim_deliveries()`
+stamped every claimed row with a single `now + lease_ttl`; the runner then processed rows sequentially
+(batch 100, lease 120 s), so later rows could expire mid-batch while the first runner was still sending,
+and a second runner could reclaim a row already in flight. `_abandon_lease()` filtered on `id` and
+`status` only, so a stale worker could clear a newer owner's lease.
+*Fix:* every send is preceded by `begin_send_attempt()`, which (1) renews the lease with an
+owner-scoped compare-and-set against the database (`WHERE id = ? AND status = 'processing' AND
+lease_owner = ?`, `rowcount == 1`) and (2) persists the write-ahead attempt marker in the same committed
+transaction. A worker whose claim was stolen sends nothing, consumes no attempt and returns
+`skipped`/`lease_lost`. The lease floor is `2 × SMTP timeout + margin`
+(`Settings.effective_delivery_lease_seconds()`), so a slow-but-successful send cannot outlive its own
+lease. `_abandon_lease()` now requires `lease_owner == worker_id` and reconciles instead of releasing when
+a write-ahead marker exists.
+
+**P1-C — no exactly-once claim (and none is possible).** The SMTP send happened before the `delivered`
+commit; a crash or an ambiguous accept meant a resend.
+*Fix:* the contract is stated as **at-least-once** in the ADR, the operations guide, the worker module
+docstring, the in-product health limitations and this report. The dangerous side is closed: a claim that
+expires with an unfinalised `started` marker becomes terminal `unknown` during the pre-claim
+reconciliation pass and is **never retried automatically**; an administrator resolves it through the new
+audited `POST …/operations/deliveries/{id}/resolve` (`confirm_delivered` sends nothing; `requeue` records
+`duplicate_risk_accepted: true`). Message-ID is now described as traceability only, and every comment
+that implied remote de-duplication was corrected.
+
+**P1-D — the template guard checked key names only.** `_delivery_metadata()` mapped `notification.body`
+to `summary`, which `_generic`/`_security` rendered, so `_assert_no_forbidden_context()` — a blocklist of
+*keys* — could not stop free text arriving under any other field name.
+*Fix:* the guard is now a strict allowlist (`ALLOWED_CONTEXT_KEYS`, plus `ALLOWED_DIGEST_ITEM_KEYS`);
+unknown fields are refused. `_template_context()` no longer reads `notifications.title` or
+`notifications.body` at all, and digest items carry a category label only. Templates that used to print
+"a project"/"a workflow stage" now omit those clauses when no structured name is supplied, so the email
+stays truthful; detail is behind the authenticated link.
 
 ## 5. Defects found and fixed during implementation
 
@@ -246,7 +339,9 @@ refused by every Phase 19 entry point even though the portal boundary permits th
 recipients never get an email delivery row; the worker re-verifies delivery↔notification↔user binding
 before sending; administrative re-queue requires `admin` plus a written reason and is audited; preference
 changes are audited with before/after; credentials, addresses, server banners and message bodies never
-reach the database, the API or the logs; templates refuse translation content and non-absolute links.
+reach the database, the API or the logs; templates accept allowlisted structured metadata only and the
+worker forwards no notification text at all. In-app visibility is a boundary, not a filter: a muted
+category is absent from the list, the unread count and "mark all read", and cannot be read by id.
 
 ## 7. Limitations, stated plainly
 
@@ -262,6 +357,16 @@ reach the database, the API or the logs; templates refuse translation content an
   window.
 * **No dead-letter export.** The `failed` filter plus the attempt history is the dead-letter list;
   exporting it is a follow-up.
+* **At-least-once, not exactly-once.** A process that dies between an SMTP accept and the outcome commit
+  leaves a delivery in `unknown`; it is never retried automatically, but resolving it with `requeue`
+  deliberately risks a duplicate. That is a property of SMTP, not of this implementation.
+* **Emails identify the notification by category, not by project/stage name.** The structured metadata
+  needed for richer copy does not exist on `notifications` in this release, and forwarding the existing
+  free-text `title`/`body` would reintroduce exactly the leak the review found. Adding an allowlisted,
+  structured metadata field is the documented follow-up.
+* **Reconciliation runs before a claim, not on a timer.** A stuck row becomes `unknown` on the next
+  invocation; with no scheduler that can lag until the next run. It is visible in the health counters and
+  the console as soon as it happens.
 * **No SMS/push/webhook channel**, no per-tenant SMTP, no read receipts.
 * CI on the exact final head is reported separately in the pull request; job logs are not readable from
   this sandbox, so this report does not claim CI conclusions it did not observe.

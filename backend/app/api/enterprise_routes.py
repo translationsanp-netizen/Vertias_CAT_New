@@ -757,12 +757,18 @@ def build_enterprise_router(
     ) -> dict[str, Any]:
         user = session.get(User, actor.user_id)
         assert user is not None
+        unread_conditions: list[Any] = [
+            Notification.organisation_id == actor.organisation_id,
+            Notification.recipient_user_id == user.id,
+            Notification.is_read.is_(False),
+        ]
+        visibility = notification_service.in_app_visibility_predicate(
+            session, organisation_id=actor.organisation_id, user_id=user.id
+        )
+        if visibility is not None:
+            unread_conditions.append(visibility)
         unread_notifications = session.scalar(
-            select(func.count(Notification.id)).where(
-                Notification.organisation_id == actor.organisation_id,
-                Notification.recipient_user_id == user.id,
-                Notification.is_read.is_(False),
-            )
+            select(func.count(Notification.id)).where(*unread_conditions)
         ) or 0
         is_hardened = settings.is_hardened_environment()
         return {
@@ -1279,12 +1285,21 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
+        conditions: list[Any] = [
+            Notification.organisation_id == actor.organisation_id,
+            Notification.recipient_user_id == actor.user_id,
+        ]
+        visibility = notification_service.in_app_visibility_predicate(
+            session, organisation_id=actor.organisation_id, user_id=actor.user_id
+        )
+        if visibility is not None:
+            # An in-app preference that does not filter the list is a decorative toggle. The predicate
+            # is the same one the notification centre, the unread count and "mark all read" use, and it
+            # never hides mandatory security/administrative notices.
+            conditions.append(visibility)
         rows = session.scalars(
             select(Notification)
-            .where(
-                Notification.organisation_id == actor.organisation_id,
-                Notification.recipient_user_id == actor.user_id,
-            )
+            .where(*conditions)
             .order_by(Notification.created_at.desc())
             .limit(40)
         ).all()
@@ -1303,13 +1318,11 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        row = session.get(Notification, notification_id)
-        if (
-            row is None
-            or row.organisation_id != actor.organisation_id
-            or row.recipient_user_id != actor.user_id
-        ):
-            raise CatDomainError(DiagnosticErrorCode.RESOURCE_NOT_FOUND, "Notification not found.", http_status=404)
+        # The service helper repeats the ownership check and adds the preference check, so a muted
+        # category cannot be marked read by guessing its id (same 404 as someone else's row).
+        row = notification_service.visible_own_notification(
+            session, actor=actor, notification_id=notification_id
+        )
         row.is_read = True
         session.commit()
         return {"id": row.id, "is_read": True}
@@ -1319,13 +1332,19 @@ def build_enterprise_router(
         session: Session = Depends(get_db),
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
-        rows = session.scalars(
-            select(Notification).where(
-                Notification.organisation_id == actor.organisation_id,
-                Notification.recipient_user_id == actor.user_id,
-                Notification.is_read.is_(False),
-            )
-        ).all()
+        conditions: list[Any] = [
+            Notification.organisation_id == actor.organisation_id,
+            Notification.recipient_user_id == actor.user_id,
+            Notification.is_read.is_(False),
+        ]
+        visibility = notification_service.in_app_visibility_predicate(
+            session, organisation_id=actor.organisation_id, user_id=actor.user_id
+        )
+        if visibility is not None:
+            # "Mark all read" must not touch notifications the user cannot see: otherwise a muted
+            # category would be silently consumed and would reappear already-read after re-enabling it.
+            conditions.append(visibility)
+        rows = session.scalars(select(Notification).where(*conditions)).all()
         for r in rows:
             r.is_read = True
         session.commit()

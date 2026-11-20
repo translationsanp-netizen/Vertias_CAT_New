@@ -61,8 +61,9 @@ class EmailMessageData:
     to_display_name: str
     subject: str
     text_body: str
-    #: Deliberately reused as the SMTP ``Message-ID`` so a retried attempt is recognisable to the
-    #: receiving server as the same logical message.
+    #: Sent as the SMTP ``Message-ID`` for **traceability only**. It lets an operator correlate a stored
+    #: delivery with a provider log; it is *not* a de-duplication guarantee — servers are not obliged to
+    #: collapse messages that share it, so the delivery contract is at-least-once (see the ADR §1.1.2).
     idempotency_key: str
 
 
@@ -318,8 +319,8 @@ class SmtpEmailTransport:
         email_msg["Subject"] = _sanitize_header_text(message.subject, max_len=200)
         email_msg["From"] = from_header
         email_msg["To"] = _sanitize_header_text(message.to_address)
-        # The logical delivery key doubles as the Message-ID: a retried attempt is recognisable as the
-        # same message to the receiving server instead of looking like a new one.
+        # A stable Message-ID aids traceability and recipient-side threading. It is **not** relied on for
+        # de-duplication: no delivery guarantee may depend on a remote server honouring it.
         email_msg["Message-ID"] = _sanitize_header_text(message.idempotency_key, max_len=240)
         email_msg["Auto-Submitted"] = "auto-generated"
         email_msg.set_content(message.text_body)
