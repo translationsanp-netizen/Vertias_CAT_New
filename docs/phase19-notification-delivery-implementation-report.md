@@ -240,7 +240,7 @@ Proof that the corrected test is deterministic and still has teeth:
 | --- | --- |
 | Clock pinned to 07:00, 09:30, 13:00, 18:30 UTC on the working Friday, and 11:00 UTC on the Saturday | **1 passed** in all five (a throwaway pytest plugin pins `sla_service._now`; nothing in the repo was modified) |
 | Same test reverted to a 60-minute budget with the clock pinned to 07:00 UTC | **1 failed** — the original assertion, i.e. the test still detects a deadline that does *not* move |
-| Required backend workflow at this head (`24d6894`, run `44706083166`, job `136185915997`) | **success** — step 6 "Full backend suite" success, and for the first time in this phase the conditional steps 8 "PostgreSQL 16 migration chain (0001 → 0032)" and 9 "Verify reversible migration chain" actually **ran and passed** |
+| Required backend workflow on the revision-4 code (`1406daa`, run `44707620520`, job `136191040077`) | **success** — step 6 "Full backend suite" success (9m52s), and for the first time in this phase the conditional steps 8 "PostgreSQL 16 migration chain (0001 → 0032)" and 9 "Verify reversible migration chain" actually **ran and passed**; Frontend job `136191039709` also passed, as did IDML, LibreOffice, Tesseract, Cloudflare Pages and Vercel |
 
 ### 4.2 Live PostgreSQL 16 suite
 
