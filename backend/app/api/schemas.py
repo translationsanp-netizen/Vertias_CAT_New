@@ -615,3 +615,57 @@ class NotificationDeliveryResolveRequest(BaseModel):
 
     resolution: str = Field(min_length=4, max_length=32)
     reason: str = Field(min_length=4, max_length=500)
+
+
+class SchedulingScheduleCreateRequest(BaseModel):
+    """Administrator request to create an operations schedule.
+
+    The cadence is validated by ``app.domain.scheduling`` rather than by field constraints alone,
+    because the combination (cadence + timezone + interval + daily time + weekdays) is what has to be
+    coherent. A malformed combination is a 422, never a silent default.
+    """
+
+    schedule_key: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=160)
+    reason: str = Field(min_length=8, max_length=500)
+    description: str = Field(default="", max_length=2000)
+    cadence: str = Field(default="interval", max_length=16)
+    timezone: str = Field(default="UTC", max_length=64)
+    interval_minutes: int | None = Field(default=None, ge=1, le=1440)
+    daily_at: str | None = Field(default=None, max_length=8)
+    weekdays: list[int] | None = None
+    enabled: bool = True
+    catch_up_policy: str = Field(default="skip", max_length=16)
+    grace_seconds: int = Field(default=300, ge=0, le=86400)
+    max_catchup_hours: int = Field(default=24, ge=0, le=720)
+    max_attempts: int | None = Field(default=None, ge=1, le=50)
+    retry_base_seconds: int | None = Field(default=None, ge=1)
+    retry_max_seconds: int | None = Field(default=None, ge=1)
+    cycle_batch_size: int = Field(default=100, ge=1, le=1000)
+
+
+class SchedulingScheduleUpdateRequest(BaseModel):
+    """Administrator change to a schedule. Every change is audited with before/after values."""
+
+    reason: str = Field(min_length=8, max_length=500)
+    name: str | None = Field(default=None, min_length=1, max_length=160)
+    description: str | None = Field(default=None, max_length=2000)
+    cadence: str | None = Field(default=None, max_length=16)
+    timezone: str | None = Field(default=None, max_length=64)
+    interval_minutes: int | None = Field(default=None, ge=1, le=1440)
+    daily_at: str | None = Field(default=None, max_length=8)
+    weekdays: list[int] | None = None
+    enabled: bool | None = None
+    catch_up_policy: str | None = Field(default=None, max_length=16)
+    grace_seconds: int | None = Field(default=None, ge=0, le=86400)
+    max_catchup_hours: int | None = Field(default=None, ge=0, le=720)
+    max_attempts: int | None = Field(default=None, ge=1, le=50)
+    retry_base_seconds: int | None = Field(default=None, ge=1)
+    retry_max_seconds: int | None = Field(default=None, ge=1)
+    cycle_batch_size: int | None = Field(default=None, ge=1, le=1000)
+
+
+class SchedulingExecutionRetryRequest(BaseModel):
+    """Administrator retry of a failed window. The window keeps its identity; nothing is duplicated."""
+
+    reason: str = Field(min_length=8, max_length=500)

@@ -119,6 +119,11 @@ def acquire_lock(
         return False
 
 
+def lock_key_for_organisation(organisation_id: str | None) -> str:
+    """Per-tenant cycle lock. ``None`` keeps the Phase 19 single-database key unchanged."""
+    return CYCLE_LOCK_KEY if not organisation_id else f"{CYCLE_LOCK_KEY}:{organisation_id}"
+
+
 def release_lock(
     session: Session, *, lock_key: str = CYCLE_LOCK_KEY, owner: str, now: datetime
 ) -> bool:
@@ -163,15 +168,26 @@ def run_cycle(
     now_fn: Callable[[], datetime] = utcnow,
     lock_ttl_seconds: int | None = None,
     acquire: bool = True,
+    lock_key: str | None = None,
 ) -> dict[str, Any]:
-    """Run SLA evaluation and then notification delivery as one guarded cycle."""
+    """Run SLA evaluation and then notification delivery as one guarded cycle.
+
+    ``lock_key`` scopes the overlap lock. The default keeps the Phase 19 single-database behaviour
+    (``operational_cycle``); Phase 20's scheduler passes a per-organisation key so two ticks evaluating
+    different tenants do not block each other, while two ticks evaluating the *same* tenant still cannot
+    run a cycle concurrently.
+    """
     owner = worker_id or f"cycle-{uuid.uuid4().hex[:12]}"
     started = ensure_utc(now_fn()) or utcnow()
     ttl = int(lock_ttl_seconds or settings.operational_cycle_lock_seconds or 900)
+    resolved_lock_key = lock_key or CYCLE_LOCK_KEY
     result: dict[str, Any] = {
         "worker_id": owner,
         "started_at": started.isoformat(),
         "ordering": ["sla_evaluation", "notification_delivery"],
+        "steps": [],
+        "first_step_failed": False,
+        "lock_key": resolved_lock_key,
         "lock_acquired": False,
         "status": "unknown",
         "exit_code": EXIT_OK,
@@ -183,11 +199,16 @@ def run_cycle(
     if acquire:
         with session_factory() as session:
             result["lock_acquired"] = acquire_lock(
-                session, owner=owner, now=started, ttl_seconds=ttl, note="operational cycle"
+                session,
+                lock_key=resolved_lock_key,
+                owner=owner,
+                now=started,
+                ttl_seconds=ttl,
+                note="operational cycle",
             )
         if not result["lock_acquired"]:
             with session_factory() as session:
-                result["lock"] = lock_status(session, now=started)
+                result["lock"] = lock_status(session, lock_key=resolved_lock_key, now=started)
             result["status"] = "skipped_locked"
             result["exit_code"] = EXIT_LOCK_HELD
             result["note"] = (
@@ -208,6 +229,16 @@ def run_cycle(
             next_interval_seconds=settings.sla_worker_next_interval_seconds,
         )
         result["sla"] = sla_summary.as_dict()
+        result["steps"].append(
+            {
+                "order": 1,
+                "name": "sla_evaluation",
+                "ran": True,
+                "status": sla_summary.status,
+                "error_class": sla_summary.error_class,
+            }
+        )
+        result["first_step_failed"] = sla_summary.status != "succeeded"
         delivery_summary = notification_worker.run_once(
             session_factory,
             settings,
@@ -219,6 +250,15 @@ def run_cycle(
             now_fn=now_fn,
         )
         result["delivery"] = delivery_summary.as_dict()
+        result["steps"].append(
+            {
+                "order": 2,
+                "name": "notification_delivery",
+                "ran": True,
+                "status": delivery_summary.status,
+                "error_class": delivery_summary.error_class,
+            }
+        )
         failed = sla_summary.status != "succeeded" or delivery_summary.status != "succeeded"
         result["status"] = "failed" if failed else "succeeded"
         result["exit_code"] = EXIT_STEP_FAILED if failed else EXIT_OK
@@ -230,11 +270,38 @@ def run_cycle(
         result["status"] = "failed"
         result["exit_code"] = EXIT_STEP_FAILED
         result["error_class"] = type(exc).__name__[:120]
+        # A step that raised did not complete. Recorded explicitly so a caller can never read a failed
+        # first step as "delivery happened, therefore the cycle succeeded".
+        ran = {step["name"] for step in result["steps"]}
+        if "sla_evaluation" not in ran:
+            result["steps"].append(
+                {
+                    "order": 1,
+                    "name": "sla_evaluation",
+                    "ran": False,
+                    "status": "failed",
+                    "error_class": result["error_class"],
+                }
+            )
+            result["first_step_failed"] = True
+        if "notification_delivery" not in ran:
+            result["steps"].append(
+                {
+                    "order": 2,
+                    "name": "notification_delivery",
+                    "ran": False,
+                    "status": "not_run",
+                    "error_class": "",
+                }
+            )
     finally:
         if acquire:
             with session_factory() as session:
                 result["lock_released"] = release_lock(
-                    session, owner=owner, now=ensure_utc(now_fn()) or utcnow()
+                    session,
+                    lock_key=resolved_lock_key,
+                    owner=owner,
+                    now=ensure_utc(now_fn()) or utcnow(),
                 )
     result["finished_at"] = (ensure_utc(now_fn()) or utcnow()).isoformat()
     return result
@@ -322,6 +389,7 @@ __all__ = [
     "EXIT_OK",
     "EXIT_STEP_FAILED",
     "acquire_lock",
+    "lock_key_for_organisation",
     "lock_status",
     "release_lock",
     "run_cli",

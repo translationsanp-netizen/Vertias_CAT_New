@@ -41,6 +41,14 @@ import {
   NotificationItem,
   NotificationPreferencesResponse,
   NotificationPreferencesUpdatePayload,
+  SchedulingEventDto,
+  SchedulingExecutionDto,
+  SchedulingHealthResponse,
+  SchedulingProviderCatalogueResponse,
+  SchedulingScheduleCreatePayload,
+  SchedulingScheduleDetailDto,
+  SchedulingScheduleDto,
+  SchedulingScheduleUpdatePayload,
   OrgMfaPolicyResponse,
   MtBatchResponse,
   MtProvidersResponse,
@@ -909,6 +917,58 @@ export const api = {
   getNotificationDeliveryTopology: () =>
     requestJson<NotificationDeliveryTopologyResponse>(
       "/api/v1/notifications/operations/topology"
+    ),
+
+  /* Phase 20 — managed operations scheduling */
+
+  getSchedulingHealth: () =>
+    requestJson<SchedulingHealthResponse>("/api/v1/operations/scheduling/health"),
+
+  getSchedulingProviders: () =>
+    requestJson<SchedulingProviderCatalogueResponse>("/api/v1/operations/scheduling/providers"),
+
+  listSchedules: () =>
+    requestJson<{ generated_at: string | null; items: SchedulingScheduleDto[] }>(
+      "/api/v1/operations/scheduling/schedules"
+    ),
+
+  getSchedule: (scheduleId: string) =>
+    requestJson<SchedulingScheduleDetailDto>(
+      `/api/v1/operations/scheduling/schedules/${encodeURIComponent(scheduleId)}`
+    ),
+
+  createSchedule: (payload: SchedulingScheduleCreatePayload) =>
+    requestJson<SchedulingScheduleDetailDto>("/api/v1/operations/scheduling/schedules", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateSchedule: (scheduleId: string, payload: SchedulingScheduleUpdatePayload) =>
+    requestJson<SchedulingScheduleDetailDto>(
+      `/api/v1/operations/scheduling/schedules/${encodeURIComponent(scheduleId)}`,
+      { method: "PATCH", body: JSON.stringify(payload) }
+    ),
+
+  listScheduleExecutions: (params?: { schedule_id?: string; status?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.schedule_id) qs.set("schedule_id", params.schedule_id);
+    if (params?.status) qs.set("status", params.status);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<{ generated_at: string | null; items: SchedulingExecutionDto[] }>(
+      `/api/v1/operations/scheduling/executions${suffix}`
+    );
+  },
+
+  retryScheduleExecution: (executionId: string, reason: string) =>
+    requestJson<SchedulingExecutionDto>(
+      `/api/v1/operations/scheduling/executions/${encodeURIComponent(executionId)}/retry`,
+      { method: "POST", body: JSON.stringify({ reason }) }
+    ),
+
+  listScheduleEvents: (limit = 25) =>
+    requestJson<{ items: SchedulingEventDto[] }>(
+      `/api/v1/operations/scheduling/events?limit=${limit}`
     ),
 
   /* Projects */
