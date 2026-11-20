@@ -1142,10 +1142,11 @@ def test_pg16_a_renewed_tick_lock_keeps_a_concurrent_tick_out(
 ) -> None:
     """A tick that outlives its lock TTL still owns the scope, across two real PostgreSQL connections.
 
-    The virtual clock makes this deterministic: the fake cycle advances time 300 s into a 30 s lock, waits
-    until the lock row's deadline has *actually* moved past the original TTL, and only then lets a second
-    invocation try to enter. At t+300 s the original deadline is long gone, so the second invocation could
-    only be refused by a renewed lock — which is precisely what this asserts.
+    The virtual clock makes this deterministic, and the clock is advanced in steps *smaller than the TTL* —
+    as real elapsed time is — with each step waiting until the row's deadline has actually been extended. A
+    single jump past the TTL would (correctly) be an expired lease, which is not renewable at all. After
+    300 s of virtual time on a 30 s lock a second invocation arrives; at that moment the original deadline is
+    long past, so only a renewed lease can refuse it.
     """
     pg_url = _create_database(pg16_admin_url, "p20_ttl")
     cfg = _alembic_cfg(pg_url, monkeypatch)
@@ -1165,19 +1166,21 @@ def test_pg16_a_renewed_tick_lock_keeps_a_concurrent_tick_out(
         late: list[dict[str, Any]] = []
 
         def slow_cycle(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-            clock[0] = t0 + timedelta(seconds=300)
-            deadline = None
-            for _ in range(400):  # up to ~40 s; in practice immediate
-                with Session(engine) as session:
-                    row = session.get(OperationalJobLock, key)
-                assert row is not None, "the tick must hold its scope lock while executing"
-                deadline = _aware(row.expires_at)
-                if deadline > original_deadline:
-                    break
-                time.sleep(0.05)
-            assert deadline is not None and deadline > original_deadline, (
-                "the tick lock was never renewed: a long tick would have lost its scope"
-            )
+            # 10 s steps against a 30 s lease: each step must be met by a renewal, or the next one expires.
+            for _ in range(30):
+                clock[0] = clock[0] + timedelta(seconds=10)
+                target = clock[0] + timedelta(seconds=29)
+                renewed = False
+                give_up_at = time.monotonic() + 40.0
+                while time.monotonic() < give_up_at:
+                    with Session(engine) as session:
+                        row = session.get(OperationalJobLock, key)
+                    assert row is not None, "the tick must hold its scope lock while executing"
+                    if _aware(row.expires_at) >= target:
+                        renewed = True
+                        break
+                    time.sleep(0.02)
+                assert renewed, "the tick lock was not renewed as the clock advanced"
             late.append(
                 schedule_service.run_tick(
                     lambda: Session(engine),
@@ -1601,5 +1604,211 @@ def test_pg16_concurrent_global_and_tenant_ticks_never_duplicate_work_or_recover
                 )
             ).all()
         assert all(row.released_at is not None for row in lock_rows)
+    finally:
+        engine.dispose()
+
+
+def test_pg16_an_expired_scope_lease_can_never_be_renewed_by_its_own_owner(
+    pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Expiry ends ownership on the server: the owner column matching is not enough.
+
+    Nobody challenges the lock here. The lease simply runs out while its owner is paused, and the owner then
+    asks to renew the row it still nominally holds. PostgreSQL must match zero rows, and the row must be
+    byte-for-byte unchanged — no extension, no ownership change, no release.
+    """
+    pg_url = _create_database(pg16_admin_url, "p20_expired")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    command.upgrade(cfg, "head")
+    engine = create_engine(pg_url, future=True)
+    try:
+        now = datetime.now(UTC)
+        key = schedule_service._lock_key(ORG_ID)
+        ttl = 60
+        with Session(engine) as session:
+            assert operational_cycle.acquire_lock(
+                session, lock_key=key, owner="paused-owner", now=now, ttl_seconds=ttl
+            )
+        with Session(engine) as session:
+            row = session.get(OperationalJobLock, key)
+            assert row is not None
+            deadline = _aware(row.expires_at)
+        assert deadline == now + timedelta(seconds=ttl)
+
+        # 1. One second past the deadline: refused, and the row is not touched at all.
+        after = deadline + timedelta(seconds=1)
+        with Session(engine) as session:
+            assert (
+                operational_cycle.renew_lock(
+                    session, lock_key=key, owner="paused-owner", now=after, ttl_seconds=ttl
+                )
+                is False
+            )
+        with Session(engine) as session:
+            row = session.get(OperationalJobLock, key)
+            assert row is not None
+            assert _aware(row.expires_at) == deadline
+            assert row.owner == "paused-owner"
+            assert row.released_at is None
+            assert operational_cycle.lock_status(session, lock_key=key, now=after)["held"] is False
+
+        # 2. It cannot be resurrected later either, however long the owner waits and however empty the
+        #    field is: no challenger has ever taken the row.
+        for minutes in (1, 60, 24 * 60):
+            later = deadline + timedelta(minutes=minutes)
+            with Session(engine) as session:
+                assert (
+                    operational_cycle.renew_lock(
+                        session, lock_key=key, owner="paused-owner", now=later, ttl_seconds=ttl
+                    )
+                    is False
+                )
+            with Session(engine) as session:
+                row = session.get(OperationalJobLock, key)
+                assert row is not None
+                assert _aware(row.expires_at) == deadline
+                assert row.owner == "paused-owner"
+
+        # 3. Exactly at the deadline the lease has already expired (renewal needs ``expires_at > now``).
+        with Session(engine) as session:
+            assert (
+                operational_cycle.renew_lock(
+                    session, lock_key=key, owner="paused-owner", now=deadline, ttl_seconds=ttl
+                )
+                is False
+            )
+        with Session(engine) as session:
+            row = session.get(OperationalJobLock, key)
+            assert row is not None
+            assert _aware(row.expires_at) == deadline
+
+        # 4. And because the stale owner never extended it, a later invocation takes the scope normally.
+        with Session(engine) as session:
+            assert operational_cycle.acquire_lock(
+                session, lock_key=key, owner="next-owner", now=after, ttl_seconds=ttl
+            )
+        with Session(engine) as session:
+            row = session.get(OperationalJobLock, key)
+            assert row is not None and row.owner == "next-owner"
+            # The old owner is fenced out of the row that now belongs to someone else.
+            assert (
+                operational_cycle.renew_lock(
+                    session, lock_key=key, owner="paused-owner", now=after, ttl_seconds=ttl
+                )
+                is False
+            )
+
+        # 5. The boundary is a real boundary: one second *before* its deadline, renewal still succeeds.
+        live_key = schedule_service._lock_key("pg16-boundary-tenant")
+        with Session(engine) as session:
+            assert operational_cycle.acquire_lock(
+                session, lock_key=live_key, owner="live-owner", now=now, ttl_seconds=ttl
+            )
+        with Session(engine) as session:
+            assert (
+                operational_cycle.renew_lock(
+                    session,
+                    lock_key=live_key,
+                    owner="live-owner",
+                    now=deadline - timedelta(seconds=1),
+                    ttl_seconds=ttl,
+                )
+                is True
+            )
+        with Session(engine) as session:
+            row = session.get(OperationalJobLock, live_key)
+            assert row is not None
+            assert _aware(row.expires_at) == deadline - timedelta(seconds=1) + timedelta(seconds=ttl)
+    finally:
+        engine.dispose()
+
+
+def test_pg16_concurrent_renewal_after_expiry_yields_exactly_one_owner(
+    pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The sharpest form: a paused owner renews while a challenger acquires, at the same instant.
+
+    Whichever statement PostgreSQL runs first, exactly one of them may end up owning the live lease — the
+    renewal must never "revive" the row a challenger just took, and the challenger must never be handed a
+    lease the old owner then extends. Both orders end with one owner and one live deadline.
+    """
+    pg_url = _create_database(pg16_admin_url, "p20_expired_race")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    command.upgrade(cfg, "head")
+    engine = create_engine(pg_url, future=True, pool_size=8, max_overflow=8)
+    try:
+        now = datetime.now(UTC)
+        key = schedule_service._lock_key(ORG_ID)
+        ttl = 30
+        with Session(engine) as session:
+            assert operational_cycle.acquire_lock(
+                session, lock_key=key, owner="paused-owner", now=now, ttl_seconds=ttl
+            )
+        after = now + timedelta(seconds=ttl + 5)
+
+        renewed: list[bool] = []
+        acquired: list[bool] = []
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(2)
+
+        def renew() -> None:
+            try:
+                barrier.wait(timeout=30)
+                with Session(engine) as session:
+                    renewed.append(
+                        operational_cycle.renew_lock(
+                            session, lock_key=key, owner="paused-owner", now=after, ttl_seconds=ttl
+                        )
+                    )
+            except BaseException as exc:  # pragma: no cover - surfaced by the assertion below
+                errors.append(exc)
+
+        def acquire() -> None:
+            try:
+                barrier.wait(timeout=30)
+                with Session(engine) as session:
+                    acquired.append(
+                        operational_cycle.acquire_lock(
+                            session, lock_key=key, owner="challenger", now=after, ttl_seconds=ttl
+                        )
+                    )
+            except BaseException as exc:  # pragma: no cover - surfaced by the assertion below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=renew), threading.Thread(target=acquire)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=180)
+
+        assert not errors, errors
+        assert renewed == [False], "an expired lease must never be renewable, even under a race"
+        assert acquired == [True]
+        with Session(engine) as session:
+            row = session.get(OperationalJobLock, key)
+            assert row is not None
+        assert row.owner == "challenger"
+        assert row.released_at is None
+        assert _aware(row.expires_at) == after + timedelta(seconds=ttl)
+
+        # The old owner is a spectator for good.
+        with Session(engine) as session:
+            assert (
+                operational_cycle.renew_lock(
+                    session, lock_key=key, owner="paused-owner", now=after, ttl_seconds=ttl
+                )
+                is False
+            )
+            assert (
+                operational_cycle.release_lock(
+                    session, lock_key=key, owner="paused-owner", now=after
+                )
+                is False
+            )
+        with Session(engine) as session:
+            row = session.get(OperationalJobLock, key)
+            assert row is not None
+            assert row.owner == "challenger"
+            assert row.released_at is None
     finally:
         engine.dispose()

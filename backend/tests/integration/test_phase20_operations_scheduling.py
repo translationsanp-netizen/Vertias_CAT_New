@@ -1753,60 +1753,84 @@ def _settings_with(env: dict[str, Any], **overrides: Any) -> Any:
     return env["settings"].model_copy(update=overrides)
 
 
+def _advance_clock_until_renewed(
+    env: dict[str, Any],
+    lock_key: str,
+    *,
+    clock: list[datetime],
+    ttl_seconds: int,
+    step_seconds: int,
+    steps: int,
+    timeout_seconds: float = 20.0,
+) -> None:
+    """Advance the virtual clock in steps the keeper can keep up with, proving renewal at each step.
+
+    Each step is smaller than the TTL (as real time is), and the test waits until the lock row's deadline is a
+    *full TTL ahead of the new now* — which only happens if the keeper renewed at that new time. A single jump
+    past the TTL would be an expired lease, which is now (correctly) not renewable at all.
+    """
+    assert step_seconds < ttl_seconds
+    for _ in range(steps):
+        clock[0] = clock[0] + timedelta(seconds=step_seconds)
+        target = clock[0] + timedelta(seconds=ttl_seconds - 1)
+        renewed = False
+        deadline_at = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline_at:
+            with env["session_factory"]() as session:
+                row = session.get(OperationalJobLock, lock_key)
+                assert row is not None, "the tick must still hold its scope lock"
+                if ensure_utc(row.expires_at) >= target:
+                    renewed = True
+                    break
+            time.sleep(0.02)
+        assert renewed, "the tick lock was not renewed as the clock advanced"
+
+
 def test_a_tick_that_outlives_its_lock_ttl_keeps_its_scope(
     env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A long tick keeps the scope lock by renewing it; a concurrent tick cannot enter.
 
-    Deterministic, not timing-dependent: the fake cycle *waits until the lock row's deadline has actually
-    moved past the original TTL*, and only then does a second invocation try to run. Without the keeper that
-    attempt would succeed (the original 30 s TTL is long gone at t+120 s), which is exactly what the last
-    assertion of this test proves about the counterfactual.
+    Deterministic, not timing-dependent: the fake cycle advances the virtual clock in steps the keeper can
+    keep up with (each smaller than the TTL, as real elapsed time is), waiting at every step until the lock
+    row's deadline has actually been extended. After 120 s of virtual time on a 30 s lock a second
+    invocation arrives; at that moment the *original* deadline is provably long past, so only a renewed lease
+    can refuse it.
     """
     created = _create(env, key=f"renew-{uuid.uuid4().hex[:6]}", interval_minutes=60)
     lock_key = schedule_service._lock_key(env["org_id"])
     t0 = datetime.now(UTC)
     clock = [t0]
-    original_deadline = t0 + timedelta(seconds=30)
+    ttl = 30
+    original_deadline = t0 + timedelta(seconds=ttl)
     challenger: list[dict[str, Any]] = []
 
     def slow_cycle(*_: Any, **__: Any) -> dict[str, Any]:
-        # The tick is now 120 s into a 30 s lock: only renewal can still be holding it.
-        clock[0] = t0 + timedelta(seconds=120)
-        deadline = None
-        for _ in range(400):  # ≤ 20 s, and in practice immediate
-            with env["session_factory"]() as session:
-                row = session.get(OperationalJobLock, lock_key)
-                assert row is not None
-                deadline = ensure_utc(row.expires_at)
-            if deadline is not None and deadline > original_deadline:
-                break
-            time.sleep(0.05)
-        assert deadline is not None and deadline > original_deadline, (
-            "the tick lock was never renewed, so a long tick would have lost its scope"
+        _advance_clock_until_renewed(
+            env, lock_key, clock=clock, ttl_seconds=ttl, step_seconds=10, steps=12
         )
-        # A second invocation arrives while this tick is still working.
+        # A second invocation arrives while this tick is still working, 120 s into a 30 s lock.
         challenger.append(_virtual_tick(env, clock=clock))
         return _succeeded_cycle()
 
     monkeypatch.setattr(schedule_service.operational_cycle, "run_cycle", slow_cycle)
-    monkeypatch.setattr(schedule_service, "_tick_lock_renewal_seconds", lambda _ttl: 0.05)
+    monkeypatch.setattr(schedule_service, "_tick_lock_renewal_seconds", lambda _ttl: 0.02)
 
     summary = schedule_service.run_tick(
         env["session_factory"],
-        _settings_with(env, operations_scheduler_lock_seconds=30),
+        _settings_with(env, operations_scheduler_lock_seconds=ttl),
         now_fn=lambda: clock[0],
         transport=InMemoryEmailTransport(),
     )
 
     assert summary["status"] == "succeeded"
-    assert summary["lock_ttl_seconds"] == 30
+    assert summary["lock_ttl_seconds"] == ttl
     assert summary["tick_lock_renewals"] >= 1
     assert summary["tick_lock_lost"] == []
     assert summary["lock_released"] is True
     assert summary["executions_claimed"] == 1
 
-    # The concurrent invocation was refused — and it was refused *because* the lock was renewed.
+    # The concurrent invocation was refused — and it was refused *because* the lease was renewed.
     assert len(challenger) == 1
     assert challenger[0]["status"] == "skipped_locked"
     assert challenger[0]["exit_code"] == 3
@@ -1821,6 +1845,199 @@ def test_a_tick_that_outlives_its_lock_ttl_keeps_its_scope(
     later = _virtual_tick(env, clock=[clock[0]])
     assert later["status"] in {"succeeded", "skipped_locked"}  # nothing due; never a second row
     assert later["executions_claimed"] == 0
+
+
+def test_an_expired_scope_lease_can_never_be_renewed_by_its_owner(
+    env: dict[str, Any]
+) -> None:
+    """Requirement: expiry ends ownership, even when the ``owner`` column still matches.
+
+    No challenger takes the row here. The lease simply runs out while its owner is paused, and the owner then
+    tries to renew the lock it still nominally holds. It must be refused, and the expired row must not be
+    extended by a single second — otherwise a frozen process could resurrect a dead lease.
+    """
+    lock_key = schedule_service._lock_key(env["org_id"])
+    t0 = datetime.now(UTC)
+    ttl = 60
+    with env["session_factory"]() as session:
+        assert operational_cycle.acquire_lock(
+            session, lock_key=lock_key, owner="paused-owner", now=t0, ttl_seconds=ttl
+        ) is True
+    with env["session_factory"]() as session:
+        row = session.get(OperationalJobLock, lock_key)
+        assert row is not None
+        deadline = ensure_utc(row.expires_at)
+    assert deadline == t0 + timedelta(seconds=ttl)
+
+    def assert_untouched() -> None:
+        with env["session_factory"]() as session:
+            row = session.get(OperationalJobLock, lock_key)
+            assert row is not None
+            assert ensure_utc(row.expires_at) == deadline  # not extended, not resurrected
+            assert row.owner == "paused-owner"  # untouched: a refused renewal is not a takeover
+            assert row.released_at is None
+
+    # 1. One second past the lease: refused.
+    after_expiry = deadline + timedelta(seconds=1)
+    with env["session_factory"]() as session:
+        assert (
+            operational_cycle.renew_lock(
+                session, lock_key=lock_key, owner="paused-owner", now=after_expiry, ttl_seconds=ttl
+            )
+            is False
+        )
+    assert_untouched()
+    with env["session_factory"]() as session:
+        assert (
+            operational_cycle.lock_status(session, lock_key=lock_key, now=after_expiry)["held"] is False
+        )
+
+    # 2. Waiting does not help: no challenger has ever touched the row, and the lease stays dead.
+    for minutes in (1, 60, 24 * 60):
+        with env["session_factory"]() as session:
+            assert (
+                operational_cycle.renew_lock(
+                    session,
+                    lock_key=lock_key,
+                    owner="paused-owner",
+                    now=deadline + timedelta(minutes=minutes),
+                    ttl_seconds=ttl,
+                )
+                is False
+            )
+        assert_untouched()
+
+    # 3. Exactly at the deadline the lease has already expired (renewal needs ``expires_at > now``).
+    with env["session_factory"]() as session:
+        assert (
+            operational_cycle.renew_lock(
+                session, lock_key=lock_key, owner="paused-owner", now=deadline, ttl_seconds=ttl
+            )
+            is False
+        )
+    assert_untouched()
+
+    # 4. Because the stale owner never extended it, the scope is genuinely free for the next invocation.
+    with env["session_factory"]() as session:
+        assert operational_cycle.acquire_lock(
+            session, lock_key=lock_key, owner="next-owner", now=after_expiry, ttl_seconds=ttl
+        ) is True
+    with env["session_factory"]() as session:
+        row = session.get(OperationalJobLock, lock_key)
+        assert row is not None and row.owner == "next-owner"
+
+    # 5. The boundary is a real boundary: one second *before* the deadline, renewal still succeeds.
+    other_key = schedule_service._lock_key("boundary-tenant")
+    with env["session_factory"]() as session:
+        assert operational_cycle.acquire_lock(
+            session, lock_key=other_key, owner="live-owner", now=t0, ttl_seconds=ttl
+        ) is True
+        assert (
+            operational_cycle.renew_lock(
+                session,
+                lock_key=other_key,
+                owner="live-owner",
+                now=deadline - timedelta(seconds=1),
+                ttl_seconds=ttl,
+            )
+            is True
+        )
+    with env["session_factory"]() as session:
+        row = session.get(OperationalJobLock, other_key)
+        assert row is not None
+        assert ensure_utc(row.expires_at) == deadline - timedelta(seconds=1) + timedelta(seconds=ttl)
+
+
+def test_scope_locks_reports_an_expired_lease_as_a_lost_scope(
+    env: dict[str, Any]
+) -> None:
+    """``_ScopeLocks`` propagates the refusal: an expired key is lost, not silently re-held."""
+    lock_key = schedule_service._lock_key(env["org_id"])
+    t0 = datetime.now(UTC)
+    locks = schedule_service._ScopeLocks(
+        env["session_factory"], owner="paused-tick", ttl_seconds=60, now_fn=lambda: t0
+    )
+    assert locks.acquire(lock_key, now=t0) is True
+    # Inside the lease: renewed, and the deadline moves a full TTL ahead of the renewal time.
+    assert locks.renew_all(now=t0 + timedelta(seconds=30)) == []
+    assert locks.renewals == 1
+    extended_deadline = t0 + timedelta(seconds=90)
+
+    # Past that (renewed) deadline: refused, and the refusal is reported as a lost scope.
+    assert locks.renew_all(now=extended_deadline + timedelta(seconds=1)) == [lock_key]
+    assert locks.lost == [lock_key]
+    assert locks.any_lost() is True
+    assert locks.scope_lost(env["org_id"]) is True
+    # A lost key is not re-acquired by the same instance, and its row is left for the next owner.
+    assert locks.acquire(lock_key, now=extended_deadline + timedelta(seconds=2)) is False
+    assert locks.release_all(now=extended_deadline + timedelta(seconds=3)) == []
+    with env["session_factory"]() as session:
+        row = session.get(OperationalJobLock, lock_key)
+        assert row is not None
+        assert row.released_at is None
+        assert ensure_utc(row.expires_at) == extended_deadline
+
+
+def test_a_tick_that_resumes_after_its_scope_lease_expires_stops_claiming(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Requirement: a tick whose scope lease expired mid-run reports ``scope_lock_lost`` and claims no more.
+
+    The keeper is made inert (a one-hour interval) so no renewal can happen while the virtual clock jumps past
+    the 30 s TTL: this is exactly "the process was frozen for longer than its lease". The first planned
+    window still finishes — its execution lease is separate and still valid — but the second window must be
+    left untouched, and the tick must not report a clean run.
+    """
+    first = _create(env, key=f"resume-a-{uuid.uuid4().hex[:6]}", interval_minutes=60)
+    second = _create(env, key=f"resume-b-{uuid.uuid4().hex[:6]}", interval_minutes=60)
+    lock_key = schedule_service._lock_key(env["org_id"])
+    t0 = datetime.now(UTC)
+    clock = [t0]
+
+    def frozen_then_resumed(*_: Any, **__: Any) -> dict[str, Any]:
+        # 10 minutes pass on a 30 s lease with no renewal: the lock is long dead, nobody took it.
+        clock[0] = t0 + timedelta(minutes=10)
+        return _succeeded_cycle()
+
+    monkeypatch.setattr(schedule_service.operational_cycle, "run_cycle", frozen_then_resumed)
+    monkeypatch.setattr(schedule_service, "_tick_lock_renewal_seconds", lambda _ttl: 3600)
+
+    summary = schedule_service.run_tick(
+        env["session_factory"],
+        _settings_with(env, operations_scheduler_lock_seconds=30),
+        now_fn=lambda: clock[0],
+        transport=InMemoryEmailTransport(),
+    )
+
+    assert summary["status"] == "failed"
+    assert summary["error_class"] == "scope_lock_lost"
+    assert summary["scope_lost"] is True
+    # A global tick held the gate *and* this organisation's key; both leases expired, so both are lost.
+    assert sorted(summary["tick_lock_lost"]) == sorted(
+        [schedule_service._lock_key(None), lock_key]
+    )
+    # Renewals are counted per key: the gate and the organisation key were both renewed once (before the
+    # first claim, while the lease was still live) and never again once it had expired.
+    assert summary["tick_lock_renewals"] == 2
+    # The first window ran (it was claimed under a live lease); the second was never touched.
+    assert summary["executions_claimed"] == 1
+    assert summary["executions_completed"] == 1
+    assert _count(env, ScheduleExecution, ScheduleExecution.schedule_id == first["id"]) == 1
+    assert _count(env, ScheduleExecution, ScheduleExecution.schedule_id == second["id"]) == 0
+    # The dead leases were neither extended nor released: the next owner acquires them normally.
+    assert summary["scopes_released"] == []
+    for expired_key in (lock_key, schedule_service._lock_key(None)):
+        with env["session_factory"]() as session:
+            row = session.get(OperationalJobLock, expired_key)
+            assert row is not None
+            assert row.owner == summary["worker_id"]
+            assert row.released_at is None
+            assert ensure_utc(row.expires_at) == t0 + timedelta(seconds=30)
+    assert summary["lock_released"] is False
+
+    later = _virtual_tick(env, clock=[clock[0]])
+    assert later["lock_acquired"] is True  # the expired lease was genuinely free again
+    assert later["executions_claimed"] == 1  # the untouched window is picked up
 
 
 def test_a_tick_never_releases_or_renews_a_lock_a_later_owner_took(

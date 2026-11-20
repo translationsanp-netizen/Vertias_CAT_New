@@ -55,6 +55,9 @@ DEFAULT_REQUIRED = (
     "test_pg16_a_global_tick_defers_a_scope_a_tenant_tick_holds",
     "test_pg16_a_tenant_tick_is_refused_for_a_scope_a_global_tick_holds",
     "test_pg16_concurrent_global_and_tenant_ticks_never_duplicate_work_or_recovery",
+    # Final P1: an expired scope lease is never renewable, not even by its own owner.
+    "test_pg16_an_expired_scope_lease_can_never_be_renewed_by_its_own_owner",
+    "test_pg16_concurrent_renewal_after_expiry_yields_exactly_one_owner",
 )
 
 
