@@ -101,6 +101,7 @@ class DeliveryRunSummary:
         "retried",
         "failed",
         "skipped",
+        "unconfirmed",
         "reconciled",
         "needs_reconciliation",
         "error_class",
@@ -126,6 +127,9 @@ class DeliveryRunSummary:
         #: Expired claims resolved to the queue (nothing was sent) / to terminal ``unknown`` (a send
         #: may have been accepted and must be resolved by an operator). Reported separately so a run
         #: summary never implies a delivery that was not attempted.
+        #: Deliveries whose acceptance reply was lost during *this* run: the message may have arrived,
+        #: so they are terminal ``unknown`` and are never retried automatically.
+        self.unconfirmed = 0
         self.reconciled = 0
         self.needs_reconciliation = 0
         self.error_class = ""
@@ -148,6 +152,7 @@ class DeliveryRunSummary:
             "retried": self.retried,
             "failed": self.failed,
             "skipped": self.skipped,
+            "unconfirmed": self.unconfirmed,
             "reconciled": self.reconciled,
             "needs_reconciliation": self.needs_reconciliation,
             "error_class": self.error_class,
@@ -776,6 +781,28 @@ def process_delivery(
         session.commit()
         return DeliveryOutcome(kind="delivered")
 
+    if result.ambiguous:
+        # The server took the message and then the conversation broke before its final reply arrived.
+        # The message may be delivered, so this is terminal ``unknown`` — never an automatic retry, or
+        # we would send a duplicate of something that probably did arrive.
+        _mark_unconfirmed_send(
+            session,
+            delivery,
+            marker=session.scalar(
+                select(NotificationDeliveryAttempt).where(
+                    NotificationDeliveryAttempt.delivery_id == delivery.id,
+                    NotificationDeliveryAttempt.attempt_number == attempt_number,
+                    NotificationDeliveryAttempt.outcome == channels.OUTCOME_STARTED,
+                )
+            ),
+            now=now,
+            error_class=result.error_class or "smtp_acceptance_unconfirmed",
+        )
+        session.commit()
+        return DeliveryOutcome(
+            kind="unconfirmed", error_class=result.error_class or "smtp_acceptance_unconfirmed"
+        )
+
     retryable = result.retryable
     if retryable and attempt_number < max_attempts:
         delay = outbox.backoff_seconds(
@@ -966,6 +993,29 @@ def _send_digest(
         session.commit()
         return DeliveryOutcome(kind="delivered")
 
+    if result.ambiguous:
+        # One email covered the whole group, so one lost acceptance reply makes every member
+        # unconfirmed. None of them is re-sent automatically.
+        for row in group:
+            _mark_unconfirmed_send(
+                session,
+                row,
+                marker=session.scalar(
+                    select(NotificationDeliveryAttempt).where(
+                        NotificationDeliveryAttempt.delivery_id == row.id,
+                        NotificationDeliveryAttempt.attempt_number
+                        == max(1, int(row.attempt_count or 1)),
+                        NotificationDeliveryAttempt.outcome == channels.OUTCOME_STARTED,
+                    )
+                ),
+                now=now,
+                error_class=result.error_class or "smtp_acceptance_unconfirmed",
+            )
+        session.commit()
+        return DeliveryOutcome(
+            kind="unconfirmed", error_class=result.error_class or "smtp_acceptance_unconfirmed"
+        )
+
     retryable = result.retryable
     for row in group:
         attempt_number = max(1, int(row.attempt_count or 1))
@@ -1141,7 +1191,20 @@ def run_once(
         ),
     )
     resolved_transport = transport if transport is not None else transport_module.create_email_transport(settings)
-    now = ensure_utc(now_fn()) or utcnow()
+
+    def clock() -> datetime:
+        """Read the clock for *this* operation.
+
+        The run must never reuse its own start time for a later delivery: a batch of 100 slow sends can
+        take many minutes, and a lease renewed "now" from a stale start timestamp would already be
+        expired — handing the row to a second runner while this one is still transmitting it. Every
+        claim, renewal, attempt and status transition therefore takes a fresh reading. ``started_at`` is
+        the only value that legitimately comes from the beginning of the run.
+        """
+        return ensure_utc(now_fn()) or utcnow()
+
+    started_at = clock()
+    now = started_at
     summary = DeliveryRunSummary(
         run_id=str(uuid.uuid4()), worker_id=worker_id, started_at=now
     )
@@ -1159,7 +1222,7 @@ def run_once(
                 transport_backend=summary.transport_backend,
                 email_configured=summary.email_configured,
                 batch_size=resolved_batch,
-                started_at=now,
+                started_at=started_at,
             )
         )
         session.commit()
@@ -1176,11 +1239,14 @@ def run_once(
                 # Recover before claiming: a claim that died inside a send must become ``unknown``
                 # rather than being re-sent, and one that died before any send returns to the queue.
                 reconciled = reconcile_expired_claims(
-                    session, now=ensure_utc(now_fn()) or now, organisation_id=org_id
+                    session, now=clock(), organisation_id=org_id
                 )
                 summary.reconciled += reconciled["released"]
                 summary.needs_reconciliation += reconciled["needs_reconciliation"]
             with session_factory() as session:
+                # Nothing is claimed before the session has a current reading, so a row can never be
+                # claimed against a timestamp that is already stale.
+                now = clock()
                 claimed_ids = claim_deliveries(
                     session,
                     worker_id=worker_id,
@@ -1192,6 +1258,8 @@ def run_once(
             summary.claimed += len(claimed_ids)
             for delivery_id in claimed_ids:
                 with session_factory() as session:
+                    # One fresh reading per delivery: this is what keeps a long batch safe.
+                    now = clock()
                     try:
                         outcome = process_delivery(
                             session,
@@ -1206,7 +1274,7 @@ def run_once(
                         summary.failed += 1
                         summary.error_class = summary.error_class or sanitize_error_class(exc)
                         _abandon_lease(
-                            session_factory, delivery_id, worker_id=worker_id, now=now
+                            session_factory, delivery_id, worker_id=worker_id, now=clock()
                         )
                         continue
                 if outcome.kind == "delivered":
@@ -1220,6 +1288,11 @@ def run_once(
                 elif outcome.kind == "failed":
                     summary.failed += 1
                     summary.error_class = summary.error_class or outcome.error_class
+                elif outcome.kind == "unconfirmed":
+                    # Counted separately: neither "delivered" nor "failed" is true of it.
+                    summary.unconfirmed += 1
+                    summary.needs_reconciliation += 1
+                    summary.error_class = summary.error_class or outcome.error_class
                 else:
                     summary.skipped += 1
         summary.status = "succeeded" if summary.failed == 0 else "failed"
@@ -1232,7 +1305,7 @@ def run_once(
             summary.error_class,
         )
 
-    summary.finished_at = ensure_utc(now_fn()) or utcnow()
+    summary.finished_at = clock()
     summary.duration_ms = max(
         0, int((summary.finished_at - summary.started_at).total_seconds() * 1000)
     )
@@ -1247,6 +1320,7 @@ def run_once(
             run.retried = summary.retried
             run.failed = summary.failed
             run.skipped = summary.skipped
+            run.unconfirmed = summary.unconfirmed
             run.error_class = summary.error_class
             run.finished_at = summary.finished_at
             run.duration_ms = summary.duration_ms
@@ -1302,6 +1376,28 @@ def _mark_acceptance_unknown(
     marker.finished_at = now
     started = ensure_utc(marker.started_at) or now
     marker.duration_ms = max(0, int((now - started).total_seconds() * 1000))
+    delivery.status = channels.STATUS_UNKNOWN
+    delivery.last_error_class = error_class[:120]
+    delivery.last_error_at = now
+    delivery.lease_owner = None
+    delivery.lease_expires_at = None
+    delivery.updated_at = now
+
+
+def _mark_unconfirmed_send(
+    session: Session,
+    delivery: NotificationDelivery,
+    *,
+    marker: NotificationDeliveryAttempt | None,
+    now: datetime,
+    error_class: str,
+) -> None:
+    """The transport lost the acceptance reply: the message may have arrived. Never retried."""
+    if marker is not None:
+        _mark_acceptance_unknown(
+            session, delivery, marker=marker, now=now, error_class=error_class
+        )
+        return
     delivery.status = channels.STATUS_UNKNOWN
     delivery.last_error_class = error_class[:120]
     delivery.last_error_at = now
@@ -1427,7 +1523,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:  # pragma: no cover - exe
         "notification_delivery run_id={run_id} status={status} transport={transport_backend} "
         "email_configured={email_configured} claimed={claimed} delivered={delivered} "
         "suppressed={suppressed} deferred={deferred} retried={retried} failed={failed} "
-        "skipped={skipped} reconciled={reconciled} needs_reconciliation={needs_reconciliation} "
+        "skipped={skipped} unconfirmed={unconfirmed} reconciled={reconciled} "
+        "needs_reconciliation={needs_reconciliation} "
         "organisations={organisations} duration_ms={duration_ms}\n".format(**payload)
     )
     return 0 if summary.status == "succeeded" else 1

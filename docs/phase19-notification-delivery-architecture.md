@@ -82,6 +82,15 @@ attempts, lease, next attempt) and no user-facing copy, so the two cannot disagr
 * Terminal states: `delivered`, `failed`, `suppressed`, `unknown`. Nothing moves out of them except an
   audited administrative action (decisions 6 and 7).
 
+### 1.1.0 The run always reads a current clock
+
+A run performs bounded work, but "bounded" is not "instant": a batch of slow sends can take many
+minutes. The worker therefore takes a **fresh clock reading for every claim, every lease renewal, every
+attempt and every status transition**, and uses the run-start value only for the run's own
+`started_at`/duration. Reusing a run-start timestamp would mean a later delivery renewing its lease to
+an instant that has already passed — an immediately-stealable row, which is the very race the
+ownership check is meant to prevent. `now_fn` is injected for tests, so the clock is a single seam.
+
 ### 1.1.1 Ownership is re-established immediately before every send
 
 A batch-wide lease stamp is a *hint*, not a guarantee: a batch of 100 rows with one expiry can go stale
@@ -117,6 +126,22 @@ dangerous side of that window:
   (`duplicate_risk_accepted: true`).
 * Message-ID is *not* a de-duplication mechanism and is not described as one: it is derived from the
   delivery id for traceability only. Servers are not obliged to honour it.
+
+**A lost acceptance reply is ambiguous, not retryable.** `smtplib` raises `SMTPServerDisconnected` both
+when a connection dies before anything was sent and when the server's final reply is lost after it took
+the message. The transport therefore drives the SMTP conversation explicitly (`MAIL`, `RCPT`,
+`DATA`, body, final reply) and records the phase it had reached:
+
+| Phase when the failure surfaced | Outcome |
+| --- | --- |
+| connect, EHLO, STARTTLS, login, `MAIL`, `RCPT`, the `DATA` command | retryable (`smtp_connection_failure` / `smtp_transport_failure`) — no message content reached the server |
+| an **explicit** reply at any step (auth, refused recipient/sender, 4xx/5xx to `DATA` or to the body) | retryable or terminal by SMTP code, never ambiguous |
+| while transmitting the body, or waiting for the final reply, with **no reply at all** | **ambiguous** (`smtp_acceptance_unconfirmed`) → terminal `unknown`, never retried |
+
+Ambiguity is terminal on purpose: an automatic retry is precisely how a message that already arrived
+gets delivered twice. The completion of that conversation is also why the transport encodes the body
+itself (CRLF line endings, dot-stuffing, terminating `.`), rather than relying on `smtplib`'s own
+send path that hides the phase.
 
 ### 1.2 What is stored
 
@@ -306,7 +331,10 @@ python -m app.workers.operational_cycle     --once [--sla-batch-size N] [--deliv
 * A run that reconciles rows reports `reconciled` (returned to the queue, nothing was sent) and
   `needs_reconciliation` (moved to `unknown`) separately in its summary and CLI line, so a run can never
   imply a delivery that was not attempted. `GET /api/v1/notifications/operations/health` counts
-  `needs_reconciliation` next to the other states.
+  `needs_reconciliation` next to the other states. A delivery made ambiguous *during* the run is counted
+  as `unconfirmed` and also adds to `needs_reconciliation`; the run summary arithmetic is
+  `delivered + suppressed + deferred + retried + failed + skipped + unconfirmed == claimed`, and
+  `notification_delivery_runs.unconfirmed` stores that figure so the console never under-reports it.
 
 ---
 

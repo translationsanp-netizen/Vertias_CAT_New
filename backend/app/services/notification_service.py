@@ -626,6 +626,7 @@ def _run_payload(run: NotificationDeliveryRun) -> dict[str, Any]:
         "retried": int(run.retried or 0),
         "failed": int(run.failed or 0),
         "skipped": int(run.skipped or 0),
+        "unconfirmed": int(run.unconfirmed or 0),
         "error_class": run.error_class or "",
         "started_at": _iso(run.started_at),
         "finished_at": _iso(run.finished_at),

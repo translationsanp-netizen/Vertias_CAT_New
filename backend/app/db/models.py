@@ -3147,6 +3147,9 @@ class NotificationDeliveryRun(Base):
     retried: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     failed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     skipped: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    #: Acceptance reply lost during the run (``unknown``): neither delivered nor failed, never retried
+    #: automatically. Stored because a run summary that cannot represent it would be incomplete.
+    unconfirmed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     error_class: Mapped[str] = mapped_column(String(120), nullable=False, default="")
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

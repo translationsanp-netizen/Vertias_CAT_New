@@ -656,6 +656,71 @@ def test_pg16_lease_ownership_and_unconfirmed_acceptance(
         engine.dispose()
 
 
+def test_pg16_unconfirmed_run_counter_is_stored(
+    pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ambiguous-acceptance counter must survive on a real PostgreSQL 16 server.
+
+    It is a NOT NULL column with a server default, so an existing row (or an older writer) cannot leave
+    a run summary that silently omits unconfirmed sends.
+    """
+    pg_url = _create_database(pg16_admin_url, "p19_unconfirmed")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    command.upgrade(cfg, "head")
+    engine = create_engine(pg_url, future=True)
+    try:
+        columns = {
+            column["name"]: column
+            for column in inspect(engine).get_columns("notification_delivery_runs")
+        }
+        assert "unconfirmed" in columns
+        assert columns["unconfirmed"]["nullable"] is False
+
+        with engine.begin() as conn:
+            # The server default covers a writer that does not know the column yet.
+            conn.execute(
+                text(
+                    "INSERT INTO notification_delivery_runs "
+                    "(id, worker_id, mode, status, started_at) "
+                    "VALUES (:id, 'pg16-legacy', 'once', 'running', :started)"
+                ),
+                {
+                    "id": str(uuid.uuid4()),
+                    "started": datetime.now(UTC),
+                }
+            )
+            stored = conn.execute(
+                text(
+                    "SELECT unconfirmed FROM notification_delivery_runs "
+                    "WHERE worker_id = 'pg16-legacy'"
+                )
+            ).scalar_one()
+        assert int(stored) == 0
+
+        # And the value round-trips.
+        run_id = str(uuid.uuid4())
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO notification_delivery_runs "
+                    "(id, worker_id, mode, status, started_at, unconfirmed) "
+                    "VALUES (:id, 'pg16-ambiguous', 'once', 'failed', :started, 2)"
+                ),
+                {"id": run_id, "started": datetime.now(UTC)},
+            )
+            assert (
+                conn.execute(
+                    text(
+                        "SELECT unconfirmed FROM notification_delivery_runs WHERE id = :id"
+                    ),
+                    {"id": run_id},
+                ).scalar_one()
+                == 2
+            )
+    finally:
+        engine.dispose()
+
+
 def test_pg16_operational_lock_prevents_overlapping_cycles(
     pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -12,7 +12,7 @@ guarantees are enforced in code (with the tests that pin them) rather than promi
 | Project name, stage name, workflow state, project/instance ids | Source text, target text, segment text |
 | Escalation trigger, severity, level, SLA timestamps | Document content, file names of confidential documents, rendered artifacts |
 | The authenticated platform link (`/workflows/instances/<id>`, `/notifications`, …) | Content in the email subject, body, Message-ID, or any DB column |
-| A sanitised error class (`smtp_recipient_refused`) | SMTP server responses, banners, recipient addresses, credentials |
+| A sanitised error class (`smtp_recipient_refused`, `smtp_acceptance_unconfirmed`) | SMTP server responses, banners, recipient addresses, credentials |
 
 Enforcement:
 

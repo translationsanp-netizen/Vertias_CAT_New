@@ -68,14 +68,20 @@ Rules that must not be violated when writing runbooks or on-call notes:
 * `unknown` is **not** "probably delivered" and **not** "failed". It is the honest statement that the
   platform does not know. Never clear it by marking rows `delivered` by hand: use the audited
   resolution endpoint (section 6.1).
-* A run summary reports `reconciled` (expired claims returned to the queue — provably nothing was sent)
-  and `needs_reconciliation` (claims that died mid-send and became `unknown`) separately. They are never
-  folded into `delivered` or `failed`.
+* A run summary reports `reconciled` (expired claims returned to the queue — provably nothing was sent),
+  `unconfirmed` (a send made during this run whose acceptance reply was lost) and `needs_reconciliation`
+  (all `unknown` outcomes, including both of the above). They are never folded into `delivered` or
+  `failed`.
 
 ### 3.1 Delivery semantics you may promise a customer
 
-Email delivery is **at-least-once**. If a process dies between the mail server accepting a message and
-the platform storing that outcome, the message may already have arrived and the platform cannot tell.
+Email delivery is **at-least-once**. Two distinct situations produce it, and both stop in `unknown`
+instead of being retried:
+
+* a process dies between the mail server accepting a message and the platform storing that outcome;
+* the server accepts the message but its final reply is lost (connection dropped or timed out after the
+  body was transmitted) — classified `smtp_acceptance_unconfirmed`.
+
 The design contains that window instead of pretending it away: such a delivery stops in `unknown` and is
 never retried automatically, so a duplicate can only happen if an operator explicitly re-queues it
 (audited, with `duplicate_risk_accepted: true`). Do not promise exactly-once email delivery.
@@ -163,7 +169,20 @@ The provider rejected the credentials. Check that the secret is present and not 
 with bounded backoff; after the budget is exhausted the row becomes `failed`. Rotate credentials, then
 re-queue the affected failures (section 6) once a run succeeds.
 
+### 5.2b `smtp_acceptance_unconfirmed` (ambiguous — **not** retryable)
+
+The server took the message and then the conversation broke before its final reply arrived (or the
+connection dropped while the body was being transmitted). The message **may already have been
+delivered**, so the delivery becomes terminal `unknown` and is never retried automatically. The run
+summary counts it as `unconfirmed` and in `needs_reconciliation`.
+
+Action: check the provider log or ask the recipient, then resolve it (section 6.1). Do **not** re-queue
+on suspicion — that is how a duplicate is produced.
+
 ### 5.3 `smtp_connection_failure` / `smtp_temporary_failure` (retryable)
+
+These are failures *before* the server accepted the message (connect, EHLO, STARTTLS, login, `MAIL`,
+`RCPT`, the `DATA` command) or an explicit 4xx reply. Nothing was delivered, so a retry is safe.
 
 Network, DNS, TLS handshake, provider 4xx (rate limit) or timeout. Usually self-healing on the next
 run. If it persists, check egress rules and provider status. Certificate validation is never disabled.

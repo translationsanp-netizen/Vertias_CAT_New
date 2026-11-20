@@ -35,10 +35,12 @@ import logging
 import smtplib
 import ssl
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+import email.policy
 from email.message import EmailMessage
 from typing import Protocol
 
@@ -51,6 +53,21 @@ logger = logging.getLogger(__name__)
 OUTCOME_ACCEPTED = "accepted"
 OUTCOME_RETRYABLE = "retryable"
 OUTCOME_TERMINAL = "terminal"
+# ── SMTP conversation phases ────────────────────────────────────────────────
+#: Where the conversation was when a failure surfaced. Used only to decide whether a broken connection
+#: means "nothing was sent" (retryable) or "we cannot know" (ambiguous).
+PHASE_CONNECT = "connect"  # TCP/TLS/connect, EHLO, STARTTLS, login
+PHASE_ENVELOPE = "envelope"  # MAIL FROM, RCPT TO, the DATA command
+PHASE_BODY = "body"  # the server answered 354 and the body is being transmitted
+PHASE_FINAL_REPLY = "final_reply"  # end-of-message sent, waiting for the accepting 250
+#: After ``354`` the server has taken responsibility for the message: a lost connection here is
+#: ambiguous, never "nothing happened".
+AMBIGUOUS_PHASES: frozenset[str] = frozenset({PHASE_BODY, PHASE_FINAL_REPLY})
+
+#: The conversation broke off *after* the server had taken responsibility for the message body, so the
+#: message may or may not have been accepted. This is **not** retryable: re-sending could duplicate a
+#: message that already arrived. The delivery becomes terminal ``unknown`` and is resolved by a person.
+OUTCOME_AMBIGUOUS = "ambiguous"
 
 
 @dataclass(frozen=True)
@@ -85,6 +102,11 @@ class EmailSendResult:
     def retryable(self) -> bool:
         return self.outcome == OUTCOME_RETRYABLE
 
+    @property
+    def ambiguous(self) -> bool:
+        """Acceptance could not be established: never retried automatically."""
+        return self.outcome == OUTCOME_AMBIGUOUS
+
 
 class EmailTransportUnavailable(RuntimeError):
     """Email delivery is not configured in this environment (fail closed, never fake a send)."""
@@ -99,6 +121,24 @@ class EmailTransport(Protocol):
     def is_available(self) -> bool: ...
 
     def send(self, message: EmailMessageData) -> EmailSendResult: ...
+
+
+def _encode_message_bytes(email_msg: EmailMessage) -> bytes:
+    """Serialise a message for the wire: CRLF line endings, dot-stuffed, terminated by ``.``.
+
+    ``smtplib.data()`` normally does this, but this transport drives the conversation itself so it can
+    tell a lost acceptance from a pre-accept failure. The two rules that matter: every line ends with
+    CRLF (a bare LF can be interpreted as end-of-data by some servers), and a line starting with ``.``
+    is escaped (a bare ``.`` line would truncate the message and is a content-smuggling vector).
+    """
+    raw = email_msg.as_bytes(policy=email.policy.SMTP)
+    if not raw.endswith(b"\r\n"):
+        raw += b"\r\n"
+    quoted = b"".join(
+        (b".." + line[1:] if line.startswith(b".") else line)
+        for line in raw.splitlines(keepends=True)
+    )
+    return quoted + b".\r\n"
 
 
 def _sanitize_header_text(value: str, *, max_len: int = 320) -> str:
@@ -183,6 +223,8 @@ class InMemoryEmailTransport:
 
     available: bool = True
     failures: list[tuple[str, str]] = field(default_factory=list)
+    #: Optional per-send delay, so a test can model a slow provider (bounded SMTP operation time).
+    send_delay_seconds: float = 0.0
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _sent: list[CapturedEmail] = field(default_factory=list, repr=False)
 
@@ -205,6 +247,10 @@ class InMemoryEmailTransport:
     def send(self, message: EmailMessageData) -> EmailSendResult:
         if not self.available:
             raise EmailTransportUnavailable("Test email transport is disabled.")
+        if self.send_delay_seconds > 0:
+            # Deliberately outside the lock only when non-zero: a slow batch is exactly what the
+            # lease-renewal regression needs to reproduce.
+            time.sleep(float(self.send_delay_seconds))
         with self._lock:
             failure = self.failures.pop(0) if self.failures else None
             if failure is None:
@@ -268,8 +314,22 @@ class SmtpEmailTransport:
             return False
         return True
 
-    def _classify(self, exc: BaseException) -> EmailSendResult:
-        """Map an SMTP exception onto an outcome + sanitised class token (no message text)."""
+    def _classify(self, exc: BaseException, *, phase: str = PHASE_CONNECT) -> EmailSendResult:
+        """Map an SMTP exception onto an outcome + sanitised class token (no message text).
+
+        ``phase`` is where the conversation was when the exception surfaced, and it is what separates
+        "nothing was sent" from "we cannot know":
+
+        * an **explicit server reply** (auth failure, refused recipient, refused sender, a 4xx/5xx to
+          ``MAIL``/``RCPT``/``DATA``/end-of-message) is never ambiguous — the server told us the answer,
+          so it is classified exactly as before (retryable or terminal);
+        * a **broken conversation before the body was offered** (connect, EHLO, STARTTLS, login, MAIL,
+          `DATA` command) is retryable: no message content reached the server;
+        * a **broken conversation after the server answered `354`** (while transmitting the body, or
+          while waiting for the final `250`) is **ambiguous**: the server had already taken
+          responsibility for the message, and its final response was lost. Re-sending can duplicate a
+          message that did arrive, so this is never retried automatically.
+        """
         if isinstance(exc, smtplib.SMTPAuthenticationError):
             return EmailSendResult(OUTCOME_RETRYABLE, self.backend_name, error_class="smtp_authentication")
         if isinstance(exc, smtplib.SMTPRecipientsRefused):
@@ -287,12 +347,13 @@ class SmtpEmailTransport:
         # Connection-level failures are checked *before* the generic response exception because
         # ``SMTPConnectError`` is itself a ``SMTPResponseException``: an operator needs "could not
         # connect" (network/host/port) separate from "the server answered 4xx" (load/rate limit).
-        if isinstance(exc, (ssl.SSLError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected)):
+        if isinstance(exc, smtplib.SMTPConnectError):
             return EmailSendResult(
                 OUTCOME_RETRYABLE, self.backend_name, error_class="smtp_connection_failure"
             )
         if isinstance(exc, smtplib.SMTPResponseException):
-            # 4xx is transient, 5xx is permanent: never retry a permanent rejection for ever.
+            # An explicit reply: 4xx is transient, 5xx is permanent. Never retry a permanent
+            # rejection for ever, and never call an explicit refusal "ambiguous".
             code = int(getattr(exc, "smtp_code", 0) or 0)
             if 400 <= code < 500:
                 return EmailSendResult(
@@ -301,11 +362,50 @@ class SmtpEmailTransport:
             return EmailSendResult(
                 OUTCOME_TERMINAL, self.backend_name, error_class="smtp_permanent_failure"
             )
+        # From here on the server gave us no reply at all, so where we were decides the answer.
+        if phase in AMBIGUOUS_PHASES:
+            return EmailSendResult(
+                OUTCOME_AMBIGUOUS, self.backend_name, error_class="smtp_acceptance_unconfirmed"
+            )
+        if isinstance(exc, (ssl.SSLError, smtplib.SMTPServerDisconnected)):
+            return EmailSendResult(
+                OUTCOME_RETRYABLE, self.backend_name, error_class="smtp_connection_failure"
+            )
         if isinstance(exc, (TimeoutError, smtplib.SMTPException, OSError)):
             return EmailSendResult(
                 OUTCOME_RETRYABLE, self.backend_name, error_class="smtp_transport_failure"
             )
         return EmailSendResult(OUTCOME_RETRYABLE, self.backend_name, error_class="email_transport_error")
+
+    @staticmethod
+    def _transmit(
+        client: smtplib.SMTP, email_msg: EmailMessage, sender: str, recipient: str, phase: list[str]
+    ) -> None:
+        """Run ``MAIL``/``RCPT``/``DATA``/body/final-reply step by step, recording the phase reached.
+
+        ``smtplib.send_message()`` would be shorter, but it hides *where* a conversation broke off, and
+        that is exactly the fact that decides whether a failure may be retried. Driving the conversation
+        here means a lost final ``250`` — the response that carries the acceptance — is recognised as
+        ambiguous instead of being retried into a duplicate.
+
+        ``phase`` is a one-element list mutated in place; the caller reads it from the ``except`` block.
+        Exceptions are **not** wrapped, so an explicit server refusal keeps its SMTP code and is
+        classified by code rather than by phase.
+        """
+        phase[0] = PHASE_ENVELOPE
+        client.mail(sender)  # SMTPSenderRefused on an explicit refusal
+        client.rcpt(recipient)  # SMTPRecipientsRefused on an explicit refusal
+        code, resp = client.docmd("data")
+        if code != 354:
+            # An explicit refusal of the message: nothing was accepted, and the code decides.
+            raise smtplib.SMTPDataError(code, resp)
+        # The server has taken responsibility for the message from here on.
+        phase[0] = PHASE_BODY
+        client.send(_encode_message_bytes(email_msg))
+        phase[0] = PHASE_FINAL_REPLY
+        code, resp = client.getreply()
+        if code not in (250, 251):
+            raise smtplib.SMTPDataError(code, resp)
 
     def send(self, message: EmailMessageData) -> EmailSendResult:
         if not self.is_available():
@@ -326,6 +426,7 @@ class SmtpEmailTransport:
         email_msg.set_content(message.text_body)
 
         tls_context = ssl.create_default_context()
+        phase = [PHASE_CONNECT]
         try:
             if self._use_ssl:
                 with self._smtp_ssl_factory(
@@ -333,7 +434,9 @@ class SmtpEmailTransport:
                 ) as client:
                     if self._username:
                         client.login(self._username, self._password)
-                    client.send_message(email_msg)
+                    self._transmit(
+                        client, email_msg, self._from_address, message.to_address, phase
+                    )
             else:
                 with self._smtp_factory(self._host, self._port, timeout=self._timeout) as client:
                     client.ehlo()
@@ -344,9 +447,11 @@ class SmtpEmailTransport:
                         raise smtplib.SMTPNotSupportedError("TLS is required in this environment.")
                     if self._username:
                         client.login(self._username, self._password)
-                    client.send_message(email_msg)
+                    self._transmit(
+                        client, email_msg, self._from_address, message.to_address, phase
+                    )
         except Exception as exc:  # noqa: BLE001 - classified, never re-raised with its message
-            result = self._classify(exc)
+            result = self._classify(exc, phase=phase[0])
             # Only the class token is logged: no address, no subject, no body, no server banner.
             logger.warning(
                 "email.smtp_send_failed error_class=%s outcome=%s", result.error_class, result.outcome
@@ -397,6 +502,7 @@ def email_transport_status(settings: Settings, transport: EmailTransport | None 
 
 
 __all__ = [
+    "AMBIGUOUS_PHASES",
     "CapturedEmail",
     "DisabledEmailTransport",
     "EmailMessageData",
@@ -406,8 +512,13 @@ __all__ = [
     "InMemoryEmailTransport",
     "LoggingEmailTransport",
     "OUTCOME_ACCEPTED",
+    "OUTCOME_AMBIGUOUS",
     "OUTCOME_RETRYABLE",
     "OUTCOME_TERMINAL",
+    "PHASE_BODY",
+    "PHASE_CONNECT",
+    "PHASE_ENVELOPE",
+    "PHASE_FINAL_REPLY",
     "SmtpEmailTransport",
     "create_email_transport",
     "email_transport_status",
