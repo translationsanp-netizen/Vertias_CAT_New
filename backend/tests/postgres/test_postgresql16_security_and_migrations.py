@@ -1,6 +1,6 @@
 """Live PostgreSQL 16 Security, Authorization, Transaction, and Migration Suite (P0-A §6).
 
-Executes real SQL queries, Alembic migrations (`0001..0032`, head `0032_notification_delivery`),
+Executes real SQL queries, Alembic migrations (`0001..0033`, head `0033_operations_scheduling`),
 PostgreSQL CHECK / FK constraints, `SELECT ... FOR UPDATE` row-locking / rollback semantics,
 RBAC enforcement, correlated `EXISTS` assignment-isolation subqueries, cross-tenant FK /
 notification scoping, and `review-action` watermark invalidation + delivery immutability
@@ -164,12 +164,12 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     pg16_admin_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify Alembic 0001..0032 (head `0032_notification_delivery`) upgrade -> downgrade
+    """Verify Alembic 0001..0033 (head `0033_operations_scheduling`) upgrade -> downgrade
     base -> upgrade head and native PG16 constraints."""
     pg_url = _create_isolated_pg_database(pg16_admin_url, "p0a_mig")
     cfg = _alembic_cfg(pg_url, monkeypatch)
 
-    # 1. Forward upgrade base -> head (0032_notification_delivery)
+    # 1. Forward upgrade base -> head (0033_operations_scheduling)
     command.upgrade(cfg, "head")
 
     engine = create_engine(pg_url, future=True)
@@ -180,11 +180,12 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0032_notification_delivery"
+            assert rev == "0033_operations_scheduling"
 
             tables = set(inspect(conn).get_table_names())
-            # 65 tables at 0031 plus the five Phase 19 delivery tables.
-            assert len(tables - {"alembic_version"}) == 70
+            # 65 tables at 0031, plus the five Phase 19 delivery tables, plus the four Phase 20
+            # scheduling tables.
+            assert len(tables - {"alembic_version"}) == 74
             assert {
                 "notification_deliveries",
                 "notification_delivery_attempts",
@@ -280,8 +281,8 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0032_notification_delivery"
-            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 70
+            assert rev2 == "0033_operations_scheduling"
+            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 74
     finally:
         engine3.dispose()
 

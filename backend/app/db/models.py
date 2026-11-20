@@ -3173,3 +3173,218 @@ class OperationalJobLock(Base):
     acquired_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Phase 20 — managed operations scheduling and run governance
+# ══════════════════════════════════════════════════════════════════════════════
+class OperationsSchedule(Base):
+    """An administrator-owned recurring definition of *what should run, and when*.
+
+    The row stores a cadence and an IANA timezone, never a precomputed queue of future runs: windows are
+    derived on every tick (``app.domain.scheduling``), so editing a cadence cannot leave stale future
+    rows behind. ``version`` increments on every administrative change, which is what lets an execution
+    record say which definition it actually ran under.
+    """
+
+    __tablename__ = "operations_schedules"
+    __table_args__ = (
+        UniqueConstraint("organisation_id", "schedule_key", name="uq_operations_schedule_key"),
+        CheckConstraint(
+            "cadence IN ('interval','daily')", name="ck_operations_schedule_cadence"
+        ),
+        CheckConstraint(
+            "catch_up_policy IN ('skip','run_once')", name="ck_operations_schedule_catchup"
+        ),
+        CheckConstraint(
+            "interval_minutes >= 1 AND interval_minutes <= 1440",
+            name="ck_operations_schedule_interval",
+        ),
+        CheckConstraint(
+            "max_attempts >= 1 AND max_attempts <= 50", name="ck_operations_schedule_max_attempts"
+        ),
+        CheckConstraint("grace_seconds >= 0", name="ck_operations_schedule_grace"),
+        CheckConstraint("max_catchup_hours >= 0", name="ck_operations_schedule_catchup_hours"),
+        Index("ix_operations_schedule_org", "organisation_id"),
+        Index("ix_operations_schedule_enabled", "organisation_id", "enabled"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    schedule_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    cadence: Mapped[str] = mapped_column(String(16), nullable=False, default="interval")
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="UTC")
+    interval_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=15)
+    daily_at: Mapped[str] = mapped_column(String(8), nullable=False, default="06:00")
+    #: CSV of 0-6 (Mon-Sun). Empty means "every day" for a daily cadence.
+    weekdays: Mapped[str] = mapped_column(String(20), nullable=False, default="")
+    anchor_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    catch_up_policy: Mapped[str] = mapped_column(String(16), nullable=False, default="skip")
+    grace_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=300)
+    max_catchup_hours: Mapped[int] = mapped_column(Integer, nullable=False, default=24)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    retry_base_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=300)
+    retry_max_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=3600)
+    cycle_batch_size: Mapped[int] = mapped_column(Integer, nullable=False, default=100)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    updated_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    disabled_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    last_enabled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+class ScheduleExecution(Base):
+    """One durable row per ``(schedule, window)``: the claim, the lease, the attempt ledger, the run.
+
+    ``UNIQUE (schedule_id, window_key)`` is the entire exactly-one-execution-per-window guarantee. It is
+    enforced by the database rather than by an advisory lock or a read-then-write check, so it holds
+    against two concurrent processes on SQLite and on PostgreSQL 16 alike. A retry updates this row; it
+    never inserts a second one.
+    """
+
+    __tablename__ = "schedule_executions"
+    __table_args__ = (
+        UniqueConstraint("schedule_id", "window_key", name="uq_schedule_execution_window"),
+        CheckConstraint(
+            "status IN ('claimed','running','succeeded','failed','abandoned',"
+            "'skipped_overlap','missed')",
+            name="ck_schedule_execution_status",
+        ),
+        CheckConstraint(
+            "trigger IN ('scheduled','catch_up','operator_retry')",
+            name="ck_schedule_execution_trigger",
+        ),
+        CheckConstraint("attempt_count >= 0", name="ck_schedule_execution_attempts"),
+        Index("ix_schedule_execution_org_started", "organisation_id", "window_start_at"),
+        Index("ix_schedule_execution_schedule_started", "schedule_id", "window_start_at"),
+        Index("ix_schedule_execution_due", "status", "next_attempt_at"),
+        Index("ix_schedule_execution_lease", "status", "lease_expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    schedule_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("operations_schedules.id", ondelete="CASCADE"), nullable=False
+    )
+    #: The schedule definition version this execution was claimed under. A later edit does not rewrite
+    #: history: the row keeps the version it ran with.
+    schedule_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    window_key: Mapped[str] = mapped_column(String(48), nullable=False)
+    window_start_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    scheduled_for: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    trigger: Mapped[str] = mapped_column(String(16), nullable=False, default="scheduled")
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="claimed")
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_owner: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    exit_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_class: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    #: Per-step truth. ``sla_status`` is recorded separately from ``delivery_status`` so a failed first
+    #: step can never be hidden behind a later step that happened to succeed.
+    sla_status: Mapped[str] = mapped_column(String(20), nullable=False, default="")
+    delivery_status: Mapped[str] = mapped_column(String(20), nullable=False, default="")
+    sla_summary_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    delivery_summary_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    heartbeat_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class SchedulerHeartbeat(Base):
+    """One row per scheduler tick: proof that something invoked it, not proof that it is configured."""
+
+    __tablename__ = "scheduler_heartbeats"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('running','succeeded','failed','skipped_locked')",
+            name="ck_scheduler_heartbeat_status",
+        ),
+        Index("ix_scheduler_heartbeat_started", "started_at"),
+        Index("ix_scheduler_heartbeat_org_started", "organisation_id", "started_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    #: NULL means "all organisations in this database", which is the normal CLI scope.
+    organisation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    worker_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    mode: Mapped[str] = mapped_column(String(16), nullable=False, default="once")
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="running")
+    schedules_evaluated: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    due_windows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    executions_claimed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    executions_completed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    executions_failed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    executions_deferred: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    missed_windows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    stale_recovered: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    error_class: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class OperationsScheduleEvent(Base):
+    """Append-only scheduling evidence, in addition to the platform-wide ``audit_events`` row.
+
+    No update or delete path exists in the service. ``actor_id`` is nullable because tick-driven events
+    (stale recovery, automatic retry scheduling) have no human actor — and inventing one would be a lie.
+    """
+
+    __tablename__ = "operations_schedule_events"
+    __table_args__ = (
+        Index("ix_operations_schedule_event_org_created", "organisation_id", "created_at"),
+        Index("ix_operations_schedule_event_schedule", "schedule_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    schedule_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("operations_schedules.id", ondelete="CASCADE"), nullable=True
+    )
+    execution_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("schedule_executions.id", ondelete="SET NULL"), nullable=True
+    )
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    actor_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    actor_role: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )

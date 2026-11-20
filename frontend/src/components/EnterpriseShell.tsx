@@ -188,6 +188,11 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
                     path: "/admin/notification-delivery",
                     icon: ShieldCheck,
                   },
+                  {
+                    label: "Operations Scheduling",
+                    path: "/admin/operations-scheduling",
+                    icon: CalendarClock,
+                  },
                 ]
               : []),
           ],

@@ -1015,3 +1015,74 @@ in-app notifications are unaffected and appear immediately. Diagnostics:
 [`docs/phase19-worker-invocation.md`](phase19-worker-invocation.md),
 [`docs/phase19-notification-environment.md`](phase19-notification-environment.md),
 [`docs/phase19-notification-security-privacy.md`](phase19-notification-security-privacy.md).
+
+### Post-v1 Phase 20 — Managed Operations Scheduling, Worker Reliability & Run Governance (IMPLEMENTED, migration `0033_operations_scheduling`)
+
+**Status:** implemented on the workspace branch, pull request **open — not merged, not deployed**.
+**Base:** `main` @ `9383827e4031ce041197d5b8bac5ac85f065261b` (Phase 19 merged).
+**Design/ADR:** [`docs/phase20-operations-scheduling.md`](phase20-operations-scheduling.md).
+**Operator runbook:** [`docs/phase20-operations-runbook.md`](phase20-operations-runbook.md).
+
+**What was added.** A durable, provider-neutral scheduling and run-governance layer over the Phase 18 SLA
+worker and the Phase 19 delivery outbox — in the existing database, with no broker and no always-on
+worker. An administrator owns a *cadence definition* (interval grid anchored at creation, or a daily local
+wall-clock time plus a weekday mask, in any IANA timezone); windows are **derived from that definition on
+every tick**, so an edit cannot leave a stale queue of future runs behind. Each window is claimed exactly
+once, and the guarantee is the database, not application logic: `UNIQUE (schedule_id, window_key)` on
+`schedule_executions`. The row is simultaneously the claim, the lease, the attempt ledger and the run
+record, so a process that dies mid-cycle leaves recoverable evidence instead of silence.
+
+**One tick, bounded and honest.** `python -m app.workers.scheduler --once` (also `--organisation-id`,
+`--max-windows`, `--dry-run`, `--json`; without `--once` it exits `2` by design — no loop, no daemon). A
+tick recovers stale leases **before** claiming, takes a per-organisation compare-and-set lock, evaluates
+every enabled schedule, claims at most `--max-windows` (default 25, hard ceiling 200) windows, and runs the
+**existing** Phase 19 cycle — SLA evaluation first, then notification delivery — recording per-step truth
+(`sla_status`, `delivery_status`, `exit_code`, `error_class`). Exit codes `0/1/2/3`. A failed first step can
+never be reported as completion, and a delivery step that still ran is visible in the same record.
+
+**Retries, recovery and missed windows, without invention.** A failed window is retried by a conditional
+`UPDATE` on its own row (bounded attempts, exponential backoff with deterministic sha256-seeded jitter,
+floored at one second), so two ticks cannot both start the same attempt and no retry ever creates a second
+row. A lease that outlives its process is recovered as `abandoned` evidence and requeued only while
+attempts remain. Windows nobody ran are counted as *missed* inside `max_catchup_hours` — with
+`catch_up_policy=run_once` at most **one** missed window per schedule per tick, so a long outage drains
+visibly instead of producing a storm of cycles. An administrator retry (`POST …/executions/{id}/retry`,
+reason ≥ 8 characters, audited) re-uses the same row; a completed window is refused with `409`.
+
+**Configured is not running.** The health payload separates four questions that were previously conflated:
+`provider.configured` (a *recognised* provider other than `none` is declared — `none` and unknown names
+are both `false`), `provider.available_on_current_hosting` / `cost_assumption` (the catalogue states what
+each option would require), `heartbeat.has_ever_run` / `is_fresh` / `age_seconds` (the only proof anything
+invoked the tick) and `schedules[].state` (`never_run`, `idle`, `due`, `running`, `failing`, `missed`,
+`disabled`). The UI shows a banner stating that the platform installs no scheduler and runs no background
+loop, and names the command that must be invoked.
+
+**API + UI.** `GET /api/v1/operations/scheduling/{health,providers,events,executions}`,
+`GET|POST /api/v1/operations/scheduling/schedules`, `GET|PATCH …/schedules/{id}` and
+`POST …/executions/{id}/retry`. Literal paths are registered before the `{schedule_id}` segment; there is
+deliberately **no execution endpoint** (running a cycle stays a bounded CLI tick). Read access is
+`admin`/`pm`; writes and retries are `admin` only, always with a written reason; client accounts are
+refused; every query is scoped by the actor's organisation, so another tenant's id is a `404` identical to
+a missing one. Frontend: an operations-scheduling console at `/admin/operations-scheduling` with provider
+honesty, heartbeat age, per-schedule state and missed counts, window/execution history with per-step
+outcome, administrative enable/disable and retry (reason required), an append-only event stream and the
+provider catalogue including its cost assumptions.
+
+**Migration.** One additive migration: four tables (`operations_schedules`, `schedule_executions`,
+`scheduler_heartbeats`, `operations_schedule_events`), CHECK constraints for cadence, catch-up policy,
+status, trigger and attempt bounds, and indexes for tenant windows, per-schedule history, due retries and
+lease expiry. No existing table, column, constraint or row is touched, and no backfill fabricates runs that
+never happened. Downgrade **fails closed** while any schedule, execution, heartbeat or event row exists.
+SQLite `base → 0033 → base → 0033` and live PostgreSQL 16 upgrade/downgrade/fail-closed are both verified
+in CI, together with the exactly-one-execution-per-window constraint, two concurrent ticks claiming one
+window once, the atomic retry claim and structural tenant isolation.
+
+**Non-goals honoured.** No Redis, Celery, RabbitMQ, Kafka or any broker; no unbounded background loop or
+always-on worker; no scheduler installed or assumed on the current hosting plan; no paid service added; no
+`render.yaml`, Cloudflare or deployment change; no SMTP credentials or real customer email; no production
+TMU integration; no Phase 21 work.
+
+**Operational limitation, stated in the UI and the docs.** The platform ships the schedule, the claim and
+the evidence, but nothing on the current hosting plan invokes the tick. Until an operator or an external
+scheduler does, windows are reported as *missed* and no cycle runs — which is exactly what the health
+payload and the provider catalogue say, rather than a green tick that means nothing.

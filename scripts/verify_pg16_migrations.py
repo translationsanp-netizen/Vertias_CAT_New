@@ -5,9 +5,8 @@
 neither `TMU_CAT_TEST_POSTGRES_URL` nor `pgserver` is available. A green step that only
 skipped its tests would be a false claim of migration evidence, so this checker reads the
 JUnit XML produced by the run and fails on any skip, failure, empty run, or a missing
-migration-0020/0021/0022/0023/0024/0025/0026/0027/0028/0029/0030/0031/0032, the Phase 18 or the
-Phase 19
-test case.
+migration-0020/0021/0022/0023/0024/0025/0026/0027/0028/0029/0030/0031/0032/0033, the Phase 18, the
+Phase 19 or the Phase 20 test case.
 
 Usage: verify_pg16_migrations.py <junit.xml> [required-test-substring ...]
 """
@@ -39,6 +38,12 @@ DEFAULT_REQUIRED = (
     "test_pg16_concurrent_workers_are_disjoint_and_never_double_escalate",
     "test_pg16_concurrent_discovery_creates_exactly_one_lease_per_stage",
     "test_pg16_tenant_isolation_of_calendars_and_escalations",
+    "test_pg16_scheduling_migration_and_fail_closed_downgrade",
+    "test_pg16_migration_chain_from_phase19_head_applies_cleanly",
+    "test_pg16_one_execution_per_window_is_enforced_by_the_database",
+    "test_pg16_concurrent_ticks_claim_each_window_exactly_once",
+    "test_pg16_retry_claim_is_atomic_and_keeps_one_row",
+    "test_pg16_tenant_isolation_is_structural",
 )
 
 
@@ -77,10 +82,12 @@ def main(argv: list[str]) -> int:
         "0020_sdlxliff_format, 0021_xliff2_format, 0022_mqxliff_format, "
         "0023_mxliff_format, 0024_txlf_format, 0025_xliff21_format, "
         "0026_xliff22_format, 0027_android_resources_format, "
-        "0028_apple_localization_format .. 0032_notification_delivery migration evidence "
+        "0028_apple_localization_format .. 0033_operations_scheduling migration evidence "
         "(including the Phase 18 downgrade guard, constraint, concurrency and tenant-isolation "
-        "checks, and the Phase 19 fail-closed downgrade guard, outbox constraints, concurrent "
-        "claim disjointness and operational-cycle lock): present, executed and passing."
+        "checks, the Phase 19 fail-closed downgrade guard, outbox constraints, concurrent "
+        "claim disjointness and operational-cycle lock, and the Phase 20 fail-closed downgrade "
+        "guard, exactly-one-execution-per-window uniqueness, concurrent tick claim, atomic retry "
+        "claim and structural tenant isolation): present, executed and passing."
     )
     return 0
 

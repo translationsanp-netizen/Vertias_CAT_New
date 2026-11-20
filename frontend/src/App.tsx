@@ -40,6 +40,7 @@ import {
   NotificationDeliveryOperationsView,
   NotificationPreferencesView,
 } from "./components/NotificationDeliveryViews";
+import { OperationsSchedulingView } from "./components/OperationsSchedulingView";
 import { matchPath, RouterProvider, useRouter } from "./router";
 
 const ProtectedWorkspaceShell: React.FC = () => {
@@ -301,6 +302,16 @@ const ProtectedWorkspaceShell: React.FC = () => {
     content = (
       <RequireAuth allowedRoles={["admin", "pm"]}>
         <NotificationDeliveryOperationsView currentRole={currentRole} />
+      </RequireAuth>
+    );
+  } else if (pathname === "/admin/operations-scheduling") {
+    breadcrumbs = [
+      { label: "Governance", to: "/admin" },
+      { label: "Operations Scheduling" },
+    ];
+    content = (
+      <RequireAuth allowedRoles={["admin", "pm"]}>
+        <OperationsSchedulingView currentRole={currentRole} />
       </RequireAuth>
     );
   } else if (pathname === "/admin" || pathname.startsWith("/admin/")) {

@@ -2984,3 +2984,201 @@ export interface SlaDashboardSummaryDto {
   };
   limitations: string[];
 }
+
+/* ── Phase 20: managed operations scheduling ──────────────────────────────── */
+
+/** Execution states the platform can prove. `claimed`/`running` are live; `missed` is reported, not run. */
+export type SchedulingExecutionStatus =
+  | "claimed"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "abandoned"
+  | "skipped_overlap"
+  | "missed";
+
+export type SchedulingExecutionTrigger = "scheduled" | "catch_up" | "operator_retry";
+
+/** Honest schedule state: "never_run" and "missed" are deliberately distinct from "idle". */
+export type SchedulingScheduleState =
+  | "never_run"
+  | "idle"
+  | "due"
+  | "running"
+  | "failing"
+  | "missed"
+  | "disabled";
+
+export type SchedulingCadence = "interval" | "daily";
+
+export interface SchedulingExecutionDto {
+  id: string;
+  schedule_id: string;
+  schedule_version: number;
+  window_key: string;
+  window_start_at: string | null;
+  scheduled_for: string | null;
+  trigger: SchedulingExecutionTrigger | string;
+  status: SchedulingExecutionStatus | string;
+  attempt_count: number;
+  max_attempts: number;
+  next_attempt_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  duration_ms: number;
+  exit_code: number | null;
+  error_class: string;
+  sla_status: string;
+  delivery_status: string;
+  sla_summary: Record<string, unknown>;
+  delivery_summary: Record<string, unknown>;
+  created_at: string | null;
+}
+
+export interface SchedulingWindowDto {
+  window_key: string;
+  window_start_at: string;
+  scheduled_for: string;
+}
+
+export interface SchedulingScheduleDto {
+  id: string;
+  schedule_key: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  state: SchedulingScheduleState | string;
+  cadence: SchedulingCadence | string;
+  timezone: string;
+  interval_minutes: number | null;
+  daily_at: string | null;
+  weekdays: number[];
+  anchor_at: string | null;
+  catch_up_policy: string;
+  grace_seconds: number;
+  max_catchup_hours: number;
+  max_attempts: number;
+  retry_base_seconds: number;
+  retry_max_seconds: number;
+  cycle_batch_size: number;
+  version: number;
+  created_at: string | null;
+  updated_at: string | null;
+  disabled_at: string | null;
+  last_enabled_at: string | null;
+  latest_window: SchedulingWindowDto | null;
+  next_window: SchedulingWindowDto | null;
+  next_window_at: string | null;
+  last_execution: SchedulingExecutionDto | null;
+  live_execution_id: string | null;
+  missed_windows: number;
+  oldest_missed_window_at: string | null;
+  next_attempt_at: string | null;
+}
+
+/** `GET /schedules/{id}` adds the recent execution and event history. */
+export interface SchedulingScheduleDetailDto extends SchedulingScheduleDto {
+  executions: SchedulingExecutionDto[];
+  events: SchedulingEventDto[];
+}
+
+export interface SchedulingEventDto {
+  id: string;
+  schedule_id: string | null;
+  execution_id?: string | null;
+  event_type: string;
+  actor_role: string;
+  summary: string;
+  metadata: Record<string, unknown>;
+  created_at: string | null;
+}
+
+export interface SchedulingProviderDto {
+  key: string;
+  label: string;
+  kind: string;
+  available_on_current_hosting: boolean | null;
+  requires_external_service: boolean;
+  cost_assumption: string;
+  invocation: string;
+  notes: string;
+}
+
+export interface SchedulingProviderCatalogueResponse {
+  default: string;
+  items: SchedulingProviderDto[];
+  note: string;
+}
+
+export interface SchedulingHealthHeartbeatDto {
+  has_ever_run: boolean;
+  is_fresh: boolean;
+  age_seconds: number | null;
+  stale_after_seconds: number;
+  last: {
+    id: string;
+    status: string;
+    provider: string;
+    worker_id: string;
+    started_at: string | null;
+    finished_at: string | null;
+    duration_ms: number;
+    executions_claimed: number;
+    executions_completed: number;
+    executions_failed: number;
+    missed_windows: number;
+    stale_recovered: number;
+    error_class: string;
+  } | null;
+}
+
+export interface SchedulingHealthResponse {
+  generated_at: string | null;
+  organisation_id: string;
+  provider: {
+    configured: boolean;
+    key: string | null;
+    label: string | null;
+    kind: string | null;
+    problem: string;
+    verified: boolean;
+    available_on_current_hosting: boolean | null;
+    cost_assumption: string;
+    notes: string;
+  };
+  invocation: {
+    command: string;
+    mode: string;
+    scheduler_installed_by_platform: false;
+    ordering: string[];
+  };
+  heartbeat: SchedulingHealthHeartbeatDto;
+  schedules: SchedulingScheduleDto[];
+  executions_last_24h: Record<string, number>;
+  backlog: { pending_notification_deliveries: number; sla_leases_due: number };
+  guidance: string[];
+}
+
+export interface SchedulingScheduleCreatePayload {
+  schedule_key: string;
+  name: string;
+  reason: string;
+  description?: string;
+  cadence?: SchedulingCadence;
+  timezone?: string;
+  interval_minutes?: number | null;
+  daily_at?: string | null;
+  weekdays?: number[] | null;
+  enabled?: boolean;
+  catch_up_policy?: string;
+  grace_seconds?: number;
+  max_catchup_hours?: number;
+  max_attempts?: number | null;
+  retry_base_seconds?: number | null;
+  retry_max_seconds?: number | null;
+  cycle_batch_size?: number;
+}
+
+export interface SchedulingScheduleUpdatePayload extends Partial<SchedulingScheduleCreatePayload> {
+  reason: string;
+}

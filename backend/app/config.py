@@ -311,6 +311,24 @@ class Settings(BaseSettings):
     notification_digest_window_seconds: int = 86400
     operational_cycle_lock_seconds: int = 900
 
+    # ── Phase 20 — managed operations scheduling ────────────────────────────
+    #: Which *declared* provider invokes the scheduler tick. This selects reporting and documentation
+    #: only: choosing a value never installs, enables or purchases anything. ``none`` is the honest
+    #: default — the platform does not schedule itself.
+    operations_scheduling_provider: str = "none"
+    #: Lease on the per-scope tick lock. A crashed tick releases the scope after this long.
+    operations_scheduler_lock_seconds: int = 900
+    #: Least time an execution lease is trusted to cover a whole cycle.
+    operations_scheduler_lease_seconds: int = 900
+    #: How old the newest heartbeat may be before the health payload calls it stale.
+    operations_scheduler_heartbeat_stale_seconds: int = 900
+    #: Upper bound on windows claimed per tick, so one tick can never become an unbounded run.
+    operations_scheduler_max_windows_per_tick: int = 25
+    operations_scheduler_default_max_attempts: int = 3
+    operations_scheduler_retry_base_seconds: int = 300
+    operations_scheduler_retry_max_seconds: int = 3600
+    operations_scheduler_batch_size: int = 100
+
     # Reset email delivery abstraction & durable outbox ("auto" -> "dev_safe_log" in dev, "disabled" fail-closed in hardened envs)
     password_reset_delivery_backend: str = "auto"  # "auto" | "disabled" | "dev_safe_log" | "memory_test" | "smtp"
     password_reset_url_template: str = "http://localhost:5173/reset-password?token={token}"
