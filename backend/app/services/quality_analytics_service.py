@@ -20,7 +20,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any, Iterable
 
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.db.models import (
@@ -31,6 +31,7 @@ from app.db.models import (
     QualityFrameworkVersion,
     QualityScoringProfileVersion,
     Segment,
+    SegmentRevision,
     SourceFileVersion,
     User,
     utcnow,
@@ -45,6 +46,7 @@ from app.security.permissions import (
     ROLE_REVIEWER,
     ROLE_TRANSLATOR,
     is_org_manager,
+    sfv_assignment_predicate,
 )
 from app.services.quality_service import (
     CLIENT_VISIBILITY_KEY,
@@ -59,40 +61,47 @@ ANALYTICS_LEVELS = ("organisation", "project", "language_pair", "document", "tra
 TREND_BUCKETS = ("day", "week", "month")
 
 
-def _project_scope(session: Session, actor: ActorContext):
-    """Projects the actor may see quality data for, as a subquery of project ids.
+def _document_scope(actor: ActorContext):
+    """Documents whose quality figures the actor may aggregate, as a subquery of document ids.
 
-    The tenant filter comes first and is unconditional. The assignment filter is *additive*: a reviewer
-    must not see a project they are not attached to, even inside their own organisation.
+    This is the narrowest unit of visibility in the platform: a document belongs to exactly one
+    ``SourceFileVersion``, and the version is what carries the translator and reviewer assignment. Project
+    membership is therefore **not** sufficient — two documents in one project can be assigned to two
+    different people, and neither may learn anything about the other's quality record.
+
+    The predicate is the same one the document-scoped quality endpoints apply
+    (:func:`app.security.permissions.sfv_assignment_predicate`), so analytics can never be a wider
+    view than the detail it summarises:
+
+    * managers — organisation-wide;
+    * reviewers — ``assigned_reviewer_id``, or the project default reviewer when the document has no
+      explicit reviewer (plus the documents they translated themselves, as for every other read);
+    * translators — ``assigned_translator_id`` only;
+    * clients and unknown roles — nothing at all. An empty scope is the only safe default for an
+      aggregation whose emptiness is invisible to the caller.
     """
-    stmt = select(Project.id).where(Project.organisation_id == actor.organisation_id)
     if is_org_manager(actor):
-        return stmt
-    if actor.role == ROLE_REVIEWER:
-        assigned = select(SourceFileVersion.project_id).where(
-            SourceFileVersion.organisation_id == actor.organisation_id,
-            or_(
-                SourceFileVersion.assigned_reviewer_id == actor.user_id,
-                SourceFileVersion.assigned_translator_id == actor.user_id,
-            ),
+        return (
+            select(DocumentModel.id)
+            .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
+            .where(SourceFileVersion.organisation_id == actor.organisation_id)
         )
-        return stmt.where(or_(Project.id.in_(assigned), Project.default_reviewer_id == actor.user_id))
-    if actor.role == ROLE_TRANSLATOR:
-        assigned = select(SourceFileVersion.project_id).where(
-            SourceFileVersion.organisation_id == actor.organisation_id,
-            SourceFileVersion.assigned_translator_id == actor.user_id,
+    if actor.role in (ROLE_REVIEWER, ROLE_TRANSLATOR):
+        return (
+            select(DocumentModel.id)
+            .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
+            .join(Project, Project.id == SourceFileVersion.project_id)
+            .where(sfv_assignment_predicate(actor))
         )
-        return stmt.where(or_(Project.id.in_(assigned), Project.default_translator_id == actor.user_id))
-    # Clients and unknown roles see no project-level quality analytics at all.
-    return stmt.where(Project.id.is_(None))
+    return select(DocumentModel.id).where(DocumentModel.id.is_(None))
 
 
 def _evaluation_scope(session: Session, actor: ActorContext):
+    """Evaluations the actor may aggregate, filtered on the evaluation's own document."""
     return select(QualityEvaluation).where(
         QualityEvaluation.organisation_id == actor.organisation_id,
-        QualityEvaluation.project_id.in_(_project_scope(session, actor)),
+        QualityEvaluation.document_id.in_(_document_scope(actor)),
     )
-
 
 def _bucket_expression(dialect: str, bucket: str, column: Any) -> Any:
     """Calendar bucketing on both dialects, returning an ISO-ish ``YYYY-MM-DD``-prefixed string."""
@@ -131,7 +140,7 @@ def summary_metrics(session: Session, *, actor: ActorContext) -> dict[str, Any]:
             func.sum(QualityEvaluation.neutral_count),
         ).where(
             QualityEvaluation.organisation_id == actor.organisation_id,
-            QualityEvaluation.project_id.in_(_project_scope(session, actor)),
+            QualityEvaluation.document_id.in_(_document_scope(actor)),
         )
     ).one()
 
@@ -153,7 +162,7 @@ def summary_metrics(session: Session, *, actor: ActorContext) -> dict[str, Any]:
         session.scalar(
             select(func.count(QualityEvaluation.id)).where(
                 QualityEvaluation.organisation_id == actor.organisation_id,
-                QualityEvaluation.project_id.in_(_project_scope(session, actor)),
+                QualityEvaluation.document_id.in_(_document_scope(actor)),
                 QualityEvaluation.outcome == "fail",
             )
         )
@@ -174,8 +183,14 @@ def summary_metrics(session: Session, *, actor: ActorContext) -> dict[str, Any]:
             "minor": int(minor or 0),
             "neutral": int(neutral or 0),
         },
+        # Distinct projects the actor can actually see documents in — not projects they are attached to.
         "scoped_projects": int(
-            session.scalar(select(func.count()).select_from(_project_scope(session, actor).subquery()))
+            session.scalar(
+                select(func.count(func.distinct(SourceFileVersion.project_id)))
+                .select_from(DocumentModel)
+                .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
+                .where(DocumentModel.id.in_(_document_scope(actor)))
+            )
             or 0
         ),
     }
@@ -192,7 +207,7 @@ def category_breakdown(
         func.count(QualityFinding.id),
     ).where(
         QualityFinding.organisation_id == actor.organisation_id,
-        QualityFinding.project_id.in_(_project_scope(session, actor)),
+        QualityFinding.document_id.in_(_document_scope(actor)),
         QualityFinding.resolution != "withdrawn",
     )
     if project_id:
@@ -243,7 +258,7 @@ def evaluate_project_breakdown(
         .join(QualityEvaluation, QualityEvaluation.project_id == Project.id)
         .where(
             Project.organisation_id == actor.organisation_id,
-            Project.id.in_(_project_scope(session, actor)),
+            QualityEvaluation.document_id.in_(_document_scope(actor)),
         )
         .group_by(Project.id, Project.name, Project.source_locale, Project.target_locale)
         .order_by(Project.name.asc())
@@ -286,7 +301,7 @@ def _person_rows(
             .join(User, User.id == QualityEvaluation.reviewer_id)
             .where(
                 QualityEvaluation.organisation_id == actor.organisation_id,
-                QualityEvaluation.project_id.in_(_project_scope(session, actor)),
+                QualityEvaluation.document_id.in_(_document_scope(actor)),
                 QualityEvaluation.state.in_(("submitted", "locked")),
             )
             .group_by(QualityEvaluation.reviewer_id, User.display_name)
@@ -307,34 +322,51 @@ def _person_rows(
             for uid, name, count, avg, fails in rows
         ]
 
-    # Translator figures come from the damage recorded on *their* segments, which is the only honest way
-    # to attribute a linguistic defect to the person who produced the translation.
+    # ── Translator attribution ─────────────────────────────────────────────
+    # A finding records the segment revision it was raised against (``quality_findings.revision_no``), and
+    # ``segment_revisions.author_id`` records who wrote *that* revision. Attribution therefore joins the two
+    # and credits the author of the exact revision under review — never ``SourceFileVersion.assigned_
+    # translator_id``, which answers a different question ("who owns this document now?") and would silently
+    # hand one person's defects to whoever was assigned after a reassignment.
+    #
+    # A revision whose author is NULL (a pre-existing row, a deleted user, an imported segment) is reported
+    # as its own ``unattributed`` bucket rather than being credited to somebody. The count is real work; it
+    # is simply not attributable, and inventing an owner would be a fabricated performance record.
+    revision_author = (
+        select(SegmentRevision.author_id)
+        .where(
+            SegmentRevision.segment_id == QualityFinding.segment_id,
+            SegmentRevision.revision_no == QualityFinding.revision_no,
+        )
+        .scalar_subquery()
+    )
     rows = session.execute(
         select(
-            SourceFileVersion.assigned_translator_id,
+            revision_author.label("author_id"),
             User.display_name,
             func.count(QualityFinding.id),
             func.sum(case((QualityFinding.severity == "critical", 1), else_=0)),
             func.sum(case((QualityFinding.severity == "major", 1), else_=0)),
         )
         .join(Segment, Segment.id == QualityFinding.segment_id)
-        .join(DocumentModel, DocumentModel.id == Segment.document_id)
-        .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
-        .join(User, User.id == SourceFileVersion.assigned_translator_id)
+        .outerjoin(User, User.id == revision_author)
         .where(
             QualityFinding.organisation_id == actor.organisation_id,
-            QualityFinding.project_id.in_(_project_scope(session, actor)),
+            QualityFinding.document_id.in_(_document_scope(actor)),
             QualityFinding.resolution != "withdrawn",
         )
-        .group_by(SourceFileVersion.assigned_translator_id, User.display_name)
+        .group_by(revision_author, User.display_name)
         .order_by(func.count(QualityFinding.id).desc())
         .limit(limit)
     ).all()
     return [
         {
             "role": "translator",
-            "translator_id": str(uid) if named else None,
-            "name": str(name) if named else None,
+            "translator_id": str(uid) if (named and uid is not None) else None,
+            "name": str(name) if (named and uid is not None) else None,
+            # True when the revision under review has no recorded author: the finding is real, the owner is
+            # not knowable from the record, and the row says so instead of guessing.
+            "unattributed": uid is None,
             "findings": int(findings or 0),
             "critical": int(critical or 0),
             "major": int(major or 0),
@@ -361,7 +393,7 @@ def trends(
         )
         .where(
             QualityEvaluation.organisation_id == actor.organisation_id,
-            QualityEvaluation.project_id.in_(_project_scope(session, actor)),
+            QualityEvaluation.document_id.in_(_document_scope(actor)),
             QualityEvaluation.submitted_at.is_not(None),
         )
         .group_by(bucket_expr)
@@ -398,7 +430,7 @@ def improvement_over_time(
         )
         .where(
             QualityEvaluation.organisation_id == actor.organisation_id,
-            QualityEvaluation.project_id.in_(_project_scope(session, actor)),
+            QualityEvaluation.document_id.in_(_document_scope(actor)),
             QualityEvaluation.submitted_at.is_not(None),
             QualityEvaluation.state.in_(("locked", "submitted")),
         )
@@ -542,7 +574,29 @@ def client_summary(
         )
         if member is None:
             raise _not_found("Project")
-    elif not (is_org_manager(actor) or actor.role == ROLE_REVIEWER):
+    elif is_org_manager(actor):
+        # Managers are organisation-wide by policy.
+        pass
+    elif actor.role == ROLE_REVIEWER:
+        # A reviewer is *not* entitled to a project's client-facing summary just because they belong to the
+        # same organisation: belonging to the tenant is not an assignment. They must hold at least one
+        # document in this project under the same rule the analytics scope uses, otherwise one project's
+        # reviewer could read another project's client-visible figures.
+        assigned_document = session.scalar(
+            select(DocumentModel.id)
+            .join(SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id)
+            .join(Project, Project.id == SourceFileVersion.project_id)
+            .where(
+                DocumentModel.id.in_(_document_scope(actor)),
+                SourceFileVersion.project_id == project.id,
+            )
+            .limit(1)
+        )
+        if assigned_document is None:
+            # 404, not 403: an unassigned project must be indistinguishable from a missing one, exactly as
+            # for every other document-scoped quality endpoint.
+            raise _not_found("Project")
+    else:
         raise _forbidden("You cannot read this project's quality summary.")
 
     if not (project.quality_settings_json or {}).get(CLIENT_VISIBILITY_KEY):
@@ -554,27 +608,35 @@ def client_summary(
             recovery_hint="Ask the project manager to enable client visibility for quality results.",
         )
 
-    evaluations = session.scalars(
-        select(QualityEvaluation).where(
-            QualityEvaluation.organisation_id == project.organisation_id,
-            QualityEvaluation.project_id == project.id,
-            QualityEvaluation.state.in_(("submitted", "locked")),
-            QualityEvaluation.final.is_(True),
-        )
-    ).all()
+    # A reviewer is additionally limited to the documents they hold: the summary is project-level, but a
+    # reviewer must not learn a colleague's document figures simply by being assigned a different document in
+    # the same project. Managers and clients are project-wide by policy, so their query is unfiltered.
+    document_scope = (
+        QualityEvaluation.document_id.in_(_document_scope(actor))
+        if actor.role == ROLE_REVIEWER
+        else None
+    )
+    stmt = select(QualityEvaluation).where(
+        QualityEvaluation.organisation_id == project.organisation_id,
+        QualityEvaluation.project_id == project.id,
+        QualityEvaluation.state.in_(("submitted", "locked")),
+        QualityEvaluation.final.is_(True),
+    )
+    if document_scope is not None:
+        stmt = stmt.where(document_scope)
+    evaluations = session.scalars(stmt).all()
     # Only *final* evaluations are client-visible: a disputed draft must never reach a client.
     if not evaluations:
-        latest = session.scalars(
-            select(QualityEvaluation)
-            .where(
-                QualityEvaluation.organisation_id == project.organisation_id,
-                QualityEvaluation.project_id == project.id,
-                QualityEvaluation.state == "locked",
-            )
-            .order_by(QualityEvaluation.locked_at.desc())
-            .limit(1)
+        fallback = select(QualityEvaluation).where(
+            QualityEvaluation.organisation_id == project.organisation_id,
+            QualityEvaluation.project_id == project.id,
+            QualityEvaluation.state == "locked",
+        )
+        if document_scope is not None:
+            fallback = fallback.where(document_scope)
+        evaluations = session.scalars(
+            fallback.order_by(QualityEvaluation.locked_at.desc()).limit(1)
         ).all()
-        evaluations = latest
 
     documents: dict[str, dict[str, Any]] = {}
     for row in evaluations:

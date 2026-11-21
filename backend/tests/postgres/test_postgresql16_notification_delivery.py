@@ -4,7 +4,8 @@ What only a real PostgreSQL 16 server can prove (SQLite cannot):
 
 * migration ``0032_notification_delivery`` upgrades from ``0031`` and restores the schema exactly
   (the head is now Phase 20's ``0033_operations_scheduling`` plus Phase 21's
-  ``0034_linguistic_quality_mqm``, both purely additive on top),
+  ``0034_linguistic_quality_mqm`` and its ``0035_quality_adjudication_pair`` correction, all purely
+  additive on top),
   but **refuses** to downgrade while delivery, attempt, preference, run or lock history exists, and
   allows the downgrade once an operator archives that history;
 * the Phase 19 constraints are enforced by the database itself: one delivery per
@@ -55,7 +56,7 @@ from sqlalchemy.orm import Session
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 #: Current migration head. Phases 20 and 21 are additive, so upgrading to head still proves the Phase 19
 #: schema; the tables Phase 19 owns are asserted explicitly below.
-HEAD = "0034_linguistic_quality_mqm"
+HEAD = "0035_quality_adjudication_pair"
 BASE_OF_PHASE = "0031_sla_automation"
 ORG_ID = "00000000-0000-4000-8000-000000000001"
 

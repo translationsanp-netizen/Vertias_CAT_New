@@ -880,6 +880,7 @@ def _finding_payload(row: QualityFinding, *, include_internal: bool = True) -> d
         "resolved_at": _iso(row.resolved_at),
         "resolved_by_id": row.resolved_by_id,
         "reviewer_id": row.reviewer_id,
+        "source_finding_id": row.source_finding_id,
         "created_at": _iso(row.created_at),
         "updated_at": _iso(row.updated_at),
     }
@@ -950,6 +951,12 @@ def _evaluation_payload(
         "reopened_at": _iso(evaluation.reopened_at),
         "reopened_by_id": evaluation.reopened_by_id,
         "reopen_reason": evaluation.reopen_reason,
+        # Merge provenance: present on an evaluation created by a merged adjudication, and on the finding
+        # copies it holds, so a reader can trace every line back to the reviewer who recorded it.
+        "merged_from_a_id": evaluation.merged_from_a_id,
+        "merged_from_b_id": evaluation.merged_from_b_id,
+        "merged_at": _iso(evaluation.merged_at),
+        "is_merged": evaluation.merged_from_a_id is not None,
         "created_at": _iso(evaluation.created_at),
         "updated_at": _iso(evaluation.updated_at),
         "permissions": {
@@ -1759,6 +1766,95 @@ def list_document_disagreements(
     return compute_disagreements(session, actor=actor, document_id=doc.id)
 
 
+def _canonical_pair(left_id: str, right_id: str) -> tuple[str, str]:
+    """The order-independent identity of a dispute: ``(LEAST, GREATEST)`` of the two evaluation ids.
+
+    A disagreement between X and Y is one disagreement. Storing it as an *ordered* pair meant that
+    ``(X, Y)`` and ``(Y, X)`` were two different database keys, so a retry, a double-click from two
+    adjudicators, or two concurrent requests taking opposite orders could record two decisions for one
+    dispute — and the second would overwrite the ``final``/``superseded`` state the first had just set.
+    Canonicalising first makes the unique constraint on ``(pair_lo_id, pair_hi_id, trigger)`` mean what it
+    looks like, and ``ck_quality_adjudication_pair_order`` stops any writer that bypasses this function.
+    """
+    low, high = sorted((left_id, right_id))
+    return low, high
+
+
+def _merge_findings(
+    session: Session,
+    *,
+    actor: ActorContext,
+    merged: QualityEvaluation,
+    left: QualityEvaluation,
+    right: QualityEvaluation,
+    reason_text: str,
+    adjudication_id: str,
+) -> dict[str, Any]:
+    """Copy both evaluations' findings into ``merged``, keep every original, and say what was combined.
+
+    The rule is *union of findings, not union of opinions*: every non-withdrawn finding from either
+    evaluation is carried across, each copy citing the finding it came from in ``source_finding_id``. Nothing
+    is de-duplicated by text, because two reviewers recording "accuracy/major on segment 7" are two
+    independent judgements and collapsing them would silently halve the defect count. Nothing is deleted:
+    both originals stay as superseded evidence with their own findings intact.
+
+    When the two evaluations were scored under different framework versions their category sets can differ.
+    A finding whose category the merged evaluation's framework does not define is **not** dropped and not
+    scored as zero: the merge is refused up front (see the caller), because a merged score that silently
+    omits a defect is a worse lie than a refused merge.
+    """
+    copied: list[QualityFinding] = []
+    carried = {"a": 0, "b": 0}
+    for index, source in enumerate((left, right)):
+        findings = session.scalars(
+            select(QualityFinding)
+            .where(QualityFinding.evaluation_id == source.id)
+            .order_by(QualityFinding.segment_ordinal.asc(), QualityFinding.created_at.asc())
+        ).all()
+        for finding in findings:
+            if finding.resolution == "withdrawn":
+                # A withdrawn finding was retracted by the reviewer who raised it; carrying it into a merged
+                # evaluation would resurrect a judgement its author had already taken back.
+                continue
+            clone = QualityFinding(
+                organisation_id=merged.organisation_id,
+                project_id=merged.project_id,
+                document_id=merged.document_id,
+                segment_id=finding.segment_id,
+                evaluation_id=merged.id,
+                reviewer_id=actor.user_id,
+                source_finding_id=finding.id,
+                revision_no=finding.revision_no,
+                segment_ordinal=finding.segment_ordinal,
+                category=finding.category,
+                subcategory=finding.subcategory,
+                severity=finding.severity,
+                explanation=finding.explanation,
+                evidence_source_text=finding.evidence_source_text,
+                evidence_target_text=finding.evidence_target_text,
+                resolution=finding.resolution,
+                resolution_note=finding.resolution_note,
+                resolved_at=finding.resolved_at,
+                resolved_by_id=finding.resolved_by_id,
+                # The reviewers' private notes are *not* copied: the merged evaluation belongs to the
+                # adjudicator, and an internal note written for one reviewer's eyes is not evidence.
+                internal_note="",
+            )
+            session.add(clone)
+            copied.append(clone)
+            carried["a" if index == 0 else "b"] += 1
+    session.flush()
+    return {
+        "adjudication_id": adjudication_id,
+        "merged_from_a_id": left.id,
+        "merged_from_b_id": right.id,
+        "carried_from_a": carried["a"],
+        "carried_from_b": carried["b"],
+        "carried_total": len(copied),
+        "reason": reason_text,
+    }
+
+
 def create_adjudication(
     session: Session,
     *,
@@ -1770,7 +1866,26 @@ def create_adjudication(
     trigger: str = "disagreement",
     lock_final: bool = True,
 ) -> dict[str, Any]:
-    """Record a human adjudication of a disagreement and optionally lock the designated evaluation."""
+    """Record a human adjudication of a disagreement and, for a merge, materialise the combined result.
+
+    Four properties this function is responsible for, each with a matching database constraint:
+
+    1. **One dispute, one decision.** The pair is canonicalised with :func:`_canonical_pair` *before* the
+       insert and the uniqueness check, so ``(A, B)`` and ``(B, A)`` are the same record. Two concurrent
+       requests in opposite orders race on the same unique index; exactly one commits, the other gets a
+       documented ``409``.
+    2. **A decision cannot be overwritten.** The final evaluation is designated by a conditional ``UPDATE``
+       that requires it to still be ``submitted``/``locked``; a duplicate request that lost the race, or a
+       request against an already-superseded evaluation, is refused rather than allowed to re-point history.
+    3. **``merged`` means merged.** It creates a *new* evaluation holding the union of both evaluations'
+       findings (each citing its source finding), marks it final, and supersedes **both** originals, which
+       keep their own findings forever. Electing evaluation A and calling it a merge is no longer
+       representable: ``ck_quality_adjudication_decision`` requires a ``merged_evaluation_id``.
+    4. **A merge must be scoreable.** If the two evaluations were scored under framework/scoring versions
+       that do not share a category set, the merge is refused before anything is written, because the
+       alternative — dropping or zero-scoring the unrepresentable findings — would produce an authoritative
+       score that silently omits defects.
+    """
     _require_adjudicator(actor, "adjudicate a linguistic quality dispute")
     ensure_sqlite_immediate_write_tx(session)
     if trigger not in ADJUDICATION_TRIGGERS:
@@ -1787,6 +1902,17 @@ def create_adjudication(
     )
     if left.document_id != right.document_id:
         raise _invalid("Both evaluations must concern the same document.")
+    if decision == "merged" and (
+        left.framework_version_id != right.framework_version_id
+        or left.scoring_profile_version_id != right.scoring_profile_version_id
+    ):
+        # Only a *merge* has to combine findings; upholding one side keeps each side's own snapshot intact.
+        raise _conflict(
+            "A merge requires both evaluations to have been scored under the same framework version and the "
+            "same scoring profile version: their category sets and weights have to be identical for a "
+            "combined score to mean anything. Adjudicate one of them instead.",
+            code=DiagnosticErrorCode.QUALITY_ADJUDICATION_INVALID,
+        )
     for row in (left, right):
         if row.state not in {"submitted", "locked"}:
             raise _conflict(
@@ -1799,10 +1925,57 @@ def create_adjudication(
                 "reviewer, PM or administrator."
             )
 
+    pair_lo, pair_hi = _canonical_pair(left.id, right.id)
+    existing = session.scalar(
+        select(QualityAdjudication).where(
+            QualityAdjudication.pair_lo_id == pair_lo,
+            QualityAdjudication.pair_hi_id == pair_hi,
+            QualityAdjudication.trigger == trigger,
+        )
+    )
+    if existing is not None:
+        # Refused *before* any state is touched, so a duplicate can never re-point `final`/`superseded`.
+        raise _conflict(
+            "This pair has already been adjudicated for this trigger; a second decision would rewrite "
+            "history. Reopen the final evaluation instead.",
+            code=DiagnosticErrorCode.QUALITY_ADJUDICATION_INVALID,
+        )
+
+    merged: QualityEvaluation | None = None
+    if decision == "merged":
+        # A merged evaluation is a real row: it needs a reviewer identity that cannot collide with the
+        # identity constraint (document, reviewer, framework version, profile version), and it records the
+        # two evaluations it derives from. Its reviewer is the adjudicator, because the combined judgement is
+        # theirs; the two original reviewers keep their own evaluations unchanged.
+        merged = QualityEvaluation(
+            organisation_id=left.organisation_id,
+            project_id=left.project_id,
+            document_id=left.document_id,
+            reviewer_id=None,
+            framework_version_id=left.framework_version_id,
+            scoring_profile_version_id=left.scoring_profile_version_id,
+            framework_sha256=left.framework_sha256,
+            profile_sha256=left.profile_sha256,
+            evaluation_unit=left.evaluation_unit,
+            segments_evaluated=left.segments_evaluated,
+            words_evaluated=left.words_evaluated,
+            state="submitted",
+            counts_json={},
+            outcome="pending",
+            calculation_json={},
+            final=False,
+            merged_from_a_id=left.id,
+            merged_from_b_id=right.id,
+            merged_at=utcnow(),
+            submitted_at=utcnow(),
+        )
+        session.add(merged)
+        session.flush()
+
     final = {
         "uphold_a": left,
         "uphold_b": right,
-        "merged": left,
+        "merged": merged,
     }.get(decision)
     if decision == "rejected":
         final = None
@@ -1813,11 +1986,14 @@ def create_adjudication(
         document_id=left.document_id,
         evaluation_a_id=left.id,
         evaluation_b_id=right.id,
+        pair_lo_id=pair_lo,
+        pair_hi_id=pair_hi,
         trigger=trigger,
         adjudicator_id=actor.user_id,
         decision=decision,
         reason=reason_text,
         final_evaluation_id=final.id if final else None,
+        merged_evaluation_id=merged.id if merged else None,
         locked=bool(lock_final),
     )
     session.add(adjudication)
@@ -1831,8 +2007,46 @@ def create_adjudication(
             code=DiagnosticErrorCode.QUALITY_ADJUDICATION_INVALID,
         )
 
+    merge_summary: dict[str, Any] | None = None
+    if merged is not None:
+        merge_summary = _merge_findings(
+            session,
+            actor=actor,
+            merged=merged,
+            left=left,
+            right=right,
+            reason_text=reason_text,
+            adjudication_id=adjudication.id,
+        )
+        profile_version = session.get(
+            QualityScoringProfileVersion, merged.scoring_profile_version_id
+        )
+        if profile_version is None:
+            raise _not_found("Quality scoring profile version")
+        # Scored by exactly the same arithmetic as every other evaluation, from the combined findings.
+        _recalculate(session, evaluation=merged, profile_version=profile_version)
+        session.flush()
+        _record_event(
+            session,
+            evaluation=merged,
+            event_type="merged",
+            actor=actor,
+            reason=reason_text,
+            summary=(
+                f"Created by adjudication from two independent evaluations "
+                f"({merge_summary['carried_total']} finding(s) carried across)."
+            ),
+            metadata={
+                "adjudication_id": adjudication.id,
+                "merged_from_a_id": left.id,
+                "merged_from_b_id": right.id,
+                **{k: v for k, v in merge_summary.items() if k.startswith("carried")},
+            },
+        )
+
     if final is not None:
-        # Conditional on the current state so a concurrent lock/lock cannot double-apply.
+        # Conditional on the current state so a concurrent lock/lock cannot double-apply, and so a merge can
+        # never re-finalise an evaluation that another adjudication already superseded.
         result = session.execute(
             update(QualityEvaluation)
             .where(
@@ -1855,15 +2069,19 @@ def create_adjudication(
                 code=DiagnosticErrorCode.QUALITY_CONCURRENCY_CONFLICT,
             )
         session.expire(final)
-        _record_event(
-            session,
-            evaluation=final,
-            event_type="adjudicated",
-            actor=actor,
-            reason=reason_text,
-            summary=f"Designated as the final evaluation by adjudication ({decision}).",
-            metadata={"adjudication_id": adjudication.id, "other_evaluation_id": right.id if final is left else left.id},
-        )
+        if merged is None:
+            _record_event(
+                session,
+                evaluation=final,
+                event_type="adjudicated",
+                actor=actor,
+                reason=reason_text,
+                summary=f"Designated as the final evaluation by adjudication ({decision}).",
+                metadata={
+                    "adjudication_id": adjudication.id,
+                    "other_evaluation_id": right.id if final is left else left.id,
+                },
+            )
         if lock_final:
             _record_event(
                 session,
@@ -1875,24 +2093,33 @@ def create_adjudication(
                 metadata={"adjudication_id": adjudication.id},
             )
 
-    # The evaluation that was not upheld is preserved as evidence of the disagreement, never deleted.
-    other = right if final is left else left
+    # Every evaluation that was not upheld is preserved as evidence of the disagreement, never deleted. A
+    # merge supersedes *both* inputs: neither reviewer's judgement became the answer.
+    superseded = [row for row in (left, right) if final is None or row.id != final.id]
     if final is not None:
-        session.execute(
-            update(QualityEvaluation)
-            .where(QualityEvaluation.id == other.id, QualityEvaluation.state != "superseded")
-            .values(state="superseded", final=False, updated_at=utcnow())
-        )
-        session.refresh(other)
-        _record_event(
-            session,
-            evaluation=other,
-            event_type="superseded",
-            actor=actor,
-            reason=reason_text,
-            summary="Superseded by adjudication; retained as evidence of the disagreement.",
-            metadata={"adjudication_id": adjudication.id},
-        )
+        for other in superseded:
+            session.execute(
+                update(QualityEvaluation)
+                .where(QualityEvaluation.id == other.id, QualityEvaluation.state != "superseded")
+                .values(state="superseded", final=False, updated_at=utcnow())
+            )
+            session.refresh(other)
+            _record_event(
+                session,
+                evaluation=other,
+                event_type="superseded",
+                actor=actor,
+                reason=reason_text,
+                summary=(
+                    "Superseded by adjudication; retained as evidence of the disagreement."
+                    if merged is None
+                    else "Superseded by the merged evaluation; its own findings are retained unchanged."
+                ),
+                metadata={
+                    "adjudication_id": adjudication.id,
+                    "merged_evaluation_id": merged.id if merged else None,
+                },
+            )
 
     record_audit_event(
         session,
@@ -1907,8 +2134,12 @@ def create_adjudication(
             "document_id": left.document_id,
             "evaluation_a_id": left.id,
             "evaluation_b_id": right.id,
+            "pair_lo_id": pair_lo,
+            "pair_hi_id": pair_hi,
             "trigger": trigger,
             "final_evaluation_id": final.id if final else None,
+            "merged_evaluation_id": merged.id if merged else None,
+            "carried_findings": (merge_summary or {}).get("carried_total"),
         },
     )
 
@@ -1917,10 +2148,14 @@ def create_adjudication(
         "document_id": adjudication.document_id,
         "evaluation_a_id": adjudication.evaluation_a_id,
         "evaluation_b_id": adjudication.evaluation_b_id,
+        "pair_lo_id": adjudication.pair_lo_id,
+        "pair_hi_id": adjudication.pair_hi_id,
         "trigger": adjudication.trigger,
         "decision": adjudication.decision,
         "reason": adjudication.reason,
         "final_evaluation_id": adjudication.final_evaluation_id,
+        "merged_evaluation_id": adjudication.merged_evaluation_id,
+        "merged": merge_summary,
         "locked": adjudication.locked,
         "adjudicator_id": adjudication.adjudicator_id,
         "created_at": _iso(adjudication.created_at),
@@ -1950,6 +2185,9 @@ def list_adjudications(
                 "decision": row.decision,
                 "reason": row.reason,
                 "final_evaluation_id": row.final_evaluation_id,
+                "merged_evaluation_id": row.merged_evaluation_id,
+                "pair_lo_id": row.pair_lo_id,
+                "pair_hi_id": row.pair_hi_id,
                 "locked": row.locked,
                 "adjudicator_id": row.adjudicator_id,
                 "created_at": _iso(row.created_at),

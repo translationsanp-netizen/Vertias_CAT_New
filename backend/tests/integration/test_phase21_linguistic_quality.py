@@ -35,6 +35,7 @@ import pytest
 from app.config import Settings
 from app.db.models import (
     AuditEvent,
+    QualityAdjudication,
     DocumentModel,
     Organisation,
     Project,
@@ -44,6 +45,7 @@ from app.db.models import (
     QualityFrameworkVersion,
     QualityScoringProfileVersion,
     Segment,
+    SegmentRevision,
     SourceFileVersion,
     User,
 )
@@ -1229,3 +1231,795 @@ def test_literal_quality_routes_are_not_captured_by_parameterised_paths(
     config = _configure(env)
     detail = env["client"].get(f"{BASE}/frameworks/{config['framework_id']}", headers=headers)
     assert detail.status_code == 200
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Assignment-level isolation: two documents, one project, two different people
+# ══════════════════════════════════════════════════════════════════════════════
+def _add_member(env: dict[str, Any], email: str, role: str) -> dict[str, str]:
+    """Create a workspace user through the admin API and return their login headers."""
+    res = env["client"].post(
+        "/api/v1/admin/users",
+        headers=env["headers"]("admin"),
+        json={
+            "email": email,
+            "display_name": email.split("@")[0].replace("-", " ").title(),
+            "role": role,
+            "password": PASSWORD,
+        },
+    )
+    assert res.status_code == 201, res.text
+    return _login(env["client"], email)
+
+
+def _document_in_project(env: dict[str, Any], project_id: str, name: str) -> str:
+    upload = env["client"].post(
+        f"/api/v1/projects/{project_id}/documents",
+        headers=env["headers"]("pm"),
+        files={
+            "file": (
+                f"{name}.docx",
+                _docx_bytes(
+                    [
+                        "The Contractor shall deliver the report within thirty days.",
+                        "Payment is subject to ministerial approval.",
+                        "All figures must be reported in Afghan afghani.",
+                    ]
+                ),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert upload.status_code in (200, 201), upload.text
+    return upload.json()["id"]
+
+
+def _assign(env: dict[str, Any], document_id: str, **assignments: str) -> None:
+    res = env["client"].patch(
+        f"/api/v1/documents/{document_id}",
+        headers=env["headers"]("pm"),
+        json=assignments,
+    )
+    assert res.status_code == 200, res.text
+
+
+def _reviewed_document(
+    env: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    document_id: str,
+    actor_headers: dict[str, str],
+    severity: str,
+) -> dict[str, Any]:
+    """Record and submit one evaluation as whoever ``actor_headers`` belongs to."""
+    segments = _segments(env, document_id)
+    started = env["client"].post(
+        f"{BASE}/documents/{document_id}/evaluations",
+        headers=actor_headers,
+        json={
+            "framework_version_id": config["framework_version_id"],
+            "scoring_profile_version_id": config["profile_version_id"],
+            "evaluation_unit": "document",
+        },
+    )
+    assert started.status_code == 201, started.text
+    evaluation = started.json()
+    added = env["client"].post(
+        f"{BASE}/evaluations/{evaluation['id']}/findings",
+        headers=actor_headers,
+        json={
+            "segment_id": segments[0]["id"],
+            "category": "accuracy",
+            "severity": severity,
+            "explanation": "The qualification is omitted in the target.",
+            "expected_version": evaluation["version"],
+        },
+    )
+    assert added.status_code == 201, added.text
+    submitted = env["client"].post(
+        f"{BASE}/evaluations/{evaluation['id']}/submit",
+        headers=actor_headers,
+        json={"expected_version": added.json()["evaluation"]["version"]},
+    )
+    assert submitted.status_code == 200, submitted.text
+    # Locked as well, by the project manager: a client summary only ever reports a settled result, so the
+    # isolation tests must exercise the state a client could actually be shown.
+    locked = _lock(env, evaluation["id"], submitted.json()["version"])
+    assert locked.status_code == 200, locked.text
+    return locked.json()
+
+
+def _two_documents_one_project(
+    env: dict[str, Any], config: dict[str, Any]
+) -> dict[str, Any]:
+    """Two documents in **one project**, reviewed by two different assigned reviewers.
+
+    This is the shape the review finding was about: project-level scoping alone is not enough, because
+    assignment lives on the document's source-file version. Each reviewer must be unable to see the other's
+    evaluations, findings or performance figures even though both documents belong to the same project.
+    """
+    second_reviewer = _add_member(env, "reviewer-two@tmu.local", "reviewer")
+    project = env["client"].post(
+        "/api/v1/projects",
+        headers=env["headers"]("pm"),
+        json={
+            "name": f"Isolation Project {uuid.uuid4().hex[:6]}",
+            "client_name": "Ministry of Finance Legal",
+            "source_locale": "en-US",
+            "target_locale": "fa-AF",
+            "default_translator_id": env["settings"].default_translator_id,
+            "default_reviewer_id": env["settings"].default_reviewer_id,
+        },
+    )
+    assert project.status_code in (200, 201), project.text
+    project_id = project.json()["id"]
+
+    first_document = _document_in_project(env, project_id, "assigned-to-default-reviewer")
+    second_document = _document_in_project(env, project_id, "assigned-to-second-reviewer")
+    _assign(env, first_document, assigned_reviewer_id=env["settings"].default_reviewer_id)
+    second_reviewer_id = _user_id(env, "reviewer-two@tmu.local")
+    _assign(env, second_document, assigned_reviewer_id=second_reviewer_id)
+
+    first = _reviewed_document(
+        env,
+        config,
+        document_id=first_document,
+        actor_headers=env["headers"]("reviewer"),
+        severity="critical",
+    )
+    second = _reviewed_document(
+        env,
+        config,
+        document_id=second_document,
+        actor_headers=second_reviewer,
+        severity="minor",
+    )
+    return {
+        "project_id": project_id,
+        "second_reviewer": second_reviewer,
+        "second_reviewer_id": second_reviewer_id,
+        "first_document": first_document,
+        "second_document": second_document,
+        "first_evaluation": first,
+        "second_evaluation": second,
+    }
+
+
+def test_analytics_never_leak_across_documents_in_the_same_project(env: dict[str, Any]) -> None:
+    """A reviewer's analytics cover their own documents only — never a co-assigned document's figures."""
+    config = _configure(env)
+    setup = _two_documents_one_project(env, config)
+    reviewer = env["headers"]("reviewer")
+
+    own = env["client"].get(f"{BASE}/analytics", headers=reviewer, params={"level": "document"})
+    assert own.status_code == 200, own.text
+    body = own.json()
+    # Exactly one evaluation is visible: their own.
+    assert body["summary"]["evaluations"] == 1
+    assert body["summary"]["severity_totals"]["critical"] == 1
+    assert body["summary"]["severity_totals"]["minor"] == 0
+    # Both documents live in the same project, so the *project* still counts as one visible project — the
+    # point is that the second document's evaluation never appears, not that the project disappears.
+    assert body["summary"]["scoped_projects"] == 1
+    visible_documents = {row["document_id"] for row in body["documents"]}
+    assert visible_documents == {setup["first_document"]}
+    assert setup["second_document"] not in visible_documents
+
+    # Category breakdown counts findings, and the second reviewer's minor finding is not in it.
+    categories = body["categories"]["items"]
+    assert len(categories) == 1
+    assert categories[0]["severities"]["critical"] == 1
+    assert categories[0]["severities"]["minor"] == 0
+    assert categories[0]["defects"] == 1
+
+    # Trends: one point, one evaluation. A leaked document would add a bucket or raise the count.
+    trend_points = body["trends"]["items"]
+    assert sum(point["evaluations"] for point in trend_points) == 1
+
+    # Improvement: only their own document, and a single evaluation is explicitly not "comparable".
+    improvement_documents = {row["document_id"] for row in body["improvement"]["items"]}
+    assert improvement_documents == {setup["first_document"]}
+
+    # Reviewer rows: only themselves.
+    rows = env["client"].get(
+        f"{BASE}/analytics", headers=reviewer, params={"level": "reviewer"}
+    ).json()["reviewers"]
+    assert len(rows) == 1
+    assert rows[0]["evaluations"] == 1
+    assert rows[0]["anonymised"] is True
+
+    # The second reviewer sees exactly the mirror image of that.
+    other = env["client"].get(
+        f"{BASE}/analytics", headers=setup["second_reviewer"], params={"level": "document"}
+    )
+    assert other.status_code == 200, other.text
+    other_body = other.json()
+    assert other_body["summary"]["evaluations"] == 1
+    assert other_body["summary"]["severity_totals"]["minor"] == 1
+    assert other_body["summary"]["severity_totals"]["critical"] == 0
+    assert {row["document_id"] for row in other_body["documents"]} == {setup["second_document"]}
+
+    # A manager still sees both. Isolation must not have become blindness.
+    manager = env["client"].get(
+        f"{BASE}/analytics", headers=env["headers"]("admin"), params={"level": "document"}
+    )
+    assert manager.status_code == 200, manager.text
+    manager_body = manager.json()
+    assert manager_body["summary"]["evaluations"] == 2
+    assert {row["document_id"] for row in manager_body["documents"]} == {
+        setup["first_document"],
+        setup["second_document"],
+    }
+    assert manager_body["role_visible_identities"] is True
+    # …and the per-project breakdown is consistent with the document scope, not with project membership.
+    manager_projects = env["client"].get(
+        f"{BASE}/analytics", headers=env["headers"]("admin"), params={"level": "project"}
+    ).json()["projects"]
+    project_row = next(
+        row for row in manager_projects if row["project_id"] == setup["project_id"]
+    )
+    assert project_row["evaluations"] == 2
+
+    reviewer_projects = env["client"].get(
+        f"{BASE}/analytics", headers=reviewer, params={"level": "project"}
+    ).json()["projects"]
+    project_view = next(
+        row for row in reviewer_projects if row["project_id"] == setup["project_id"]
+    )
+    # The reviewer sees the project — through their own document only. One evaluation, one failing result.
+    assert project_view["evaluations"] == 1
+    assert project_view["failing"] == 1
+
+
+def test_detail_endpoints_are_document_scoped_too(env: dict[str, Any]) -> None:
+    """The summary is not the only door: the detail endpoints must agree with it."""
+    config = _configure(env)
+    setup = _two_documents_one_project(env, config)
+    reviewer = env["headers"]("reviewer")
+
+    listed = env["client"].get(
+        f"{BASE}/documents/{setup['second_document']}/evaluations", headers=reviewer
+    )
+    assert listed.status_code == 404, listed.text
+    detail = env["client"].get(
+        f"{BASE}/evaluations/{setup['second_evaluation']['id']}", headers=reviewer
+    )
+    assert detail.status_code == 404, detail.text
+    # Nor can they reach the dispute work list for a document they are not assigned.
+    disagreements = env["client"].get(
+        f"{BASE}/documents/{setup['second_document']}/disagreements", headers=reviewer
+    )
+    assert disagreements.status_code == 403, disagreements.text
+    # And the segment-level click-through is refused as well.
+    foreign_segment = _segments(env, setup["second_document"])[0]["id"]
+    segment_findings = env["client"].get(
+        f"{BASE}/segments/{foreign_segment}/findings", headers=reviewer
+    )
+    assert segment_findings.status_code == 404, segment_findings.text
+
+    # The assigned reviewer of that document still has their own access.
+    own = env["client"].get(
+        f"{BASE}/evaluations/{setup['second_evaluation']['id']}",
+        headers=setup["second_reviewer"],
+    )
+    assert own.status_code == 200, own.text
+
+
+def test_translator_analytics_cover_only_their_own_documents(env: dict[str, Any]) -> None:
+    """A translator's figures come from documents assigned to them, not from their project.
+
+    The critical finding sits on the first document, whose translation was written by the default
+    translator. The second document is assigned to a second translator who never touched it, so they must
+    see no evaluation at all — the project is shared, the work is not.
+    """
+    config = _configure(env)
+    second_translator = _add_member(env, "translator-two@tmu.local", "translator")
+    default_translator = env["headers"]("translator")
+
+    project = env["client"].post(
+        "/api/v1/projects",
+        headers=env["headers"]("pm"),
+        json={
+            "name": f"Translator Scope {uuid.uuid4().hex[:6]}",
+            "client_name": "Ministry of Finance Legal",
+            "source_locale": "en-US",
+            "target_locale": "fa-AF",
+            "default_translator_id": env["settings"].default_translator_id,
+            "default_reviewer_id": env["settings"].default_reviewer_id,
+        },
+    )
+    assert project.status_code in (200, 201), project.text
+    project_id = project.json()["id"]
+    mine = _document_in_project(env, project_id, "translated-by-default")
+    _assign(env, mine, assigned_translator_id=env["settings"].default_translator_id)
+    _reviewed_document(
+        env,
+        config,
+        document_id=mine,
+        actor_headers=env["headers"]("reviewer"),
+        severity="major",
+    )
+
+    theirs = _document_in_project(env, project_id, "translated-by-second")
+    _assign(
+        env,
+        theirs,
+        assigned_translator_id=_user_id(env, "translator-two@tmu.local"),
+    )
+
+    own = env["client"].get(
+        f"{BASE}/analytics", headers=default_translator, params={"level": "document"}
+    )
+    assert own.status_code == 200, own.text
+    own_body = own.json()
+    assert own_body["summary"]["evaluations"] == 1
+    assert {row["document_id"] for row in own_body["documents"]} == {mine}
+    own_rows = env["client"].get(
+        f"{BASE}/analytics", headers=default_translator, params={"level": "translator"}
+    ).json()["translators"]
+    assert sum(row["findings"] for row in own_rows) == 1
+
+    their_view = env["client"].get(
+        f"{BASE}/analytics", headers=second_translator, params={"level": "document"}
+    )
+    assert their_view.status_code == 200, their_view.text
+    their_body = their_view.json()
+    # Their document has no evaluation yet, so an empty — not a leaked — payload is correct.
+    assert their_body["summary"]["evaluations"] == 0
+    assert their_body["documents"] == []
+    assert their_body["categories"]["items"] == []
+    their_rows = env["client"].get(
+        f"{BASE}/analytics", headers=second_translator, params={"level": "translator"}
+    ).json()["translators"]
+    assert their_rows == []
+
+
+def test_client_summary_requires_assignment_not_merely_membership(env: dict[str, Any]) -> None:
+    """A reviewer must hold a document in the project to read its client summary.
+
+    Access to a tenant is not access to a project. Before this correction any reviewer in the organisation
+    could read any project's client-facing quality summary, which is precisely the leak the client-facing
+    surface exists to avoid.
+    """
+    config = _configure(env)
+    setup = _two_documents_one_project(env, config)
+
+    # A third reviewer, assigned to nothing, is refused — and refused as *missing*, so the existence of the
+    # project is not disclosed either.
+    outsider = _add_member(env, "reviewer-three@tmu.local", "reviewer")
+    refused = env["client"].get(
+        f"{BASE}/client-summary/{setup['project_id']}", headers=outsider
+    )
+    assert refused.status_code == 404, refused.text
+    assert refused.json()["error_code"] == "RESOURCE_NOT_FOUND"
+
+    # A reviewer who *is* assigned to a document in this project is allowed past the assignment check. The
+    # project has not enabled client visibility, so the next boundary (the policy) refuses with its own,
+    # different error — proving the assignment check passed rather than being shadowed by it.
+    assigned = env["client"].get(
+        f"{BASE}/client-summary/{setup['project_id']}", headers=env["headers"]("reviewer")
+    )
+    assert assigned.status_code == 403, assigned.text
+    assert assigned.json()["error_code"] == "QUALITY_CLIENT_VISIBILITY_DISABLED"
+
+    with Session(env["engine"]) as session:
+        project = session.get(Project, setup["project_id"])
+        assert project is not None
+        project.quality_settings_json = {"client_visible": True}
+        session.commit()
+
+    shared = env["client"].get(
+        f"{BASE}/client-summary/{setup['project_id']}", headers=env["headers"]("reviewer")
+    )
+    assert shared.status_code == 200, shared.text
+    assert shared.json()["documents_evaluated"] >= 1
+    # …and the unassigned reviewer is still refused once the policy is on: enabling visibility cannot widen
+    # the assignment boundary.
+    still_refused = env["client"].get(
+        f"{BASE}/client-summary/{setup['project_id']}", headers=outsider
+    )
+    assert still_refused.status_code == 404, still_refused.text
+
+
+def test_translator_attribution_follows_the_revision_author_not_the_current_assignment(
+    env: dict[str, Any],
+) -> None:
+    """Reassigning a document must not move existing findings onto the new translator.
+
+    ``quality_findings.revision_no`` names the exact revision that was judged, and ``segment_revisions``
+    records who wrote it. Attribution therefore belongs to that author. Using
+    ``source_file_versions.assigned_translator_id`` would credit whoever holds the document *now*, which is
+    how a performance record silently becomes false after a routine reassignment.
+    """
+    config = _configure(env)
+    first_translator = env["headers"]("translator")
+    second_translator = _add_member(env, "translator-three@tmu.local", "translator")
+
+    project = env["client"].post(
+        "/api/v1/projects",
+        headers=env["headers"]("pm"),
+        json={
+            "name": f"Attribution {uuid.uuid4().hex[:6]}",
+            "client_name": "Ministry of Finance Legal",
+            "source_locale": "en-US",
+            "target_locale": "fa-AF",
+            "default_translator_id": env["settings"].default_translator_id,
+            "default_reviewer_id": env["settings"].default_reviewer_id,
+        },
+    )
+    assert project.status_code in (200, 201), project.text
+    document_id = _document_in_project(env, project.json()["id"], "attribution")
+    _assign(
+        env, document_id, assigned_translator_id=env["settings"].default_translator_id
+    )
+
+    # The first translator writes revision 1 of the first segment: that is the text the reviewer judges.
+    segment = _segments(env, document_id)[0]
+    saved = env["client"].put(
+        f"/api/v1/segments/{segment['id']}/target",
+        headers=first_translator,
+        json={
+            "target_text": "قرارداد باید گزارش را ظرف سی روز تحویل دهد.",
+            "status": "draft",
+            "based_on_revision_no": 0,
+            "idempotency_key": "attribution-1",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    revision_no = saved.json()["segment"]["current_revision_no"]
+    assert revision_no >= 1
+
+    evaluation = _reviewed_document(
+        env, config, document_id=document_id, actor_headers=env["headers"]("reviewer"),
+        severity="major",
+    )
+
+    def translator_rows() -> list[dict[str, Any]]:
+        res = env["client"].get(
+            f"{BASE}/analytics", headers=env["headers"]("admin"), params={"level": "translator"}
+        )
+        assert res.status_code == 200, res.text
+        return res.json()["translators"]
+
+    before = {row["translator_id"]: row for row in translator_rows()}
+    assert set(before) == {env["settings"].default_translator_id}
+    assert before[env["settings"].default_translator_id]["findings"] == 1
+
+    # Now reassign the document to somebody who never wrote a word of it.
+    _assign(env, document_id, assigned_translator_id=_user_id(env, "translator-three@tmu.local"))
+
+    after = translator_rows()
+    by_id = {row["translator_id"]: row for row in after}
+    # The finding has not moved: it still belongs to the author of the revision that was judged.
+    assert set(by_id) == {env["settings"].default_translator_id}
+    assert by_id[env["settings"].default_translator_id]["findings"] == 1
+    assert _user_id(env, "translator-three@tmu.local") not in by_id
+
+    # And the live evaluation payload does not re-attribute it either.
+    detail = env["client"].get(
+        f"{BASE}/evaluations/{evaluation['id']}", headers=env["headers"]("admin")
+    )
+    assert detail.status_code == 200, detail.text
+
+
+def test_findings_without_a_recorded_author_are_reported_as_unattributed(
+    env: dict[str, Any],
+) -> None:
+    """A revision whose author is NULL is a real row, and it says so instead of guessing.
+
+    Rather than crediting an unattributable defect to whoever happens to be assigned, the analytics return
+    an explicit ``unattributed`` bucket. Fabricating an owner is worse than reporting an unknown one.
+    """
+    config = _configure(env)
+    project_id, document_id = _project_and_document(env)
+    evaluation = _reviewed_document(
+        env, config, document_id=document_id, actor_headers=env["headers"]("reviewer"),
+        severity="minor",
+    )
+    assert evaluation["state"] == "locked"
+
+    with Session(env["engine"]) as session:
+        for revision in session.scalars(select(SegmentRevision)).all():
+            revision.author_id = None
+        session.commit()
+
+    res = env["client"].get(
+        f"{BASE}/analytics", headers=env["headers"]("admin"), params={"level": "translator"}
+    )
+    assert res.status_code == 200, res.text
+    rows = res.json()["translators"]
+    assert len(rows) == 1
+    assert rows[0]["unattributed"] is True
+    assert rows[0]["translator_id"] is None
+    assert rows[0]["name"] is None
+    assert rows[0]["findings"] == 1
+    assert project_id  # the project is untouched; only the attribution is unknown
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Adjudication: canonical pair identity and a real merged outcome
+# ══════════════════════════════════════════════════════════════════════════════
+def _adjudicate(
+    env: dict[str, Any],
+    *,
+    a: str,
+    b: str,
+    decision: str,
+    reason: str = "The disagreement was reviewed and decided on the evidence.",
+    trigger: str = "disagreement",
+    actor: str = "pm",
+):
+    return env["client"].post(
+        f"{BASE}/adjudications",
+        headers=env["headers"](actor),
+        json={
+            "evaluation_a_id": a,
+            "evaluation_b_id": b,
+            "decision": decision,
+            "reason": reason,
+            "trigger": trigger,
+        },
+    )
+
+
+def _reversed(
+    env: dict[str, Any], a: str, b: str, *, decision: str
+) -> tuple[str, str]:
+    # Deliberately reversed: the canonical pair must make this the same dispute.
+    return b, a
+
+
+def test_a_dispute_has_one_identity_regardless_of_argument_order(env: dict[str, Any]) -> None:
+    """``(A, B)`` and ``(B, A)`` are the same dispute, and only one decision can exist for it."""
+    config = _configure(env)
+    _document_id, first, second = _two_submitted_evaluations(env, config)
+
+    decided = _adjudicate(env, a=second["id"], b=first["id"], decision="uphold_b")
+    assert decided.status_code == 201, decided.text
+    body = decided.json()
+    # The pair is stored canonically, and the *arguments as given* are preserved for the audit trail.
+    assert body["pair_lo_id"] == min(first["id"], second["id"])
+    assert body["pair_hi_id"] == max(first["id"], second["id"])
+    assert body["evaluation_a_id"] == second["id"]
+    assert body["evaluation_b_id"] == first["id"]
+    assert body["final_evaluation_id"] == first["id"]
+
+    # The same dispute, submitted the other way round, is refused — it is the same row.
+    duplicate = _adjudicate(env, a=first["id"], b=second["id"], decision="uphold_a")
+    assert duplicate.status_code == 409, duplicate.text
+    assert duplicate.json()["error_code"] in {
+        "QUALITY_ADJUDICATION_INVALID",
+        "QUALITY_EVALUATION_LOCKED",
+    }
+
+    with Session(env["engine"]) as session:
+        rows = session.scalars(select(QualityAdjudication)).all()
+        assert len(rows) == 1
+        assert {rows[0].pair_lo_id, rows[0].pair_hi_id} == {first["id"], second["id"]}
+        # History was not rewritten by the refused duplicate: B is still the final, locked evaluation and
+        # A is still superseded.
+        stored_first = session.get(QualityEvaluation, first["id"])
+        stored_second = session.get(QualityEvaluation, second["id"])
+        assert stored_first is not None and stored_first.state == "locked"
+        assert stored_first.final is True
+        assert stored_second is not None and stored_second.state == "superseded"
+        assert stored_second.final is False
+
+
+def test_concurrent_reversed_adjudications_create_exactly_one_decision(
+    env: dict[str, Any],
+) -> None:
+    """Two adjudicators submitting opposite orders at the same instant must not both win."""
+    config = _configure(env)
+    _document_id, first, second = _two_submitted_evaluations(env, config)
+
+    results: list[Any] = []
+    barrier = threading.Barrier(2)
+
+    def worker(order: tuple[str, str]) -> None:
+        barrier.wait()
+        results.append(_adjudicate(env, a=order[0], b=order[1], decision="uphold_a"))
+
+    threads = [
+        threading.Thread(target=worker, args=((first["id"], second["id"]),)),
+        threading.Thread(target=worker, args=((second["id"], first["id"]),)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    codes = sorted(res.status_code for res in results)
+    assert codes == [201, 409], [(r.status_code, r.text[:200]) for r in results]
+    conflict = next(res for res in results if res.status_code == 409)
+    assert conflict.json()["error_code"] in {
+        "QUALITY_ADJUDICATION_INVALID",
+        "QUALITY_EVALUATION_LOCKED",
+    }
+
+    with Session(env["engine"]) as session:
+        rows = session.scalars(select(QualityAdjudication)).all()
+        assert len(rows) == 1
+        # Exactly one evaluation is final; the other is superseded. No state was double-applied.
+        finals = session.scalars(
+            select(QualityEvaluation).where(QualityEvaluation.final.is_(True))
+        ).all()
+        assert len(finals) == 1
+        superseded = session.scalars(
+            select(QualityEvaluation).where(QualityEvaluation.state == "superseded")
+        ).all()
+        assert len(superseded) == 1
+        # And the winner is the one the surviving adjudication names.
+        assert finals[0].id == rows[0].final_evaluation_id
+
+
+def test_a_duplicate_adjudication_cannot_overwrite_final_and_supersession_state(
+    env: dict[str, Any],
+) -> None:
+    """Once decided, a second submission changes nothing at all — not the decision, not the state."""
+    config = _configure(env)
+    _document_id, first, second = _two_submitted_evaluations(env, config)
+    decided = _adjudicate(env, a=first["id"], b=second["id"], decision="uphold_b")
+    assert decided.status_code == 201, decided.text
+
+    def snapshot() -> tuple[Any, ...]:
+        with Session(env["engine"]) as session:
+            rows = session.scalars(
+                select(QualityEvaluation).order_by(QualityEvaluation.id.asc())
+            ).all()
+            adjudications = session.scalars(
+                select(QualityAdjudication).order_by(QualityAdjudication.created_at.asc())
+            ).all()
+            return (
+                tuple((row.id, row.state, row.final, row.version) for row in rows),
+                tuple(
+                    (row.id, row.decision, row.final_evaluation_id, row.merged_evaluation_id)
+                    for row in adjudications
+                ),
+            )
+
+    before = snapshot()
+
+    # Same order, reversed order, and a different trigger: all refused while the pair is already decided.
+    for a, b in ((first["id"], second["id"]), (second["id"], first["id"])):
+        res = _adjudicate(env, a=a, b=b, decision="uphold_a")
+        assert res.status_code == 409, [(a, b), res.text]
+    assert snapshot() == before
+
+
+def test_a_merge_creates_a_new_auditable_evaluation_and_preserves_both_originals(
+    env: dict[str, Any],
+) -> None:
+    """``merged`` must mean merged: a new final evaluation carrying both findings, nothing destroyed."""
+    config = _configure(env)
+    document_id, first, second = _two_submitted_evaluations(env, config)
+
+    merged_response = _adjudicate(
+        env, a=first["id"], b=second["id"], decision="merged",
+        reason="Both reviewers found real defects; combine them into one authoritative result.",
+    )
+    assert merged_response.status_code == 201, merged_response.text
+    body = merged_response.json()
+    merged_id = body["merged_evaluation_id"]
+    assert merged_id not in (None, first["id"], second["id"])
+    assert body["final_evaluation_id"] == merged_id
+    assert body["merged"]["carried_total"] == 2
+    assert body["merged"]["carried_from_a"] == 1
+    assert body["merged"]["carried_from_b"] == 1
+
+    merged = env["client"].get(
+        f"{BASE}/evaluations/{merged_id}", headers=env["headers"]("pm")
+    ).json()
+    assert merged["is_merged"] is True
+    assert merged["merged_from_a_id"] == first["id"]
+    assert merged["merged_from_b_id"] == second["id"]
+    assert merged["state"] == "locked" and merged["final"] is True
+    # The combined score is a real score, not a copy of A's: A recorded a minor defect, B a critical one.
+    assert merged["counts"]["accuracy"]["minor"] == 1
+    assert merged["counts"]["accuracy"]["critical"] == 1
+    assert merged["severity_totals"]["critical"] == 1
+    assert merged["severity_totals"]["minor"] == 1
+    assert merged["outcome"] == "fail"
+    # Every copied finding cites the finding it came from, so the combination is traceable line by line.
+    source_ids = {finding["source_finding_id"] for finding in merged["findings"]}
+    assert len(source_ids) == 2 and None not in source_ids
+
+    # Both originals survive, superseded, each keeping its own single finding.
+    for original, expected_severity in ((first, "minor"), (second, "critical")):
+        stored = env["client"].get(
+            f"{BASE}/evaluations/{original['id']}", headers=env["headers"]("pm")
+        ).json()
+        assert stored["state"] == "superseded"
+        assert stored["final"] is False
+        assert len(stored["findings"]) == 1
+        assert stored["findings"][0]["severity"] == expected_severity
+        assert stored["findings"][0]["source_finding_id"] is None
+
+    with Session(env["engine"]) as session:
+        adjudication = session.scalar(select(QualityAdjudication))
+        assert adjudication is not None and adjudication.decision == "merged"
+        assert adjudication.merged_evaluation_id == merged_id
+        # The merged evaluation is not attributed to either reviewer: the combined judgement is the
+        # adjudicator's, and crediting it to one of them would falsify both reviewers' records.
+        merged_row = session.get(QualityEvaluation, merged_id)
+        assert merged_row is not None and merged_row.reviewer_id is None
+        assert merged_row.merged_from_a_id == first["id"]
+        assert merged_row.merged_at is not None
+        # A merge writes an auditable event of its own kind.
+        event_types = {
+            event.event_type
+            for event in session.scalars(
+                select(QualityEvaluationEvent).where(
+                    QualityEvaluationEvent.evaluation_id == merged_id
+                )
+            ).all()
+        }
+        assert "merged" in event_types
+        # An audit event records the decision itself.
+        audit = session.scalar(
+            select(AuditEvent).where(AuditEvent.action == "quality.adjudication_recorded")
+        )
+        assert audit is not None
+        assert audit.metadata_json["merged_evaluation_id"] == merged_id
+        assert audit.metadata_json["carried_findings"] == 2
+
+    # A merged evaluation is itself final, so it cannot be superseded by a second adjudication of the same
+    # dispute, in either order.
+    for a, b in ((first["id"], second["id"]), (second["id"], first["id"])):
+        again = _adjudicate(env, a=a, b=b, decision="merged")
+        assert again.status_code == 409, again.text
+
+    # The document's quality list now shows the merged record as the one final result.
+    listed = env["client"].get(
+        f"{BASE}/documents/{document_id}/evaluations",
+        headers=env["headers"]("pm"),
+        params={"state": "locked"},
+    )
+    assert listed.status_code == 200, listed.text
+    assert [row["id"] for row in listed.json()["items"]] == [merged_id]
+
+
+def test_a_merge_is_refused_when_the_two_evaluations_used_different_policies(
+    env: dict[str, Any],
+) -> None:
+    """Two evaluations under different policies cannot be combined without inventing a score."""
+    config = _configure(env)
+    _project_id, document_id = _project_and_document(env)
+    segments = _segments(env, document_id)
+    other = _configure(env)  # a second, independently published framework + profile
+
+    first = _start(env, document_id, config, actor="reviewer")
+    added = _add_finding(env, first, segments[0]["id"], severity="minor", actor="reviewer")
+    first_submitted = _submit(
+        env, first["id"], added.json()["evaluation"]["version"], actor="reviewer"
+    ).json()
+
+    second = _start(env, document_id, other, actor="admin")
+    added2 = _add_finding(env, second, segments[0]["id"], severity="critical", actor="admin")
+    second_submitted = _submit(
+        env, second["id"], added2.json()["evaluation"]["version"], actor="admin"
+    ).json()
+
+    refused = _adjudicate(
+        env, a=first_submitted["id"], b=second_submitted["id"], decision="merged"
+    )
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error_code"] == "QUALITY_ADJUDICATION_INVALID"
+    # Nothing was written: no merged evaluation, no adjudication row, both sides still submitted.
+    with Session(env["engine"]) as session:
+        assert session.scalar(select(func.count(QualityAdjudication.id))) == 0
+        assert (
+            session.scalar(
+                select(func.count(QualityEvaluation.id)).where(
+                    QualityEvaluation.merged_from_a_id.is_not(None)
+                )
+            )
+            == 0
+        )
+        for row in session.scalars(select(QualityEvaluation)).all():
+            assert row.state == "submitted"
+            assert row.final is False
+
+    # Upholding one side is still legitimate: it does not combine anything.
+    allowed = _adjudicate(env, a=first_submitted["id"], b=second_submitted["id"], decision="uphold_a")
+    assert allowed.status_code == 201, allowed.text

@@ -1021,10 +1021,12 @@ in-app notifications are unaffected and appear immediately. Diagnostics:
 [`docs/phase19-notification-environment.md`](phase19-notification-environment.md),
 [`docs/phase19-notification-security-privacy.md`](phase19-notification-security-privacy.md).
 
-### Post-v1 Phase 20 — Managed Operations Scheduling, Worker Reliability & Run Governance (IMPLEMENTED, migration `0033_operations_scheduling`)
+### Post-v1 Phase 20 — Managed Operations Scheduling, Worker Reliability & Run Governance (MERGED, migration `0033_operations_scheduling`)
 
-**Status:** implemented on the workspace branch, pull request **open — not merged, not deployed**.
+**Status:** **merged** to `main` (PR #60, merge commit `99da996dd76187b25a6f626523c12e7d9da56fe2`).
 **Base:** `main` @ `9383827e4031ce041197d5b8bac5ac85f065261b` (Phase 19 merged).
+**Deployment:** not deployed. Merging the code does not install, configure or activate a scheduler; the
+approved staging topology is unchanged and `provider = none` remains the default.
 **Design/ADR:** [`docs/phase20-operations-scheduling.md`](phase20-operations-scheduling.md).
 **Operator runbook:** [`docs/phase20-operations-runbook.md`](phase20-operations-runbook.md).
 
@@ -1101,10 +1103,14 @@ green tick that means nothing.
 
 ---
 
-### Post-v1 Phase 21 — Enterprise Linguistic Quality Management (MQM evaluation, adjudication & reviewer calibration) (IMPLEMENTED, migration `0034_linguistic_quality_mqm`)
+### Post-v1 Phase 21 — Enterprise Linguistic Quality Management (MQM evaluation, adjudication & reviewer calibration) (IMPLEMENTED, migrations `0034_linguistic_quality_mqm` + `0035_quality_adjudication_pair`)
 
 **Status:** implemented on the workspace branch, pull request **open — not merged, not deployed**.
 **Base:** `main` @ `99da996dd76187b25a6f626523c12e7d9da56fe2` (Phase 20 merged).
+**Review corrections applied on the same branch:** document-level analytics scoping (not project-level),
+assignment-checked client summary, a genuine auditable *merged* outcome, canonical order-independent
+adjudication pair identity, and translator attribution by the judged revision's author. See §"Review
+corrections" below and the ADR.
 **Design/ADR:** [`docs/phase21-linguistic-quality-mqm.md`](phase21-linguistic-quality-mqm.md).
 
 **What was added.** Human linguistic quality as a first-class, auditable record — frameworks, weighted
@@ -1149,7 +1155,8 @@ a `quality_evaluation_events` row; a reviewer cannot reopen their own locked eva
 **Calibration and privacy.** Calibration rounds invite several reviewers to evaluate the same reference
 work; agreement (exact, adjacent, κ) is computed with the honesty rule that a κ from one rater is *not a
 number*, so it is reported as `null` with an explicit reason instead of a fabricated perfect agreement. All
-analytics are grouped SQL scoped by organisation **and** the actor's project visibility; named
+analytics are grouped SQL scoped by organisation **and** by the actor's *document* visibility (see the
+review corrections below; project membership is not a sufficient boundary); named
 reviewer/translator rows are returned only to `admin`/`pm` (everyone else gets aggregate counts with
 `anonymised: true`), `internal_note` is never serialised to a client, and the client summary endpoint
 requires `projects.quality_settings_json.client_visible = true` — otherwise it **refuses** rather than
@@ -1165,7 +1172,7 @@ trends, "is quality improving?" that refuses a delta from a single evaluation, c
 `unavailable_reason` shown verbatim), an MQM tab in the editor dock, and the outlined segment badge with
 its finding panel.
 
-**Migration.** One additive migration, `0034_linguistic_quality_mqm`: ten tables
+**Migration.** Two additive migrations: `0034_linguistic_quality_mqm` — ten tables
 (`quality_frameworks`, `quality_framework_versions`, `quality_scoring_profiles`,
 `quality_scoring_profile_versions`, `quality_evaluations`, `quality_findings`,
 `quality_evaluation_events`, `quality_adjudications`, `quality_calibration_exercises`,
@@ -1173,15 +1180,19 @@ its finding panel.
 constraints for every enumerated state, explicit `ondelete` foreign keys and the indexes the analytics and
 document queries use. **No backfill**: an MQM score nobody produced would be an invented number. Downgrade
 **fails closed** while any framework, version, profile, evaluation, finding, event, adjudication or
-calibration row exists. SQLite `base → 0034 → base → 0034` and live PostgreSQL 16 (head revision, table
-count 84, fail-closed downgrade, chain from `0033`, server-enforced constraints, two-thread
-conditional-version bump, structural tenant isolation) are both verified in CI.
+calibration row exists) — and `0035_quality_adjudication_pair` (a review correction: **no new table**; it
+canonicalises the adjudication pair, gives a genuine merged outcome a home, adds merge provenance and widens
+one CHECK; its downgrade fails closed while a merged outcome exists). SQLite
+`base → 0035 → base → 0035` and live PostgreSQL 16 (head revision, table count 84, fail-closed downgrades,
+chain from `0033`, server-enforced constraints, canonical pair uniqueness proved with reversed duplicate
+submissions, merge provenance constraints, two-thread conditional-version bump, document-level analytics
+scope, structural tenant isolation) are both verified in CI.
 
 **Verified suites.** Unit `tests/unit/test_phase21_mqm_domain.py` (31), integration
-`tests/integration/test_phase21_linguistic_quality.py` (24), performance
-`tests/performance/test_phase21_quality_scale.py` (one grouped `quality_findings` statement per editor
-window; 100 segments of a 1 200-segment document with 300 findings inside the budget), PostgreSQL 16
-`tests/postgres/test_postgresql16_linguistic_quality.py` (5), and the frontend
+`tests/integration/test_phase21_linguistic_quality.py` (35, including the review-correction groups),
+performance `tests/performance/test_phase21_quality_scale.py` (one grouped `quality_findings` statement per
+editor window; 100 segments of a 1 200-segment document with 300 findings inside the budget), PostgreSQL 16
+`tests/postgres/test_postgresql16_linguistic_quality.py` (7), and the frontend
 `src/test/phase21_quality_ui.test.tsx` (22).
 
 **Bugs found and fixed during verification.** (1) `submit_evaluation` recomputed the score in memory and
@@ -1191,6 +1202,52 @@ then called the conditional `_bump_version` + `session.refresh`, which — under
 `document_quality_index` ranked severities with item access (`SEVERITY_RANK[...]`), which raised on an
 unrecognised severity; it now uses `.get(severity, 99)` so the worst recognised severity wins and an
 unknown one ranks last instead of crashing the editor query.
+
+**Review corrections (same branch, after independent review).** An independent review found five defects in
+the first Phase 21 head; each is corrected in code, in the schema where the guarantee has to be structural,
+and in the tests:
+
+1. **Analytics leaked across documents in one project.** Scoping was *project*-level, so a reviewer assigned
+   to one document could read every document's evaluations and findings in the same project. Scope is now
+   **document-level**: a single `_document_scope(actor)` subquery built on the same
+   `sfv_assignment_predicate` the document endpoints already use (managers organisation-wide; reviewers and
+   translators only their assignments; any other role an empty, fail-closed scope), and every aggregate —
+   summary, category breakdown, trends, improvement, per-project breakdown, per-reviewer and per-translator
+   rows, and the document list — filters on `quality_evaluations.document_id` /
+   `quality_findings.document_id` rather than `project_id`. Tests create **two documents in one project
+   assigned to two different reviewers** and assert each sees exactly one evaluation, one category row, one
+   trend point, one improvement row and one person row, while the manager still sees both.
+2. **The client summary trusted organisation membership.** Any reviewer in the tenant could read any
+   project's client-visible summary. A reviewer now has to hold at least one document in the requested
+   project under the same scope predicate, and an unassigned reviewer gets `404` — indistinguishable from a
+   missing project, exactly as for every other document-scoped quality endpoint. Their payload is also
+   limited to their own documents, so the assignment check cannot be walked around with a single project id.
+   Tests cover the unassigned reviewer (negative), the assigned reviewer (positive, including past the
+   policy gate) and the manager/client paths.
+3. **`merged` was a lie.** `decision = 'merged'` designated evaluation A, superseded B and merged nothing.
+   It now creates a **new** evaluation that is the union of both evaluations' non-withdrawn findings (each
+   copy citing its source finding in `quality_findings.source_finding_id`), scores it with the same engine
+   used for every other evaluation, marks it `final`/`locked`, and supersedes **both** originals, which keep
+   their own findings forever. `ck_quality_adjudication_decision` requires a `merged_evaluation_id` for
+   `merged`, so the old behaviour is no longer representable; a merge across different framework or profile
+   versions is refused with `409` rather than silently producing a score that omits defects.
+4. **Pair identity was order-dependent.** `UNIQUE (evaluation_a_id, evaluation_b_id, trigger)` accepted both
+   `(X, Y)` and `(Y, X)`, so a retry or two concurrent adjudicators could record two decisions for one
+   dispute and the second could re-point `final`/`superseded`. The pair is now canonicalised to
+   `(LEAST, GREATEST)` in the service **and** stored in `pair_lo_id`/`pair_hi_id` with
+   `UNIQUE (pair_lo_id, pair_hi_id, trigger)` and `CHECK (pair_lo_id < pair_hi_id)`, so a writer that
+   bypasses the service is rejected too. Tests prove a reversed duplicate cannot be created, that concurrent
+   reversed submissions produce exactly one adjudication, and that a duplicate changes no state at all.
+5. **Translator attribution was wrong after a reassignment.** Per-translator figures credited
+   `source_file_versions.assigned_translator_id` — "who holds this document now" — instead of the author of
+   the revision the finding was raised against. Attribution now joins
+   `quality_findings.revision_no → segment_revisions.author_id`; a revision with no recorded author is
+   reported in an explicit `unattributed` bucket rather than being assigned to somebody, and a regression
+   test reassigns a document mid-flight and asserts the finding does not move.
+
+The review-correction tests are part of the suites quoted above (integration 35, PostgreSQL 16 7);
+`0035_quality_adjudication_pair` is the schema half of corrections 3 and 4, and its downgrade fails closed
+while a merged outcome exists.
 
 **Non-goals honoured.** No AI/automatic adjudication; no extension of the deterministic `QaFinding` table;
 no second database or service; no scheduler, no background loop, no notification provider added; no
