@@ -366,7 +366,7 @@ with a regression test).
 | POST | `/quality/calibration-exercises` | admin/pm |
 | POST | `/quality/calibration-exercises/{id}/submit` | participant reviewer |
 | POST | `/quality/calibration-exercises/submit` (`?exercise_id=`) | participant reviewer |
-| GET | `/quality/analytics`, `/analytics/categories`, `/analytics/trends` | scoped by role and project visibility |
+| GET | `/quality/analytics`, `/analytics/categories`, `/analytics/trends` | scoped by role and by **document** visibility (managers organisation-wide; reviewers/translators only their assigned documents; clients nothing) |
 | GET | `/quality/segments/{segment_id}/findings` | internal workspace, scoped to the document |
 | GET | `/quality/client-summary/{project_id}` | client (policy-gated) or internal |
 
