@@ -5,8 +5,8 @@
 neither `TMU_CAT_TEST_POSTGRES_URL` nor `pgserver` is available. A green step that only
 skipped its tests would be a false claim of migration evidence, so this checker reads the
 JUnit XML produced by the run and fails on any skip, failure, empty run, or a missing
-migration-0020/0021/0022/0023/0024/0025/0026/0027/0028/0029/0030/0031/0032/0033, the Phase 18, the
-Phase 19 or the Phase 20 test case.
+migration-0020/0021/0022/0023/0024/0025/0026/0027/0028/0029/0030/0031/0032/0033/0034, the Phase 18,
+the Phase 19, the Phase 20 or the Phase 21 test case.
 
 Usage: verify_pg16_migrations.py <junit.xml> [required-test-substring ...]
 """
@@ -58,6 +58,12 @@ DEFAULT_REQUIRED = (
     # Final P1: an expired scope lease is never renewable, not even by its own owner.
     "test_pg16_an_expired_scope_lease_can_never_be_renewed_by_its_own_owner",
     "test_pg16_concurrent_renewal_after_expiry_yields_exactly_one_owner",
+    # Phase 21: linguistic quality (MQM) migration, constraints, concurrency and tenant isolation.
+    "test_pg16_quality_migration_and_fail_closed_downgrade",
+    "test_pg16_migration_chain_from_phase20_head_applies_cleanly",
+    "test_pg16_quality_constraints_are_enforced_by_the_database",
+    "test_pg16_concurrent_evaluation_updates_advance_the_version_exactly_once",
+    "test_pg16_quality_tenant_isolation_is_structural",
 )
 
 
@@ -96,12 +102,14 @@ def main(argv: list[str]) -> int:
         "0020_sdlxliff_format, 0021_xliff2_format, 0022_mqxliff_format, "
         "0023_mxliff_format, 0024_txlf_format, 0025_xliff21_format, "
         "0026_xliff22_format, 0027_android_resources_format, "
-        "0028_apple_localization_format .. 0033_operations_scheduling migration evidence "
+        "0028_apple_localization_format .. 0034_linguistic_quality_mqm migration evidence "
         "(including the Phase 18 downgrade guard, constraint, concurrency and tenant-isolation "
         "checks, the Phase 19 fail-closed downgrade guard, outbox constraints, concurrent "
         "claim disjointness and operational-cycle lock, and the Phase 20 fail-closed downgrade "
         "guard, exactly-one-execution-per-window uniqueness, concurrent tick claim, atomic retry "
-        "claim and structural tenant isolation): present, executed and passing."
+        "claim and structural tenant isolation, and the Phase 21 fail-closed downgrade guard, "
+        "server-enforced MQM constraints, conditional-version concurrency and structural tenant "
+        "isolation): present, executed and passing."
     )
     return 0
 

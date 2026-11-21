@@ -3,7 +3,8 @@
 What only a real PostgreSQL 16 server can prove (SQLite cannot):
 
 * migration ``0032_notification_delivery`` upgrades from ``0031`` and restores the schema exactly
-  (the head is now Phase 20's ``0033_operations_scheduling``, which is purely additive on top),
+  (the head is now Phase 20's ``0033_operations_scheduling`` plus Phase 21's
+  ``0034_linguistic_quality_mqm``, both purely additive on top),
   but **refuses** to downgrade while delivery, attempt, preference, run or lock history exists, and
   allows the downgrade once an operator archives that history;
 * the Phase 19 constraints are enforced by the database itself: one delivery per
@@ -52,9 +53,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
-#: Current migration head. Phase 20's ``0033_operations_scheduling`` is additive, so upgrading to head
-#: still proves the Phase 19 schema; the tables Phase 19 owns are asserted explicitly below.
-HEAD = "0033_operations_scheduling"
+#: Current migration head. Phases 20 and 21 are additive, so upgrading to head still proves the Phase 19
+#: schema; the tables Phase 19 owns are asserted explicitly below.
+HEAD = "0034_linguistic_quality_mqm"
 BASE_OF_PHASE = "0031_sla_automation"
 ORG_ID = "00000000-0000-4000-8000-000000000001"
 
@@ -173,8 +174,8 @@ def test_pg16_notification_delivery_migration_and_fail_closed_downgrade(
             assert "PostgreSQL 16" in str(conn.execute(text("SELECT version()")).scalar_one())
             assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
             tables = set(inspect(conn).get_table_names()) - {"alembic_version"}
-            # 65 tables at 0031 + five Phase 19 tables + four Phase 20 tables.
-            assert len(tables) == 74
+            # 65 tables at 0031 + five Phase 19 tables + four Phase 20 tables + ten Phase 21 tables.
+            assert len(tables) == 84
             assert {
                 "notification_deliveries",
                 "notification_delivery_attempts",

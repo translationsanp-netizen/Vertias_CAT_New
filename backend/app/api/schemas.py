@@ -669,3 +669,139 @@ class SchedulingExecutionRetryRequest(BaseModel):
     """Administrator retry of a failed window. The window keeps its identity; nothing is duplicated."""
 
     reason: str = Field(min_length=8, max_length=500)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Phase 21 — enterprise linguistic quality management (MQM)
+# ══════════════════════════════════════════════════════════════════════════════
+class QualityFrameworkCreateRequest(BaseModel):
+    """Create an organisation quality framework. Admins/PMs only; audited."""
+
+    framework_key: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=160)
+    description: str = Field(default="", max_length=2000)
+
+
+class QualityFrameworkVersionCreateRequest(BaseModel):
+    """Publish the next version of a taxonomy.
+
+    ``categories`` is optional: omitting it publishes the starter taxonomy (base categories plus their
+    starter subcategories). Supplying it lets the organisation refine labels/subcategories and add custom
+    domain categories, while the base categories always remain — analytics key off stable identifiers.
+    """
+
+    categories: list[dict[str, Any]] | None = None
+    version_note: str = Field(default="", max_length=2000)
+
+
+class QualityScoringProfileCreateRequest(BaseModel):
+    """Create an organisation scoring profile container."""
+
+    profile_key: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=160)
+    description: str = Field(default="", max_length=2000)
+    framework_id: str | None = Field(default=None, max_length=36)
+
+
+class QualityScoringProfileVersionCreateRequest(BaseModel):
+    """Publish the next version of a scoring policy.
+
+    ``weights`` is ``{category: {critical: int, major: int, minor: int, neutral: int}}``. Omitted
+    severities fall back to the starter defaults; omitted categories are refused rather than silently
+    scored as zero.
+    """
+
+    weights: dict[str, dict[str, int]] | None = None
+    normalisation: str = Field(default="per_1000_words", max_length=32)
+    fail_above_milli: int | None = Field(default=None, ge=0, le=1_000_000_000)
+    critical_limit: int | None = Field(default=None, ge=0, le=100000)
+    major_limit: int | None = Field(default=None, ge=0, le=100000)
+    version_note: str = Field(default="", max_length=2000)
+
+
+class QualityEvaluationCreateRequest(BaseModel):
+    """Start (or return the existing) evaluation by the calling reviewer."""
+
+    framework_version_id: str | None = Field(default=None, max_length=36)
+    scoring_profile_version_id: str | None = Field(default=None, max_length=36)
+    evaluation_unit: str = Field(default="document", max_length=16)
+
+
+class QualityEvaluationUpdateRequest(BaseModel):
+    """Update the unit counts of an editable evaluation.
+
+    ``expected_version`` is the optimistic-concurrency token: a client that has not seen the latest
+    revision must not silently overwrite a concurrent edit.
+    """
+
+    expected_version: int = Field(ge=1)
+    evaluation_unit: str | None = Field(default=None, max_length=16)
+    segments_evaluated: int | None = Field(default=None, ge=0, le=1_000_000)
+    words_evaluated: int | None = Field(default=None, ge=0, le=100_000_000)
+
+
+class QualityFindingCreateRequest(BaseModel):
+    """Record one MQM finding against a segment, with preserved evidence taken server-side."""
+
+    segment_id: str = Field(min_length=1, max_length=36)
+    category: str = Field(min_length=1, max_length=48)
+    severity: str = Field(min_length=1, max_length=16)
+    subcategory: str | None = Field(default=None, max_length=48)
+    explanation: str = Field(min_length=4, max_length=4000)
+    internal_note: str = Field(default="", max_length=4000)
+    expected_version: int = Field(ge=1)
+
+
+class QualityFindingUpdateRequest(BaseModel):
+    """Edit a finding owned by the calling reviewer (editable states only)."""
+
+    expected_version: int = Field(ge=1)
+    category: str | None = Field(default=None, max_length=48)
+    severity: str | None = Field(default=None, max_length=16)
+    subcategory: str | None = Field(default=None, max_length=48)
+    explanation: str | None = Field(default=None, min_length=4, max_length=4000)
+    internal_note: str | None = Field(default=None, max_length=4000)
+
+
+class QualityFindingResolveRequest(BaseModel):
+    """Resolve, accept, reject or withdraw a finding. A reason is required for anything but 'resolved'."""
+
+    expected_version: int = Field(ge=1)
+    resolution: str = Field(min_length=1, max_length=16)
+    resolution_note: str = Field(default="", max_length=2000)
+
+
+class QualityEvaluationTransitionRequest(BaseModel):
+    """Submit / lock / reopen an evaluation. Reopen always requires a real reason."""
+
+    expected_version: int = Field(ge=1)
+    reason: str = Field(default="", max_length=2000)
+
+
+class QualityAdjudicationRequest(BaseModel):
+    """Adjudicate a disagreement, appeal or calibration mismatch between two evaluations."""
+
+    evaluation_a_id: str = Field(min_length=1, max_length=36)
+    evaluation_b_id: str = Field(min_length=1, max_length=36)
+    trigger: str = Field(default="disagreement", max_length=16)
+    decision: str = Field(min_length=1, max_length=16)
+    reason: str = Field(min_length=8, max_length=2000)
+    lock_final: bool = True
+
+
+class QualityCalibrationExerciseCreateRequest(BaseModel):
+    """Open a calibration round over one document for a set of reviewers."""
+
+    document_id: str = Field(min_length=1, max_length=36)
+    name: str = Field(min_length=1, max_length=200)
+    instructions: str = Field(default="", max_length=4000)
+    framework_version_id: str | None = Field(default=None, max_length=36)
+    scoring_profile_version_id: str | None = Field(default=None, max_length=36)
+    reference_evaluation_id: str | None = Field(default=None, max_length=36)
+    participant_ids: list[str] = Field(default_factory=list)
+
+
+class QualityCalibrationSubmitRequest(BaseModel):
+    """Submit an evaluation into an open calibration round."""
+
+    evaluation_id: str = Field(min_length=1, max_length=36)

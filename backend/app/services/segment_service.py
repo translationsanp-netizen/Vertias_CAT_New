@@ -143,6 +143,7 @@ def serialize_segment_dto(
     last_origin: str = "",
     tracked_changes: list[dict[str, Any]] | None = None,
     locator_json: dict[str, Any] | None = None,
+    linguistic_quality: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     now = utcnow()
     lease_exp = ensure_utc(seg.lease_expires_at)
@@ -218,6 +219,16 @@ def serialize_segment_dto(
             for t in sorted(seg.inline_tags, key=lambda x: x.sequence_no)
         ],
         "qa_findings": active_findings,
+        # Phase 21 — human linguistic quality (MQM) is a *separate* signal from deterministic QA: it is
+        # rendered with distinct styling and the editor never blends the two into one score.
+        "linguistic_quality": linguistic_quality or {
+            "open_findings": 0,
+            "critical": 0,
+            "major": 0,
+            "minor": 0,
+            "neutral": 0,
+            "max_severity": None,
+        },
         "lease": (
             {
                 "user_id": seg.lease_user_id,
@@ -246,6 +257,7 @@ def query_document_segments(
     tracked_change_status: str | None = None,
     offset: int = 0,
     limit: int = 500,
+    quality_by_segment: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     # 1. Document-wide status breakdown & total count (1 grouped query)
     status_counts_raw = session.execute(
@@ -417,6 +429,7 @@ def query_document_segments(
             last_origin=origins_by_seg_id.get(seg.id, ""),
             tracked_changes=tcs_by_seg_id.get(seg.id, []),
             locator_json=loc_json,
+            linguistic_quality=(quality_by_segment or {}).get(seg.id),
         )
         for seg, crumb, skind, loc_json in rows
     ]

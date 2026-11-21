@@ -851,6 +851,9 @@ class Project(Base):
     # never contains provider secrets (those live in environment configuration only).
     mt_settings_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: Phase 21 — optional project quality policy. ``None`` means "no policy", which is exactly the
+    #: pre-Phase-21 behaviour: client visibility of quality summaries stays off until explicitly enabled.
+    quality_settings_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     created_by: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
@@ -3385,6 +3388,493 @@ class OperationsScheduleEvent(Base):
     actor_role: Mapped[str] = mapped_column(String(32), nullable=False, default="")
     summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
     metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Phase 21 — enterprise linguistic quality management (MQM evaluation & calibration)
+#
+# These tables are deliberately separate from `qa_findings`. `qa_findings` holds rule violations the
+# deterministic engine can prove (tags, placeholders, digits, terminology, punctuation) with a
+# *machine-actionability* severity (`error` blocks export). The tables below hold *human linguistic
+# judgement* on a versioned MQM taxonomy with its own severity scale. Joining the two would destroy both
+# scales and make it impossible for an editor to distinguish "the machine blocked this" from "a colleague
+# disagrees with this".
+# ══════════════════════════════════════════════════════════════════════════════
+class QualityFramework(Base):
+    """Organisation-scoped container for an MQM taxonomy (immutable versions live beneath it)."""
+
+    __tablename__ = "quality_frameworks"
+    __table_args__ = (
+        UniqueConstraint("organisation_id", "framework_key", name="uq_quality_framework_key"),
+        CheckConstraint("state IN ('active','archived')", name="ck_quality_framework_state"),
+        Index("ix_quality_framework_org", "organisation_id", "state"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    framework_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    created_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class QualityFrameworkVersion(Base):
+    """One version of a taxonomy. Immutable once published: a score must never change meaning."""
+
+    __tablename__ = "quality_framework_versions"
+    __table_args__ = (
+        UniqueConstraint("framework_id", "version_number", name="uq_quality_framework_version"),
+        CheckConstraint("version_number >= 1", name="ck_quality_framework_version_positive"),
+        CheckConstraint(
+            "status IN ('draft','published','archived')", name="ck_quality_framework_version_status"
+        ),
+        CheckConstraint("category_count >= 0", name="ck_quality_framework_version_categories"),
+        Index("ix_quality_framework_version_framework", "framework_id", "status", "version_number"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    framework_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("quality_frameworks.id", ondelete="CASCADE"), nullable=False
+    )
+    version_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="draft")
+    definition_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    definition_sha256: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    category_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    version_note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    published_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class QualityScoringProfile(Base):
+    """Organisation-scoped container for a scoring policy (weights, unit, thresholds)."""
+
+    __tablename__ = "quality_scoring_profiles"
+    __table_args__ = (
+        UniqueConstraint("organisation_id", "profile_key", name="uq_quality_profile_key"),
+        CheckConstraint("state IN ('active','archived')", name="ck_quality_profile_state"),
+        Index("ix_quality_profile_org", "organisation_id", "state"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    profile_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    created_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class QualityScoringProfileVersion(Base):
+    """One version of a scoring policy. Immutable once published."""
+
+    __tablename__ = "quality_scoring_profile_versions"
+    __table_args__ = (
+        UniqueConstraint("profile_id", "version_number", name="uq_quality_profile_version"),
+        CheckConstraint("version_number >= 1", name="ck_quality_profile_version_positive"),
+        CheckConstraint(
+            "status IN ('draft','published','archived')", name="ck_quality_profile_version_status"
+        ),
+        CheckConstraint(
+            "normalisation IN ('per_1000_words','per_1000_segments','per_segment','raw')",
+            name="ck_quality_profile_normalisation",
+        ),
+        CheckConstraint(
+            "fail_above_milli >= 0 AND fail_above_milli <= 1000000000",
+            name="ck_quality_profile_threshold",
+        ),
+        CheckConstraint("critical_limit >= 0", name="ck_quality_profile_critical_limit"),
+        CheckConstraint("major_limit >= 0", name="ck_quality_profile_major_limit"),
+        Index("ix_quality_profile_version_profile", "profile_id", "status", "version_number"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    profile_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("quality_scoring_profiles.id", ondelete="CASCADE"), nullable=False
+    )
+    framework_version_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("quality_framework_versions.id", ondelete="CASCADE"), nullable=False
+    )
+    version_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="draft")
+    normalisation: Mapped[str] = mapped_column(String(32), nullable=False, default="per_1000_words")
+    weights_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    definition_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    definition_sha256: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    fail_above_milli: Mapped[int] = mapped_column(Integer, nullable=False, default=10000)
+    critical_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    major_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    version_note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    published_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class QualityEvaluation(Base):
+    """One reviewer's independent evaluation of one document under one framework and scoring version.
+
+    Everything the score depends on is snapshotted here (both digests, resolved counts, points,
+    normalised milli-score, threshold and the calculation breakdown), so the number is reproducible after
+    the organisation publishes a newer profile version.
+    """
+
+    __tablename__ = "quality_evaluations"
+    __table_args__ = (
+        UniqueConstraint(
+            "document_id",
+            "reviewer_id",
+            "framework_version_id",
+            "scoring_profile_version_id",
+            name="uq_quality_evaluation_identity",
+        ),
+        CheckConstraint(
+            "state IN ('draft','submitted','locked','reopened','superseded')",
+            name="ck_quality_evaluation_state",
+        ),
+        CheckConstraint("outcome IN ('pass','fail','pending')", name="ck_quality_evaluation_outcome"),
+        CheckConstraint(
+            "evaluation_unit IN ('segment','document')", name="ck_quality_evaluation_unit"
+        ),
+        CheckConstraint("segments_evaluated >= 0", name="ck_quality_evaluation_segments"),
+        CheckConstraint("words_evaluated >= 0", name="ck_quality_evaluation_words"),
+        CheckConstraint("version >= 1", name="ck_quality_evaluation_version"),
+        CheckConstraint("reopen_count >= 0", name="ck_quality_evaluation_reopen_count"),
+        Index("ix_quality_evaluation_document", "document_id", "created_at"),
+        Index("ix_quality_evaluation_org_state", "organisation_id", "state"),
+        Index("ix_quality_evaluation_reviewer", "reviewer_id", "created_at"),
+        Index("ix_quality_evaluation_project", "project_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("document_models.id", ondelete="CASCADE"), nullable=False
+    )
+    reviewer_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    framework_version_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("quality_framework_versions.id", ondelete="RESTRICT"), nullable=False
+    )
+    scoring_profile_version_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("quality_scoring_profile_versions.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    framework_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    profile_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    evaluation_unit: Mapped[str] = mapped_column(String(16), nullable=False, default="document")
+    segments_evaluated: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    words_evaluated: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="draft")
+    counts_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    weighted_points: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    #: Score × 1000 as an integer: exact and identical on SQLite and PostgreSQL 16.
+    normalised_score_milli: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    threshold_milli: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    critical_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    major_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    minor_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    neutral_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    calculation_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    #: Set for the evaluation an adjudicator designates as authoritative. Never inferred from the score.
+    final: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    locked_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    reopen_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    reopened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reopened_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    reopen_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class QualityFinding(Base):
+    """One MQM finding: a human judgement about one segment, with preserved evidence."""
+
+    __tablename__ = "quality_findings"
+    __table_args__ = (
+        CheckConstraint(
+            "severity IN ('critical','major','minor','neutral')", name="ck_quality_finding_severity"
+        ),
+        CheckConstraint(
+            "resolution IN ('open','accepted','rejected','resolved','withdrawn')",
+            name="ck_quality_finding_resolution",
+        ),
+        CheckConstraint("revision_no >= 0", name="ck_quality_finding_revision"),
+        Index("ix_quality_finding_document_severity", "document_id", "severity", "resolution"),
+        Index("ix_quality_finding_segment", "segment_id", "created_at"),
+        Index("ix_quality_finding_evaluation", "evaluation_id", "severity"),
+        Index("ix_quality_finding_org_category", "organisation_id", "category", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("document_models.id", ondelete="CASCADE"), nullable=False
+    )
+    segment_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("segments.id", ondelete="CASCADE"), nullable=False
+    )
+    evaluation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("quality_evaluations.id", ondelete="CASCADE"), nullable=False
+    )
+    reviewer_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    revision_no: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    segment_ordinal: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    category: Mapped[str] = mapped_column(String(48), nullable=False)
+    subcategory: Mapped[str] = mapped_column(String(48), nullable=False, default="")
+    severity: Mapped[str] = mapped_column(String(16), nullable=False)
+    explanation: Mapped[str] = mapped_column(Text, nullable=False)
+    #: Evidence is *preserved*, not referenced: a later edit to the segment cannot rewrite what the
+    #: reviewer saw and judged.
+    evidence_source_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    evidence_target_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    resolution: Mapped[str] = mapped_column(String(16), nullable=False, default="open")
+    resolved_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolution_note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    #: Internal reviewer commentary. Never serialised to a client account, even through the
+    #: policy-gated client summary endpoint.
+    internal_note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class QualityEvaluationEvent(Base):
+    """Append-only lifecycle evidence for an evaluation (created/submitted/locked/reopened/…)."""
+
+    __tablename__ = "quality_evaluation_events"
+    __table_args__ = (
+        CheckConstraint(
+            "event_type IN ('created','submitted','locked','reopened','adjudicated','superseded')",
+            name="ck_quality_event_type",
+        ),
+        Index("ix_quality_event_evaluation", "evaluation_id", "created_at"),
+        Index("ix_quality_event_org_created", "organisation_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    evaluation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("quality_evaluations.id", ondelete="CASCADE"), nullable=False
+    )
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    actor_role: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class QualityAdjudication(Base):
+    """A named human decision resolving a disagreement, appeal or calibration mismatch."""
+
+    __tablename__ = "quality_adjudications"
+    __table_args__ = (
+        UniqueConstraint(
+            "evaluation_a_id", "evaluation_b_id", "trigger", name="uq_quality_adjudication_pair"
+        ),
+        CheckConstraint(
+            "trigger IN ('disagreement','appeal','calibration')", name="ck_quality_adjudication_trigger"
+        ),
+        CheckConstraint(
+            "decision IN ('uphold_a','uphold_b','merged','rejected')",
+            name="ck_quality_adjudication_decision",
+        ),
+        CheckConstraint("evaluation_a_id <> evaluation_b_id", name="ck_quality_adjudication_distinct"),
+        Index("ix_quality_adjudication_document", "document_id", "created_at"),
+        Index("ix_quality_adjudication_org", "organisation_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("document_models.id", ondelete="CASCADE"), nullable=False
+    )
+    evaluation_a_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("quality_evaluations.id", ondelete="CASCADE"), nullable=False
+    )
+    evaluation_b_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("quality_evaluations.id", ondelete="CASCADE"), nullable=False
+    )
+    trigger: Mapped[str] = mapped_column(String(16), nullable=False, default="disagreement")
+    adjudicator_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    decision: Mapped[str] = mapped_column(String(16), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    final_evaluation_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("quality_evaluations.id", ondelete="SET NULL"), nullable=True
+    )
+    locked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class QualityCalibrationExercise(Base):
+    """A calibration round over one document, scored against the same versions for every participant."""
+
+    __tablename__ = "quality_calibration_exercises"
+    __table_args__ = (
+        CheckConstraint("state IN ('open','closed')", name="ck_quality_calibration_state"),
+        Index("ix_quality_calibration_org", "organisation_id", "state"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("document_models.id", ondelete="CASCADE"), nullable=False
+    )
+    framework_version_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("quality_framework_versions.id", ondelete="RESTRICT"), nullable=False
+    )
+    scoring_profile_version_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("quality_scoring_profile_versions.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    reference_evaluation_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("quality_evaluations.id", ondelete="SET NULL"), nullable=True
+    )
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    instructions: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="open")
+    participants_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    created_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class QualityCalibrationSubmission(Base):
+    """One reviewer's calibration submission, with the agreement statistics computed at submit time."""
+
+    __tablename__ = "quality_calibration_submissions"
+    __table_args__ = (
+        UniqueConstraint("exercise_id", "reviewer_id", name="uq_quality_calibration_submission"),
+        Index("ix_quality_calibration_submission_exercise", "exercise_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    exercise_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("quality_calibration_exercises.id", ondelete="CASCADE"), nullable=False
+    )
+    reviewer_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    evaluation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("quality_evaluations.id", ondelete="CASCADE"), nullable=False
+    )
+    agreement_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    exact_agreement_milli: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    adjacent_agreement_milli: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    kappa_milli: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    unavailable_reason: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )

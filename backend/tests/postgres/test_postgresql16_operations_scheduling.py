@@ -12,7 +12,8 @@ What only a real PostgreSQL 16 server can prove (SQLite cannot):
   invocation records the execution, the other reports that it claimed nothing;
 * the status/trigger/attempt CHECK constraints are enforced by the server, so no code path — including a
   future one — can persist a status the platform does not understand;
-* the full chain (``0001`` → ``0033``) applies cleanly on PostgreSQL 16.
+* the full chain (``0001`` → ``0034_linguistic_quality_mqm``) applies cleanly on PostgreSQL 16 — Phase 21's
+  ``0034`` is additive on top of ``0033``, so the Phase 20 guarantees below are still proved at head.
 
 Connection resolution matches the existing PG16 suites: ``TMU_CAT_TEST_POSTGRES_URL`` when set, otherwise
 an ephemeral server booted via ``pgserver``.
@@ -54,10 +55,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
-HEAD = "0033_operations_scheduling"
+HEAD = "0034_linguistic_quality_mqm"
 BASE_OF_PHASE = "0032_notification_delivery"
 ORG_ID = "00000000-0000-4000-8000-000000000001"
-TABLES_AT_HEAD = 74
+TABLES_AT_HEAD = 84
 TABLES_AT_BASE = 70
 
 
@@ -233,7 +234,9 @@ def test_pg16_scheduling_migration_and_fail_closed_downgrade(
                 "ix_schedule_execution_lease",
             }.issubset(index_names)
 
-        # With no history the downgrade is a clean, reversible step.
+        # With no history the downgrade is a clean, reversible step. Phase 21 sits above this revision, so
+        # the chain is stepped down through 0034 first: unwinding one migration at a time is exactly what a
+        # real operator does, and it proves 0034 does not strand 0033.
         command.downgrade(cfg, BASE_OF_PHASE)
         with engine.connect() as conn:
             assert (

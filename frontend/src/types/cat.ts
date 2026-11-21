@@ -948,6 +948,12 @@ export interface SegmentDto {
   last_origin?: string;
   inline_tags: InlineTagDto[];
   qa_findings: QaFindingDto[];
+  /**
+   * Phase 21 — human MQM findings for this segment. Always present from the API (zeroed when nothing has
+   * been evaluated); optional here so older fixtures and cached payloads remain valid. It is never merged
+   * with `qa_findings`: machine findings and human findings are different claims.
+   */
+  linguistic_quality?: SegmentLinguisticQualityDto;
   lease_holder_id: string | null;
   lease_expires_at: string | null;
   updated_at: string | null;
@@ -3206,4 +3212,298 @@ export interface SchedulingScheduleCreatePayload {
 
 export interface SchedulingScheduleUpdatePayload extends Partial<SchedulingScheduleCreatePayload> {
   reason: string;
+}
+
+/* ── Phase 21 — linguistic quality (MQM) ──────────────────────────────────── */
+
+export type QualitySeverity = "critical" | "major" | "minor" | "neutral";
+export type QualityEvaluationState = "draft" | "submitted" | "locked" | "reopened" | "superseded";
+export type QualityOutcome = "pass" | "fail" | "pending";
+export type QualityFindingResolution = "open" | "accepted" | "rejected" | "resolved" | "withdrawn";
+
+/**
+ * The human linguistic-quality signal a segment carries, kept deliberately *separate* from the
+ * deterministic QA fields (`has_blocking_qa`, `qa_warning_count`, `qa_findings`). Zero everywhere means
+ * "nothing has been evaluated", which is not the same statement as "this segment is clean".
+ */
+export interface SegmentLinguisticQualityDto {
+  open_findings: number;
+  critical: number;
+  major: number;
+  minor: number;
+  neutral: number;
+  max_severity: QualitySeverity | null;
+}
+
+export interface QualityFrameworkCategoryDto {
+  key?: string;
+  id?: string;
+  label?: string;
+  name?: string;
+  base?: boolean;
+  custom?: boolean;
+  subcategories?: unknown;
+}
+
+export interface QualityFrameworkVersionDto {
+  id: string;
+  framework_id: string;
+  version_number: number;
+  status: string;
+  definition: {
+    categories?: QualityFrameworkCategoryDto[];
+    [key: string]: unknown;
+  };
+  definition_sha256: string;
+  category_count: number;
+  version_note: string;
+  published_at: string | null;
+  created_at: string | null;
+}
+
+export interface QualityFrameworkDto {
+  id: string;
+  framework_key: string;
+  name: string;
+  description: string;
+  state: string;
+  created_at: string | null;
+  updated_at: string | null;
+  published_version: QualityFrameworkVersionDto | null;
+  versions: QualityFrameworkVersionDto[];
+}
+
+export interface QualityFrameworksResponse {
+  items: QualityFrameworkDto[];
+  severities: QualitySeverity[];
+  base_categories: QualityFrameworkCategoryDto[];
+}
+
+export interface QualityScoringProfileVersionDto {
+  id: string;
+  profile_id: string;
+  framework_version_id: string;
+  version_number: number;
+  status: string;
+  normalisation: string;
+  weights: Record<string, Partial<Record<QualitySeverity, number>>>;
+  definition: Record<string, unknown>;
+  definition_sha256: string;
+  fail_above_milli: number;
+  fail_above: number;
+  critical_limit: number | null;
+  major_limit: number | null;
+  version_note: string;
+  published_at: string | null;
+  created_at: string | null;
+}
+
+export interface QualityScoringProfileDto {
+  id: string;
+  profile_key: string;
+  name: string;
+  description: string;
+  state: string;
+  created_at: string | null;
+  updated_at: string | null;
+  published_version: QualityScoringProfileVersionDto | null;
+  versions: QualityScoringProfileVersionDto[];
+}
+
+export interface QualityScoringProfilesResponse {
+  items: QualityScoringProfileDto[];
+  normalisations: string[];
+  weight_defaults: Record<QualitySeverity, number>;
+}
+
+export interface QualityFindingDto {
+  id: string;
+  evaluation_id: string;
+  document_id: string;
+  segment_id: string;
+  segment_ordinal: number;
+  revision_no: number;
+  category: string;
+  subcategory: string | null;
+  severity: QualitySeverity;
+  explanation: string;
+  evidence_source_text: string;
+  evidence_target_text: string;
+  resolution: QualityFindingResolution;
+  resolution_note: string;
+  resolved_at: string | null;
+  resolved_by_id: string | null;
+  reviewer_id: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  /** Present only for internal roles; never serialised for a client account. */
+  internal_note?: string;
+}
+
+export interface QualityEvaluationPermissionsDto {
+  can_edit: boolean;
+  can_submit: boolean;
+  can_lock: boolean;
+  can_reopen: boolean;
+}
+
+export interface QualityEvaluationDto {
+  id: string;
+  project_id: string;
+  document_id: string;
+  reviewer_id: string | null;
+  reviewer_name: string | null;
+  framework_version_id: string;
+  framework_version_number: number | null;
+  framework_sha256: string;
+  scoring_profile_version_id: string;
+  scoring_profile_version_number: number | null;
+  profile_sha256: string;
+  evaluation_unit: "segment" | "document" | string;
+  segments_evaluated: number;
+  words_evaluated: number;
+  state: QualityEvaluationState;
+  final: boolean;
+  version: number;
+  counts: Record<string, Record<string, number>>;
+  weighted_points: number;
+  normalised_score_milli: number;
+  normalised_score: number;
+  threshold_milli: number;
+  threshold: number;
+  outcome: QualityOutcome;
+  severity_totals: Record<QualitySeverity, number>;
+  calculation: Record<string, unknown>;
+  submitted_at: string | null;
+  locked_at: string | null;
+  locked_by_id: string | null;
+  reopen_count: number;
+  reopened_at: string | null;
+  reopened_by_id: string | null;
+  reopen_reason: string;
+  created_at: string | null;
+  updated_at: string | null;
+  permissions: QualityEvaluationPermissionsDto;
+  findings: QualityFindingDto[];
+}
+
+export interface QualityEvaluationsResponse {
+  items: QualityEvaluationDto[];
+  total: number;
+  offset: number;
+  limit: number;
+}
+
+export interface QualitySegmentFindingsResponse {
+  segment_id: string;
+  ordinal: number;
+  source_text: string;
+  target_text: string;
+  revision_no: number;
+  items: Array<
+    QualityFindingDto & { reviewer_name: string | null; evaluation_state: QualityEvaluationState | string }
+  >;
+  evidence: Array<
+    QualityFindingDto & { reviewer_name: string | null; evaluation_state: QualityEvaluationState | string }
+  >;
+  quality: QualityDocumentIndex;
+}
+
+export interface QualityDocumentIndex {
+  segments: Record<string, SegmentLinguisticQualityDto>;
+  document: {
+    evaluation_count: number;
+    states: Record<string, number>;
+    has_final: boolean;
+    final_outcome: QualityOutcome | null;
+    final_score: number | null;
+    final_threshold: number | null;
+    latest_state: QualityEvaluationState | null;
+    latest_outcome: QualityOutcome | null;
+    latest_score: number | null;
+    latest_threshold: number | null;
+    disagreement_possible: boolean;
+  };
+}
+
+export interface QualityAnalyticsSummaryDto {
+  evaluations: number;
+  locked_evaluations: number;
+  passing_evaluations: number;
+  failing_evaluations: number;
+  threshold_breaches: number;
+  average_normalised_score_milli: number | null;
+  average_normalised_score: number | null;
+  severity_totals: Record<QualitySeverity, number>;
+  scoped_projects: number;
+}
+
+export interface QualityCategoryRowDto {
+  category: string;
+  severities: Partial<Record<QualitySeverity, number>>;
+  defects: number;
+}
+
+export interface QualityTrendPointDto {
+  bucket: string;
+  evaluations: number;
+  average_normalised_score_milli: number | null;
+  average_normalised_score: number | null;
+  threshold_breaches: number;
+}
+
+export interface QualityProjectRowDto {
+  project_id: string;
+  project_name?: string;
+  language_pair: string;
+  evaluations: number;
+  failing: number;
+  average_normalised_score_milli: number | null;
+}
+
+export interface QualityAnalyticsResponse {
+  level: string;
+  generated_at: string | null;
+  summary: QualityAnalyticsSummaryDto;
+  categories: {
+    items: QualityCategoryRowDto[];
+    dominant: Array<{ category: string; severity: QualitySeverity; count: number }>;
+  };
+  trends: { bucket: string; items: QualityTrendPointDto[] };
+  improvement: { items: Array<Record<string, unknown>> };
+  role_visible_identities: boolean;
+  projects?: QualityProjectRowDto[];
+  language_pairs?: Array<Record<string, unknown>>;
+  reviewers?: Array<Record<string, unknown>>;
+  translators?: Array<Record<string, unknown>>;
+  documents?: Array<Record<string, unknown>>;
+}
+
+export interface QualityCalibrationSubmissionDto {
+  id: string;
+  reviewer_id: string | null;
+  reviewer_name: string | null;
+  evaluation_id: string;
+  exact_agreement_milli: number | null;
+  adjacent_agreement_milli: number | null;
+  kappa_milli: number | null;
+  unavailable_reason: string;
+  agreement: Record<string, unknown>;
+  created_at: string | null;
+}
+
+export interface QualityCalibrationExerciseDto {
+  id: string;
+  project_id: string;
+  document_id: string;
+  name: string;
+  instructions: string;
+  state: string;
+  framework_version_id: string | null;
+  scoring_profile_version_id: string | null;
+  reference_evaluation_id: string | null;
+  participant_ids: string[];
+  closed_at: string | null;
+  created_at: string | null;
+  submissions: QualityCalibrationSubmissionDto[];
 }

@@ -1,0 +1,384 @@
+# Phase 21 — Enterprise Linguistic Quality Management, MQM Evaluation & Reviewer Calibration
+
+**Status:** implemented on branch `arena/c18f8768-vertias-cat-new`, pull request open and **unmerged**.
+**Base:** `main` @ `99da996dd76187b25a6f626523c12e7d9da56fe2` (Phase 20 merged).
+**Migration:** `0034_linguistic_quality_mqm` (additive; downgrade fails closed).
+**Deployment impact:** none. The approved isolated staging topology — Cloudflare Pages
+(`tmu-cat-staging-frontend.pages.dev`), Render Free **Docker** backend
+(`vertias-cat-staging-api.onrender.com`), **Neon PostgreSQL** and Cloudflare R2 Standard
+(`tmu-cat-staging-artifacts`, prefix `tmu-cat-staging/`) — is used as-is and gains nothing:
+no scheduler is activated, `render.yaml` is untouched, and no paid service, broker or external AI
+service is introduced.
+
+---
+
+## 1. Architecture decision record (ADR-21)
+
+### 1.1 Context — what already exists, and why it is not the answer
+
+The platform already has a **deterministic QA engine** (`backend/app/qa/engine.py`, surfaced as
+`qa_findings`) that answers a narrow, mechanical question: *does this target text violate a rule the
+software can check by inspection?* It is excellent at what it does — tag integrity, placeholder parity,
+digit parity across Arabic-Indic/Persian/Pashto numerals, forbidden/preferred terminology, URL and email
+preservation, repeated words, bracket balance, whitespace boundaries, terminal punctuation, target-length
+expansion, document-wide inconsistency. Its severities are `error | warning | info`, and every finding is
+attributable to a `rule_id`, not to a person.
+
+That model cannot represent a **human linguistic judgement**: "the second clause omits the
+qualification *subject to ministerial approval*, which is a critical omission in a legally binding
+instrument" is not a rule violation and has no `rule_id`. It is one reviewer's opinion about meaning,
+with an explanation, a category from a shared taxonomy, a severity on a shared scale, and an identity
+behind it. Conflating that with `qa_findings` would have three consequences, every one of them bad:
+
+1. **The severity scale would be destroyed.** `error/warning/info` is a *machine-actionability* scale
+   ("blocks export" / "warn" / "informational"). MQM severities are a *translation-quality* scale
+   (Critical/Major/Minor/Neutral-informational). Mapping one onto the other means `error` has to mean
+   both "a placeholder is missing so export must fail closed" and "a reviewer thinks this is a serious
+   mistranslation", and then neither claim is trustworthy.
+2. **Deterministic and human signals could not be visually distinguished**, which Phase 21 explicitly
+   requires. A translator must be able to tell "the machine blocked this" from "a colleague disagrees
+   with this".
+3. **The existing override mechanism would be overloaded.** `qa_findings.overridden` exists so an
+   authorised user can dismiss a *rule* with a reason. A reviewer's finding has a different lifecycle
+   (dispute → adjudicate → lock → reopen), and "overridden by PM" is not one of its states.
+
+So: **a new, additive subsystem that owns human linguistic evaluation, and nothing else.** The
+deterministic engine keeps its tables, its rules and its export gate. The two are joined only at the
+presentation layer (a segment shows both, styled differently) and in the documented fact that a
+deterministic `error` still blocks export regardless of any MQM score.
+
+### 1.2 Decision — four immutable-versioned configuration objects and three workflow objects
+
+New package `backend/app/mqm/`:
+
+| Module | Responsibility |
+| --- | --- |
+| `framework.py` | MQM taxonomy: categories, severities, custom domain categories, definition validation, canonical JSON + SHA-256 digest. |
+| `scoring.py` | Scoring profiles: category × severity weights, normalisation unit, thresholds, pass/fail, **transparent** calculation breakdown. Pure functions. |
+| `agreement.py` | Reviewer agreement: pairwise exact/adjacent agreement, Cohen's κ, calibration comparison. Pure functions. |
+| `__init__.py` | Re-exports; no side effects. |
+
+Ten additive tables (migration `0034_linguistic_quality_mqm`):
+
+| Table | Purpose |
+| --- | --- |
+| `quality_frameworks` | Organisation-scoped container for a taxonomy (key + name + state). |
+| `quality_framework_versions` | Immutable-once-published definition: categories, severities, weights baseline, `definition_json` + `definition_sha256`. |
+| `quality_scoring_profiles` | Organisation-scoped container for a scoring policy. |
+| `quality_scoring_profile_versions` | Immutable-once-published scoring policy: weights, normalisation, thresholds, `definition_json` + `definition_sha256`. |
+| `quality_evaluations` | **One reviewer's independent evaluation** of one document: framework version + profile version **snapshotted by FK and by denormalised digest**, computed score, outcome, state, `version` for optimistic concurrency, lock/reopen evidence. |
+| `quality_findings` | One MQM finding: segment, revision, category, severity, explanation, reviewer, **evidence snapshot** (source + target text at evaluation time), resolution state, internal note. |
+| `quality_evaluation_events` | Append-only evaluation lifecycle evidence (submitted / locked / reopened / adjudicated). |
+| `quality_adjudications` | Disagreement / appeal / calibration adjudication: two evaluations, adjudicator, decision, reason, locked flag. |
+| `quality_calibration_exercises` | A calibration round: framework version, reference evaluation (optional), participants, state. |
+| `quality_calibration_submissions` | One reviewer's submission to a round, with the agreement statistics computed at submission time. |
+
+Plus one nullable column: `projects.quality_settings_json` (client-visibility policy). Additive and
+reversible; no existing row is rewritten.
+
+### 1.3 Why versions are immutable, and why a score can never silently change
+
+A weighted score is only meaningful relative to the weights, the normalisation unit and the threshold
+that produced it. If an administrator edits a profile in place, every historical score becomes a claim
+about a policy that no longer exists — silently. Phase 21 forbids that, so:
+
+* a framework or scoring profile is **edited by publishing a new version**, never by mutating a
+  published one (`WORKFLOW_VERSION_IMMUTABLE`-style guard, `QUALITY_VERSION_IMMUTABLE`);
+* publishing computes `definition_sha256` over canonical JSON, and the stored `definition_json` is the
+  exact bytes hashed, so the digest is verifiable rather than decorative;
+* an evaluation stores `framework_version_id`, `scoring_profile_version_id`, both digests, the
+  **resolved weight matrix**, the normalisation unit, the raw word/segment counts, per-severity error
+  counts, the weighted point total, the normalised score, the threshold, the outcome and a
+  `calculation_json` step-by-step breakdown. Recomputing from that row reproduces the number exactly;
+* locking freezes it: a locked evaluation is read-only until an authorised **reopen** with a mandatory
+  reason, which is audited and preserved in `quality_evaluation_events` (the previous score is *not*
+  deleted — the event records both).
+
+### 1.4 Scoring model (deliberately arithmetic, deliberately visible)
+
+```
+points        = Σ (count[category][severity] × weight[category][severity])
+units         = normalisation unit (segments evaluated, or source words evaluated)
+normalised    = points × (1000 / units)      # per_1000_words, per_1000_segments
+              = points / units               # per_segment
+              = points                       # raw
+outcome       = fail if normalised > fail_above
+                fail if count[severity=critical] > critical_limit
+                fail if count[severity=major]    > major_limit
+                pass otherwise
+```
+
+All of it is returned as `calculation` so a PM can see *why* a document scored 12.4 against a threshold
+of 10.0 and, crucially, *which categories* produced the points. Weights are integers 0–1000; a weight of
+`0` means "record the finding, it does not contribute points" (used for the Neutral-informational
+severity, which is a note, not an error). Severities other than Neutral must have a positive weight —
+a Major finding that contributes nothing is a configuration lie, and it is refused at publish time.
+
+### 1.5 Reviewer independence, adjudication and separation of duties
+
+* **An evaluation is one reviewer's work.** Two reviewers on the same document produce two evaluation
+  rows; neither may edit the other's findings. Attempting it is `QUALITY_SEPARATION_OF_DUTIES` (403),
+  not a silent merge.
+* **Disagreement detection** is structural, not statistical: when a document has two or more submitted
+  evaluations whose scores differ by more than the project's tolerance, or whose severity assignments
+  differ on the same segment/category, the pair is surfaced as a disagreement requiring adjudication.
+  Detection never mutates either evaluation.
+* **Adjudication** is performed by an authorised role (`admin`, `pm`, `platform_admin`), must not be one
+  of the disputing reviewers, requires a reason, and records the decision plus the final evaluation it
+  designates. The final evaluation is then locked; the other stays as evidence of the disagreement.
+* **Reopening** requires `admin`/`pm`, a reason of at least 8 characters, and produces both an
+  `audit_events` row and a `quality_evaluation_events` row. A reviewer cannot reopen their own locked
+  evaluation.
+* **Calibration** rounds let several reviewers evaluate the same reference work; agreement is computed
+  with the existing-honesty rule that a κ of 0 with one rater is not a number, so it is reported as
+  `null` with an explicit reason rather than as a fabricated perfect agreement.
+
+### 1.6 CAT editor integration — two signals, never one colour
+
+A segment carries **deterministic QA** (`has_blocking_qa`, `qa_warning_count`, plus per-rule findings)
+and **human linguistic quality** (open MQM findings by severity, evaluation/lock state) as *separate*
+fields, rendered as separate indicators with distinct iconography and colour families:
+
+| Signal | Source | Marker |
+| --- | --- | --- |
+| Blocking deterministic error | `qa_findings` severity `error` | red `QA Error` badge, existing behaviour |
+| Deterministic warning | `qa_findings` severity `warning` | amber `N warn` badge, existing behaviour |
+| Human MQM finding | `quality_findings` | **outlined** teal/violet `MQM` badge with severity counts, tooltip naming the category and severity |
+
+Clicking the MQM badge opens the finding panel — a **separate MQM tab** in the editor dock, next to (not
+inside) the existing `QA & Export` tab: category, severity, explanation, reviewer, resolution state, the
+evaluation state and the preserved source/target evidence, plus the superseded findings kept as read-only
+evidence. The internal note is shown only to internal roles, and the panel never renders an empty list as
+"clean": it says no reviewer recorded a finding, which is not a certification. The deterministic findings
+keep their existing panel and their existing override flow. Neither panel can edit the other's data.
+
+Exported helpers (`linguisticQualityBadgeText`, `linguisticQualityBadgeClass`, `linguisticQualityTitle` in
+`SegmentGrid.tsx`) are unit-tested against the two claims that matter: a segment nobody evaluated shows
+**no** badge (rather than `MQM 0`, which would read as "a human confirmed this is clean"), and the human
+badge class never reuses the filled `badge-danger` / `badge-warning` machine classes.
+
+Performance: the segment query gains **one** grouped aggregate over `quality_findings` joined to
+evaluations for the current document — not a per-segment query — and the DTO gains a small
+`linguistic_quality` object. The large-document performance test asserts the added cost is bounded.
+
+### 1.7 Analytics and privacy
+
+Aggregation levels: segment, document, project, language pair, translator, reviewer, organisation.
+Metrics: weighted/normalised score trends, category recurrence, severity distribution, threshold
+breaches, reviewer agreement, and improvement over time (first vs latest evaluation of the same
+document). Everything is computed by grouped SQL over the same tables, scoped by organisation *and* by
+the actor's project visibility — a reviewer only sees projects they are assigned to; a translator only
+their own aggregated figures; clients see nothing here.
+
+Privacy is a rule, not a setting: named reviewer/translator rows are returned only to `admin`/`pm`
+(and `platform_admin` for their own organisation). Everyone else gets aggregate counts with
+`anonymised: true` and no identities. Internal reviewer notes (`quality_findings.internal_note`) are
+never serialised to a client, and the client-visible summary endpoint requires an explicit
+`projects.quality_settings_json.client_visible = true`; otherwise it returns a policy refusal rather
+than an empty-but-successful payload that could be mistaken for "no quality issues".
+
+### 1.8 Rejected alternatives
+
+| Alternative | Why rejected |
+| --- | --- |
+| Reuse `qa_findings` with new severities | Destroys the machine-actionability scale on which the export gate depends; breaks every existing count, badge and report; cannot attribute a finding to a reviewer without polluting a rule-based table. |
+| Store only the score, recompute weights on read | Historical scores would change whenever a profile is edited — explicitly forbidden. |
+| A separate quality database/service | Second source of truth; the tenant, audit and assignment guarantees already exist in this database. |
+| Free-text categories | Analytics on free text is fiction. Categories are a closed, versioned set with an explicit `custom` extension mechanism scoped per framework. |
+| Auto-adjudication by score comparison | A disagreement is a *linguistic* dispute; picking the higher or lower score silently would be an invented decision. Adjudication is a named human act with a reason. |
+| Statistical disagreement detection only | Requires a sample size that most documents do not have; structural comparison (same segment + category, different severity; score delta beyond tolerance) is explainable to a reviewer. |
+| Client portal shows raw reviewer notes | Leaks internal process commentary; only an explicit project policy may expose a summary. |
+
+### 1.9 Non-goals (honoured)
+
+No Redis/Celery/RabbitMQ/Kafka or any broker; no background loop, no scheduler activation (Phase 20's
+`provider = none` stays the default); no external AI service or paid service; no SMTP activation; no
+TMU/ANP or production access; no staging infrastructure change; no weakening of existing authorisation,
+audit, delivery or tenant-isolation guarantees; no change to the deterministic QA engine's behaviour.
+
+---
+
+## 2. Data model
+
+### 2.1 `quality_frameworks` / `quality_framework_versions`
+
+`quality_frameworks`: `id`, `organisation_id` (FK CASCADE), `framework_key` (≤64),
+`name`, `description`, `state ∈ {active, archived}`, timestamps.
+`UNIQUE (organisation_id, framework_key)` — a tenant cannot have two frameworks with one key.
+
+`quality_framework_versions`: `framework_id` (FK CASCADE), `version_number ≥ 1`,
+`status ∈ {draft, published, archived}`, `definition_json`, `definition_sha256` (64 hex),
+`category_count`, `custom_categories_json`, `published_by/at`, `created_by/at`.
+`UNIQUE (framework_id, version_number)`. A published version is immutable; only one version per
+framework may be `published` at a time (enforced in the service with a conditional `UPDATE`, plus a
+partial-unique index where the dialect supports it — SQLite and PostgreSQL 16 both do).
+
+### 2.2 `quality_scoring_profiles` / `quality_scoring_profile_versions`
+
+Profiles carry the weight matrix, the normalisation unit and thresholds. A version stores
+`weights_json`, `normalisation ∈ {per_1000_words, per_1000_segments, per_segment, raw}`,
+`fail_above` (0–10000, two decimals stored as integer ×100 to avoid float drift),
+`critical_limit`, `major_limit`, `definition_json`, `definition_sha256`, `status`, timestamps.
+
+### 2.3 `quality_evaluations`
+
+`organisation_id`, `project_id`, `document_id`, `reviewer_id`, `framework_version_id`,
+`scoring_profile_version_id`, `framework_sha256`, `profile_sha256`, `evaluation_unit
+∈ {segment, document}` (what was evaluated is recorded, not inferred), `segments_evaluated`,
+`words_evaluated`, `state ∈ {draft, submitted, locked, reopened, superseded}`,
+`counts_json` (category × severity), `weighted_points`, `normalised_score_milli` (score ×1000 as an
+integer, so comparisons are exact on both dialects), `threshold_milli`, `outcome ∈ {pass, fail, pending}`,
+`calculation_json`, `version` (optimistic concurrency), `submitted_at`, `locked_at`, `locked_by`,
+`reopen_count`, `reopened_at`, `reopened_by`, `reopen_reason`, `final` (bool, set by adjudication),
+timestamps. `UNIQUE (document_id, reviewer_id, framework_version_id, scoring_profile_version_id)` —
+one reviewer cannot create duplicate evaluations for the same configuration (a second attempt returns
+the existing one or a 409, never a duplicate).
+
+### 2.4 `quality_findings`
+
+`organisation_id`, `project_id`, `document_id`, `segment_id`, `evaluation_id`, `reviewer_id`,
+`revision_no`, `category`, `severity ∈ {critical, major, minor, neutral}`, `explanation`,
+`evidence_source_text`, `evidence_target_text` (**the preserved source and translated text at the
+moment of the finding**, so a later edit cannot rewrite the evidence), `resolution ∈ {open, accepted,
+rejected, resolved, withdrawn}`, `resolved_by/at`, `resolution_note`, `internal_note`,
+`segment_ordinal`, timestamps. Indexes for per-document severity, per-segment, per-evaluation.
+
+### 2.5 `quality_evaluation_events`, `quality_adjudications`, calibration
+
+`quality_evaluation_events`: append-only `event_type ∈ {created, submitted, locked, reopened,
+adjudicated, superseded}`, actor, reason, `metadata_json`.
+`quality_adjudications`: `document_id`, `evaluation_a_id`, `evaluation_b_id`, `trigger
+∈ {disagreement, appeal, calibration}`, `adjudicator_id`, `decision ∈ {uphold_a, uphold_b, merged,
+rejected}`, `reason`, `final_evaluation_id`, `locked`, timestamps; `UNIQUE (evaluation_a_id, evaluation_b_id,
+trigger)` prevents duplicate adjudication rows for the same pair.
+`quality_calibration_exercises`: `framework_version_id`, `scoring_profile_version_id`, `document_id`,
+`reference_evaluation_id`, `state ∈ {open, closed}`, `participants_json`, timestamps.
+`quality_calibration_submissions`: `exercise_id`, `reviewer_id`, `evaluation_id`, agreement statistics
+(`agreement_json`, `exact_agreement_milli`, `adjacent_agreement_milli`, `kappa_milli` nullable).
+`UNIQUE (exercise_id, reviewer_id)`.
+
+---
+
+## 3. API surface
+
+All under `/api/v1/quality`, literal paths registered before `{id}` segments (the Phase 19/20 rule,
+with a regression test).
+
+| Method | Path | Roles |
+| --- | --- | --- |
+| GET | `/quality/frameworks` | internal workspace |
+| POST | `/quality/frameworks` | admin/pm |
+| GET | `/quality/frameworks/{id}` | internal workspace |
+| POST | `/quality/frameworks/{id}/versions` (`?publish=`) | admin/pm |
+| GET | `/quality/scoring-profiles` | internal workspace |
+| POST | `/quality/scoring-profiles` | admin/pm |
+| POST | `/quality/scoring-profiles/{id}/versions` (`?framework_version_id=&publish=`) | admin/pm |
+| GET | `/quality/documents/{document_id}/evaluations` | assigned reviewer/pm/admin |
+| POST | `/quality/documents/{document_id}/evaluations` | reviewer/pm/admin |
+| GET | `/quality/documents/{document_id}/disagreements` | internal workspace, scoped to the document |
+| GET | `/quality/evaluations/{id}` | evaluation scope |
+| PATCH | `/quality/evaluations/{id}` | **own** evaluation while editable |
+| GET | `/quality/evaluations/{id}/events` | evaluation scope |
+| POST | `/quality/evaluations/{id}/findings` | **own** evaluation |
+| PATCH | `/quality/evaluations/{id}/findings/{finding_id}` | **own** evaluation |
+| POST | `/quality/evaluations/{id}/findings/{finding_id}/resolve` | own evaluation, or adjudicator |
+| POST | `/quality/evaluations/{id}/submit` | own evaluation |
+| POST | `/quality/evaluations/{id}/lock` | admin/pm |
+| POST | `/quality/evaluations/{id}/reopen` | admin/pm, reason required |
+| POST | `/quality/adjudications` | admin/pm, not a disputant |
+| GET | `/quality/adjudications` | internal workspace, scoped to the document |
+| GET | `/quality/calibration-exercises` | internal workspace (identities manager-only) |
+| POST | `/quality/calibration-exercises` | admin/pm |
+| POST | `/quality/calibration-exercises/{id}/submit` | participant reviewer |
+| POST | `/quality/calibration-exercises/submit` (`?exercise_id=`) | participant reviewer |
+| GET | `/quality/analytics`, `/analytics/categories`, `/analytics/trends` | scoped by role and project visibility |
+| GET | `/quality/segments/{segment_id}/findings` | internal workspace, scoped to the document |
+| GET | `/quality/client-summary/{project_id}` | client (policy-gated) or internal |
+
+There is deliberately **no** publish endpoint and no delete: publishing is a `publish` query flag on the
+version-create call, and a published version is immutable by construction, so there is nothing to publish
+afterwards and nothing that may be removed.
+
+Pagination (`offset`/`limit`, capped), filtering (document, state, severity, category, reviewer,
+outcome, threshold breach) and `limit` ceilings are enforced server-side.
+
+---
+
+## 4. Concurrency, locking and history
+
+* `quality_evaluations.version` is a monotone integer. Every mutation is a conditional `UPDATE …
+  WHERE id = :id AND version = :expected`, and `rowcount == 0` becomes `409 QUALITY_CONCURRENCY_CONFLICT`.
+  Two concurrent finding additions to one evaluation cannot both succeed, and neither can a submit race
+  with a lock.
+* SQLite write paths take the existing `ensure_sqlite_immediate_write_tx` seam so the local-dev dialect
+  serialises writers instead of returning `database is locked`.
+* Locking is a conditional `UPDATE` on `state`, not a read-then-write; a second lock attempt is a
+  documented `409`, not a silent second lock.
+* Reopening increments `reopen_count` and appends an event; history is never rewritten.
+* Adjudication is unique per evaluation pair, so a double-click cannot create two decisions.
+
+## 5. Migration and verification
+
+`0034_linguistic_quality_mqm` creates ten tables and one nullable project column, with CHECK constraints
+for every enumerated state, foreign keys with explicit `ondelete`, and the indexes the analytics and
+document queries use. It performs **no backfill**: an MQM score that no reviewer produced would be an
+invented number.
+
+Downgrade **fails closed**: if any framework, framework version, profile, profile version, evaluation,
+finding, event, adjudication or calibration row exists, it raises `RuntimeError` *before* dropping
+anything, because those rows are the record of who judged what, with which policy, on what evidence.
+
+Verification: `scripts/verify_migrations.sh` (base → head → base → head on SQLite), the PostgreSQL 16
+suite (real server via `pgserver`; migration integrity, table count at head — **84** —, constraint
+enforcement, concurrent conditional-version updates, cross-tenant invisibility) and the full
+backend/frontend suites. `scripts/verify_pg16_migrations.py` now requires the five Phase 21 test cases by
+name, so a silently skipped PostgreSQL run fails the CI step instead of reporting green.
+
+| Suite | File | Result |
+| --- | --- | --- |
+| Domain/unit | `backend/tests/unit/test_phase21_mqm_domain.py` | 31 passed |
+| Integration | `backend/tests/integration/test_phase21_linguistic_quality.py` | 24 passed |
+| Performance | `backend/tests/performance/test_phase21_quality_scale.py` | 1 passed — exactly **one** `quality_findings` statement per 100-segment editor window of a 1 200-segment document holding 300 findings, inside the budget |
+| PostgreSQL 16 | `backend/tests/postgres/test_postgresql16_linguistic_quality.py` | 5 passed |
+| Frontend | `frontend/src/test/phase21_quality_ui.test.tsx` | 22 passed |
+
+Two real product bugs were found by these suites and fixed in `app/services/quality_service.py`:
+
+1. **A lost update on submit.** `submit_evaluation` recomputed the score in memory and then called the
+   conditional `_bump_version` (a raw `UPDATE … WHERE version =`) followed by `session.refresh(row)`. The
+   session factory is `autoflush=False` repo-wide, so the pending changes were discarded and the refreshed
+   row carried the *draft* figures — a submitted evaluation reported `weighted_points = 0` and an empty
+   `calculation_json`. `_recalculate` now flushes before the bump. The same rule applies to every service
+   that mutates a row and then bumps a version: enabling autoflush globally would hide it for one caller
+   and change write behaviour for all of them, so it was not done.
+2. **A crashing severity ranking.** `document_quality_index` compared severities with item access
+   (`SEVERITY_RANK[severity]`), so an unrecognised severity raised and took the whole editor query (and
+   with it the segment window) down. It now ranks with `.get(severity, 99)`: the worst *recognised*
+   severity wins and an unknown one ranks last instead of failing the read.
+
+**API + UI.** The console lives at `/quality` (nav: Governance → Linguistic Quality) and renders frameworks,
+scoring profiles with their normalisation stated in words, analytics whose scores are labelled "lower is
+better", the trend series, the "is quality improving?" table that refuses a delta from a single evaluation,
+and calibration rows whose κ is printed as `not computable — <reason>` rather than as a number. A reviewer
+or translator sees the same console with anonymised participant rows; a client account never reaches it.
+
+## 6. Limitations, stated plainly
+
+1. **Agreement statistics need more than one rater.** With a single reviewer, κ is reported as `null`
+   with `reason: "insufficient_raters"` — never as 1.0.
+2. **The scoring weights are a policy, not a truth.** The platform makes the arithmetic transparent and
+   reproducible; it does not claim an industry-standard weight matrix. Defaults are labelled as defaults
+   and carry an explicit warning that an organisation should ratify its own.
+3. **Disagreement detection is structural.** It compares scores and severity assignments; it does not
+   understand meaning. Two reviewers can agree on a score and disagree about everything that matters.
+4. **No automatic adjudication and no AI adjudication.** Every decision is a named human act.
+5. **Client visibility is opt-in per project and summary-only.** Internal notes are never exposed, even
+   to an administrator through the client endpoint.
+6. **`normalised_score_milli` is an integer.** Scores are exact to three decimals; the platform does not
+   pretend to floating-point precision it cannot reproduce across dialects.
+7. **No scheduler, no notification on adjudication.** Adjudication and calibration raise in-app
+   notifications only where the existing Phase 19 centre already supports them; nothing is emailed
+   without an operator-configured SMTP provider.
+8. **The existing deterministic QA gate is unchanged.** A blocking deterministic error still blocks
+   export even when an MQM evaluation passes: the machine's structural findings are not purchasable
+   with a good linguistic score.

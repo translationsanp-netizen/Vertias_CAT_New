@@ -22,6 +22,7 @@ from app.api.enterprise_routes import build_enterprise_router, parse_iso_datetim
 from app.api.mt_routes import build_mt_router
 from app.api.notification_routes import build_notification_router
 from app.api.operations_routes import build_operations_router
+from app.api.quality_routes import build_quality_router
 from app.api.sla_routes import build_sla_router
 from app.api.workflow_routes import build_workflow_router
 from app.api.schemas import (
@@ -109,6 +110,7 @@ from app.services.document_service import (
     serialize_project_summaries_batch,
     serialize_project_summary,
 )
+from app.services import quality_service
 from app.services.preview_service import build_verified_document_preview
 from app.services.project_resources import (
     get_project_tm_cascade,
@@ -824,6 +826,13 @@ def create_app(
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
         doc_info = get_document_details(session, document_id, actor)
+        # Phase 21 — one grouped query for the whole document window; the editor never issues a per-segment
+        # quality query, so a 1,200-segment document costs the same as a 12-segment one.
+        quality_index = quality_service.document_quality_index(
+            session,
+            organisation_id=actor.organisation_id,
+            document_id=doc_info["id"],
+        )
         return query_document_segments(
             session,
             document_id=doc_info["id"],
@@ -839,6 +848,7 @@ def create_app(
             tracked_change_status=tracked_change_status,
             offset=offset,
             limit=limit,
+            quality_by_segment=quality_index["segments"],
         )
 
     @app.get("/api/v1/documents/{document_id}/analysis")
@@ -1724,6 +1734,16 @@ def create_app(
             get_db=get_db,
             get_actor=get_actor,
             get_settings=lambda: settings,
+        )
+    )
+
+    # Phase 21 — enterprise linguistic quality management (MQM evaluation, weighted scoring,
+    # adjudication and calibration). Human judgement lives in its own tables and its own severities;
+    # the deterministic QA gate (`qa_findings`) is untouched and still blocks export on its own terms.
+    app.include_router(
+        build_quality_router(
+            get_db=get_db,
+            get_actor=get_actor,
         )
     )
 
