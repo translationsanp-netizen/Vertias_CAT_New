@@ -1034,10 +1034,11 @@ record, so a process that dies mid-cycle leaves recoverable evidence instead of 
 
 **One tick, bounded and honest.** `python -m app.workers.scheduler --once` (also `--organisation-id`,
 `--max-windows`, `--dry-run`, `--json`; without `--once` it exits `2` by design — no loop, no daemon). A
-tick recovers stale leases **before** claiming, takes a per-organisation compare-and-set lock, evaluates
-every enabled schedule, claims at most `--max-windows` (default 25, hard ceiling 200) windows, and runs the
-**existing** Phase 19 cycle — SLA evaluation first, then notification delivery — recording per-step truth
-(`sla_status`, `delivery_status`, `exit_code`, `error_class`). Exit codes `0/1/2/3`. A failed first step can
+tick takes a per-scope **leased** lock (renewed for the whole tick, owner-fenced), recovers stale execution
+leases inside it, evaluates every enabled schedule, claims at most `--max-windows` (default 25, hard ceiling
+200) windows just in time, and runs the **existing** Phase 19 cycle — SLA evaluation first, then
+notification delivery — recording per-step truth (`sla_status`, `delivery_status`, `exit_code`,
+`error_class`). Exit codes `0/1/2/3`. A failed first step can
 never be reported as completion, and a delivery step that still ran is visible in the same record.
 
 **Retries, recovery and missed windows, without invention.** A failed window is retried by a conditional
@@ -1078,11 +1079,16 @@ in CI, together with the exactly-one-execution-per-window constraint, two concur
 window once, the atomic retry claim and structural tenant isolation.
 
 **Non-goals honoured.** No Redis, Celery, RabbitMQ, Kafka or any broker; no unbounded background loop or
-always-on worker; no scheduler installed or assumed on the current hosting plan; no paid service added; no
-`render.yaml`, Cloudflare or deployment change; no SMTP credentials or real customer email; no production
-TMU integration; no Phase 21 work.
+always-on worker; no scheduler installed or assumed on the current hosting plan — the approved isolated
+staging topology (Cloudflare Pages `tmu-cat-staging-frontend.pages.dev`, Render Free **Docker** backend
+`vertias-cat-staging-api.onrender.com`, **Neon PostgreSQL**, Cloudflare R2 Standard
+`tmu-cat-staging-artifacts` with prefix `tmu-cat-staging/`) provides no cron and gained none; no paid
+service added; no `render.yaml`, Cloudflare, Neon, R2 or deployment change; no SMTP credentials or real
+customer email; no production TMU integration; no Phase 21 work.
 
 **Operational limitation, stated in the UI and the docs.** The platform ships the schedule, the claim and
-the evidence, but nothing on the current hosting plan invokes the tick. Until an operator or an external
-scheduler does, windows are reported as *missed* and no cycle runs — which is exactly what the health
-payload and the provider catalogue say, rather than a green tick that means nothing.
+the evidence, but nothing on the approved staging topology invokes the tick: `provider = none` stays the
+default, and no Render Cron Job, Cloudflare Cron Trigger, systemd timer or paid scheduler exists. Until an
+operator (or an external scheduler the operator already runs) invokes it, windows are reported as *missed*
+and no cycle runs — which is exactly what the health payload and the provider catalogue say, rather than a
+green tick that means nothing.

@@ -28,21 +28,34 @@ previously unanswerable:
 | Reports missed windows (inside `max_catchup_hours`) without inventing runs | Backfill a backlog of runs that never happened |
 | Writes a heartbeat on every invocation | Claim that a configured provider is a running provider |
 
-The default provider is `none` and it reports `configured: false`. **Nothing on the current hosting runs
-this command.** A schedule that is created, enabled and "idle" will report missed windows until something
+The default provider is `none` and it reports `configured: false`. **Nothing on the approved staging topology
+runs this command**, and Phase 20 installs no scheduler (no Render Cron Job, no Cloudflare Cron Trigger, no
+paid scheduler). A schedule that is created, enabled and "idle" will report missed windows until something
 invokes the tick.
 
 ---
 
 ## 2. Current hosting facts (unchanged by this phase)
 
-| Fact | Value | Consequence |
+The **approved isolated staging architecture** is Cloudflare Pages + Render (Docker, free) + Neon PostgreSQL +
+Cloudflare R2. Phase 20 was written against exactly this topology and **changes none of it**.
+
+| Component | Approved staging value | Consequence for this phase |
 | --- | --- | --- |
-| Platform service | Render **docker** web service `tmu-cat-studio` | Persistent process is the web app only |
-| Plan | `starter` | No Render Cron Job is included |
-| Database | SQLite at `/var/data` | Single-writer; keep ticks short and frequent rather than long and rare |
-| Scheduler on the host | **none** | `provider = none` is the truthful default |
-| `render.yaml`, Cloudflare, deployment config | **not modified by this phase** | No infrastructure write, no paid service added |
+| Frontend | Cloudflare Pages (`tmu-cat-staging-frontend.pages.dev`), Free plan | Static SPA only; it never hosts the tick. The scheduling console is a normal admin page behind the API |
+| Backend | Render **Docker** web service (`vertias-cat-staging-api.onrender.com`), **Free** plan | One persistent web process; **the container filesystem is ephemeral** and there is no persistent disk. Free instances also spin down after inactivity, so the first request after idle is slow |
+| Database | **Neon PostgreSQL** (dedicated `tmu-cat-staging` project) | The authoritative store for schedules, executions, heartbeats and lock rows. Multi-writer, so the leases and conditional updates in this phase are the ones that matter |
+| Artifact storage | **Cloudflare R2** Standard bucket `tmu-cat-staging-artifacts`, prefix `tmu-cat-staging/` | Document/export bytes only. Phase 20 stores no artifacts |
+| Scheduler on the host | **none installed** | `provider = none` remains the truthful default; nothing runs unless a human invokes the tick |
+| `render.yaml`, Cloudflare, Neon, R2 and deployment config | **not modified by this phase** | No infrastructure write, no service purchased, no plan changed |
+
+Two consequences worth stating explicitly, because they are easy to assume away:
+
+* **Free tier ≠ cron.** The Render Free plan does not provide a scheduler for this deployment, and Phase 20
+  does not add one (no Render Cron Job, no Cloudflare Cron Trigger, no systemd timer, no paid scheduler).
+  Nothing in this phase may be read as "a cron now exists".
+* **Ephemeral disk + spin-down.** SQLite is a *local development* convenience, never the staging database:
+  a container that can be recycled and a filesystem that does not persist cannot be authoritative. Neon is.
 
 The provider catalogue (`GET /api/v1/operations/scheduling/providers`) states this per option:
 
@@ -50,13 +63,17 @@ The provider catalogue (`GET /api/v1/operations/scheduling/providers`) states th
 | --- | --- | --- | --- |
 | `none` (default) | `true` | £0 — nothing is invoked | Windows accumulate as *missed*; nothing pretends otherwise |
 | `manual` | `true` | £0 — operator runs the command | Fine for evaluation and low-volume use; a human is the scheduler |
-| `external_cron` | `false` | Depends on a host you already pay for | The operator owns the crontab entry; this repository installs nothing |
-| `systemd_timer` | `false` | £0 — self-hosted only | Not provisioned; only correct on a host you control |
+| `external_cron` | `false` | Depends on a publisher or host you already pay for | The operator owns the crontab/trigger entry; this repository installs nothing |
+| `systemd_timer` | `false` | £0 — self-hosted only | Not provisioned; only correct on a host you control (not the approved staging topology) |
 | `platform_scheduler` | `null` (unknown) | Would require **purchasing** a scheduler add-on | Unknown availability is reported as unknown, never as available |
 
 > **Do not** set `TMU_CAT_OPERATIONS_SCHEDULING_PROVIDER` to a provider you have not actually
 > provisioned. It changes only what the platform *reports*; it does not start anything, and a wrong value
 > is a false claim in the UI.
+>
+> **Do not** run ticks against staging as part of this phase's acceptance. Every command in §3 is documented
+> for the operator but is **not** authorised here: this phase performed no staging or production write, no
+> deployment, and no scheduler configuration.
 
 ---
 
@@ -117,7 +134,7 @@ Without `--once` the command exits **2** on purpose: it is run-once by design an
 | `0` | Tick finished, nothing failed | None |
 | `1` | At least one cycle failed, or the provider name is invalid | Read `error_class` and the execution rows |
 | `2` | Misuse (no `--once`) | Pass `--once` |
-| `3` | Another tick holds the per-scope lock | Nothing; the other tick is doing the work. Retry later if this persists |
+| `3` | Another tick holds the per-scope lock | Nothing; the other tick is doing the work. Retry later if this persists. The lock is renewed for the whole tick, so a long tick keeps it legitimately; an expired lease is never renewable and needs no cleanup |
 
 One tick claims at most `--max-windows` (default `TMU_CAT_OPERATIONS_SCHEDULER_MAX_WINDOWS_PER_TICK=25`)
 windows, then says so in `note`. Deferred windows are picked up by the next tick — bounding deferred work,
@@ -126,11 +143,11 @@ not dropping it.
 ### 3.3 Invoke it from somewhere (when authorised to do so)
 
 Any of these is acceptable **only** once someone with hosting authority has approved it. None of them is
-configured by this phase:
+configured by this phase, and none of them exists on the approved staging topology today:
 
-* an operator running the command (manual);
-* an external cron on a host that already exists;
-* a `systemd` timer on a self-hosted node.
+* an operator running the command (manual) — the only option that needs no new infrastructure;
+* an external cron on a host that already exists (not the Render Free service: it provides no cron);
+* a `systemd` timer on a self-hosted node (not applicable to Cloudflare Pages + Render).
 
 Whatever the mechanism, invoke it **more often than the shortest interval you configure**. A five-minute
 schedule invoked hourly produces four missed windows per run, correctly reported and never invented.
@@ -286,17 +303,25 @@ Verify the whole chain on the current checkout:
 
 ```bash
 ./scripts/verify_migrations.sh                        # SQLite: base -> 0033 -> base -> 0033
-cd backend && ./.venv/bin/pytest -q tests/postgres    # PostgreSQL 16: 42 tests, incl. the Phase 20 evidence
-python3 scripts/verify_pg16_migrations.py /tmp/pg16-migrations.xml
+cd backend && ./.venv/bin/pytest -q tests/postgres \
+  --junitxml=/tmp/pg16-migrations.xml                 # PostgreSQL 16, incl. the Phase 20 evidence
+cd .. && python3 scripts/verify_pg16_migrations.py /tmp/pg16-migrations.xml
 ```
+
+The SQLite run above is a *local* migration check, not a statement about staging: the approved staging
+database is Neon PostgreSQL (§2), which is why the PostgreSQL 16 evidence is the one that counts there.
+Apply `0033` to Neon through the normal `scripts/render_start.sh` path (`alembic upgrade head`) during an
+authorised deployment — **not** as part of this phase, which performed no deployment.
 
 ---
 
 ## 7. Known limitations
 
-1. **Nothing on the current hosting invokes the tick.** Until an operator or an external scheduler does,
-   windows are reported as missed and no cycle runs. This is the central limitation of the phase, and it
-   is stated in the API payload, the UI banner and the provider catalogue.
+1. **Nothing on the current hosting invokes the tick.** Phase 20 installs and configures no scheduler: the
+   Render Free service does not provide cron, no Cloudflare Cron Trigger and no paid scheduler were added,
+   and `provider = none` remains the default. Until an operator (or an external scheduler the operator
+   already runs) invokes the tick, windows are reported as missed and no cycle runs. This is the central
+   limitation of the phase, and it is stated in the API payload, the UI banner and the provider catalogue.
 2. **No broker, no always-on worker, no distributed scheduler.** Scheduling is bounded, run-once and
    database-backed by design; there is no Celery beat, Redis, or Kafka-equivalent process to operate.
 3. **Ticks are bounded.** At most 25 windows per tick (configurable, hard ceiling 200) and at most one
@@ -307,8 +332,9 @@ python3 scripts/verify_pg16_migrations.py /tmp/pg16-migrations.xml
 5. **`skipped_overlap` is not produced by this tick.** Overlap is prevented by the lease check plus the
    per-scope lock, which defer the schedule instead of inserting a placeholder row. The status exists in
    the schema's CHECK constraint so a future implementation cannot invent a different string.
-6. **SQLite is single-writer.** Two simultaneous ticks are handled correctly (a lock miss, or a lost
-   unique-claim), but sustained concurrency belongs on PostgreSQL 16.
+6. **SQLite is single-writer** (local development only — staging is Neon PostgreSQL, §2). Two simultaneous
+   ticks are handled correctly even there (a lock miss, or a lost unique-claim), but sustained concurrency
+   belongs on PostgreSQL 16, which is what the approved staging database is.
 7. **The UI covers creation, enable/disable and retry.** Changing interval, timezone, weekday mask or
    retry budget on an existing schedule is currently an API operation
    (`PATCH …/schedules/{id}`) with an audited reason; the console shows the resulting state.
@@ -327,7 +353,7 @@ python3 scripts/verify_pg16_migrations.py /tmp/pg16-migrations.xml
 | `heartbeat.is_fresh: false` but rows exist | Invocation stopped | `heartbeat.age_seconds` vs `stale_after_seconds` | Restore the caller; nothing else is broken |
 | `state: never_run` forever | No tick, or `grace_seconds` not yet elapsed | `latest_window`, `grace_seconds` | Wait past the grace window, or lower it (audited) |
 | `missed_windows` climbing | Tick invoked less often than the cadence | `schedules[].cadence` vs invocation frequency | Invoke more often, or widen the cadence |
-| Exit `3` repeatedly | A stale tick holds the scope lock | `heartbeat.last.worker_id` | Wait for `OPERATIONS_SCHEDULER_LOCK_SECONDS`, or investigate the process |
+| Exit `3` repeatedly | Another tick holds the scope lock (a live one, or one whose lease has not yet expired) | `heartbeat.last.worker_id`, `lock_key` | Wait for `OPERATIONS_SCHEDULER_LOCK_SECONDS`, or investigate the holder. An expired lease is never renewable, so no cleanup is needed |
 | `error_class: provider_invalid` | Declared provider name is unknown | `provider.problem` | Set a real provider, or `none` |
 | `409 OPERATIONS_EXECUTION_RETRY_REFUSED` | Window is completed, or its budget is spent | `status`, `attempt_count/max_attempts` | Raise `max_attempts` on the schedule (audited) |
 | `422 OPERATIONS_SCHEDULE_INVALID` | Incoherent cadence/timezone combination | `diagnostics.problems` | Fix the definition; nothing was stored |
