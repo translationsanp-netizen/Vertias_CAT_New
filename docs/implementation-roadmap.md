@@ -906,11 +906,16 @@ defects; each fix is pinned by a regression test that fails against the previous
    server with two threads behind a barrier: no exception either side, exactly one lease per monitorable
    attempt, truthful per-runner counts.
 
-**Operational limitation, stated in the UI and in the docs.** The platform provides no scheduler. On the
-current hosting plan the worker must be invoked externally (Render Cron Job, platform scheduler, or an
-operator loop) for warnings and overdue alerts to exist at all; on-read SLA state is correct without
-it. Lateness is bounded by the invocation interval and recorded per escalation as
-`detection_lag_seconds`. Reports:
+**Operational limitation, stated in the UI and in the docs.** The platform provides no scheduler, and
+Phase 18 installed none. The worker must be invoked externally for warnings and overdue alerts to exist at
+all; on-read SLA state is correct without it. That remains true of the approved isolated staging topology:
+the Render **Free** Docker service does **not** provide a cron scheduler for this deployment, so there is no
+host-provided invocation to switch on. Any external scheduler — a host cron on a machine the operator
+already runs, a CI schedule, or a paid platform scheduling product — would be a *separate* arrangement that
+someone with hosting authority must provision and authorise independently; it is not installed by this
+phase, not available on this topology, and not assumed anywhere in code, configuration or documentation.
+Lateness is bounded by the invocation interval and recorded per escalation as `detection_lag_seconds`.
+Reports:
 [`docs/phase18-sla-automation-architecture.md`](phase18-sla-automation-architecture.md) and
 [`docs/phase18-business-calendars-and-escalations.md`](phase18-business-calendars-and-escalations.md).
 
@@ -1079,12 +1084,13 @@ in CI, together with the exactly-one-execution-per-window constraint, two concur
 window once, the atomic retry claim and structural tenant isolation.
 
 **Non-goals honoured.** No Redis, Celery, RabbitMQ, Kafka or any broker; no unbounded background loop or
-always-on worker; no scheduler installed or assumed on the current hosting plan — the approved isolated
-staging topology (Cloudflare Pages `tmu-cat-staging-frontend.pages.dev`, Render Free **Docker** backend
+always-on worker; no scheduler installed or configured — the approved isolated staging topology (Cloudflare
+Pages `tmu-cat-staging-frontend.pages.dev`, Render Free **Docker** backend
 `vertias-cat-staging-api.onrender.com`, **Neon PostgreSQL**, Cloudflare R2 Standard
-`tmu-cat-staging-artifacts` with prefix `tmu-cat-staging/`) provides no cron and gained none; no paid
-service added; no `render.yaml`, Cloudflare, Neon, R2 or deployment change; no SMTP credentials or real
-customer email; no production TMU integration; no Phase 21 work.
+`tmu-cat-staging-artifacts` with prefix `tmu-cat-staging/`) provides no cron and gained none, and
+`provider = none` remains the default; no paid service added; no `render.yaml`, Cloudflare, Neon, R2 or
+deployment change; no SMTP credentials or real customer email; no production TMU integration; no Phase 21
+work.
 
 **Operational limitation, stated in the UI and the docs.** The platform ships the schedule, the claim and
 the evidence, but nothing on the approved staging topology invokes the tick: `provider = none` stays the
