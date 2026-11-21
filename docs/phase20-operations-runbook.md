@@ -37,13 +37,18 @@ invokes the tick.
 
 ## 2. Current hosting facts (unchanged by this phase)
 
+> Note on scope: the repository's `render.yaml` still describes a **legacy single-service profile** — one
+> Docker web service with a mounted SQLite data disk. That file is **not** modified by this phase and is
+> **not** the approved staging topology. The table below states the approved isolated staging architecture,
+> in which the container filesystem is ephemeral and durable state lives in Neon PostgreSQL + Cloudflare R2.
+
 The **approved isolated staging architecture** is Cloudflare Pages + Render (Docker, free) + Neon PostgreSQL +
 Cloudflare R2. Phase 20 was written against exactly this topology and **changes none of it**.
 
 | Component | Approved staging value | Consequence for this phase |
 | --- | --- | --- |
 | Frontend | Cloudflare Pages (`tmu-cat-staging-frontend.pages.dev`), Free plan | Static SPA only; it never hosts the tick. The scheduling console is a normal admin page behind the API |
-| Backend | Render **Docker** web service (`vertias-cat-staging-api.onrender.com`), **Free** plan | One persistent web process; **the container filesystem is ephemeral** and there is no persistent disk. Free instances also spin down after inactivity, so the first request after idle is slow |
+| Backend | Render **Docker** web service (`vertias-cat-staging-api.onrender.com`), **Free** plan | **The web service can spin down after inactivity**, and its **container filesystem is ephemeral** — there is no persistent disk. Nothing here should be read as an always-running or stateful process: the first request after idle is slow (cold start), and anything written to the container is lost on restart. Durable state lives in Neon and R2, never on the container |
 | Database | **Neon PostgreSQL** (dedicated `tmu-cat-staging` project) | The authoritative store for schedules, executions, heartbeats and lock rows. Multi-writer, so the leases and conditional updates in this phase are the ones that matter |
 | Artifact storage | **Cloudflare R2** Standard bucket `tmu-cat-staging-artifacts`, prefix `tmu-cat-staging/` | Document/export bytes only. Phase 20 stores no artifacts |
 | Scheduler on the host | **none installed** | `provider = none` remains the truthful default; nothing runs unless a human invokes the tick |
@@ -56,6 +61,9 @@ Two consequences worth stating explicitly, because they are easy to assume away:
   Nothing in this phase may be read as "a cron now exists".
 * **Ephemeral disk + spin-down.** SQLite is a *local development* convenience, never the staging database:
   a container that can be recycled and a filesystem that does not persist cannot be authoritative. Neon is.
+  The same reasoning is why this phase installs no in-process loop or timer: a process that may already be
+  asleep cannot be relied on to schedule anything, and a container that can be recycled cannot hold a
+  schedule in memory.
 
 The provider catalogue (`GET /api/v1/operations/scheduling/providers`) states this per option:
 
