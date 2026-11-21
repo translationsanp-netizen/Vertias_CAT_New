@@ -3,8 +3,11 @@
 **Status:** implemented on branch `arena/b184dd36-vertias-cat-new`, pull request open and **unmerged**.
 **Base:** `main` @ `9383827e4031ce041197d5b8bac5ac85f065261b` (Phase 19 / PR #59 merged).
 **Migration:** `0033_operations_scheduling` (additive, downgrade fail-closed).
-**Deployment impact:** none. `render.yaml`, Cloudflare, Render and every external scheduler setting are
-untouched. No provider is added, purchased or assumed.
+**Deployment impact:** none. The approved isolated staging topology — Cloudflare Pages
+(`tmu-cat-staging-frontend.pages.dev`), Render Free **Docker** backend
+(`vertias-cat-staging-api.onrender.com`), **Neon PostgreSQL** and Cloudflare R2 Standard
+(`tmu-cat-staging-artifacts`, prefix `tmu-cat-staging/`) — is used as-is. `render.yaml`, Cloudflare, Neon,
+R2 and every external scheduler setting are untouched. No provider is added, purchased or assumed.
 
 ---
 
@@ -33,7 +36,8 @@ indistinguishable from "the cron job ran", and "the job completed" from "the job
 
 Add a **durable scheduling and run-governance layer in the same relational database**, driven by an
 idempotent, run-once **tick** command. No broker, no Celery, no Redis, no always-on loop, no new paid
-service, and no assumption that the hosting plan offers cron.
+service, and no assumption that the approved staging topology (Cloudflare Pages + Render Free Docker + Neon
+PostgreSQL + Cloudflare R2) offers cron — it does not.
 
 Four tables (`0033_operations_scheduling`):
 
@@ -66,7 +70,7 @@ The tick never loops, never sleeps and never outlives its own bounded batch.
 | Celery / Redis / RabbitMQ | New infrastructure the deployment does not run; the platform already has durable rows, leases and compare-and-set locks. A broker would add a second source of truth for "what is due". |
 | An always-on worker loop in `lifespan` | Every replica would run cycles; the process cannot be restarted or scaled without duplicating work; and hosting restarts would silently multiply runners. |
 | In-process `asyncio` timer in the API | Same duplication problem, plus a request-serving process would be doing background work with no lease, no heartbeat and no run record. |
-| Assuming Render's free/starter plan provides cron | It does not provide a scheduler for this deployment. Assumed capability is exactly the false claim this phase exists to remove. |
+| Assuming the Render **Free** service provides cron | It does not provide a scheduler for this deployment. Assumed capability is exactly the false claim this phase exists to remove. |
 | Storing "next run" as precomputed rows | A precomputed queue drifts after a cadence change and duplicates the window logic. Windows are **derived** from the cadence; only *claimed* windows are stored. |
 | A separate notification/SLA subsystem for scheduling | Forbidden by the existing architecture: the tick invokes `operational_cycle`, which is the Phase 19 orchestrator over the Phase 18/19 workers. |
 
@@ -75,13 +79,13 @@ The tick never loops, never sleeps and never outlives its own bounded batch.
 `app/domain/scheduling.py` exposes a fixed catalogue. Selecting a provider only changes *what the
 platform reports and documents* — it never installs, enables or pays for anything.
 
-| Provider key | Kind | Invocation | Available on the current hosting? | Cost assumption |
+| Provider key | Kind | Invocation | Available on the approved staging topology? | Cost assumption |
 | --- | --- | --- | --- | --- |
 | `none` (default) | none | — | n/a | £0. Nothing runs unless an operator invokes a tick. |
 | `manual` | operator | `… app.workers.scheduler --once` | yes | £0, paid in operator attention. |
-| `external_cron` | external scheduler | same command, invoked by a cron the operator already operates | **not verified** — the deployment has no cron | depends on the operator's scheduler |
-| `systemd_timer` | self-hosted OS timer | same command under a `systemd` unit | only for self-hosted installs | £0 |
-| `platform_scheduler` | managed platform cron | not provisioned | **unknown / unsupported** | would require an explicit purchase decision |
+| `external_cron` | external scheduler | same command, invoked by a cron the operator already operates | **`false`** — the approved staging topology (Render **Free** Docker web service) provides no cron, and this phase configures none | depends on the operator's scheduler |
+| `systemd_timer` | self-hosted OS timer | same command under a `systemd` unit | **`false`** — only meaningful for a self-hosted install, not for Cloudflare Pages + Render | £0 |
+| `platform_scheduler` | managed platform cron | not provisioned | **`null` (unknown)** — would require an explicit purchase decision | would require an explicit purchase decision |
 
 Rules enforced in code and tested:
 
@@ -300,8 +304,9 @@ claims that the platform itself schedules anything.
 ## 8. Limitations, stated plainly
 
 * **No scheduler is installed by this phase.** The tick must be invoked by an operator or by an external
-  scheduler the operator already runs. `render.yaml` is unchanged and the current hosting plan is not
-  assumed to provide cron.
+  scheduler the operator already runs. `render.yaml` is unchanged, the approved staging topology
+  (Cloudflare Pages + Render Free Docker + Neon PostgreSQL + Cloudflare R2) is not assumed to provide cron,
+  and no Cloudflare Cron Trigger, Render Cron Job, systemd timer or paid scheduler was added.
 * **Resolution is bounded by the invocation interval.** A tick every 15 minutes cannot deliver an
   escalation faster than 15 minutes; the minimum interval is 1 minute and the recommended production
   cadence is documented, not enforced.
