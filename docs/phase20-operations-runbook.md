@@ -291,10 +291,16 @@ base; it never makes it negative and never unbounded.
 
 ```bash
 cd backend
-./.venv/bin/alembic upgrade head                     # 0032_notification_delivery -> 0033_operations_scheduling
-./.venv/bin/alembic current                          # expect 0033_operations_scheduling (head)
+./.venv/bin/alembic upgrade head                     # ... -> 0035_quality_adjudication_pair (current head)
+./.venv/bin/alembic current                          # expect 0035_quality_adjudication_pair
+# To roll the Phase 20 layer itself back, step down through the later, additive revisions first:
+./.venv/bin/alembic downgrade 0033_operations_scheduling   # only with no Phase 21 quality rows present
 ./.venv/bin/alembic downgrade 0032_notification_delivery
 ```
+
+The head moved with Phase 21 (`0034_linguistic_quality_mqm` + its `0035_quality_adjudication_pair`
+correction), both additive on top of `0033`. `0034` itself refuses to downgrade while any quality record
+exists, so a rollback below `0035` needs those rows archived first — see the Phase 21 ADR §5.
 
 The downgrade is **fail-closed**: while any schedule, execution, heartbeat or event row exists it raises
 `RuntimeError: Refusing to downgrade migration 0033_operations_scheduling: N schedule(s), … exist.` and

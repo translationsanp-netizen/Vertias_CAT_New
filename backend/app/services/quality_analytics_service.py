@@ -6,9 +6,12 @@ query.
 
 Two rules shape the whole module:
 
-1. **Scope before aggregation.** Every query is filtered by the actor's organisation *and* by project
-   visibility. A reviewer sees only projects they are assigned to; a translator sees only their own
-   aggregated figures; a client sees nothing from this module except the explicit per-project summary.
+1. **Scope before aggregation, at the document.** Every query is filtered by the actor's organisation *and*
+   by document visibility (:func:`_document_scope`): a reviewer or translator sees only the documents
+   assigned to them, a manager sees the organisation, a client sees nothing from this module except the
+   explicit per-project summary. Project membership is deliberately *not* the boundary — two documents in
+   one project can belong to two different people, and neither may learn anything about the other's quality
+   record.
 2. **Privacy is not a setting.** Named reviewer/translator rows are returned to ``admin``/``pm`` only.
    Everybody else receives aggregate counts with ``anonymised: true`` and no identities. Internal reviewer
    notes are never selected at all in this module — they cannot leak through a query that does not read
