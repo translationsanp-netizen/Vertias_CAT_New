@@ -2,7 +2,12 @@
 
 **Status:** implemented on branch `arena/c18f8768-vertias-cat-new`, pull request open and **unmerged**.
 **Base:** `main` @ `99da996dd76187b25a6f626523c12e7d9da56fe2` (Phase 20 merged).
-**Migration:** `0034_linguistic_quality_mqm` (additive; downgrade fails closed).
+**Migrations:** `0034_linguistic_quality_mqm` (ten tables; downgrade fails closed) and
+`0035_quality_adjudication_pair` (review correction: canonical adjudication pair, genuine merged outcome,
+merge provenance; **no new table**; downgrade fails closed while a merged outcome exists).
+**Review corrections:** §1.5.1 (a real `merged` outcome), §1.7 (document-level analytics scope, revision
+author attribution, assignment-checked client summary) and §5.1 (what changed after review and how it was
+verified).
 **Deployment impact:** none. The approved isolated staging topology — Cloudflare Pages
 (`tmu-cat-staging-frontend.pages.dev`), Render Free **Docker** backend
 (`vertias-cat-staging-api.onrender.com`), **Neon PostgreSQL** and Cloudflare R2 Standard
@@ -124,8 +129,43 @@ a Major finding that contributes nothing is a configuration lie, and it is refus
   differ on the same segment/category, the pair is surfaced as a disagreement requiring adjudication.
   Detection never mutates either evaluation.
 * **Adjudication** is performed by an authorised role (`admin`, `pm`, `platform_admin`), must not be one
-  of the disputing reviewers, requires a reason, and records the decision plus the final evaluation it
-  designates. The final evaluation is then locked; the other stays as evidence of the disagreement.
+  of the disputing reviewers, requires a reason, and records the decision. Four decisions are accepted:
+  `uphold_a`, `uphold_b`, `rejected`, and `merged`. The first two designate a winner, which is then locked
+  and `final` while the other stays as superseded evidence; `rejected` closes the dispute without naming a
+  winner. `merged` is described in §1.5.1 — it is a genuine combination, never "we picked A".
+* **A dispute has one identity.** The pair is canonicalised to `(LEAST(id), GREATEST(id))` before insertion
+  and uniqueness checking, and stored in dedicated `pair_lo_id` / `pair_hi_id` columns with a unique key on
+  `(pair_lo_id, pair_hi_id, trigger)` plus `CHECK (pair_lo_id < pair_hi_id)`. Submitting `(A, B)` and
+  `(B, A)` therefore addresses the same record: a retry, a double-click, or two adjudicators working in
+  opposite orders cannot record two decisions for one dispute, and a decided pair cannot be overwritten.
+
+#### 1.5.1 What `merged` actually does
+
+The first Phase 21 head mapped `merged` onto evaluation A and superseded B: that is *selecting A*, and
+describing it as a merge destroyed B's contribution while claiming to preserve it. An independent review
+called this out, and it is now implemented rather than re-labelled:
+
+* a **new** `quality_evaluations` row is created, linked back through `merged_from_a_id`,
+  `merged_from_b_id` and `merged_at`;
+* it receives the **union of both evaluations' findings**, every non-withdrawn finding from each side
+  copied verbatim (category, severity, explanation, preserved evidence, resolution) with
+  `quality_findings.source_finding_id` naming the finding it came from, so the combination is auditable
+  line by line. Reviewer `internal_note` text is *not* copied: a private note written for one reviewer's
+  eyes is not evidence;
+* it is scored by exactly the same engine as any other evaluation, from those combined findings, and
+  locked and marked `final` when `lock_final` is set;
+* **both** originals are marked `superseded` and keep their own findings untouched, forever;
+* a `quality_evaluation_events` row of type `merged` (a new event type, added by `0035`) plus an
+  `audit_events` row record who merged what, why, and how many findings were carried from each side;
+* `ck_quality_adjudication_decision` requires `merged_evaluation_id` when `decision = 'merged'`, so the old
+  "elect A and call it a merge" shape is no longer representable in the database;
+* a merge across two different framework or scoring-profile versions is **refused** (`409`,
+  `QUALITY_ADJUDICATION_INVALID`) before anything is written: the category sets would not match, and the
+  alternative — dropping or zero-scoring the unrepresentable findings — would produce an authoritative
+  score that silently omits defects. Upholding one side is still allowed across versions, because it
+  combines nothing.
+
+There is still **no automatic and no AI adjudication**: the merge is a named human act with a reason.
 * **Reopening** requires `admin`/`pm`, a reason of at least 8 characters, and produces both an
   `audit_events` row and a `quality_evaluation_events` row. A reviewer cannot reopen their own locked
   evaluation.
@@ -167,8 +207,28 @@ Aggregation levels: segment, document, project, language pair, translator, revie
 Metrics: weighted/normalised score trends, category recurrence, severity distribution, threshold
 breaches, reviewer agreement, and improvement over time (first vs latest evaluation of the same
 document). Everything is computed by grouped SQL over the same tables, scoped by organisation *and* by
-the actor's project visibility — a reviewer only sees projects they are assigned to; a translator only
-their own aggregated figures; clients see nothing here.
+the actor's **document** visibility.
+
+**Scope is the document, not the project — this was a review finding.** The first head scoped analytics to
+projects the actor was assigned to, then aggregated every evaluation *in those projects*. Two documents in
+one project can be assigned to two different reviewers, so that let one reviewer read another's evaluations,
+findings, trends and per-person figures. The boundary is now the document: a single `_document_scope(actor)`
+subquery, built from `source_file_versions` joined to `projects` and filtered by the same
+`sfv_assignment_predicate` that guards the document endpoints themselves (managers organisation-wide;
+reviewers their reviewer assignments *and* documents they translated; translators only their translator
+assignments; clients and any other role an empty scope). Every aggregate filters on
+`quality_evaluations.document_id` / `quality_findings.document_id`, so the summary, category breakdown,
+trends, improvement-over-time, per-project breakdown, reviewer rows, translator rows and the document list
+can never disagree with the detail endpoints. An empty scope is the safe default: a role that is not
+recognised sees nothing rather than everything.
+
+**Translator attribution follows the judged revision.** Per-translator figures join
+`quality_findings.revision_no → segment_revisions.author_id`, i.e. the author of the exact revision the
+finding was raised against — never `source_file_versions.assigned_translator_id`, which answers "who holds
+this document now" and would silently move one person's defects onto whoever was assigned after a routine
+reassignment. A revision with no recorded author (a deleted user, an imported segment) is reported in an
+explicit `unattributed` bucket with no id and no name: the count is real, the owner is unknown, and
+inventing one would be a fabricated performance record.
 
 Privacy is a rule, not a setting: named reviewer/translator rows are returned only to `admin`/`pm`
 (and `platform_admin` for their own organisation). Everyone else gets aggregate counts with
@@ -176,6 +236,16 @@ Privacy is a rule, not a setting: named reviewer/translator rows are returned on
 never serialised to a client, and the client-visible summary endpoint requires an explicit
 `projects.quality_settings_json.client_visible = true`; otherwise it returns a policy refusal rather
 than an empty-but-successful payload that could be mistaken for "no quality issues".
+
+**The client summary needs an assignment, not just a tenant — this was a review finding.** Reviewer access
+to `GET /api/v1/quality/client-summary/{project_id}` previously required only that the reviewer belonged to
+the organisation, so any reviewer could read any project's client-facing figures. A reviewer must now hold
+at least one document in the requested project under the same `_document_scope` predicate, and an
+unassigned reviewer receives `404` — identical to a missing project, so the endpoint does not disclose the
+existence of projects they are not on either. Their payload is further limited to their own documents
+(managers and clients remain project-wide by policy), so passing the assignment check cannot widen into a
+whole-project read. The policy gate is checked *after* the assignment gate, so "visibility disabled" can
+never be used to probe which projects a reviewer is assigned to.
 
 ### 1.8 Rejected alternatives
 
@@ -237,6 +307,7 @@ the existing one or a 409, never a duplicate).
 ### 2.4 `quality_findings`
 
 `organisation_id`, `project_id`, `document_id`, `segment_id`, `evaluation_id`, `reviewer_id`,
+`source_finding_id` (set on a finding copied into a merged evaluation: names the finding it came from),
 `revision_no`, `category`, `severity ∈ {critical, major, minor, neutral}`, `explanation`,
 `evidence_source_text`, `evidence_target_text` (**the preserved source and translated text at the
 moment of the finding**, so a later edit cannot rewrite the evidence), `resolution ∈ {open, accepted,
@@ -246,11 +317,15 @@ rejected, resolved, withdrawn}`, `resolved_by/at`, `resolution_note`, `internal_
 ### 2.5 `quality_evaluation_events`, `quality_adjudications`, calibration
 
 `quality_evaluation_events`: append-only `event_type ∈ {created, submitted, locked, reopened,
-adjudicated, superseded}`, actor, reason, `metadata_json`.
-`quality_adjudications`: `document_id`, `evaluation_a_id`, `evaluation_b_id`, `trigger
-∈ {disagreement, appeal, calibration}`, `adjudicator_id`, `decision ∈ {uphold_a, uphold_b, merged,
-rejected}`, `reason`, `final_evaluation_id`, `locked`, timestamps; `UNIQUE (evaluation_a_id, evaluation_b_id,
-trigger)` prevents duplicate adjudication rows for the same pair.
+adjudicated, superseded, merged}`, actor, reason, `metadata_json`.
+`quality_adjudications`: `document_id`, `evaluation_a_id`, `evaluation_b_id` (the arguments exactly as
+submitted, for the audit trail), `pair_lo_id` / `pair_hi_id` (**the canonical identity**: `LEAST` and
+`GREATEST` of the two ids), `trigger ∈ {disagreement, appeal, calibration}`, `adjudicator_id`, `decision
+∈ {uphold_a, uphold_b, merged, rejected}`, `reason`, `final_evaluation_id`, `merged_evaluation_id`,
+`locked`, timestamps. `UNIQUE (pair_lo_id, pair_hi_id, trigger)` — not on the ordered pair — is what makes
+"one dispute, one decision" a database guarantee, and `CHECK (pair_lo_id < pair_hi_id)` refuses a row that
+bypasses the service. `ck_quality_adjudication_decision` requires `merged_evaluation_id` when the decision
+is `merged`, so a merge always names the evaluation it produced.
 `quality_calibration_exercises`: `framework_version_id`, `scoring_profile_version_id`, `document_id`,
 `reference_evaluation_id`, `state ∈ {open, closed}`, `participants_json`, timestamps.
 `quality_calibration_submissions`: `exercise_id`, `reviewer_id`, `evaluation_id`, agreement statistics
@@ -315,7 +390,10 @@ outcome, threshold breach) and `limit` ceilings are enforced server-side.
 * Locking is a conditional `UPDATE` on `state`, not a read-then-write; a second lock attempt is a
   documented `409`, not a silent second lock.
 * Reopening increments `reopen_count` and appends an event; history is never rewritten.
-* Adjudication is unique per evaluation pair, so a double-click cannot create two decisions.
+* Adjudication is unique per **canonical** evaluation pair, so a double-click, a retry, or two
+  adjudicators submitting `(A, B)` and `(B, A)` at the same instant create exactly one decision. The losing
+  request gets `409` and the surviving record keeps the `final`/`superseded` state it already applied: the
+  winner is decided by the unique index, not by a read-then-write check that two threads can both pass.
 
 ## 5. Migration and verification
 
@@ -324,23 +402,54 @@ for every enumerated state, foreign keys with explicit `ondelete`, and the index
 document queries use. It performs **no backfill**: an MQM score that no reviewer produced would be an
 invented number.
 
+`0035_quality_adjudication_pair` is the review correction and adds **no table**. It adds
+`quality_adjudications.pair_lo_id` / `pair_hi_id` (backfilled from existing rows with `LEAST`/`GREATEST` —
+exact, not heuristic: the same expression the service writes), drops the ordered unique key and creates
+`UNIQUE (pair_lo_id, pair_hi_id, trigger)` with `CHECK (pair_lo_id < pair_hi_id)`; adds
+`quality_adjudications.merged_evaluation_id`; adds `quality_evaluations.merged_from_a_id`,
+`merged_from_b_id`, `merged_at` with `ck_quality_evaluation_merge_pair`; adds
+`quality_findings.source_finding_id` with an index; and widens `ck_quality_event_type` to admit `merged`.
+The backfill touches only the two new columns on rows that already exist — no row is deleted, no score is
+recomputed and no finding is rewritten. Its downgrade **fails closed** if any adjudication has used a merged
+outcome or any evaluation records merge provenance, because dropping those columns would leave an
+evaluation claiming to be a merge with no record of what it merged.
+
 Downgrade **fails closed**: if any framework, framework version, profile, profile version, evaluation,
 finding, event, adjudication or calibration row exists, it raises `RuntimeError` *before* dropping
 anything, because those rows are the record of who judged what, with which policy, on what evidence.
 
-Verification: `scripts/verify_migrations.sh` (base → head → base → head on SQLite), the PostgreSQL 16
-suite (real server via `pgserver`; migration integrity, table count at head — **84** —, constraint
-enforcement, concurrent conditional-version updates, cross-tenant invisibility) and the full
-backend/frontend suites. `scripts/verify_pg16_migrations.py` now requires the five Phase 21 test cases by
-name, so a silently skipped PostgreSQL run fails the CI step instead of reporting green.
+Verification: `scripts/verify_migrations.sh` (base → head → base → head on SQLite, head
+`0035_quality_adjudication_pair`), the PostgreSQL 16 suite (real server via `pgserver`; migration integrity
+including the 0035 canonical backfill over a pre-existing decision, table count at head — **84**, unchanged
+because 0035 creates none —, constraint enforcement, concurrent conditional-version updates, canonical pair
+uniqueness, document-level analytics scope, cross-tenant invisibility) and the full backend/frontend suites.
+`scripts/verify_pg16_migrations.py` requires every Phase 21 test case by name — including the two
+review-correction cases — so a silently skipped PostgreSQL run fails the CI step instead of reporting green.
 
 | Suite | File | Result |
 | --- | --- | --- |
 | Domain/unit | `backend/tests/unit/test_phase21_mqm_domain.py` | 31 passed |
-| Integration | `backend/tests/integration/test_phase21_linguistic_quality.py` | 24 passed |
+| Integration | `backend/tests/integration/test_phase21_linguistic_quality.py` | 35 passed (24 original + 11 review-correction) |
 | Performance | `backend/tests/performance/test_phase21_quality_scale.py` | 1 passed — exactly **one** `quality_findings` statement per 100-segment editor window of a 1 200-segment document holding 300 findings, inside the budget |
-| PostgreSQL 16 | `backend/tests/postgres/test_postgresql16_linguistic_quality.py` | 5 passed |
+| PostgreSQL 16 | `backend/tests/postgres/test_postgresql16_linguistic_quality.py` | 7 passed (5 original + 2 review-correction); whole `tests/postgres/` directory 60 passed, 0 skipped |
 | Frontend | `frontend/src/test/phase21_quality_ui.test.tsx` | 22 passed |
+
+### 5.1 Review corrections (after independent review)
+
+An independent review of the first Phase 21 head found five defects. They are corrected here rather than
+argued with, and each correction is paired with a test that would have caught it.
+
+| # | Defect as reviewed | Correction | Evidence |
+| --- | --- | --- | --- |
+| 1 | Analytics scoped to *projects*, so a reviewer assigned to one document could read every evaluation and finding in that project (summary, categories, trends, improvement, per-project, per-reviewer and per-translator rows) | Scope is now the **document**: one `_document_scope(actor)` subquery on `sfv_assignment_predicate`, applied to `quality_evaluations.document_id` / `quality_findings.document_id` in every aggregate; unrecognised roles get an empty, fail-closed scope | `test_analytics_never_leak_across_documents_in_the_same_project`, `test_detail_endpoints_are_document_scoped_too`, `test_translator_analytics_cover_only_their_own_documents` (integration) and `test_pg16_analytics_scope_is_document_level_not_project_level` (real SQL) — all built on **two documents in one project assigned to two different people** |
+| 2 | `client_summary` let any reviewer in the tenant read any project's client-visible figures | A reviewer must hold a document in the project under the same scope predicate; refusal is `404`, identical to a missing project, and the reviewer's payload is limited to their own documents. The assignment gate runs before the policy gate | `test_client_summary_requires_assignment_not_merely_membership` (unassigned → 404, assigned → past the gate, and still refused once the policy is enabled) |
+| 3 | `merged` designated evaluation A, superseded B, merged nothing — "select A" described as a merge | A merge now creates a **new** final evaluation holding the union of both sides' non-withdrawn findings, each citing `source_finding_id`, scored by the same engine; both originals are superseded and keep their findings; `ck_quality_adjudication_decision` makes the old shape unrepresentable; a cross-policy merge is refused with `409` | `test_a_merge_creates_a_new_auditable_evaluation_and_preserves_both_originals`, `test_a_merge_is_refused_when_the_two_evaluations_used_different_policies`, `test_pg16_adjudication_pair_migration_is_additive_and_fails_closed` |
+| 4 | `UNIQUE (evaluation_a_id, evaluation_b_id, trigger)` was order-dependent: `(A, B)` and `(B, A)` were two disputes, so a concurrent reversed pair could record two decisions and re-point `final`/`superseded` | The pair is canonicalised (`LEAST`/`GREATEST`) before insert **and** stored canonically with `UNIQUE (pair_lo_id, pair_hi_id, trigger)` and `CHECK (pair_lo_id < pair_hi_id)`; a duplicate is refused before any state is touched | `test_a_dispute_has_one_identity_regardless_of_argument_order`, `test_concurrent_reversed_adjudications_create_exactly_one_decision`, `test_a_duplicate_adjudication_cannot_overwrite_final_and_supersession_state`, plus the database-level reversed-duplicate test on PostgreSQL 16 |
+| 5 | Per-translator figures credited the *currently assigned* translator, so a reassignment moved existing findings onto someone who never wrote them | Attribution joins `quality_findings.revision_no → segment_revisions.author_id`; a NULL author is reported as an explicit `unattributed` bucket rather than guessed | `test_translator_attribution_follows_the_revision_author_not_the_current_assignment`, `test_findings_without_a_recorded_author_are_reported_as_unattributed` |
+
+No existing assertion was weakened and no test was skipped to make these pass: the pre-existing 24
+integration and 5 PostgreSQL tests still pass unchanged, and the totals above are the old counts plus the new
+cases. The schema half of corrections 3 and 4 is `0035_quality_adjudication_pair` (§5).
 
 Two real product bugs were found by these suites and fixed in `app/services/quality_service.py`:
 
@@ -382,3 +491,20 @@ or translator sees the same console with anonymised participant rows; a client a
 8. **The existing deterministic QA gate is unchanged.** A blocking deterministic error still blocks
    export even when an MQM evaluation passes: the machine's structural findings are not purchasable
    with a good linguistic score.
+9. **A merge copies findings; it does not de-duplicate them.** Two reviewers recording the same defect on
+   the same segment produce two findings in the merged evaluation, and both are counted. That is deliberate
+   — they are two independent judgements, and collapsing them by matching text would silently halve the
+   defect count — but it means a merged score reflects *everything both reviewers saw*, which can be
+   higher than either individual score. The adjudicator sees the carried counts (`carried_from_a`,
+   `carried_from_b`) in the response and the audit record before relying on the number.
+10. **A merge needs one policy.** Evaluations scored under different framework or scoring-profile versions
+    are refused (`409`), because their category sets and weights are not comparable. There is no
+    "best effort" cross-version merge: dropping unrepresentable findings would produce an authoritative
+    score that omits defects.
+11. **A merged evaluation has no reviewer.** Its `reviewer_id` is NULL: the combined judgement belongs to
+    the adjudicator, who is named on the `quality_adjudications` row and in the `merged` event. It is
+    therefore excluded from per-reviewer rows, which count independent reviewer evaluations only.
+12. **Analytics are document-scoped, so a project's headline figure is a sum of documents the actor holds.**
+    A reviewer assigned to one of twenty documents in a project sees a project row covering one document,
+    not the project's true quality. The manager view remains the project-wide number; the two are not
+    meant to agree, and the payload states which scope produced it.

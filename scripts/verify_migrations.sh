@@ -7,18 +7,20 @@
 # migration that silently stops short can never be reported as verified. The live
 # PostgreSQL 16 equivalent (including the 0020/0021/0022/0023/0024/0025/0026/0027/0028/0029/0030/0031/0032/0033/0034 downgrade guards) is
 # `backend/tests/postgres/test_postgresql16_security_and_migrations.py`, which the
-# "PostgreSQL 16 migration chain (0001 -> 0034_linguistic_quality_mqm)" CI step runs and
+# "PostgreSQL 16 migration chain (0001 -> 0035_quality_adjudication_pair)" CI step runs and
 # `scripts/verify_pg16_migrations.py` re-checks from its JUnit report (that checker requires
-# the 0020/0021/0022/0023/0024/0025/0026/0027/0028/0029/0030/0031/0032/0033/0034 migration tests to be present, executed and passing).
-# Head here is 0034_linguistic_quality_mqm (Phase 21 linguistic quality management; 0034 adds ten
+# the 0020/0021/0022/0023/0024/0025/0026/0027/0028/0029/0030/0031/0032/0033/0034/0035 migration tests to be present, executed and passing).
+# Head here is 0035_quality_adjudication_pair (Phase 21 linguistic quality management; 0034 added ten
 # tables — quality_frameworks, quality_framework_versions, quality_scoring_profiles,
 # quality_scoring_profile_versions, quality_evaluations, quality_findings, quality_evaluation_events,
 # quality_adjudications, quality_calibration_exercises, quality_calibration_submissions — plus one
-# nullable projects.quality_settings_json column, and modifies no existing row).
+# nullable projects.quality_settings_json column. 0035 is the review correction: it adds no table, it
+# canonicalises the adjudication pair, gives a genuine merged outcome a home, and widens one CHECK).
+# Neither migration modifies an existing row, so forward + rollback + re-upgrade stays data-neutral.
 # ==============================================================================
 set -euo pipefail
 
-EXPECTED_HEAD="${EXPECTED_HEAD:-0034_linguistic_quality_mqm}"
+EXPECTED_HEAD="${EXPECTED_HEAD:-0035_quality_adjudication_pair}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_MIG_DIR="$(mktemp -d -t tmu-cat-mig-check-XXXXXX)"

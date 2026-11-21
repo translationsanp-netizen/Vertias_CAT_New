@@ -3589,6 +3589,12 @@ class QualityEvaluation(Base):
         CheckConstraint("segments_evaluated >= 0", name="ck_quality_evaluation_segments"),
         CheckConstraint("words_evaluated >= 0", name="ck_quality_evaluation_words"),
         CheckConstraint("version >= 1", name="ck_quality_evaluation_version"),
+        CheckConstraint(
+            "(merged_from_a_id IS NULL AND merged_from_b_id IS NULL) "
+            "OR (merged_from_a_id IS NOT NULL AND merged_from_b_id IS NOT NULL "
+            "AND merged_from_a_id <> merged_from_b_id)",
+            name="ck_quality_evaluation_merge_pair",
+        ),
         CheckConstraint("reopen_count >= 0", name="ck_quality_evaluation_reopen_count"),
         Index("ix_quality_evaluation_document", "document_id", "created_at"),
         Index("ix_quality_evaluation_org_state", "organisation_id", "state"),
@@ -3637,6 +3643,12 @@ class QualityEvaluation(Base):
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     #: Set for the evaluation an adjudicator designates as authoritative. Never inferred from the score.
     final: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    #: Set only on an evaluation that *is* a merge: the two independent evaluations it was derived from.
+    #: Both originals survive untouched (superseded, never deleted), and every copied finding cites the
+    #: source finding it came from, so the combination is auditable line by line.
+    merged_from_a_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    merged_from_b_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    merged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     locked_by_id: Mapped[str | None] = mapped_column(
@@ -3673,6 +3685,7 @@ class QualityFinding(Base):
         Index("ix_quality_finding_segment", "segment_id", "created_at"),
         Index("ix_quality_finding_evaluation", "evaluation_id", "severity"),
         Index("ix_quality_finding_org_category", "organisation_id", "category", "created_at"),
+        Index("ix_quality_finding_source", "source_finding_id"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
@@ -3694,6 +3707,9 @@ class QualityFinding(Base):
     reviewer_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
+    #: Set on a finding that was carried into a merged evaluation: the finding it was copied from. Lets an
+    #: adjudicator see, per line, which of the two original evaluations a merged finding came from.
+    source_finding_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     revision_no: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     segment_ordinal: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     category: Mapped[str] = mapped_column(String(48), nullable=False)
@@ -3727,7 +3743,11 @@ class QualityEvaluationEvent(Base):
     __tablename__ = "quality_evaluation_events"
     __table_args__ = (
         CheckConstraint(
-            "event_type IN ('created','submitted','locked','reopened','adjudicated','superseded')",
+            # ``merged`` records the birth of an evaluation created by a merged adjudication; it is a
+            # distinct event because a reader must be able to tell "a reviewer wrote this" from "an
+            # adjudicator combined two reviewers' findings".
+            "event_type IN "
+            "('created','submitted','locked','reopened','adjudicated','superseded','merged')",
             name="ck_quality_event_type",
         ),
         Index("ix_quality_event_evaluation", "evaluation_id", "created_at"),
@@ -3759,19 +3779,24 @@ class QualityAdjudication(Base):
 
     __tablename__ = "quality_adjudications"
     __table_args__ = (
+        # The canonical (order-independent) pair is what makes "one dispute, one decision" a *database*
+        # guarantee. A unique constraint on the ordered pair would accept both (X, Y) and (Y, X).
         UniqueConstraint(
-            "evaluation_a_id", "evaluation_b_id", "trigger", name="uq_quality_adjudication_pair"
+            "pair_lo_id", "pair_hi_id", "trigger", name="uq_quality_adjudication_canonical_pair"
         ),
         CheckConstraint(
             "trigger IN ('disagreement','appeal','calibration')", name="ck_quality_adjudication_trigger"
         ),
         CheckConstraint(
-            "decision IN ('uphold_a','uphold_b','merged','rejected')",
+            "decision IN ('uphold_a','uphold_b','merged','rejected') "
+            "AND (decision <> 'merged' OR merged_evaluation_id IS NOT NULL)",
             name="ck_quality_adjudication_decision",
         ),
         CheckConstraint("evaluation_a_id <> evaluation_b_id", name="ck_quality_adjudication_distinct"),
+        CheckConstraint("pair_lo_id < pair_hi_id", name="ck_quality_adjudication_pair_order"),
         Index("ix_quality_adjudication_document", "document_id", "created_at"),
         Index("ix_quality_adjudication_org", "organisation_id", "created_at"),
+        Index("ix_quality_adjudication_merged", "merged_evaluation_id"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
@@ -3790,6 +3815,10 @@ class QualityAdjudication(Base):
     evaluation_b_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("quality_evaluations.id", ondelete="CASCADE"), nullable=False
     )
+    #: ``LEAST``/``GREATEST`` of the two evaluation ids: the dispute identity, independent of the order the
+    #: caller supplied. Written by the service and enforced by ``ck_quality_adjudication_pair_order``.
+    pair_lo_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    pair_hi_id: Mapped[str] = mapped_column(String(36), nullable=False)
     trigger: Mapped[str] = mapped_column(String(16), nullable=False, default="disagreement")
     adjudicator_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
@@ -3797,6 +3826,11 @@ class QualityAdjudication(Base):
     decision: Mapped[str] = mapped_column(String(16), nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     final_evaluation_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("quality_evaluations.id", ondelete="SET NULL"), nullable=True
+    )
+    #: Only for ``decision = 'merged'``: the *new* evaluation that holds the combined findings. Required by
+    #: ``ck_quality_adjudication_decision``, so "merged" can never again mean "we picked A".
+    merged_evaluation_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("quality_evaluations.id", ondelete="SET NULL"), nullable=True
     )
     locked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

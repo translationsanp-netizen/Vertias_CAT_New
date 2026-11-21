@@ -1,6 +1,6 @@
 """Live PostgreSQL 16 Security, Authorization, Transaction, and Migration Suite (P0-A §6).
 
-Executes real SQL queries, Alembic migrations (`0001..0033`, head `0033_operations_scheduling`),
+Executes real SQL queries, Alembic migrations (`0001..0035`, head `0035_quality_adjudication_pair`),
 PostgreSQL CHECK / FK constraints, `SELECT ... FOR UPDATE` row-locking / rollback semantics,
 RBAC enforcement, correlated `EXISTS` assignment-isolation subqueries, cross-tenant FK /
 notification scoping, and `review-action` watermark invalidation + delivery immutability
@@ -164,12 +164,12 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     pg16_admin_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify Alembic 0001..0033 (head `0033_operations_scheduling`) upgrade -> downgrade
+    """Verify Alembic 0001..0035 (head `0035_quality_adjudication_pair`) upgrade -> downgrade
     base -> upgrade head and native PG16 constraints."""
     pg_url = _create_isolated_pg_database(pg16_admin_url, "p0a_mig")
     cfg = _alembic_cfg(pg_url, monkeypatch)
 
-    # 1. Forward upgrade base -> head (0033_operations_scheduling)
+    # 1. Forward upgrade base -> head (0035_quality_adjudication_pair)
     command.upgrade(cfg, "head")
 
     engine = create_engine(pg_url, future=True)
@@ -180,7 +180,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0034_linguistic_quality_mqm"
+            assert rev == "0035_quality_adjudication_pair"
 
             tables = set(inspect(conn).get_table_names())
             # 65 tables at 0031, plus the five Phase 19 delivery tables, the four Phase 20 scheduling
@@ -293,7 +293,7 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0034_linguistic_quality_mqm"
+            assert rev2 == "0035_quality_adjudication_pair"
             assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 84
     finally:
         engine3.dispose()
@@ -5857,8 +5857,8 @@ def test_pg16_migration_0030_workflow_orchestration_constraints_and_downgrade_gu
             session.add(_new_instance("active"))
             session.commit()
 
-        # 4. Downgrade must fail closed while any instance exists, and mutate nothing. Phase 21 (0034) and
-        # Phases 18-20 sit above this revision, so "nothing" means: the revision is unchanged and every
+        # 4. Downgrade must fail closed while any instance exists, and mutate nothing. Phase 21 (0034 and
+        # its 0035 correction) and Phases 18-20 sit above this revision, so "nothing" means: the revision is unchanged and every
         # row — including the pre-existing project written through the *current* ORM, whose columns come
         # from later migrations — is still there.
         def _current_revision() -> str:
@@ -5903,7 +5903,7 @@ def test_pg16_migration_0030_workflow_orchestration_constraints_and_downgrade_gu
         with engine.connect() as conn:
             assert (
                 conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0034_linguistic_quality_mqm"
+                == "0035_quality_adjudication_pair"
             )
             assert workflow_tables.issubset(set(inspect(conn).get_table_names()))
     finally:
