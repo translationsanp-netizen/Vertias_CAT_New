@@ -41,6 +41,7 @@ import {
   NotificationPreferencesView,
 } from "./components/NotificationDeliveryViews";
 import { OperationsSchedulingView } from "./components/OperationsSchedulingView";
+import { LinguisticQualityView } from "./components/LinguisticQualityViews";
 import { matchPath, RouterProvider, useRouter } from "./router";
 
 const ProtectedWorkspaceShell: React.FC = () => {
@@ -266,6 +267,16 @@ const ProtectedWorkspaceShell: React.FC = () => {
   } else if (pathname === "/qa") {
     breadcrumbs = [{ label: "Governance", to: "/qa" }, { label: "Quality Assurance" }];
     content = <QaCenterView />;
+  } else if (pathname === "/quality") {
+    breadcrumbs = [
+      { label: "Governance", to: "/quality" },
+      { label: "Linguistic Quality (MQM)" },
+    ];
+    content = (
+      <RequireAuth allowedRoles={["admin", "pm", "reviewer", "translator"]}>
+        <LinguisticQualityView currentRole={currentRole} />
+      </RequireAuth>
+    );
   } else if (pathname === "/reports") {
     breadcrumbs = [{ label: "Governance", to: "/reports" }, { label: "Reports" }];
     content = (

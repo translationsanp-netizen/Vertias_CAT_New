@@ -25,6 +25,7 @@ import type {
   DocumentReviewDecisionDto,
   DocumentSummary,
   ProjectDetail,
+  QualitySegmentFindingsResponse,
   SegmentAssistanceResponse,
   SegmentDto,
   UserRole,
@@ -33,6 +34,7 @@ import { findMissingCanonicalTags, makeIdempotencyKey } from "../utils/tags";
 import { formatWorkflowLabel, workflowBadgeClass } from "./DashboardAndMyWork";
 import { DockTab, RightDock } from "./RightDock";
 import { ActiveSaveState, SegmentGrid } from "./SegmentGrid";
+import { SegmentQualityFindingsPanel } from "./LinguisticQualityViews";
 
 interface CatEditorViewProps {
   projectId: string;
@@ -129,6 +131,14 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
   );
   const [quickTermOpen, setQuickTermOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+
+  // Phase 21 — human linguistic quality (MQM) click-through. Kept in its own state and its own panel so
+  // a human finding is never rendered as if it were a deterministic QA finding.
+  const [qualityFindings, setQualityFindings] =
+    useState<QualitySegmentFindingsResponse | null>(null);
+  const [qualityFindingsFor, setQualityFindingsFor] = useState<string | null>(null);
+  const [qualityFindingsLoading, setQualityFindingsLoading] = useState(false);
+  const [qualityFindingsError, setQualityFindingsError] = useState<string | null>(null);
 
   // Review Governance & Sign-Off Modal state
   const [reviewModalOpen, setReviewModalOpen] = useState(false);
@@ -592,6 +602,24 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
     const nextIssue = ordered.find((s) => s.has_blocking_qa || s.qa_warning_count > 0);
     if (nextIssue) selectSegment(nextIssue);
   }, [segments, activeSegment, selectSegment]);
+
+  const openQualityFindings = useCallback(async (segment: SegmentDto) => {
+    setDockTab("quality");
+    setQualityFindingsFor(segment.id);
+    setQualityFindingsError(null);
+    setQualityFindingsLoading(true);
+    try {
+      const res = await api.getSegmentQualityFindings(segment.id);
+      setQualityFindings(res);
+    } catch (err) {
+      setQualityFindings(null);
+      setQualityFindingsError(
+        err instanceof Error ? err.message : "The human finding panel could not be loaded."
+      );
+    } finally {
+      setQualityFindingsLoading(false);
+    }
+  }, []);
 
   const jumpToNextPendingChange = useCallback(() => {
     if (segments.length === 0) return;
@@ -1524,6 +1552,7 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
               `/projects/${projectId}/documents/${documentId}/preview?tab=visual&page=${pageNo}&seg=${segOrd}`
             )
           }
+          onInspectQualityFindings={(seg) => void openQualityFindings(seg)}
           textareaRef={textareaRef}
         />
 
@@ -1543,6 +1572,21 @@ export const CatEditorView: React.FC<CatEditorViewProps> = ({
           onInspectPdfPage={(pageNo, segOrd) =>
             navigate(
               `/projects/${projectId}/documents/${documentId}/preview?tab=visual&page=${pageNo}&seg=${segOrd}`
+            )
+          }
+          qualityPanel={
+            qualityFindingsFor ? (
+              <SegmentQualityFindingsPanel
+                segmentId={qualityFindingsFor}
+                findings={qualityFindings}
+                loading={qualityFindingsLoading}
+                error={qualityFindingsError}
+              />
+            ) : (
+              <p className="kpi-meta" style={{ margin: 0 }}>
+                Click an <strong>MQM</strong> badge on a segment to see the human findings recorded against
+                it. Deterministic QA findings are a separate signal and stay in the QA &amp; Export tab.
+              </p>
             )
           }
           onRefreshAssistance={refreshActiveAssistance}

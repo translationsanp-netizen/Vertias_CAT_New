@@ -180,12 +180,24 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0033_operations_scheduling"
+            assert rev == "0034_linguistic_quality_mqm"
 
             tables = set(inspect(conn).get_table_names())
-            # 65 tables at 0031, plus the five Phase 19 delivery tables, plus the four Phase 20
-            # scheduling tables.
-            assert len(tables - {"alembic_version"}) == 74
+            # 65 tables at 0031, plus the five Phase 19 delivery tables, the four Phase 20 scheduling
+            # tables and the ten Phase 21 quality tables.
+            assert len(tables - {"alembic_version"}) == 84
+            assert {
+                "quality_frameworks",
+                "quality_framework_versions",
+                "quality_scoring_profiles",
+                "quality_scoring_profile_versions",
+                "quality_evaluations",
+                "quality_findings",
+                "quality_evaluation_events",
+                "quality_adjudications",
+                "quality_calibration_exercises",
+                "quality_calibration_submissions",
+            }.issubset(tables)
             assert {
                 "notification_deliveries",
                 "notification_delivery_attempts",
@@ -281,8 +293,8 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0033_operations_scheduling"
-            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 74
+            assert rev2 == "0034_linguistic_quality_mqm"
+            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 84
     finally:
         engine3.dispose()
 
@@ -5763,13 +5775,17 @@ def test_pg16_migration_0030_workflow_orchestration_constraints_and_downgrade_gu
                 published_by=pm.id,
             )
             session.add(version)
-            session.commit()
+            session.flush()
+            # Read the identities *before* the commit: the commit expires the instances, and re-loading a
+            # ``Project`` row would SELECT the full head column list — which this 0030-era schema does not
+            # have yet (``projects.quality_settings_json`` arrives in 0034).
             org_id, project_id, template_id, version_id = (
                 org.id,
                 project.id,
                 template.id,
                 version.id,
             )
+            session.commit()
 
         def _new_instance(status: str) -> WorkflowInstanceModel:
             return WorkflowInstanceModel(
@@ -5841,14 +5857,21 @@ def test_pg16_migration_0030_workflow_orchestration_constraints_and_downgrade_gu
             session.add(_new_instance("active"))
             session.commit()
 
-        # 4. Downgrade must fail closed while any instance exists, and mutate nothing.
+        # 4. Downgrade must fail closed while any instance exists, and mutate nothing. Phase 21 (0034) and
+        # Phases 18-20 sit above this revision, so "nothing" means: the revision is unchanged and every
+        # row — including the pre-existing project written through the *current* ORM, whose columns come
+        # from later migrations — is still there.
+        def _current_revision() -> str:
+            with engine.connect() as connection:
+                return str(
+                    connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                )
+
+        before = _current_revision()
         with pytest.raises(RuntimeError, match="Refusing to downgrade migration 0030"):
             command.downgrade(cfg, "0029_delivery_attestation")
+        assert _current_revision() == before
         with engine.connect() as conn:
-            assert (
-                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0030_workflow_orchestration"
-            )
             assert workflow_tables.issubset(set(inspect(conn).get_table_names()))
             assert (
                 conn.execute(text("SELECT count(*) FROM workflow_instances")).scalar_one() == 2
@@ -5876,11 +5899,11 @@ def test_pg16_migration_0030_workflow_orchestration_constraints_and_downgrade_gu
         assert narrowed.isdisjoint(workflow_tables)
         assert pre_tables.issubset(narrowed)
 
-        command.upgrade(cfg, "0030_workflow_orchestration")
+        command.upgrade(cfg, "head")
         with engine.connect() as conn:
             assert (
                 conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0030_workflow_orchestration"
+                == "0034_linguistic_quality_mqm"
             )
             assert workflow_tables.issubset(set(inspect(conn).get_table_names()))
     finally:

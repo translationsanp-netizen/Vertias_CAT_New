@@ -44,7 +44,7 @@ jobs:
           cd backend && ./.venv/bin/pytest -q \
             tests/integration/test_phase3_visual_rendering_sidecar.py
 
-      - name: Verify reversible migration chain (0033_operations_scheduling head)
+      - name: Verify reversible migration chain (0034_linguistic_quality_mqm head)
         env:
-          EXPECTED_HEAD: "0033_operations_scheduling"
+          EXPECTED_HEAD: "0034_linguistic_quality_mqm"
         run: ./scripts/verify_migrations.sh

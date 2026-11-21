@@ -18,6 +18,7 @@ import {
   Search,
   Send,
   ShieldAlert,
+  ShieldCheck,
   X,
 } from "lucide-react";
 import { api, downloadAuthenticatedFile } from "../api/client";
@@ -42,7 +43,14 @@ import type {
 } from "../types/cat";
 import { tokenizeTaggedText } from "../utils/tags";
 
-export type DockTab = "matches" | "mt" | "concordance" | "comments" | "qa_export" | "history";
+export type DockTab =
+  | "matches"
+  | "mt"
+  | "concordance"
+  | "comments"
+  | "qa_export"
+  | "quality"
+  | "history";
 
 interface RightDockProps {
   activeTab: DockTab;
@@ -63,6 +71,8 @@ interface RightDockProps {
   onInsertTermText: (termText: string) => void;
   onJumpToSegmentId: (segmentId: string) => void;
   onInspectPdfPage?: (pageNumber: number, segmentOrdinal: number) => void;
+  /** Phase 21 — the human MQM panel, rendered next to (never merged with) the deterministic QA panel. */
+  qualityPanel?: React.ReactNode;
   onDocumentMutated: () => Promise<void>;
   concordanceInputRef: React.MutableRefObject<HTMLInputElement | null>;
 }
@@ -86,6 +96,7 @@ export const RightDock: React.FC<RightDockProps> = ({
   onInsertTermText,
   onJumpToSegmentId,
   onInspectPdfPage,
+  qualityPanel,
   onDocumentMutated,
   concordanceInputRef,
 }) => {
@@ -611,6 +622,15 @@ export const RightDock: React.FC<RightDockProps> = ({
           onClick={() => onChangeTab("qa_export")}
         >
           <ShieldAlert size={12} /> QA & Export
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "quality"}
+          className={`cat-dock-tab ${activeTab === "quality" ? "active" : ""}`}
+          onClick={() => onChangeTab("quality")}
+        >
+          <ShieldCheck size={12} /> MQM
         </button>
         <button
           type="button"
@@ -1466,6 +1486,23 @@ export const RightDock: React.FC<RightDockProps> = ({
                     ))
                   )}
                 </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Phase 21 — HUMAN LINGUISTIC QUALITY (MQM). Deliberately a separate tab from QA & Export:
+            a human judgement and a machine rule are different kinds of claim. */}
+        {activeTab === "quality" && (
+          <div className="card" data-testid="cat-dock-quality">
+            <div className="card-header" style={{ padding: "8px 12px" }}>
+              <strong style={{ fontSize: 12 }}>Human linguistic quality (MQM)</strong>
+            </div>
+            <div className="card-body" style={{ padding: 10 }}>
+              {qualityPanel ?? (
+                <p className="kpi-meta" style={{ margin: 0 }}>
+                  No quality panel is available for this document in your role.
+                </p>
               )}
             </div>
           </div>

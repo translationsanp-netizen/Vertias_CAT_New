@@ -41,6 +41,19 @@ import {
   NotificationItem,
   NotificationPreferencesResponse,
   NotificationPreferencesUpdatePayload,
+  QualityAnalyticsResponse,
+  QualityCalibrationExerciseDto,
+  QualityEvaluationDto,
+  QualityEvaluationsResponse,
+  QualityFindingDto,
+  QualityFrameworkDto,
+  QualityFrameworkVersionDto,
+  QualityFrameworksResponse,
+  QualityScoringProfileDto,
+  QualityScoringProfileVersionDto,
+  QualityScoringProfilesResponse,
+  QualitySegmentFindingsResponse,
+  QualitySeverity,
   SchedulingEventDto,
   SchedulingExecutionDto,
   SchedulingHealthResponse,
@@ -969,6 +982,184 @@ export const api = {
   listScheduleEvents: (limit = 25) =>
     requestJson<{ items: SchedulingEventDto[] }>(
       `/api/v1/operations/scheduling/events?limit=${limit}`
+    ),
+
+  /* Phase 21 — linguistic quality (MQM) */
+
+  listQualityFrameworks: () =>
+    requestJson<QualityFrameworksResponse>("/api/v1/quality/frameworks"),
+
+  createQualityFramework: (payload: { framework_key: string; name: string; description?: string }) =>
+    requestJson<QualityFrameworkDto>("/api/v1/quality/frameworks", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getQualityFramework: (frameworkId: string) =>
+    requestJson<QualityFrameworkDto>(
+      `/api/v1/quality/frameworks/${encodeURIComponent(frameworkId)}`
+    ),
+
+  createQualityFrameworkVersion: (
+    frameworkId: string,
+    payload: { categories?: unknown[] | null; version_note?: string },
+    publish = true
+  ) =>
+    requestJson<QualityFrameworkVersionDto>(
+      `/api/v1/quality/frameworks/${encodeURIComponent(frameworkId)}/versions?publish=${publish}`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  listQualityScoringProfiles: () =>
+    requestJson<QualityScoringProfilesResponse>("/api/v1/quality/scoring-profiles"),
+
+  createQualityScoringProfile: (payload: {
+    profile_key: string;
+    name: string;
+    description?: string;
+    framework_id?: string | null;
+  }) =>
+    requestJson<QualityScoringProfileDto>("/api/v1/quality/scoring-profiles", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  createQualityScoringProfileVersion: (
+    profileId: string,
+    frameworkVersionId: string,
+    payload: {
+      weights?: Record<string, Partial<Record<QualitySeverity, number>>> | null;
+      normalisation?: string;
+      fail_above_milli?: number | null;
+      critical_limit?: number | null;
+      major_limit?: number | null;
+      version_note?: string;
+    },
+    publish = true
+  ) =>
+    requestJson<QualityScoringProfileVersionDto>(
+      `/api/v1/quality/scoring-profiles/${encodeURIComponent(profileId)}/versions` +
+        `?framework_version_id=${encodeURIComponent(frameworkVersionId)}&publish=${publish}`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  listDocumentEvaluations: (
+    documentId: string,
+    params?: { state?: string; offset?: number; limit?: number }
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.state && params.state !== "all") qs.set("state", params.state);
+    if (params?.offset) qs.set("offset", String(params.offset));
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<QualityEvaluationsResponse>(
+      `/api/v1/quality/documents/${encodeURIComponent(documentId)}/evaluations${suffix}`
+    );
+  },
+
+  startQualityEvaluation: (
+    documentId: string,
+    payload: {
+      framework_version_id?: string | null;
+      scoring_profile_version_id?: string | null;
+      evaluation_unit?: string;
+    }
+  ) =>
+    requestJson<QualityEvaluationDto>(
+      `/api/v1/quality/documents/${encodeURIComponent(documentId)}/evaluations`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  getQualityEvaluation: (evaluationId: string) =>
+    requestJson<QualityEvaluationDto>(
+      `/api/v1/quality/evaluations/${encodeURIComponent(evaluationId)}`
+    ),
+
+  updateQualityEvaluation: (
+    evaluationId: string,
+    payload: {
+      expected_version: number;
+      evaluation_unit?: string;
+      segments_evaluated?: number;
+      words_evaluated?: number;
+    }
+  ) =>
+    requestJson<QualityEvaluationDto>(
+      `/api/v1/quality/evaluations/${encodeURIComponent(evaluationId)}`,
+      { method: "PATCH", body: JSON.stringify(payload) }
+    ),
+
+  addQualityFinding: (
+    evaluationId: string,
+    payload: {
+      segment_id: string;
+      category: string;
+      severity: string;
+      subcategory?: string | null;
+      explanation: string;
+      internal_note?: string;
+      expected_version: number;
+    }
+  ) =>
+    requestJson<{ finding: QualityFindingDto; evaluation: QualityEvaluationDto }>(
+      `/api/v1/quality/evaluations/${encodeURIComponent(evaluationId)}/findings`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  resolveQualityFinding: (
+    evaluationId: string,
+    findingId: string,
+    payload: { expected_version: number; resolution: string; resolution_note?: string }
+  ) =>
+    requestJson<{ finding: QualityFindingDto; evaluation: QualityEvaluationDto }>(
+      `/api/v1/quality/evaluations/${encodeURIComponent(evaluationId)}/findings/` +
+        `${encodeURIComponent(findingId)}/resolve`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  submitQualityEvaluation: (
+    evaluationId: string,
+    payload: { expected_version: number; reason?: string }
+  ) =>
+    requestJson<QualityEvaluationDto>(
+      `/api/v1/quality/evaluations/${encodeURIComponent(evaluationId)}/submit`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  lockQualityEvaluation: (
+    evaluationId: string,
+    payload: { expected_version: number; reason?: string }
+  ) =>
+    requestJson<QualityEvaluationDto>(
+      `/api/v1/quality/evaluations/${encodeURIComponent(evaluationId)}/lock`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  reopenQualityEvaluation: (
+    evaluationId: string,
+    payload: { expected_version: number; reason: string }
+  ) =>
+    requestJson<QualityEvaluationDto>(
+      `/api/v1/quality/evaluations/${encodeURIComponent(evaluationId)}/reopen`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  getQualityAnalytics: (params?: { level?: string; bucket?: string }) => {
+    const qs = new URLSearchParams();
+    qs.set("level", params?.level ?? "project");
+    qs.set("bucket", params?.bucket ?? "month");
+    return requestJson<QualityAnalyticsResponse>(`/api/v1/quality/analytics?${qs.toString()}`);
+  },
+
+  getSegmentQualityFindings: (segmentId: string, includeResolved = false) =>
+    requestJson<QualitySegmentFindingsResponse>(
+      `/api/v1/quality/segments/${encodeURIComponent(segmentId)}/findings` +
+        `?include_resolved=${includeResolved ? "true" : "false"}`
+    ),
+
+  listQualityCalibrationExercises: () =>
+    requestJson<{ items: QualityCalibrationExerciseDto[] }>(
+      "/api/v1/quality/calibration-exercises"
     ),
 
   /* Projects */

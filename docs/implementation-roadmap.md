@@ -1098,3 +1098,104 @@ default, and no Render Cron Job, Cloudflare Cron Trigger, systemd timer or paid 
 operator (or an external scheduler the operator already runs) invokes it, windows are reported as *missed*
 and no cycle runs — which is exactly what the health payload and the provider catalogue say, rather than a
 green tick that means nothing.
+
+---
+
+### Post-v1 Phase 21 — Enterprise Linguistic Quality Management (MQM evaluation, adjudication & reviewer calibration) (IMPLEMENTED, migration `0034_linguistic_quality_mqm`)
+
+**Status:** implemented on the workspace branch, pull request **open — not merged, not deployed**.
+**Base:** `main` @ `99da996dd76187b25a6f626523c12e7d9da56fe2` (Phase 20 merged).
+**Design/ADR:** [`docs/phase21-linguistic-quality-mqm.md`](phase21-linguistic-quality-mqm.md).
+
+**What was added.** Human linguistic quality as a first-class, auditable record — frameworks, weighted
+scoring profiles, per-reviewer evaluations, MQM findings with preserved evidence, structural disagreement
+detection, adjudication, calibration and role-scoped analytics — in the existing database, with no second
+source of truth and no new service. The machine's deterministic QA gate is deliberately **not** touched:
+`qa_findings`, `has_blocking_qa` and the export gate stay exactly as they were, and a new `backend/app/mqm/`
+package (`framework`, `scoring`, `agreement`) holds the taxonomy, the arithmetic and the statistics.
+
+**Two signals, never one.** A segment now carries `linguistic_quality` (open findings by severity, worst
+severity) next to the existing deterministic fields. The CAT editor renders a human finding as an
+*outlined* MQM pill in its own colour family with its own click-through panel; the filled amber/red QA
+pills are unchanged. The two are never blended into one score, because "a rule fired" and "a named
+reviewer judged this" are different claims with different consequences.
+
+**Immutability is the design.** A published framework version or scoring profile version can never be
+edited: the definition carries a `definition_sha256`, and a partial unique index allows exactly one
+`published` row per container. An evaluation snapshots the version ids, both digests, the weights, the
+unit counts, `weighted_points`, `normalised_score_milli`, `threshold_milli`, the outcome and a
+`calculation_json` breakdown, so a historical score is reproducible years later even after the policy is
+superseded. The arithmetic is integer-only (`*_milli`, three decimals) because a float score cannot be
+reproduced identically across dialects.
+
+**Policy, stated as policy.** Weights are integers 0–1000 with `neutral = 0` and
+`critical ≥ major ≥ minor ≥ 1`; severities are `critical | major | minor | neutral`; normalisation is one of
+`per_1000_words | per_1000_segments | per_segment | raw`. An evaluation **fails** when the normalised score
+exceeds the threshold, or when the critical/major counts exceed their limits — equality passes, and the
+reason list says which rule fired. The defaults are labelled as defaults, with an explicit warning that an
+organisation should ratify its own matrix: the platform makes the arithmetic transparent, it does not
+claim an industry-standard weight table.
+
+**Disagreement, adjudication, reopening.** Detection is structural, not statistical and not semantic: two
+submitted evaluations of the same document whose scores differ beyond tolerance, or whose severity
+assignments differ on the same segment/category, are surfaced as a disagreement — detection never mutates
+either evaluation. Adjudication is a named human act by `admin`/`pm` who is not a disputant, requires a
+reason, records a decision (`uphold_a | uphold_b | merged | rejected`), is unique per evaluation pair (so a
+double-click cannot produce two decisions) and marks the designated evaluation `final` while the other is
+retained as superseded evidence. There is **no automatic and no AI adjudication**. Reopening a locked
+evaluation needs `admin`/`pm`, a reason of at least 8 characters, and writes both an `audit_events` row and
+a `quality_evaluation_events` row; a reviewer cannot reopen their own locked evaluation.
+
+**Calibration and privacy.** Calibration rounds invite several reviewers to evaluate the same reference
+work; agreement (exact, adjacent, κ) is computed with the honesty rule that a κ from one rater is *not a
+number*, so it is reported as `null` with an explicit reason instead of a fabricated perfect agreement. All
+analytics are grouped SQL scoped by organisation **and** the actor's project visibility; named
+reviewer/translator rows are returned only to `admin`/`pm` (everyone else gets aggregate counts with
+`anonymised: true`), `internal_note` is never serialised to a client, and the client summary endpoint
+requires `projects.quality_settings_json.client_visible = true` — otherwise it **refuses** rather than
+returning an empty-but-successful payload that a client could mistake for "no quality issues".
+
+**API + UI.** 29 routes under `/api/v1/quality` (literal paths registered before `{id}` segments):
+frameworks and versions, scoring profiles and versions, document evaluations, evaluation lifecycle
+(submit/lock/reopen), findings (create/edit/resolve), disagreements, adjudications, calibration exercises
+and submissions, analytics (organisation/project/language-pair/document/translator/reviewer/segment), the
+per-segment finding panel and the policy-gated client summary. Frontend: a Linguistic Quality console at
+`/quality` (frameworks, profiles with their normalisation stated, analytics with "lower is better" wording,
+trends, "is quality improving?" that refuses a delta from a single evaluation, calibration with
+`unavailable_reason` shown verbatim), an MQM tab in the editor dock, and the outlined segment badge with
+its finding panel.
+
+**Migration.** One additive migration, `0034_linguistic_quality_mqm`: ten tables
+(`quality_frameworks`, `quality_framework_versions`, `quality_scoring_profiles`,
+`quality_scoring_profile_versions`, `quality_evaluations`, `quality_findings`,
+`quality_evaluation_events`, `quality_adjudications`, `quality_calibration_exercises`,
+`quality_calibration_submissions`) plus one nullable column `projects.quality_settings_json`, with CHECK
+constraints for every enumerated state, explicit `ondelete` foreign keys and the indexes the analytics and
+document queries use. **No backfill**: an MQM score nobody produced would be an invented number. Downgrade
+**fails closed** while any framework, version, profile, evaluation, finding, event, adjudication or
+calibration row exists. SQLite `base → 0034 → base → 0034` and live PostgreSQL 16 (head revision, table
+count 84, fail-closed downgrade, chain from `0033`, server-enforced constraints, two-thread
+conditional-version bump, structural tenant isolation) are both verified in CI.
+
+**Verified suites.** Unit `tests/unit/test_phase21_mqm_domain.py` (31), integration
+`tests/integration/test_phase21_linguistic_quality.py` (24), performance
+`tests/performance/test_phase21_quality_scale.py` (one grouped `quality_findings` statement per editor
+window; 100 segments of a 1 200-segment document with 300 findings inside the budget), PostgreSQL 16
+`tests/postgres/test_postgresql16_linguistic_quality.py` (5), and the frontend
+`src/test/phase21_quality_ui.test.tsx` (22).
+
+**Bugs found and fixed during verification.** (1) `submit_evaluation` recomputed the score in memory and
+then called the conditional `_bump_version` + `session.refresh`, which — under the repo-wide
+`autoflush=False` session factory — discarded the recomputed score, so a submitted evaluation reported
+`weighted_points = 0` and its draft `calculation_json`; the recalculation now flushes first. (2)
+`document_quality_index` ranked severities with item access (`SEVERITY_RANK[...]`), which raised on an
+unrecognised severity; it now uses `.get(severity, 99)` so the worst recognised severity wins and an
+unknown one ranks last instead of crashing the editor query.
+
+**Non-goals honoured.** No AI/automatic adjudication; no extension of the deterministic `QaFinding` table;
+no second database or service; no scheduler, no background loop, no notification provider added; no
+production TMU integration; no change to the approved isolated staging topology (Cloudflare Pages
+`tmu-cat-staging-frontend.pages.dev`, Render Free **Docker** backend
+`vertias-cat-staging-api.onrender.com`, **Neon PostgreSQL**, Cloudflare R2 `tmu-cat-staging-artifacts` with
+prefix `tmu-cat-staging/`) and no deployment change; no paid service; no `render.yaml`, Cloudflare, Neon or
+R2 edit; no SMTP credentials or real customer email.

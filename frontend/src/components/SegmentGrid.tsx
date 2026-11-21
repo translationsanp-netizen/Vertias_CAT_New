@@ -57,7 +57,54 @@ interface SegmentGridProps {
   onDecideTrackedChange?: (changeId: string, decision: "accept" | "reject") => void;
   onDecideAllTrackedChanges?: (segId: string, decision: "accept" | "reject") => void;
   onInspectPdfPage?: (pageNumber: number, segmentOrdinal: number) => void;
+  /** Opens the human MQM finding panel for a segment. Omitted when the viewer cannot read MQM data. */
+  onInspectQualityFindings?: (segment: SegmentDto) => void;
   textareaRef: React.MutableRefObject<HTMLTextAreaElement | null>;
+}
+
+/**
+ * The human MQM badge text, e.g. ``MQM 2`` — the count of *open* human findings on the segment.
+ *
+ * Returns ``null`` when there is nothing to say, because a segment that has never been evaluated carries
+ * zeros and an explicit "MQM 0" would read as "a human confirmed this is clean", which is a different
+ * (and much stronger) claim than "nobody has looked at it yet".
+ */
+export function linguisticQualityBadgeText(
+  quality: SegmentDto["linguistic_quality"]
+): string | null {
+  if (!quality || quality.open_findings <= 0) return null;
+  return `MQM ${quality.open_findings}`;
+}
+
+/**
+ * Badge class for the human signal. Deliberately a *distinct* family from the deterministic QA badges:
+ * machine findings use filled warn/danger pills, human findings use an outlined severity pill, so the two
+ * signals are never mistaken for each other at a glance.
+ */
+export function linguisticQualityBadgeClass(
+  quality: SegmentDto["linguistic_quality"]
+): string {
+  switch (quality?.max_severity) {
+    case "critical":
+      return "badge mqm-badge mqm-critical";
+    case "major":
+      return "badge mqm-badge mqm-major";
+    case "minor":
+      return "badge mqm-badge mqm-minor";
+    case "neutral":
+      return "badge mqm-badge mqm-neutral";
+    default:
+      return "badge mqm-badge";
+  }
+}
+
+/** Honest tooltip: counts per severity, plus the reminder that this is a human judgement. */
+export function linguisticQualityTitle(quality: SegmentDto["linguistic_quality"]): string {
+  if (!quality || quality.open_findings <= 0) return "No human linguistic-quality findings";
+  const parts = (["critical", "major", "minor", "neutral"] as const)
+    .filter((severity) => quality[severity] > 0)
+    .map((severity) => `${quality[severity]} ${severity}`);
+  return `Human MQM findings — ${parts.join(", ")}. Click to open the finding panel.`;
 }
 
 function statusPillClass(status: SegmentDto["status"], hasBlockingQa: boolean): string {
@@ -101,6 +148,7 @@ export const SegmentGrid: React.FC<SegmentGridProps> = ({
   onDecideTrackedChange,
   onDecideAllTrackedChanges,
   onInspectPdfPage,
+  onInspectQualityFindings,
   textareaRef,
 }) => {
   const scrollParentRef = useRef<HTMLDivElement | null>(null);
@@ -784,6 +832,32 @@ export const SegmentGrid: React.FC<SegmentGridProps> = ({
               {seg.qa_warning_count} warn
             </span>
           )}
+          {/* Phase 21 — the human signal sits *beside* the machine signal, never merged into it. */}
+          {linguisticQualityBadgeText(seg.linguistic_quality) &&
+            (onInspectQualityFindings ? (
+              <button
+                type="button"
+                className={linguisticQualityBadgeClass(seg.linguistic_quality)}
+                style={{ fontSize: 10, cursor: "pointer", border: "none" }}
+                title={linguisticQualityTitle(seg.linguistic_quality)}
+                data-testid={`seg-mqm-badge-${seg.ordinal}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onInspectQualityFindings(seg);
+                }}
+              >
+                {linguisticQualityBadgeText(seg.linguistic_quality)}
+              </button>
+            ) : (
+              <span
+                className={linguisticQualityBadgeClass(seg.linguistic_quality)}
+                style={{ fontSize: 10 }}
+                title={linguisticQualityTitle(seg.linguistic_quality)}
+                data-testid={`seg-mqm-badge-${seg.ordinal}`}
+              >
+                {linguisticQualityBadgeText(seg.linguistic_quality)}
+              </span>
+            ))}
           <span style={{ fontSize: 10, color: "var(--text-muted)" }}>
             r{seg.current_revision_no}
             {seg.last_origin === "tm"

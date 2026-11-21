@@ -5,18 +5,20 @@
 #
 # The chain is asserted against the *expected head revision* so a stale step name or a
 # migration that silently stops short can never be reported as verified. The live
-# PostgreSQL 16 equivalent (including the 0020/0021/0022/0023/0024/0025/0026/0027/0028/0029/0030/0031/0032/0033 downgrade guards) is
+# PostgreSQL 16 equivalent (including the 0020/0021/0022/0023/0024/0025/0026/0027/0028/0029/0030/0031/0032/0033/0034 downgrade guards) is
 # `backend/tests/postgres/test_postgresql16_security_and_migrations.py`, which the
-# "PostgreSQL 16 migration chain (0001 -> 0033_operations_scheduling)" CI step runs and
+# "PostgreSQL 16 migration chain (0001 -> 0034_linguistic_quality_mqm)" CI step runs and
 # `scripts/verify_pg16_migrations.py` re-checks from its JUnit report (that checker requires
-# the 0020/0021/0022/0023/0024/0025/0026/0027/0028/0029/0030/0031/0032/0033 migration tests to be present, executed and passing).
-# Head here is 0033_operations_scheduling (Phase 20 managed operations scheduling; 0033 adds four
-# tables — operations_schedules, schedule_executions, scheduler_heartbeats, operations_schedule_events —
-# and modifies none of the existing tables, columns, constraints or values).
+# the 0020/0021/0022/0023/0024/0025/0026/0027/0028/0029/0030/0031/0032/0033/0034 migration tests to be present, executed and passing).
+# Head here is 0034_linguistic_quality_mqm (Phase 21 linguistic quality management; 0034 adds ten
+# tables — quality_frameworks, quality_framework_versions, quality_scoring_profiles,
+# quality_scoring_profile_versions, quality_evaluations, quality_findings, quality_evaluation_events,
+# quality_adjudications, quality_calibration_exercises, quality_calibration_submissions — plus one
+# nullable projects.quality_settings_json column, and modifies no existing row).
 # ==============================================================================
 set -euo pipefail
 
-EXPECTED_HEAD="${EXPECTED_HEAD:-0033_operations_scheduling}"
+EXPECTED_HEAD="${EXPECTED_HEAD:-0034_linguistic_quality_mqm}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_MIG_DIR="$(mktemp -d -t tmu-cat-mig-check-XXXXXX)"

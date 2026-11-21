@@ -22,6 +22,7 @@ import {
   ShieldCheck,
   UserCheck,
   X,
+  ClipboardCheck,
 } from "lucide-react";
 import { api } from "../api/client";
 import { useRouter } from "../router";
@@ -175,6 +176,7 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
           section: "Governance",
           items: [
             { label: "Quality Assurance", path: "/qa", icon: ShieldAlert },
+            { label: "Linguistic Quality", path: "/quality", icon: ClipboardCheck },
             ...(canAccessAdmin
               ? [{ label: "Reports", path: "/reports", icon: BarChart3 }]
               : []),

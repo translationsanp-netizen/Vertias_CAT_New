@@ -572,6 +572,70 @@ a:hover {
   color: #ffffff;
 }
 
+/* Phase 21 — human linguistic-quality (MQM) badges.
+   Outlined, violet/teal family on purpose: a human judgement must never be mistaken for the filled
+   amber/red pills the deterministic QA engine produces. */
+.mqm-badge {
+  background: #f6f2ff;
+  border-color: #c9b6f2;
+  color: #5b3fa8;
+  font-variant-numeric: tabular-nums;
+}
+
+.mqm-critical {
+  background: #f7ecff;
+  border-color: #a86ee0;
+  color: #5c2496;
+}
+
+.mqm-major {
+  background: #f3f0ff;
+  border-color: #9b8bdd;
+  color: #4534a1;
+}
+
+.mqm-minor {
+  background: #eef8fa;
+  border-color: #a4d6df;
+  color: #16697a;
+}
+
+.mqm-neutral {
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.mqm-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mqm-panel-item {
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  background: var(--bg-surface);
+}
+
+.mqm-panel-item.mqm-critical {
+  border-left-color: #a86ee0;
+}
+
+.mqm-panel-item.mqm-major {
+  border-left-color: #9b8bdd;
+}
+
+.mqm-panel-item.mqm-minor {
+  border-left-color: #4aa8b8;
+}
+
+.mqm-panel-item.mqm-neutral {
+  border-left-color: var(--border-strong);
+}
+
 .progress-track {
   width: 100%;
   height: 6px;
