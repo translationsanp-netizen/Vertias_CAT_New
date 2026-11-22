@@ -3912,3 +3912,79 @@ class QualityCalibrationSubmission(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )
+
+
+class ReportSnapshot(Base):
+    """Phase 22 — a frozen, reproducible report: evidence, not a cache.
+
+    The report payload is stored **verbatim** alongside the window it covers and the actor who generated it,
+    so a figure shown to a client can always be traced to the instant and the person that produced it even
+    after the underlying data moves on. Nothing recomputes it on read.
+
+    Why this is the only new table in Phase 22: every other reporting figure is a grouped query over the
+    tables that already own the fact (segments, workflow stages, delivery packages, quality evaluations).
+    A *historical* report is the one thing no existing table holds — the platform never asked "what did the
+    portfolio look like on 3 March" before — and reconstructing it from current rows is exactly the kind of
+    plausible-looking invention this project refuses to ship.
+
+    ``content_sha256`` is a hash over a canonical JSON serialisation of the payload. It is recomputed and
+    compared whenever a snapshot is read; a mismatch refuses the read rather than presenting altered bytes as
+    evidence.
+
+    Downgrade rule: dropping this table destroys the record of what was reported to whom. The migration
+    therefore fails closed while any snapshot exists.
+    """
+
+    __tablename__ = "report_snapshots"
+    __table_args__ = (
+        CheckConstraint(
+            "report_kind IN ('executive','project','quality','client_delivery')",
+            name="ck_report_snapshot_kind",
+        ),
+        CheckConstraint("status IN ('final','revoked')", name="ck_report_snapshot_status"),
+        CheckConstraint("window_end > window_start", name="ck_report_snapshot_window_order"),
+        CheckConstraint("length(content_sha256) = 64", name="ck_report_snapshot_sha_len"),
+        Index("ix_report_snapshot_org_created", "organisation_id", "created_at"),
+        Index("ix_report_snapshot_org_kind_created", "organisation_id", "report_kind", "created_at"),
+        Index("ix_report_snapshot_project", "project_id", "created_at"),
+        Index("ix_report_snapshot_generated_by", "organisation_id", "generated_by_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="SET NULL"), nullable=True
+    )
+    report_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    #: The window exactly as resolved (not as requested): a stored "last 30 days" would silently move.
+    window_preset: Mapped[str] = mapped_column(String(32), nullable=False, default="custom")
+    window_timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="UTC")
+    window_start: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    window_end: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    sections_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    content_sha256: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="final")
+    generated_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    generated_by_role: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    revoked_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )

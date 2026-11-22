@@ -178,7 +178,10 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
             { label: "Quality Assurance", path: "/qa", icon: ShieldAlert },
             { label: "Linguistic Quality", path: "/quality", icon: ClipboardCheck },
             ...(canAccessAdmin
-              ? [{ label: "Reports", path: "/reports", icon: BarChart3 }]
+              ? [
+                  { label: "Reports", path: "/reports", icon: BarChart3 },
+                  { label: "Operational Reports", path: "/reports/summary", icon: BarChart3 },
+                ]
               : []),
             { label: "Settings", path: "/settings", icon: Settings },
             ...(canAccessAdmin

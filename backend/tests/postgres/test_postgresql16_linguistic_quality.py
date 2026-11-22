@@ -62,11 +62,13 @@ BACKEND_DIR = Path(__file__).resolve().parents[2]
 #: The Phase 21 head after the review corrections. ``0035`` adds **no table** — it canonicalises the
 #: adjudication pair, gives "merged" somewhere real to live and widens one CHECK — so the table counts stay
 #: the Phase 21 numbers.
-HEAD = "0035_quality_adjudication_pair"
+HEAD = "0036_report_snapshots"
 BASE_OF_PHASE = "0033_operations_scheduling"
 ORG_ID = "00000000-0000-4000-8000-000000000001"
-TABLES_AT_HEAD = 84
+TABLES_AT_HEAD = 85
 TABLES_AT_BASE = 74
+#: Table count at ``0034_linguistic_quality_mqm`` — the revision this suite's rollback lands on.
+TABLES_AT_0034 = 84
 QUALITY_TABLES = {
     "quality_frameworks",
     "quality_framework_versions",
@@ -782,7 +784,11 @@ def test_pg16_adjudication_pair_migration_is_additive_and_fails_closed(
             assert "pair_lo_id" not in {
                 column["name"] for column in inspect(conn).get_columns("quality_adjudications")
             }
-            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == TABLES_AT_HEAD
+            # The database is now at ``0034``, which is *behind* the Phase 22 head: compare against the
+            # table count that revision actually has, not against today's head.
+            assert (
+                len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == TABLES_AT_0034
+            )
     finally:
         engine.dispose()
 

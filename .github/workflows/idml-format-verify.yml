@@ -44,7 +44,7 @@ jobs:
           cd backend && ./.venv/bin/pytest -q \
             tests/integration/test_phase3_visual_rendering_sidecar.py
 
-      - name: Verify reversible migration chain (0035_quality_adjudication_pair head)
+      - name: Verify reversible migration chain (0036_report_snapshots head)
         env:
-          EXPECTED_HEAD: "0035_quality_adjudication_pair"
+          EXPECTED_HEAD: "0036_report_snapshots"
         run: ./scripts/verify_migrations.sh

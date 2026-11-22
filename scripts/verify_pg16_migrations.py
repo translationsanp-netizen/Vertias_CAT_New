@@ -72,6 +72,13 @@ DEFAULT_REQUIRED = (
     "test_pg16_editor_signal_counts_only_open_findings",
     # Phase 21 P2 correction: the editor window aggregates only the requested segment ids.
     "test_pg16_window_scope_aggregates_only_the_requested_segments",
+    # Phase 22: reproducible report snapshots, their constraints, concurrency and tenant isolation.
+    "test_pg16_report_snapshot_migration_is_additive_and_fails_closed",
+    "test_pg16_report_snapshot_migration_chain_from_phase21_head_applies_cleanly",
+    "test_pg16_report_snapshot_constraints_are_enforced_by_the_database",
+    "test_pg16_stored_payload_round_trips_so_the_hash_still_verifies",
+    "test_pg16_concurrent_snapshots_of_one_period_all_commit_with_the_same_digest",
+    "test_pg16_reporting_tenant_isolation_is_structural",
 )
 
 

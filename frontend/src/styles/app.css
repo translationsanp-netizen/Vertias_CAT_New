@@ -1750,3 +1750,177 @@ a:hover {
 .workflow-stage-timeline > li:focus-within {
   border-left-color: var(--blue-600);
 }
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   PHASE 22 — REPORTING WORKSPACE
+   Charts are inline SVG, so they need only stroke/fill tokens; nothing here
+   changes an existing class.
+   ═══════════════════════════════════════════════════════════════════════════ */
+.report-filter-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.report-filter-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.report-actions,
+.report-snapshot-toolbar,
+.report-row-actions,
+.report-drilldown-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.report-actions {
+  margin-bottom: 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--color-border, #e2e6eb);
+}
+
+.report-issue {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.report-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 18px 0 8px;
+}
+
+.report-section-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.report-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 8px;
+}
+
+.report-metric-value {
+  font-variant-numeric: tabular-nums;
+  font-size: 15px;
+}
+
+.report-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.report-chart {
+  margin: 6px 0 12px;
+}
+
+.report-chart svg {
+  width: 100%;
+  max-width: 640px;
+  height: auto;
+  display: block;
+}
+
+.report-chart-bar {
+  fill: var(--color-accent, #2f6feb);
+}
+
+.report-chart-axis {
+  stroke: var(--color-border, #e2e6eb);
+  stroke-width: 1;
+}
+
+/* A period with no measurement is drawn as a tick, not as a zero-height bar: "not measured" and
+   "measured zero" are different claims. */
+.report-chart-missing {
+  fill: var(--color-border, #c8ced6);
+}
+
+.report-milestones {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.report-milestones li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.report-drilldown {
+  margin: 10px 0 16px;
+  padding: 12px;
+  border: 1px solid var(--color-border, #e2e6eb);
+  border-radius: 8px;
+  background: var(--color-surface-muted, #f7f9fb);
+}
+
+.report-drilldown-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.report-drilldown-head h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.report-raw {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  max-height: 280px;
+  overflow: auto;
+  background: var(--color-surface-muted, #f7f9fb);
+  padding: 10px;
+  border-radius: 6px;
+}
+
+.report-definitions {
+  margin-top: 18px;
+  font-size: 12px;
+}
+
+.report-definitions summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.report-definitions dl {
+  margin: 8px 0 0;
+}
+
+.report-definitions dt {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  margin-top: 8px;
+}
+
+.report-definitions dd {
+  margin: 2px 0 0;
+}

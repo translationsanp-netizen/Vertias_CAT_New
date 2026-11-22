@@ -1256,3 +1256,94 @@ production TMU integration; no change to the approved isolated staging topology 
 `vertias-cat-staging-api.onrender.com`, **Neon PostgreSQL**, Cloudflare R2 `tmu-cat-staging-artifacts` with
 prefix `tmu-cat-staging/`) and no deployment change; no paid service; no `render.yaml`, Cloudflare, Neon or
 R2 edit; no SMTP credentials or real customer email.
+
+---
+
+### Post-v1 Phase 22 — Enterprise Reporting, Business Intelligence & Client Reporting (IMPLEMENTED, migration `0036_report_snapshots`)
+
+**Status.** Implemented on branch `arena/c21883fa-vertias-cat-new`, branched from `main` @
+`d16847ab743ddaaacbb31928ae6032e4966dfc43` (Phase 21 merged, PR #61). Pull request open and **unmerged** for
+independent review. Full architecture decision record: `docs/phase22-enterprise-reporting-bi.md`.
+
+**What Phase 21 left, and what Phase 22 had to add.** Phase 21 made human linguistic judgement a first-class,
+versioned record and exposed it through `/api/v1/quality/analytics`. Everything else a manager needs — is the
+portfolio on time, are we meeting the SLA targets we set, is quality improving across comparable periods, and
+what exactly may a client see — had no single view. The platform could answer questions about a *document*;
+it could not answer questions about the *business*.
+
+**The central decision: reporting is a query layer, not a data store.** Every figure is a grouped query over
+the table that already owns the fact — `projects`/`segments` (progress, word completion),
+`delivery_packages` + `source_file_versions.due_at` (on-time performance), `workflow_stage_executions` +
+`sla_escalation_events` (SLA), `quality_evaluations`/`quality_findings` (MQM), `schedule_executions` (operational
+health). A metric table would have been a second source of truth that drifts; a test asserts exactly one
+reporting-shaped table exists so a future cache fails the suite rather than passing review.
+
+**One thing genuinely had no home, so exactly one table was added.** An *issued* report is evidence, not a
+cache: "what did the portfolio look like on 3 March, as this client was shown it" cannot be reconstructed from
+current rows. `report_snapshots` stores the verbatim payload, the **resolved** window (UTC instants *and* local
+calendar dates — a stored preset name would silently mean something different next month), the sections, the
+generator and role, and a SHA-256 over a canonical serialisation. Reads never recompute; the hash is re-derived
+from the stored payload and a mismatch is refused (`409 REPORT_SNAPSHOT_INTEGRITY_FAILED`) rather than served as
+evidence. Downgrade fails closed while any snapshot exists.
+
+**Scope before aggregation, always in SQL.** Managers see the tenant's live projects; reviewers/translators see
+only projects where they hold at least one document, via `sfv_assignment_predicate` (the same predicate the
+document endpoints and Phase 21 analytics use); clients see only their `ProjectClientMembership` projects. Every
+payload states `scope` and the resolved `window`. The client report is *not* mounted under `/api/v1/reports` —
+the client portal allow-list was not widened; it lives at `/api/v1/handover/reports/client-delivery`, and the
+service re-checks the same rule regardless of URL, so the invariant does not depend on router mounting.
+
+**"Not measurable" is a distinct answer from zero.** `_pct` returns `None` on an empty denominator; a package
+with no due date is `unmeasurable_no_due_date`, never on time; stages without an SLA target are excluded from
+compliance rather than counted as met; a trend with fewer than three evaluations says
+`sufficient_for_trend: false` instead of drawing a line through two points.
+
+**Deterministic QA and human MQM stay separate.** The quality report carries `signal: "human_mqm"` and a
+distinct `deterministic_qa` block with `merged_into_mqm: false`; no code path adds or averages them.
+
+**Exports are the same report, and are audited.** CSV (spreadsheet-safe, UTF-8-BOM for Persian/Arabic, nested
+lists as indexed paths) and PDF (reportlab, content hash in the footer) are rendered from one payload whose
+`content_sha256` travels in a response header, in the CSV rows and in the PDF footer — so an export and the JSON
+view are provably the same figures, and a snapshot export reproduces the frozen bytes after the underlying data
+has moved on. Generation, export and revocation are audited (`reporting.snapshot_created`,
+`reporting.report_exported`, `reporting.snapshot_revoked`).
+
+**API.** `/api/v1/reports/{catalogue,executive,project,quality,client-delivery}`, `/drill-down/{section}`,
+`/snapshots` (create/list/get/revoke/export), `/export`, plus the two client routes under `/handover/reports`.
+Five new diagnostic codes; each names a different remediation.
+
+**Frontend.** `/reports` now renders an enterprise reporting workspace (`ReportingWorkspaceView`) with the
+report-kind tabs driven by the API catalogue (so a control the API would refuse cannot be rendered), period and
+timezone filters, KPI cards, inline-SVG bar charts that draw an unmeasured period as a gap rather than a zero
+bar, per-section drill-down drawers with pagination, the issued-report ledger (open / export / revoke with a
+reason, revoked rows kept and labelled) and a metric-definitions disclosure. The previous operational summary
+moved to `/reports/summary`; the `admin`/`pm` route guard on `/reports` is unchanged (a new feature must not
+widen an existing access rule — the pre-existing RBAC test is what caught an early attempt to do so).
+
+**Verification.** Backend full suite **2,467 passed / 1 skipped** (optional real-Argos engine, whole
+`backend/tests` tree: unit 657, security 720, integration 995, postgres 68, performance 9, fidelity 12, e2e 5,
+concurrency 1); Phase 22 unit 24,
+integration 50, performance 6; PostgreSQL 16 Phase 22 6 and the whole `tests/postgres` directory 68 passed /
+0 skipped; `verify_migrations.sh` PASSED at head `0036_report_snapshots` (86 tables at the Phase 21 merge, 85
+tables at `0036` — the count at head, excluding `alembic_version`); frontend 182 passed / 3 skipped, `tsc`
+clean, `npm run build` ✓. Adversarial coverage: tenant leakage (identical 404s, disjoint portfolios), role
+escalation (403s including the catalogue, and no partial write), time-window boundaries (exclusive end, Kabul
+offset, a real DST day, five impossible windows), empty datasets (`null` not 0 %), 300-document scale (bounded
+statement count, budget, honest truncation, paged drill-down), and concurrent snapshot generation (ten parallel
+writers, one digest, zero rows lost — on SQLite and on live PostgreSQL 16).
+
+**Defects found and fixed while verifying.** Twelve, recorded in ADR-22 §4.3. The substantive ones:
+`_scoped_project_ids` hid a project with no uploads from a manager's portfolio; the content hash covered
+`generated_at`, so an export could never match its JSON; export applied a second, stricter role list (a second
+source of truth for access); a per-person quality report was open to contributors; the snapshot window was
+re-derived instead of being returned verbatim; and the new workspace initially mounted on `/reports` for all
+internal roles, which loosened an existing guard.
+
+**Non-goals honoured.** No deployment of any kind: no staging backend deploy, no production deploy, no
+Cloudflare/Neon/R2/Render configuration change, `render.yaml` untouched, no scheduler activated, no live
+TMU/ANP system connected, no paid service, no SMTP credentials or real customer e-mail. Pushing the branch does
+cause CI to build automated frontend **preview** deployments (a Cloudflare Pages branch preview and a Vercel
+preview); those are previews of a static bundle, not a backend deployment, and nothing in this phase promotes
+them. No scheduled or e-mailed reports (that would require activating a scheduler); no BI query language or
+user-defined dashboards (the section catalogue is closed); no data warehouse or ETL; no change to any existing
+table, endpoint or migration.
