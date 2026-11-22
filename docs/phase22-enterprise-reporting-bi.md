@@ -95,6 +95,26 @@ Aggregation is done in grouped queries with `project_id`/`document_id` set-bound
 suite records the statements the engine executes and asserts the count is bounded by the number of
 *sections*, not by the number of documents (300 documents, <60 statements, one report).
 
+**Every** section that aggregates is scoped this way, including the four that do not read a document
+directly. A package names a project, not a document, so the contributor scope is resolved one level down:
+
+| Section | Scoped by |
+| --- | --- |
+| `delivery_performance`, `delivery_history`, `blockers.packages_ready_not_delivered` | `delivery_package_items.document_id ∈ scoped documents` (`_package_scope_clause`) |
+| `sla_compliance.escalations_raised_in_window` | `sla_escalation_events.project_id ∈ scoped projects` (`_escalation_scope_clause`) |
+| `progress`, `blockers` document counts, `quality_trends`, `quality_detail` | `document_id ∈ scoped documents` |
+
+Both helpers are *also* applied when an explicit `project_id` is supplied. A project filter therefore only
+ever narrows a report: it is `AND`ed with the actor's scope, and asking for a project outside that scope is
+refused with the same `404` a nonexistent id produces, so the endpoint cannot be used to discover which
+project ids exist. This was the subject of a review correction — the four aggregate queries originally
+carried the organisation filter alone, so a contributor's default (unfiltered) `project` report counted
+tenant-wide packages and escalations even though it declared `scope: assigned_documents`. The fix is
+regression-tested with two contributors, two projects and no project filter: it asserts not only the counts
+but that no unauthorised package id, delivery reference, title, client name, filename or digest appears
+anywhere in the report JSON, the drill-down or the CSV export. Managers keep the organisation-wide figures
+and clients keep their membership-scoped ones; the two tests that pin those paths are unchanged.
+
 ### 1.5 Decision 4 — "not measurable" is a distinct answer from "zero"
 
 An empty denominator must never become `0.0%` or `100%`. `_pct(numerator, denominator)` returns `None` when
@@ -107,7 +127,12 @@ each derived metric:
 * **SLA compliance**: `completed_at <= due_at` over completed stages *that carry a target*. Stages without a
   target are reported separately as `stages_without_sla` and excluded from the percentage.
 * **Quality trend**: fewer than three evaluations in the window sets `sufficient_for_trend: false` with a note
-  explaining why, instead of drawing a line through two points.
+  explaining why, instead of drawing a line through two points. The threshold lives in exactly one place —
+  `MIN_EVALUATIONS_FOR_TREND = 3` — and is published on the payload as `trend_threshold`, which the UI reads
+  instead of repeating the number; the note states both the threshold and the actual count and is generated
+  from the same comparison as the boolean, so the sentence and the flag cannot disagree. Tests pin the
+  boundary at 0, 1, 2 and 3 evaluations. (Review correction: the service used `>= 2` while this document and
+  the UI said three.)
 * **Improvement across periods**: `comparable` states whether the two periods have the same scope and section
   set; a `delta_milli` is only produced when they do.
 
@@ -339,6 +364,27 @@ Defect 12 is worth calling out: a new feature must not quietly widen an existing
 pre-existing test is what caught it. The Phase 22 workspace is manager-by-navigation *and* manager-by-API, and
 the API is the enforcement point.
 
+### 4.4 Review corrections (independent review, before merge)
+
+| # | Finding | Fix |
+| --- | --- | --- |
+| R1 | Four project-report queries applied `organisation_id` but not the assignment scope when `project_id` was absent: the delivery-package count, the package list behind `delivery_history` (and so every field it returns), the `sla_escalation_events` count, and the pending-delivery blocker count. A reviewer or translator asking for the default `project` report saw organisation-wide figures under `scope: assigned_documents`. | `_package_scope_clause` and `_escalation_scope_clause` resolve the actor's scope to a SQL predicate — packages via `delivery_package_items.document_id` in `_scoped_document_ids`, escalations via `sla_escalation_events.project_id` in `_scoped_project_ids` — applied in the `WHERE` before counting or listing. An explicit `project_id` is `AND`ed with it, so a filter can only narrow. |
+| R2 | `_section_quality_trends` used `total >= 2` while this ADR and the UI said three. | One exported constant `MIN_EVALUATIONS_FOR_TREND = 3`, also published as `trend_threshold`; the note is generated from the same comparison; the UI renders the served number instead of its own copy. |
+
+Both are now covered by `backend/tests/integration/test_phase22_reporting_scope_regressions.py` (16 tests).
+The scope fixture deliberately builds **two** projects, each with a document assigned to a *different*
+contributor pair, and requests the report with **no** `project_id` — the only shape that can distinguish a
+scoped query from an organisation-wide one. The assertions are about absence as much as presence: the
+serialised report JSON, the `delivery_history` drill-down and the CSV export are each searched for the other
+contributor's package id, delivery reference, title, client name, filename and `package_sha256`, because a
+leak that exposes only a digest is still a leak. Reverting the service to its pre-review state fails eight of
+those tests, which is the evidence that they test the fix rather than describe it.
+
+Two clauses deliberately return "no extra restriction": managers get `None` (the organisation is their scope),
+and **clients also get `None`** from `_package_scope_clause`, because the client path is narrowed by
+`ProjectClientMembership` instead — returning `false()` there would have emptied the client's own delivery
+report. Both asymmetries have a test.
+
 ---
 
 ## 5. Test counts (exact)
@@ -347,7 +393,7 @@ Recorded from the runs that produced this document; see the repository for the c
 
 * backend full suite: **2,467 passed / 1 skipped** (the optional real-Argos engine) — the whole `backend/tests` tree
 * Phase 22 unit: 24 passed
-* Phase 22 integration: 50 passed
+* Phase 22 integration: 50 passed, plus 16 review-correction regression tests
 * Phase 22 performance: 6 passed
 * Phase 22 PostgreSQL 16: 6 passed
 * `tests/postgres`: 68 passed / 0 skipped

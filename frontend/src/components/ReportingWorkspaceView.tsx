@@ -528,14 +528,17 @@ const MilestonesSection: React.FC<{ body: Record<string, unknown> }> = ({ body }
 };
 
 const QualityTrendsSection: React.FC<{ body: Record<string, unknown> }> = ({ body }) => {
-  const items = (body.items as Array<Record<string, unknown>>) ?? [];
-  const points = items.map((row) => ({
+  const rawItems = Array.isArray(body.items) ? (body.items as Array<Record<string, unknown>>) : [];
+  const points = rawItems.map((row) => ({
     label: String(row.bucket ?? row.period ?? ""),
     value:
       row.score === null || row.score === undefined
         ? null
         : Number(row.score as number) * (row.score_unit === "milli" ? 1 : 1),
   }));
+  /* The threshold is served by the report, not hard-coded here: the service already publishes
+     `trend_threshold`, and a second copy in the view is how the copy and the boolean drifted apart. */
+  const threshold = Number(body.trend_threshold ?? 0);
   return (
     <>
       {body.sufficient_for_trend === false ? (
@@ -545,9 +548,10 @@ const QualityTrendsSection: React.FC<{ body: Record<string, unknown> }> = ({ bod
         </div>
       ) : null}
       <BarSeries points={points} unit="MQM penalty points" testId="report-quality-trend-chart" />
-      <p className="kpi-meta">
-        {count(body.evaluations_in_window)} human evaluation(s) in this period. Deterministic QA findings
-        are reported separately and never merged into this figure.
+      <p className="kpi-meta" data-testid="report-trend-threshold">
+        {count(body.evaluations_in_window)} human evaluation(s) in this period
+        {threshold > 0 ? `; a trend needs at least ${threshold}` : ""}. Deterministic QA findings are
+        reported separately and never merged into this figure.
       </p>
     </>
   );

@@ -44,6 +44,7 @@ from sqlalchemy.orm import Session
 from app.db.models import (
     AuditEvent,
     DeliveryPackage,
+    DeliveryPackageItem,
     DocumentModel,
     OperationsSchedule,
     OperationsScheduleEvent,
@@ -57,6 +58,7 @@ from app.db.models import (
     ReportSnapshot,
     ScheduleExecution,
     Segment,
+    SlaEscalationEvent,
     SourceFileVersion,
     User,
     WorkflowInstance,
@@ -237,6 +239,71 @@ def _scoped_project_ids(actor: ActorContext):
         .where(DocumentModel.id.in_(_scoped_document_ids(actor)))
         .distinct()
     )
+
+
+#: Package states that represent work actually issued or about to be issued. A draft package is not a
+#: delivery and must not appear in a report or a blocker count.
+DELIVERY_REPORT_STATES: tuple[str, ...] = ("ready", "delivered", "acknowledged", "revised")
+
+#: The single threshold at which an MQM series stops being "a number" and starts being "a trend". It is
+#: defined once, exported to the API payload as ``trend_threshold``, and used by the UI copy — two
+#: thresholds in two places is exactly how the earlier ">= 2" / "at least three" disagreement happened.
+MIN_EVALUATIONS_FOR_TREND = 3
+
+
+def _package_scope_clause(actor: ActorContext):
+    """Which delivery packages this actor may aggregate, as a SQL predicate.
+
+    A package names a project, never a document, so the assignment scope has to be resolved one level down:
+    a package is visible to an internal contributor only when it carries at least one deliverable belonging
+    to a document they are assigned. That is the only honest reading of "the packages I am part of" — a
+    package may legitimately mix documents from two contributors, and neither of them may read the other's
+    document metadata.
+
+    ``None`` means "no restriction from *this* function", and only two roles get it:
+
+    * an **organisation manager**, whose scope genuinely is the tenant;
+    * a **client**, whose packages are restricted by the ``client_project_ids`` predicate the calling section
+      applies in the very next statement (from ``ProjectClientMembership``). Returning ``false()`` here would
+      silently empty the client's own delivery report.
+
+    Every other role gets an explicit ``false()`` rather than an unrestricted query, so a future caller cannot
+    turn a missing scope into a full-tenant read.
+
+    The subquery is driven from ``delivery_package_items`` by ``package_id`` (indexed by
+    ``ix_delivery_items_pkg``), so it stays a single statement rather than a per-package lookup.
+    """
+    if is_org_manager(actor) or actor.role == ROLE_CLIENT:
+        return None
+    if actor.role not in (ROLE_REVIEWER, ROLE_TRANSLATOR):
+        return false()
+    return DeliveryPackage.id.in_(
+        select(DeliveryPackageItem.package_id)
+        .where(
+            DeliveryPackageItem.organisation_id == actor.organisation_id,
+            DeliveryPackageItem.document_id.in_(_scoped_document_ids(actor)),
+        )
+        .distinct()
+    )
+
+
+def _escalation_scope_clause(actor: ActorContext):
+    """Which SLA escalations this actor may count.
+
+    An escalation is a record *about a stage of a project*. A contributor is only working on the documents
+    they are assigned, so counting every escalation raised anywhere in the tenant would tell them that
+    colleagues are breaching internal deadlines they have no visibility into. The scope is therefore the set
+    of projects they hold a document in — the same rule :func:`_scoped_project_ids` applies to the stages.
+
+    Managers see the tenant; a contributor sees the projects they hold a document in. Every other role —
+    including a client, which no client-facing section reaches this from — is refused outright rather than
+    given an unrestricted count.
+    """
+    if is_org_manager(actor):
+        return None
+    if actor.role not in (ROLE_REVIEWER, ROLE_TRANSLATOR):
+        return false()
+    return SlaEscalationEvent.project_id.in_(_scoped_project_ids(actor))
 
 
 def _client_project_ids(session: Session, actor: ActorContext) -> list[str]:
@@ -423,11 +490,19 @@ def _section_delivery_performance(
     A delivery is on time when its ``delivered_at`` is not later than the ``due_at`` of the document(s) it
     carries. A package whose documents have no due date is reported as ``unmeasurable`` rather than counted
     as on time — an absent deadline is not a met deadline.
+
+    Scope is applied **in SQL before any counting**: a contributor sees only the packages that carry one of
+    their own documents (see :func:`_package_scope_clause`), so the default project report — which has no
+    ``project_id`` filter — can never be an organisation-wide delivery statistic. Passing a ``project_id``
+    narrows a query that has already been scoped; it can never widen it, because both predicates are ANDed.
     """
     base = select(DeliveryPackage).where(
         DeliveryPackage.organisation_id == actor.organisation_id,
-        DeliveryPackage.status.in_(("ready", "delivered", "acknowledged", "revised")),
+        DeliveryPackage.status.in_(DELIVERY_REPORT_STATES),
     )
+    package_scope = _package_scope_clause(actor)
+    if package_scope is not None:
+        base = base.where(package_scope)
     if project_id:
         base = base.where(DeliveryPackage.project_id == project_id)
     if project_ids is not None:
@@ -538,17 +613,18 @@ def _section_sla_compliance(
     open_within = len(open_rows) - open_overdue
 
     # Escalation events are the Phase 18 record of a breach being raised; count those inside the window.
-    from app.db.models import SlaEscalationEvent
-
+    # The scope is part of the query, not a filter on the result: an escalation is a statement about a
+    # colleague's project, and a contributor must only be told about the ones they are working in.
     escalation_stmt = select(func.count(SlaEscalationEvent.id)).where(
         SlaEscalationEvent.organisation_id == actor.organisation_id,
         SlaEscalationEvent.created_at >= window.start,
         SlaEscalationEvent.created_at < window.end,
     )
+    escalation_scope = _escalation_scope_clause(actor)
+    if escalation_scope is not None:
+        escalation_stmt = escalation_stmt.where(escalation_scope)
     if project_id:
-        escalation_stmt = escalation_stmt.join(
-            WorkflowInstance, WorkflowInstance.id == SlaEscalationEvent.instance_id
-        ).where(WorkflowInstance.project_id == project_id)
+        escalation_stmt = escalation_stmt.where(SlaEscalationEvent.project_id == project_id)
     escalations_in_window = int(session.scalar(escalation_stmt) or 0)
 
     by_state: dict[str, int] = {}
@@ -640,11 +716,13 @@ def _section_quality_trends(
         "bucket": bucket,
         "items": series,
         "evaluations_in_window": total,
-        "sufficient_for_trend": total >= 2,
+        "sufficient_for_trend": total >= MIN_EVALUATIONS_FOR_TREND,
+        "trend_threshold": MIN_EVALUATIONS_FOR_TREND,
         "note": (
-            "A mean of one evaluation is not a trend. 'sufficient_for_trend' is false when the window "
-            "contains fewer than two evaluations."
-            if total < 2
+            "A trend needs at least "
+            f"{MIN_EVALUATIONS_FOR_TREND} human evaluations in the window; this one contains {total}. "
+            "The figures below are still exact, but they describe too few judgements to call a direction."
+            if total < MIN_EVALUATIONS_FOR_TREND
             else "Each point reports the number of evaluations behind it."
         ),
         "signal": "human_mqm",
@@ -969,15 +1047,18 @@ def _section_blockers(
         or 0
     )
 
-    pending_deliveries = int(
-        session.scalar(
-            select(func.count(DeliveryPackage.id)).where(
-                DeliveryPackage.organisation_id == actor.organisation_id,
-                DeliveryPackage.status == "ready",
-            )
-        )
-        or 0
+    # A "ready but not delivered" package is only a blocker for someone who is working on it. The same
+    # package scope the delivery sections use is applied here, in SQL, before the count.
+    pending_stmt = select(func.count(DeliveryPackage.id)).where(
+        DeliveryPackage.organisation_id == actor.organisation_id,
+        DeliveryPackage.status == "ready",
     )
+    blocker_package_scope = _package_scope_clause(actor)
+    if blocker_package_scope is not None:
+        pending_stmt = pending_stmt.where(blocker_package_scope)
+    if project_id:
+        pending_stmt = pending_stmt.where(DeliveryPackage.project_id == project_id)
+    pending_deliveries = int(session.scalar(pending_stmt) or 0)
 
     return {
         "blocked_instances": len(blocked),
@@ -1011,11 +1092,18 @@ def _section_delivery_history(
 
     ``attestation_present`` reports whether a signed attestation exists for the package; it never claims
     verification, because verification is the client's own act against the pinned key.
+
+    The scope is applied before the rows are read, so a contributor's report contains **no** unauthorised
+    package at all — not its id, reference, title, client name, filename, digest or timestamps. Filtering the
+    returned dictionaries would already be too late: the query itself must not hand the row over.
     """
     stmt = select(DeliveryPackage).where(
         DeliveryPackage.organisation_id == actor.organisation_id,
-        DeliveryPackage.status.in_(("delivered", "acknowledged", "revised", "ready")),
+        DeliveryPackage.status.in_(DELIVERY_REPORT_STATES),
     )
+    package_scope = _package_scope_clause(actor)
+    if package_scope is not None:
+        stmt = stmt.where(package_scope)
     if project_id:
         stmt = stmt.where(DeliveryPackage.project_id == project_id)
     if client_project_ids is not None:
@@ -2344,7 +2432,9 @@ def drill_down(
 
 __all__ = [
     "CLIENT_FORBIDDEN_FIELDS",
+    "DELIVERY_REPORT_STATES",
     "MAX_PAGE_SIZE",
+    "MIN_EVALUATIONS_FOR_TREND",
     "build_report",
     "canonical_json",
     "content_sha256",

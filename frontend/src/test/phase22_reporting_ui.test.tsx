@@ -143,6 +143,7 @@ function snapshot(overrides: Partial<ReportSnapshotDto> = {}): ReportSnapshotDto
 function stubWorkspace(overrides: {
   report?: ReportPayload;
   snapshots?: ReportSnapshotDto[];
+  qualityTrends?: Record<string, unknown>;
 } = {}) {
   vi.spyOn(apiClient.api, "getReportingCatalogue").mockResolvedValue(catalogue);
   vi.spyOn(apiClient.api, "getExecutiveReport").mockResolvedValue(
@@ -155,7 +156,7 @@ function stubWorkspace(overrides: {
       sections_included: ["quality_trends", "quality_detail"],
       sections_available_for_kind: ["quality_trends", "quality_detail"],
       sections: {
-        quality_trends: {
+        quality_trends: overrides.qualityTrends ?? {
           bucket: "month",
           items: [
             { bucket: "2026-01", score: 12.5 },
@@ -164,6 +165,7 @@ function stubWorkspace(overrides: {
           ],
           evaluations_in_window: 2,
           sufficient_for_trend: false,
+          trend_threshold: 3,
           note: "Two evaluations is not a trend; at least three are required.",
           signal: "human_mqm",
           deterministic_qa_excluded: true,
@@ -261,6 +263,35 @@ describe("Phase 22 reporting workspace", () => {
     // The thin-sample warning is shown rather than a trend implied from two observations.
     expect(await screen.findByTestId("report-trend-thin")).toHaveTextContent(
       "at least three are required"
+    );
+  });
+
+  it("states the threshold the report served rather than one hard-coded in the view", async () => {
+    stubWorkspace({
+      qualityTrends: {
+        bucket: "month",
+        items: [
+          { bucket: "2026-01", score: 12.5 },
+          { bucket: "2026-02", score: 9.75 },
+          { bucket: "2026-03", score: 8.5 },
+        ],
+        evaluations_in_window: 3,
+        sufficient_for_trend: true,
+        trend_threshold: 3,
+        note: "Each point reports the number of evaluations behind it.",
+        signal: "human_mqm",
+        deterministic_qa_excluded: true,
+      },
+    });
+    renderWorkspace();
+    await screen.findByTestId("report-body");
+    await userEvent.click(screen.getByTestId("report-tab-quality"));
+
+    // A sufficient sample shows no thin-data banner…
+    expect(screen.queryByTestId("report-trend-thin")).toBeNull();
+    // …and the threshold in the copy comes from `trend_threshold` (3), matching the backend constant.
+    expect(await screen.findByTestId("report-trend-threshold")).toHaveTextContent(
+      "a trend needs at least 3"
     );
   });
 
