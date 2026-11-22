@@ -1332,6 +1332,23 @@ offset, a real DST day, five impossible windows), empty datasets (`null` not 0 %
 statement count, budget, honest truncation, paged drill-down), and concurrent snapshot generation (ten parallel
 writers, one digest, zero rows lost — on SQLite and on live PostgreSQL 16).
 
+**Review corrections (independent review, before merge).** Two findings, both fixed on the same branch:
+(1) four project-report sections — delivery performance, delivery history, the SLA escalation count and the
+pending-delivery blocker count — applied the organisation scope but not the contributor assignment scope
+when no `project_id` was supplied, so a reviewer's or translator's default report counted tenant-wide
+packages and escalations while declaring `scope: assigned_documents`. Scoping now happens in SQL before
+aggregation: packages through `delivery_package_items.document_id` in the actor's assigned documents,
+escalations through `sla_escalation_events.project_id` in the actor's assigned projects, and both are `AND`ed
+with any explicit project filter so a filter can only narrow. Manager (organisation-wide) and client
+(membership-scoped) behaviour is unchanged and pinned by unchanged tests. The new
+`tests/integration/test_phase22_reporting_scope_regressions.py` builds two projects for two different
+contributors with no project filter, and asserts the report JSON, the drill-down and the CSV export contain no
+unauthorised package id, delivery reference, title, client name, filename, digest or timestamp — eight of its
+tests fail against the pre-fix service, which is how the suite proves it would have caught the defect.
+(2) the MQM trend used `total >= 2` in the service while ADR-22 and the UI said three; it now uses the single
+constant `MIN_EVALUATIONS_FOR_TREND = 3`, publishes it as `trend_threshold`, derives the note from the same
+comparison, and the UI reads the served number instead of repeating it. Boundary tests cover 0, 1, 2 and 3.
+
 **Defects found and fixed while verifying.** Twelve, recorded in ADR-22 §4.3. The substantive ones:
 `_scoped_project_ids` hid a project with no uploads from a manager's portfolio; the content hash covered
 `generated_at`, so an export could never match its JSON; export applied a second, stricter role list (a second
