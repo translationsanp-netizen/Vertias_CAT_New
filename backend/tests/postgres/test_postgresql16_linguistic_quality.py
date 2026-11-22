@@ -1177,6 +1177,151 @@ def test_pg16_quality_tenant_isolation_is_structural(
         engine.dispose()
 
 
+def test_pg16_editor_signal_counts_only_open_findings(
+    pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The editor badge is derived in SQL, so "open only" is a server-enforced claim, not a Python one.
+
+    The grouped aggregation runs inside PostgreSQL here: a resolved, accepted, rejected and withdrawn
+    finding must each be absent from ``open_findings`` while a genuinely open one is present, and a
+    superseded evaluation's findings must not resurface either. The single-segment panel query is checked
+    against the same rows so the badge and the panel cannot report different numbers.
+    """
+    from app.services.quality_service import (
+        document_quality_index,
+        empty_segment_quality,
+        segment_quality_summary,
+    )
+
+    pg_url = _create_database(pg16_admin_url, "p21_editor")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    command.upgrade(cfg, "head")
+    engine = create_engine(pg_url, future=True)
+    try:
+        with Session(engine) as session:
+            reviewer = _seed_member(session, "editor-signal@pg16.local")
+            framework_version, profile_version = _seed_framework_and_profile(session, key_suffix="-ed")
+            project, document, segment = _seed_document(session, project_tag="editor")
+            evaluation = _evaluation(
+                session,
+                project=project,
+                document=document,
+                reviewer_id=reviewer.id,
+                framework_version=framework_version,
+                profile_version=profile_version,
+            )
+            evaluation.state = "submitted"
+            session.flush()
+
+            # One finding per resolution state, all on the same segment, so only the predicate can
+            # separate them.
+            for resolution in ("open", "resolved", "accepted", "rejected", "withdrawn"):
+                session.add(
+                    QualityFinding(
+                        organisation_id=ORG_ID,
+                        project_id=project.id,
+                        document_id=document.id,
+                        segment_id=segment.id,
+                        evaluation_id=evaluation.id,
+                        reviewer_id=reviewer.id,
+                        revision_no=0,
+                        segment_ordinal=segment.ordinal,
+                        category="accuracy",
+                        severity="major",
+                        explanation=f"Predicate probe recorded as {resolution}.",
+                        evidence_source_text="the Supplier",
+                        evidence_target_text="",
+                        resolution=resolution,
+                    )
+                )
+            # A superseded evaluation's open finding is evidence too, not outstanding work.
+            # A superseded evaluation is a *different* reviewer's judgement (one per reviewer per policy),
+            # so it needs its own reviewer identity rather than a second row for the same one.
+            second_reviewer = _seed_member(session, "editor-evidence@pg16.local")
+            superseded = _evaluation(
+                session,
+                project=project,
+                document=document,
+                reviewer_id=second_reviewer.id,
+                framework_version=framework_version,
+                profile_version=profile_version,
+            )
+            superseded.state = "superseded"
+            session.flush()
+            session.add(
+                QualityFinding(
+                    organisation_id=ORG_ID,
+                    project_id=project.id,
+                    document_id=document.id,
+                    segment_id=segment.id,
+                    evaluation_id=superseded.id,
+                    reviewer_id=second_reviewer.id,
+                    revision_no=0,
+                    segment_ordinal=segment.ordinal,
+                    category="accuracy",
+                    severity="critical",
+                    explanation="Superseded adjudication evidence.",
+                    evidence_source_text="the Supplier",
+                    evidence_target_text="",
+                    resolution="open",
+                )
+            )
+            session.commit()
+
+            index = document_quality_index(
+                session, organisation_id=ORG_ID, document_id=document.id
+            )
+            summary = index["segments"][segment.id]
+            assert summary == {
+                "open_findings": 1,
+                "critical": 0,
+                "major": 1,
+                "minor": 0,
+                "neutral": 0,
+                "max_severity": "major",
+            }, summary
+            # The panel's narrowed query answers the same question about the same segment.
+            assert (
+                segment_quality_summary(
+                    session, organisation_id=ORG_ID, segment_id=segment.id
+                )
+                == summary
+            )
+            # An unevaluated segment (or one with nothing open) is the zero shape, never a missing key.
+            assert (
+                segment_quality_summary(
+                    session, organisation_id=ORG_ID, segment_id="00000000-0000-4000-8000-0000000000ee"
+                )
+                == empty_segment_quality()
+            )
+            # Settling the last open finding empties the signal without deleting the evidence.
+            open_row = session.scalar(
+                select(QualityFinding).where(
+                    QualityFinding.evaluation_id == evaluation.id,
+                    QualityFinding.resolution == "open",
+                )
+            )
+            assert open_row is not None
+            open_row.resolution = "resolved"
+            session.commit()
+            assert (
+                segment_quality_summary(
+                    session, organisation_id=ORG_ID, segment_id=segment.id
+                )
+                == empty_segment_quality()
+            )
+            assert (
+                session.scalar(
+                    select(func.count(QualityFinding.id)).where(
+                        QualityFinding.segment_id == segment.id
+                    )
+                )
+                == 6
+            ), "settled findings must be retained as evidence, not deleted"
+    finally:
+        engine.dispose()
+
+
 def test_pg16_analytics_scope_is_document_level_not_project_level(
     pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

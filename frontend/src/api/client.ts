@@ -601,6 +601,36 @@ function mapRevisionDiffHunk(raw: Record<string, unknown>) {
   };
 }
 
+/**
+ * Phase 21 — map the server's per-segment human quality object.
+ *
+ * The API always sends `linguistic_quality` (zeroed on a segment nobody evaluated), and the editor badge is
+ * rendered straight from it. This was missing from the mapper while the backend already served the field,
+ * which meant the badge never appeared in the running application even though the response carried the
+ * data — a mapper that silently drops a field is indistinguishable, from the user's side, from a backend
+ * that never sends it. Numbers are coerced, and `max_severity` is validated against the closed severity
+ * set so a future server-side severity can never be rendered with the wrong styling.
+ */
+function mapSegmentLinguisticQuality(
+  raw: unknown
+): SegmentDto["linguistic_quality"] {
+  if (!raw || typeof raw !== "object") return undefined;
+  const value = raw as Record<string, unknown>;
+  const severity = value.max_severity;
+  const allowed: ReadonlyArray<string> = ["critical", "major", "minor", "neutral"];
+  return {
+    open_findings: Number(value.open_findings ?? 0),
+    critical: Number(value.critical ?? 0),
+    major: Number(value.major ?? 0),
+    minor: Number(value.minor ?? 0),
+    neutral: Number(value.neutral ?? 0),
+    max_severity:
+      typeof severity === "string" && allowed.includes(severity)
+        ? (severity as NonNullable<SegmentDto["linguistic_quality"]>["max_severity"])
+        : null,
+  };
+}
+
 function mapSegmentDto(raw: Record<string, unknown>): SegmentDto {
   const lease = (raw.lease as Record<string, unknown> | null) || null;
   const rawTags = (raw.inline_tags as Array<Record<string, unknown>>) || [];
@@ -654,6 +684,8 @@ function mapSegmentDto(raw: Record<string, unknown>): SegmentDto {
     last_origin: raw.last_origin ? String(raw.last_origin) : "",
     inline_tags: rawTags.map(mapInlineTag),
     qa_findings: rawFindings.map(mapQaFinding),
+    // Kept separate from `qa_findings` on purpose: machine findings and human findings are different claims.
+    linguistic_quality: mapSegmentLinguisticQuality(raw.linguistic_quality),
     lease_holder_id: lease?.user_id ? String(lease.user_id) : null,
     lease_expires_at: lease?.expires_at ? String(lease.expires_at) : null,
     updated_at: raw.updated_at ? String(raw.updated_at) : null,

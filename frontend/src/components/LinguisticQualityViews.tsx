@@ -816,8 +816,11 @@ export const SegmentQualityFindingsPanel: React.FC<{
       )}
       {findings.items.length === 0 && (
         <p className="kpi-meta" style={{ margin: 0 }}>
-          No open human finding on this segment. That means no reviewer recorded one — it is not a
-          certification that the segment is correct.
+          {findings.evidence.length > 0
+            ? // The segment has history: something *was* recorded and has since been settled by a
+              // superseded evaluation. Saying "no reviewer recorded one" here would be false.
+              `No open human finding on this segment. ${findings.evidence.length} finding(s) were recorded and are retained below as evidence of a dispute that was settled — a settled finding is not outstanding work, and it is not a certification that the segment is correct.`
+            : "No open human finding on this segment. That means no reviewer recorded one — it is not a certification that the segment is correct."}
         </p>
       )}
       {findings.items.map((finding) => (
@@ -832,7 +835,21 @@ export const SegmentQualityFindingsPanel: React.FC<{
               {finding.category}
               {finding.subcategory ? ` / ${finding.subcategory}` : ""}
             </strong>
-            <span className="badge">{finding.resolution}</span>
+            <span
+              className={
+                finding.resolution === "open"
+                  ? "badge mqm-badge"
+                  : "badge mqm-badge mqm-settled"
+              }
+              data-testid={`segment-quality-resolution-${finding.id}`}
+              title={
+                finding.resolution === "open"
+                  ? "Outstanding: this finding still needs a decision."
+                  : "Settled: retained as evidence, not counted in the editor badge."
+              }
+            >
+              {finding.resolution}
+            </span>
             <span className="kpi-meta" style={{ marginLeft: "auto" }}>
               {finding.reviewer_name ?? "Reviewer"} · {finding.evaluation_state}
             </span>

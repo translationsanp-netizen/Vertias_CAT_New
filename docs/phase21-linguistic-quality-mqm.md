@@ -8,12 +8,20 @@ merge provenance; **no new table**; downgrade fails closed while a merged outcom
 **Review corrections:** §1.5.1 (a real `merged` outcome), §1.7 (document-level analytics scope, revision
 author attribution, assignment-checked client summary) and §5.1 (what changed after review and how it was
 verified).
-**Deployment impact:** none. The approved isolated staging topology — Cloudflare Pages
-(`tmu-cat-staging-frontend.pages.dev`), Render Free **Docker** backend
-(`vertias-cat-staging-api.onrender.com`), **Neon PostgreSQL** and Cloudflare R2 Standard
-(`tmu-cat-staging-artifacts`, prefix `tmu-cat-staging/`) — is used as-is and gains nothing:
-no scheduler is activated, `render.yaml` is untouched, and no paid service, broker or external AI
-service is introduced.
+**Acceptance correction (editor integration):** §1.6.1 traces the exact `quality_by_segment` data path and
+records the two defects it exposed — the frontend mapper dropped the field, and `open_findings` counted
+settled findings — both fixed, with the test matrix in §1.6.1 and the summary in §5.2.
+**Deployment state (stated precisely, see §1.10):** this phase was **not** deployed to staging or
+production, and no hosting configuration, `render.yaml`, scheduler or infrastructure was changed. It does
+**not** follow that "no deployment of any kind occurred": pushing the branch caused CI to build **automated
+preview deployments** of the frontend for each commit — a Cloudflare Pages **branch preview**
+(`arena-c18f8768-vertias-cat-n.tmu-cat-staging-frontend.pages.dev`, plus a per-deployment
+`<hash>.tmu-cat-staging-frontend.pages.dev` URL) and a Vercel **preview** (a
+`…-git-arena-c18f…vercel.app` hostname). A preview is neither the staging backend nor production; the
+approved isolated staging topology — Cloudflare Pages (`tmu-cat-staging-frontend.pages.dev`), Render Free
+**Docker** backend (`vertias-cat-staging-api.onrender.com`), **Neon PostgreSQL** and Cloudflare R2 Standard
+(`tmu-cat-staging-artifacts`, prefix `tmu-cat-staging/`) — is used as-is and gains nothing: no scheduler is
+activated, `render.yaml` is untouched, and no paid service, broker or external AI service is introduced.
 
 ---
 
@@ -201,6 +209,63 @@ Performance: the segment query gains **one** grouped aggregate over `quality_fin
 evaluations for the current document — not a per-segment query — and the DTO gains a small
 `linguistic_quality` object. The large-document performance test asserts the added cost is bounded.
 
+#### 1.6.1 The exact data path (traced, not assumed)
+
+```
+GET /api/v1/documents/{document_id}/segments?offset=&limit=
+  → routers/documents.py::list_document_segments           (document access check)
+  → quality_service.document_quality_index(org, document)  — ONE grouped SELECT
+        SELECT quality_findings.segment_id, severity, count(*)
+          FROM quality_findings JOIN quality_evaluations ON …
+         WHERE organisation_id = :org AND document_id = :doc
+           AND resolution = 'open' AND quality_evaluations.state != 'superseded'
+         GROUP BY quality_findings.segment_id, quality_findings.severity
+  → segment_service.query_document_segments(…, quality_by_segment=index["segments"])
+  → segment_service.serialize_segment_dto(…, linguistic_quality=per_segment.get(segment.id))
+  → SegmentDto.linguistic_quality {open_findings, critical, major, minor, neutral, max_severity}
+```
+
+Association is by `quality_findings.segment_id` — the grouping key — so a finding can only ever decorate
+the segment it was recorded against; the map is looked up by `segment.id` when the DTO is serialised.
+Deterministic QA stays in `qa_findings` / `has_blocking_qa` / `qa_warning_count` and is never folded into
+`linguistic_quality`.
+
+Two defects were found while tracing that path, and both are fixed here:
+
+1. **The frontend mapper silently dropped the field.** `mapSegmentDto` in `frontend/src/api/client.ts`
+   copied every other property but not `linguistic_quality`, so the badge could never appear in the running
+   application even though the API served the data. It is now mapped (with `max_severity` validated against
+   the closed severity set). A mapper that drops a field is indistinguishable, from the user's side, from a
+   backend that never sends one — which is exactly why the frontend test asserts against a captured API
+   payload rather than a hand-built object.
+2. **`open_findings` counted findings that were no longer open.** The aggregate excluded only `withdrawn`
+   (and superseded evaluations), so a finding a reviewer had marked **resolved**, or an adjudicator had
+   **rejected**, still produced `MQM 1` on the segment — while the click-through panel, which lists the rows,
+   read as settled. The predicate is now `resolution = 'open'` (an allow-list, so a future resolution is not
+   silently treated as outstanding work), and the severity counts use the same predicate, so the badge, its
+   tooltip and the panel cannot disagree.
+
+Settled findings are **not** hidden or deleted: they remain readable in the panel, labelled with their
+resolution and rendered muted/struck-through as evidence, and the empty state distinguishes "no reviewer
+recorded anything" from "everything recorded was settled". The panel's own `quality` block is now answered by
+`segment_quality_summary` — the same predicate, narrowed to the inspected segment — instead of recomputing
+the whole-document index on every click.
+
+Test evidence (all run on this branch):
+
+| Claim | Test |
+| --- | --- |
+| A real finding lands on the correct segment and on no other | `tests/integration/test_phase21_linguistic_quality.py::test_a_real_finding_appears_on_the_correct_editor_segment_only` |
+| Unevaluated segments carry a zeroed signal, not a missing field | `…::test_editor_window_reports_no_findings_without_inventing_any` |
+| Resolved / accepted / rejected / withdrawn stop driving the badge, but stay readable | `…::test_settled_findings_stop_driving_the_editor_badge` |
+| Withdrawn and superseded findings never reach the badge | `…::test_withdrawn_and_superseded_findings_never_reach_the_editor_badge` |
+| Association holds across a 200+ segment window | `…::test_a_large_editor_window_associates_every_finding_with_its_own_segment` |
+| The badge appears on the right row from a real API payload; no badge on clean rows | `src/test/phase21_quality_ui.test.tsx` → "Phase 21 editor integration with the real segment API payload" |
+| Panel distinguishes "nothing recorded" from "everything settled" | same file, `distinguishes 'nothing was recorded' from 'everything was settled'` |
+| One grouped statement per editor window (1,200 segments) | `tests/performance/test_phase21_quality_scale.py::test_1200_segment_document_serves_a_quality_laden_window_in_one_query` |
+| The click-through panel scopes to the segment, not the document | `…::test_click_through_panel_scans_the_segment_not_the_document` |
+| "Open only" is enforced by PostgreSQL 16, on real rows | `tests/postgres/test_postgresql16_linguistic_quality.py::test_pg16_editor_signal_counts_only_open_findings` |
+
 ### 1.7 Analytics and privacy
 
 Aggregation levels: segment, document, project, language pair, translator, reviewer, organisation.
@@ -265,6 +330,26 @@ No Redis/Celery/RabbitMQ/Kafka or any broker; no background loop, no scheduler a
 `provider = none` stays the default); no external AI service or paid service; no SMTP activation; no
 TMU/ANP or production access; no staging infrastructure change; no weakening of existing authorisation,
 audit, delivery or tenant-isolation guarantees; no change to the deterministic QA engine's behaviour.
+
+### 1.10 Deployment reporting — an earlier claim was wrong, and is corrected here
+
+An earlier revision of this ADR said only "deployment impact: none". That wording was read by a reviewer as
+claiming **no deployment of any kind occurred**, which is false, and the claim is corrected rather than
+qualified:
+
+| Environment | What happened | Evidence |
+| --- | --- | --- |
+| **Cloudflare Pages branch preview** | **A preview deployment was created automatically** for commit `224255d` (and earlier commits on the branch). It is a preview of the *frontend only*. | `Cloudflare Pages` check run, conclusion `success`, output "Deploy successful! / Preview URL `https://1814e575.tmu-cat-staging-frontend.pages.dev` / Branch Preview URL `https://arena-c18f8768-vertias-cat-n.tmu-cat-staging-frontend.pages.dev`" |
+| **Vercel preview** | A preview deployment was created for the same commit (`vertiascatnew-git-arena-c18f-902f42-…vercel.app`). Also frontend-only, also not production. | `Vercel` and `Vercel Preview Comments` check runs, both `success` |
+| **Cloudflare Pages production** (`tmu-cat-staging-frontend.pages.dev`) | **Not** deployed by this phase. No production promotion was performed. | No production promotion step was run; only branch-preview deployments are recorded for this commit |
+| **Backend staging** (Render, `vertias-cat-staging-api.onrender.com`) | **Not** deployed. `render.yaml` unchanged; no service was created, restarted or redeployed. | no Render deploy step in this work |
+| **Schedulers / infrastructure** | Nothing activated; no plan, domain, DNS, environment variable or hosting setting was changed. | — |
+
+So the accurate statement is: **automated CI preview deployments of the frontend did occur and are
+acknowledged; no staging backend deploy, no production deploy, no infrastructure or hosting-configuration
+change, and no manual deploy of any kind was performed.** The preview URLs are *not* evidence that this
+phase is live in staging, and they are not the staging backend: the Phase 21 API surface exists only in the
+branch's code until a deliberate deploy is approved.
 
 ---
 
@@ -428,11 +513,16 @@ review-correction cases — so a silently skipped PostgreSQL run fails the CI st
 
 | Suite | File | Result |
 | --- | --- | --- |
-| Domain/unit | `backend/tests/unit/test_phase21_mqm_domain.py` | 31 passed |
-| Integration | `backend/tests/integration/test_phase21_linguistic_quality.py` | 35 passed (24 original + 11 review-correction) |
-| Performance | `backend/tests/performance/test_phase21_quality_scale.py` | 1 passed — exactly **one** `quality_findings` statement per 100-segment editor window of a 1 200-segment document holding 300 findings, inside the budget |
-| PostgreSQL 16 | `backend/tests/postgres/test_postgresql16_linguistic_quality.py` | 7 passed (5 original + 2 review-correction); whole `tests/postgres/` directory 60 passed, 0 skipped |
-| Frontend | `frontend/src/test/phase21_quality_ui.test.tsx` | 22 passed |
+| Domain/unit | `backend/tests/unit/test_phase21_mqm_domain.py` | 33 passed |
+| Integration | `backend/tests/integration/test_phase21_linguistic_quality.py` | 40 passed (24 original + 11 review-correction + 5 editor-integration) |
+| Performance | `backend/tests/performance/test_phase21_quality_scale.py` | 2 passed — exactly **one** `quality_findings` statement per 100-segment editor window of a 1 200-segment document holding 300 findings, and exactly one grouped statement, scoped to the inspected segment, for the click-through panel; both inside the budget |
+| PostgreSQL 16 | `backend/tests/postgres/test_postgresql16_linguistic_quality.py` | 8 passed (5 original + 2 review-correction + 1 editor-signal); whole `tests/postgres/` directory 61 passed, 0 skipped |
+| Frontend | `frontend/src/test/phase21_quality_ui.test.tsx` | 27 passed (22 + 5 editor-integration); whole frontend suite 168 passed, 3 skipped |
+
+Whole-suite results on this head: backend unit + integration + performance + concurrency **1581 passed,
+1 skipped** (the skip is the optional real-Argos engine, unrelated); `scripts/verify_migrations.sh` PASSED
+at head `0035_quality_adjudication_pair`; `scripts/verify_postgres16.sh` PASSED (24 passed, embedded
+PostgreSQL 16.2); `tsc --noEmit` clean; `npm run build` ✓.
 
 ### 5.1 Review corrections (after independent review)
 
@@ -471,6 +561,23 @@ better", the trend series, the "is quality improving?" table that refuses a delt
 and calibration rows whose κ is printed as `not computable — <reason>` rather than as a number. A reviewer
 or translator sees the same console with anonymised participant rows; a client account never reaches it.
 
+### 5.2 Acceptance correction — the editor path traced end to end
+
+A second review asked for the editor integration to be **proved**, not asserted: trace the existing
+`quality_by_segment` path, connect the grouped query to the real editor response, keep the single grouped
+query per window, keep human and machine findings visually distinct, and test a real finding on the correct
+segment (plus empty / resolved / withdrawn / large windows). §1.6.1 records the traced path and the two
+defects it exposed. Both are corrected here:
+
+| # | Defect | Correction | Evidence |
+| --- | --- | --- | --- |
+| 6 | `frontend/src/api/client.ts::mapSegmentDto` copied every other segment field but **not** `linguistic_quality`, so the MQM badge could never render in the running application although the API served the data | The field is mapped (`mapSegmentLinguisticQuality`), numbers coerced and `max_severity` validated against the closed severity set; the human finding stays in its own field, never merged into `qa_findings` | `phase21_quality_ui.test.tsx` → "serves the API payload through the client and badges only the segment that has findings" (asserts against a captured API body, then asserts the badge exists on ordinal 2 only) |
+| 7 | `open_findings` counted `resolved`, `accepted` and `rejected` findings — only `withdrawn` and superseded evaluations were excluded — so a settled finding still produced `MQM 1` while the panel showed it as settled: two claims about one segment | The predicate is `resolution = 'open'` (allow-list, so a future resolution cannot silently count as outstanding); severity counts use the same predicate; the panel's `quality` block comes from `segment_quality_summary` (same predicate, narrowed to the inspected segment) instead of recomputing the whole-document index per click; settled rows stay visible as evidence, rendered muted and labelled "Settled" | `test_settled_findings_stop_driving_the_editor_badge`, `test_withdrawn_and_superseded_findings_never_reach_the_editor_badge`, `test_pg16_editor_signal_counts_only_open_findings`, and the panel tests in `phase21_quality_ui.test.tsx` |
+
+Association is proved by segment *identity*, not by position: the integration tests place findings on
+non-adjacent ordinals and then check every other segment is zero, and the 200+ segment test compares each
+ordinal's badge against the segment ids recorded on the findings.
+
 ## 6. Limitations, stated plainly
 
 1. **Agreement statistics need more than one rater.** With a single reviewer, κ is reported as `null`
@@ -508,3 +615,11 @@ or translator sees the same console with anonymised participant rows; a client a
     A reviewer assigned to one of twenty documents in a project sees a project row covering one document,
     not the project's true quality. The manager view remains the project-wide number; the two are not
     meant to agree, and the payload states which scope produced it.
+13. **The editor badge counts open findings only, so it is a work-queue signal, not a quality verdict.**
+    Clearing the badge means nobody has an outstanding decision on that segment; it does not mean the
+    segment is correct, and it does not mean no one ever complained. Settled findings (resolved, accepted,
+    rejected, withdrawn) and findings from superseded evaluations stay in the click-through panel as
+    evidence, which is why the panel says "no open finding" and deliberately does not say "clean".
+14. **The badge is loaded with the segment window, not streamed.** It is correct as of the request that
+    fetched the window; a finding settled in another browser does not retract a badge until the window is
+    re-fetched. There is no push channel for quality events (deliberately — no broker, no background loop).

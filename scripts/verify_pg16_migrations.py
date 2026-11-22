@@ -67,6 +67,9 @@ DEFAULT_REQUIRED = (
     # Phase 21 review corrections: canonical pair identity, a real merged outcome, document-level scope.
     "test_pg16_adjudication_pair_migration_is_additive_and_fails_closed",
     "test_pg16_analytics_scope_is_document_level_not_project_level",
+    # Phase 21 acceptance correction: the editor badge counts *open* findings only, and the click-through
+    # panel and the badge are derived from the same SQL predicate.
+    "test_pg16_editor_signal_counts_only_open_findings",
 )
 
 

@@ -606,6 +606,17 @@ a:hover {
   color: var(--text-secondary);
 }
 
+/* A settled finding (resolved / accepted / rejected) is evidence, not outstanding work. It is rendered
+   muted and dashed so it can never be misread as something still demanding attention — and it never
+   contributes to the segment badge, which counts open findings only. */
+.mqm-settled {
+  background: transparent;
+  border-style: dashed;
+  border-color: var(--border-strong);
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+
 .mqm-panel {
   display: flex;
   flex-direction: column;
