@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -2487,10 +2487,55 @@ def submit_calibration(
 # ══════════════════════════════════════════════════════════════════════════════
 # CAT editor integration — one grouped query per document window, never per segment
 # ══════════════════════════════════════════════════════════════════════════════
+def open_finding_counts(
+    session: Session,
+    *,
+    organisation_id: str,
+    segment_ids: Sequence[str] | None = None,
+    document_id: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Open human findings per segment, in ONE grouped query, scoped as narrowly as the caller allows.
+
+    Exactly one of ``segment_ids`` (the editor's requested window) or ``document_id`` (a whole-document
+    rollup) supplies the filter. The window form is what the paginated editor uses, so a request for 100
+    segments reads only those 100 segments' findings — the aggregation is bounded by the page, not by the
+    size of the document.
+
+    The predicate is identical in both forms, which is the point: the badge, the panel and any document
+    rollup must agree about what "open" means. Only ``resolution = 'open'`` counts (an allow-list, so a
+    future resolution is not silently treated as outstanding work) and findings belonging to a superseded
+    evaluation are excluded — their rows stay in the database and in the click-through panel as evidence.
+    """
+    if segment_ids is not None and document_id is not None:
+        raise ValueError("pass segment_ids (a window) or document_id (a rollup), not both")
+    if segment_ids is None and document_id is None:
+        raise ValueError("one of segment_ids or document_id is required")
+    if segment_ids is not None and len(segment_ids) == 0:
+        # An empty page has no findings by definition; issuing `IN ()` would be a pointless round-trip
+        # (and is not even valid on every dialect).
+        return {}
+
+    stmt = (
+        select(QualityFinding.segment_id, QualityFinding.severity, func.count(QualityFinding.id))
+        .join(QualityEvaluation, QualityEvaluation.id == QualityFinding.evaluation_id)
+        .where(
+            QualityFinding.organisation_id == organisation_id,
+            QualityFinding.resolution == "open",
+            QualityEvaluation.state != "superseded",
+        )
+        .group_by(QualityFinding.segment_id, QualityFinding.severity)
+    )
+    if segment_ids is not None:
+        stmt = stmt.where(QualityFinding.segment_id.in_([str(sid) for sid in segment_ids]))
+    else:
+        stmt = stmt.where(QualityFinding.document_id == document_id)
+    return _fold_quality_rows(session.execute(stmt).all())
+
+
 def document_quality_index(
     session: Session, *, organisation_id: str, document_id: str
 ) -> dict[str, Any]:
-    """Segment-level human quality signals for the CAT editor, in ONE grouped query per window.
+    """Document-wide quality rollup: per-segment open counts (one grouped query) plus evaluation state.
 
     Two deliberate decisions:
 
@@ -2507,23 +2552,14 @@ def document_quality_index(
       ``qa_warning_count`` / ``qa_findings`` stay exactly as they are, so the editor can render machine
       findings and human findings as visually distinct things. A single blended "quality score" per
       segment would destroy the distinction the phase exists to create.
-    """
-    grouped = session.execute(
-        select(QualityFinding.segment_id, QualityFinding.severity, func.count(QualityFinding.id))
-        .join(QualityEvaluation, QualityEvaluation.id == QualityFinding.evaluation_id)
-        .where(
-            QualityFinding.organisation_id == organisation_id,
-            QualityFinding.document_id == document_id,
-            # "Open" is exactly the resolution state that means "nobody has settled this yet". Listing the
-            # included state rather than excluding one is deliberate: a future resolution added to
-            # ``RESOLUTIONS`` is then *not* silently counted as outstanding work.
-            QualityFinding.resolution == "open",
-            QualityEvaluation.state != "superseded",
-        )
-        .group_by(QualityFinding.segment_id, QualityFinding.severity)
-    ).all()
 
-    per_segment = _fold_quality_rows(grouped)
+    This is the **whole-document** form. The paginated editor does *not* call it: it uses
+    :func:`open_finding_counts` with the ids of the segments it is about to return, so the aggregation is
+    bounded by the page. Use this function when a document-level rollup is genuinely wanted.
+    """
+    per_segment = open_finding_counts(
+        session, organisation_id=organisation_id, document_id=document_id
+    )
 
     evaluations = session.scalars(
         select(QualityEvaluation).where(
@@ -2616,22 +2652,13 @@ def segment_quality_summary(
     """The same "open findings" signal for ONE segment, in one grouped query.
 
     The click-through panel used to call :func:`document_quality_index` and then index into its result, which
-    re-scanned every finding in the document and every evaluation in it to display one segment. This narrows
-    the scan to the segment being inspected and reuses the identical open-only predicate, so the panel's
-    number is guaranteed to equal the badge's number.
+    re-scanned every finding in the document and every evaluation in it to display one segment. This routes
+    through :func:`open_finding_counts` with a one-segment window — the identical predicate the editor
+    window uses — so the panel's number is guaranteed to equal the badge's number.
     """
-    grouped = session.execute(
-        select(QualityFinding.segment_id, QualityFinding.severity, func.count(QualityFinding.id))
-        .join(QualityEvaluation, QualityEvaluation.id == QualityFinding.evaluation_id)
-        .where(
-            QualityFinding.organisation_id == organisation_id,
-            QualityFinding.segment_id == segment_id,
-            QualityFinding.resolution == "open",
-            QualityEvaluation.state != "superseded",
-        )
-        .group_by(QualityFinding.segment_id, QualityFinding.severity)
-    ).all()
-    return _fold_quality_rows(grouped).get(str(segment_id), empty_segment_quality())
+    return open_finding_counts(
+        session, organisation_id=organisation_id, segment_ids=[segment_id]
+    ).get(str(segment_id), empty_segment_quality())
 
 
 def list_segment_findings(
@@ -2714,6 +2741,7 @@ __all__ = [
     "create_scoring_profile_version",
     "document_quality_index",
     "empty_segment_quality",
+    "open_finding_counts",
     "segment_quality_summary",
     "get_evaluation",
     "get_framework",

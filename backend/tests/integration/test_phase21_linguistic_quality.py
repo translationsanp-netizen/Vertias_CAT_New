@@ -53,7 +53,7 @@ from app.main import create_app
 from app.security.auth import hash_password
 from docx import Document as PythonDocx
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session
 
 PASSWORD = "Phase21Quality!2026"
@@ -2335,4 +2335,217 @@ def test_a_large_editor_window_associates_every_finding_with_its_own_segment(
         assert item["linguistic_quality"]["open_findings"] == expected_by_ordinal[item["ordinal"]], (
             item["ordinal"],
             item["linguistic_quality"],
+        )
+
+
+def test_the_quality_query_is_scoped_to_the_requested_window(env: dict[str, Any]) -> None:
+    """The grouped quality query aggregates *this page*, not the whole document.
+
+    The earlier performance test proved there is one ``quality_findings`` statement; that is not the same
+    claim as "it reads only the requested window", and for a large enterprise document the difference is the
+    whole point. Findings are seeded on segments **inside** the requested window and on segments **outside**
+    it, then the SQL the request actually executed is inspected:
+
+    * one grouped statement, filtered by ``segment_id IN (…)`` — not ``document_id = …``;
+    * the ids bound into it are exactly the ids returned in the page;
+    * the badges on the page are correct, and the untouched findings outside the window still exist.
+
+    A page further down the document is then requested: the same bounded query runs, now slicing a different
+    100 segments, which proves the scope follows the requested window rather than the document.
+    """
+    config = _configure(env)
+    project_id, _document_id = _project_and_document(env)
+    upload = env["client"].post(
+        f"/api/v1/projects/{project_id}/documents",
+        headers=env["headers"]("pm"),
+        files={
+            "file": (
+                "windowed.docx",
+                _docx_bytes(
+                    [
+                        f"Clause {index} governs operational requirement {index * 7}."
+                        for index in range(160)
+                    ]
+                ),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert upload.status_code in (200, 201), upload.text
+    document_id = upload.json()["id"]
+    assert upload.json()["progress"]["total_segments"] >= 150
+
+    with Session(env["engine"]) as session:
+        segments = session.execute(
+            select(Segment.id, Segment.ordinal)
+            .where(Segment.document_id == document_id)
+            .order_by(Segment.ordinal.asc())
+        ).all()
+        assert len(segments) >= 150
+        reviewer_id = session.scalar(select(User.id).where(User.email == EMAILS["reviewer"]))
+        project_row = session.get(Project, project_id)
+        assert project_row is not None
+        evaluation = QualityEvaluation(
+            organisation_id=project_row.organisation_id,
+            project_id=project_id,
+            document_id=document_id,
+            reviewer_id=reviewer_id,
+            framework_version_id=config["framework_version_id"],
+            scoring_profile_version_id=config["profile_version_id"],
+            framework_sha256="a" * 64,
+            profile_sha256="b" * 64,
+            evaluation_unit="document",
+            segments_evaluated=len(segments),
+            words_evaluated=len(segments) * 8,
+            state="submitted",
+            counts_json={},
+            outcome="fail",
+            calculation_json={},
+        )
+        session.add(evaluation)
+        session.flush()
+
+        window = segments[:100]
+        outside = segments[100:]
+        assert outside, "the fixture must place findings beyond the first page"
+
+        # Two findings inside the window (one critical, one minor) and two outside it, so a document-wide
+        # aggregation would return different numbers from a window-scoped one.
+        expected_inside: dict[str, int] = {}
+        for index, (segment_id, ordinal) in enumerate(window):
+            if index % 30 != 3:
+                continue
+            severity = "critical" if index < 50 else "minor"
+            session.add(
+                QualityFinding(
+                    organisation_id=project_row.organisation_id,
+                    project_id=project_id,
+                    document_id=document_id,
+                    segment_id=segment_id,
+                    evaluation_id=evaluation.id,
+                    reviewer_id=reviewer_id,
+                    revision_no=0,
+                    segment_ordinal=ordinal,
+                    category="accuracy",
+                    severity=severity,
+                    explanation="Finding inside the requested window.",
+                    evidence_source_text="Clause.",
+                    evidence_target_text="",
+                    resolution="open",
+                )
+            )
+            expected_inside[segment_id] = 1
+        outside_count = 0
+        expected_outside: dict[str, int] = {}
+        for index, (segment_id, ordinal) in enumerate(outside):
+            if index % 7 != 0:
+                continue
+            session.add(
+                QualityFinding(
+                    organisation_id=project_row.organisation_id,
+                    project_id=project_id,
+                    document_id=document_id,
+                    segment_id=segment_id,
+                    evaluation_id=evaluation.id,
+                    reviewer_id=reviewer_id,
+                    revision_no=0,
+                    segment_ordinal=ordinal,
+                    category="accuracy",
+                    severity="major",
+                    explanation="Finding outside the requested window.",
+                    evidence_source_text="Clause.",
+                    evidence_target_text="",
+                    resolution="open",
+                )
+            )
+            outside_count += 1
+            expected_outside[segment_id] = 1
+        session.commit()
+        assert expected_inside, "expected findings inside the first page"
+        assert outside_count > 0
+
+    # ── Request page 1 (offset 0, limit 100) and inspect the SQL that ran ──────────────────────────────
+    statements: list[tuple[str, object]] = []
+
+    def _record(_conn, _cursor, statement, parameters, _context, _executemany):  # type: ignore[no-untyped-def]
+        if "quality_findings" in statement:
+            statements.append((statement, parameters))
+
+    event.listen(env["engine"], "before_cursor_execute", _record)
+    try:
+        page = env["client"].get(
+            f"/api/v1/documents/{document_id}/segments",
+            headers=env["headers"]("pm"),
+            params={"offset": 0, "limit": 100},
+        )
+    finally:
+        event.remove(env["engine"], "before_cursor_execute", _record)
+
+    assert page.status_code == 200, page.text
+    items = page.json()["items"]
+    assert len(items) == 100
+
+    assert len(statements) == 1, [row[0] for row in statements]
+    statement, parameters = statements[0]
+    assert "quality_findings.segment_id IN " in statement, statement
+    assert "quality_findings.document_id" not in statement, (
+        "the editor window must not aggregate the whole document: " + statement
+    )
+    page_ids = [item["id"] for item in items]
+    if isinstance(parameters, (list, tuple)):
+        bound = {str(value) for value in parameters[-len(page_ids):]}
+    else:  # pragma: no cover - PostgreSQL names the expansion parameters
+        bound = {
+            str(item)
+            for key, value in parameters.items()  # type: ignore[union-attr]
+            if "segment_id" in str(key)
+            for item in (value if isinstance(value, (list, tuple)) else [value])
+        }
+    assert bound == set(page_ids), f"{len(bound)} ids bound for a {len(page_ids)}-segment page"
+
+    # Badge counts are still correct, and no segment outside the window leaks into the page.
+    for item in items:
+        assert item["linguistic_quality"]["open_findings"] == expected_inside.get(item["id"], 0)
+    assert sum(item["linguistic_quality"]["open_findings"] for item in items) == len(expected_inside)
+    outside_ids = {segment_id for segment_id, _ordinal in outside}
+    assert not outside_ids & set(page_ids)
+
+    # ── Request a later page: the scope follows the window ─────────────────────────────────────────────
+    statements.clear()
+    event.listen(env["engine"], "before_cursor_execute", _record)
+    try:
+        later = env["client"].get(
+            f"/api/v1/documents/{document_id}/segments",
+            headers=env["headers"]("pm"),
+            params={"offset": 100, "limit": 100},
+        )
+    finally:
+        event.remove(env["engine"], "before_cursor_execute", _record)
+    assert later.status_code == 200, later.text
+    later_items = later.json()["items"]
+    assert later_items
+    assert len(statements) == 1, [row[0] for row in statements]
+    later_statement, later_parameters = statements[0]
+    assert "quality_findings.segment_id IN " in later_statement
+    assert "quality_findings.document_id" not in later_statement
+    later_ids = [item["id"] for item in later_items]
+    assert not set(later_ids) & set(page_ids), "the two pages must not overlap"
+    if isinstance(later_parameters, (list, tuple)):
+        later_bound = {str(value) for value in later_parameters[-len(later_ids):]}
+        assert later_bound == set(later_ids)
+    # The second page is where the outside findings live, so they are aggregated there — and only there.
+    assert sum(
+        item["linguistic_quality"]["open_findings"] for item in later_items
+    ) == sum(expected_outside.get(segment_id, 0) for segment_id in later_ids)
+    assert any(item["linguistic_quality"]["open_findings"] for item in later_items)
+
+    # Nothing was consumed or mutated by reading a page: the findings are all still there.
+    with Session(env["engine"]) as session:
+        assert (
+            session.scalar(
+                select(func.count(QualityFinding.id)).where(
+                    QualityFinding.document_id == document_id
+                )
+            )
+            == len(expected_inside) + outside_count
         )

@@ -826,13 +826,16 @@ def create_app(
         actor: ActorContext = Depends(get_actor),
     ) -> dict[str, Any]:
         doc_info = get_document_details(session, document_id, actor)
-        # Phase 21 — one grouped query for the whole document window; the editor never issues a per-segment
-        # quality query, so a 1,200-segment document costs the same as a 12-segment one.
-        quality_index = quality_service.document_quality_index(
-            session,
-            organisation_id=actor.organisation_id,
-            document_id=doc_info["id"],
-        )
+        # Phase 21 — the human-quality signal is aggregated for *the requested window only*: one grouped
+        # query whose filter is `segment_id IN (this page)`, not one per segment and not the whole document.
+        # A 1,000-segment document therefore costs the same as a 100-segment one for a 100-segment page.
+        def _window_quality(segment_ids: list[str]) -> dict[str, Any]:
+            return quality_service.open_finding_counts(
+                session,
+                organisation_id=actor.organisation_id,
+                segment_ids=segment_ids,
+            )
+
         return query_document_segments(
             session,
             document_id=doc_info["id"],
@@ -848,7 +851,7 @@ def create_app(
             tracked_change_status=tracked_change_status,
             offset=offset,
             limit=limit,
-            quality_by_segment=quality_index["segments"],
+            quality_loader=_window_quality,
         )
 
     @app.get("/api/v1/documents/{document_id}/analysis")

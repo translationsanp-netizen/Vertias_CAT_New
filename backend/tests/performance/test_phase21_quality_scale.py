@@ -76,6 +76,29 @@ def _login(client: TestClient, email: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {res.json()['access_token']}"}
 
 
+def _bound_segment_ids(parameters: object, expected_count: int) -> set[str]:
+    """The segment ids bound into the ``IN (…)`` expansion of a recorded statement.
+
+    SQLAlchemy delivers a positional tuple on SQLite (the ``IN`` list is expanded and appended in order) and
+    a dict of ``segment_id_1..n`` on PostgreSQL, so both forms are read rather than one being assumed. The
+    organisation id is UUID-shaped too, which is why the positional form takes only the trailing expansion
+    parameters instead of filtering by shape.
+    """
+    if expected_count <= 0:
+        return set()
+    if isinstance(parameters, dict):
+        values: list[object] = [
+            value for key, value in parameters.items() if "segment_id" in str(key)
+        ]
+        flat = [
+            str(item) for value in values for item in (value if isinstance(value, (list, tuple)) else [value])
+        ]
+        return set(flat)
+    if isinstance(parameters, (list, tuple)):
+        return {str(item) for item in parameters[-expected_count:]}
+    return set()
+
+
 def test_1200_segment_document_serves_a_quality_laden_window_in_one_query(tmp_path: Path) -> None:
     app = create_app(_settings(tmp_path))
     with TestClient(app) as client:
@@ -195,9 +218,11 @@ def test_1200_segment_document_serves_a_quality_laden_window_in_one_query(tmp_pa
 
         # Count the statements the window request executes against quality_findings.
         statements: list[str] = []
+        bound_parameters: list[object] = []
 
-        def _record(_conn, _cursor, statement, _parameters, _context, _executemany):  # type: ignore[no-untyped-def]
+        def _record(_conn, _cursor, statement, parameters, _context, _executemany):  # type: ignore[no-untyped-def]
             statements.append(statement)
+            bound_parameters.append(parameters)
 
         event.listen(engine, "before_cursor_execute", _record)
         try:
@@ -214,12 +239,30 @@ def test_1200_segment_document_serves_a_quality_laden_window_in_one_query(tmp_pa
         assert len(items) == 100
         assert elapsed < SEGMENT_BUDGET_SECONDS, f"Window took {elapsed:.2f}s"
 
-        quality_statements = [
-            statement for statement in statements if "quality_findings" in statement
+        quality_pairs = [
+            (statement, parameters)
+            for statement, parameters in zip(statements, bound_parameters, strict=True)
+            if "quality_findings" in statement
         ]
-        assert len(quality_statements) == 1, (
+        assert len(quality_pairs) == 1, (
             "The editor window must aggregate linguistic quality in one statement, not per segment. "
-            f"Executed {len(quality_statements)} quality_findings statement(s)."
+            f"Executed {len(quality_pairs)} quality_findings statement(s)."
+        )
+        quality_statement, quality_parameters = quality_pairs[0]
+
+        # ── Window scope, asserted on the SQL that actually ran ────────────────────────────────────────
+        # The aggregation must be bounded by the page: `segment_id IN (this window)`, never
+        # `document_id = …` (which would aggregate every finding in the document on every page request).
+        assert "quality_findings.segment_id IN " in quality_statement, quality_statement
+        assert "quality_findings.document_id" not in quality_statement, (
+            "the editor window must not aggregate the whole document: " + quality_statement
+        )
+        # …and the ids bound into it are exactly this page's segments, not a superset.
+        window_ids = {item["id"] for item in items}
+        bound_ids = _bound_segment_ids(quality_parameters, len(window_ids))
+        assert bound_ids, "expected the window's segment ids to be bound into the query"
+        assert bound_ids == window_ids, (
+            f"query is scoped to {len(bound_ids)} ids but the page returned {len(window_ids)}"
         )
 
         # The window really carries the signal, so the budget above measured something.
@@ -229,6 +272,7 @@ def test_1200_segment_document_serves_a_quality_laden_window_in_one_query(tmp_pa
         assert all("has_blocking_qa" in item and "qa_findings" in item for item in items)
 
         with Session(engine) as session:
+            # 300 findings exist in the document; only the ones on this page may be aggregated.
             assert (
                 session.scalar(
                     select(func.count(QualityFinding.id)).where(
@@ -237,6 +281,49 @@ def test_1200_segment_document_serves_a_quality_laden_window_in_one_query(tmp_pa
                 )
                 == 300
             )
+            inside_window = session.scalar(
+                select(func.count(QualityFinding.id)).where(
+                    QualityFinding.segment_id.in_(sorted(window_ids))
+                )
+            )
+            assert inside_window == 100, inside_window
+            assert sum(item["linguistic_quality"]["open_findings"] for item in items) == 100
+
+            # Findings on segments outside this page exist and are untouched: they are what a whole-document
+            # aggregation would have read on every page request.
+            outside_window = session.scalar(
+                select(func.count(QualityFinding.id)).where(
+                    QualityFinding.document_id == document_id,
+                    QualityFinding.segment_id.not_in(sorted(window_ids)),
+                )
+            )
+            assert outside_window == 200, outside_window
+
+        # A page with no findings at all still issues its (bounded) quality statement and reports zeros,
+        # rather than falling back to a document-wide read.
+        statements.clear()
+        bound_parameters.clear()
+        event.listen(engine, "before_cursor_execute", _record)
+        try:
+            quiet = client.get(
+                f"/api/v1/documents/{document_id}/segments?offset=600&limit=50", headers=pm
+            )
+        finally:
+            event.remove(engine, "before_cursor_execute", _record)
+        assert quiet.status_code == 200, quiet.text
+        assert all(
+            item["linguistic_quality"]["open_findings"] == 0 for item in quiet.json()["items"]
+        )
+        quiet_pairs = [
+            (statement, parameters)
+            for statement, parameters in zip(statements, bound_parameters, strict=True)
+            if "quality_findings" in statement
+        ]
+        assert len(quiet_pairs) == 1, [pair[0] for pair in quiet_pairs]
+        quiet_statement, quiet_parameters = quiet_pairs[0]
+        assert "quality_findings.segment_id IN " in quiet_statement, quiet_statement
+        quiet_window = [item["id"] for item in quiet.json()["items"]]
+        assert _bound_segment_ids(quiet_parameters, len(quiet_window)) == set(quiet_window)
 
 
 def test_click_through_panel_scans_the_segment_not_the_document(tmp_path: Path) -> None:
@@ -346,11 +433,11 @@ def test_click_through_panel_scans_the_segment_not_the_document(tmp_path: Path) 
             inspected = targets[7][0]
 
         statements: list[str] = []
-        parameters: list[object] = []
+        parameters_all: list[object] = []
 
         def _record(_conn, _cursor, statement, params, _context, _executemany):  # type: ignore[no-untyped-def]
             statements.append(statement)
-            parameters.append(params)
+            parameters_all.append(params)
 
         started = time.perf_counter()
         event.listen(engine, "before_cursor_execute", _record)
@@ -382,7 +469,14 @@ def test_click_through_panel_scans_the_segment_not_the_document(tmp_path: Path) 
             f"Executed {len(aggregates)} grouped quality_findings statement(s)."
         )
         padded = f" {aggregates[0]} "
-        assert "quality_findings.segment_id = " in padded, aggregates[0]
+        # The panel and the editor window share one predicate; the panel just binds a one-id window.
+        assert "quality_findings.segment_id IN " in padded, aggregates[0]
+        panel_params = [
+            parameters
+            for statement, parameters in zip(statements, parameters_all, strict=True)
+            if "quality_findings" in statement and "GROUP BY" in statement
+        ]
+        assert panel_params and panel_params[0][-1] == inspected, panel_params
         # And nothing in the request re-ran the whole-document rollup.
         assert not any(
             "quality_findings.document_id = " in statement

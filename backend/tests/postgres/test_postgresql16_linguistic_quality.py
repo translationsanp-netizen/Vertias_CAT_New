@@ -1322,6 +1322,134 @@ def test_pg16_editor_signal_counts_only_open_findings(
         engine.dispose()
 
 
+def test_pg16_window_scope_aggregates_only_the_requested_segments(
+    pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The editor window's bounded query, proved against a real server with rows on both sides of it.
+
+    SQLite would accept either shape, so the point of running this here is that ``segment_id IN (…)`` is a
+    real index-backed predicate on PostgreSQL 16 and that a finding on a segment *outside* the window is
+    invisible to a window query while still being visible to the whole-document rollup. That difference is
+    the entire claim: the page's cost is bounded by the page, not by the document.
+    """
+    from app.services.quality_service import (
+        document_quality_index,
+        empty_segment_quality,
+        open_finding_counts,
+        segment_quality_summary,
+    )
+
+    pg_url = _create_database(pg16_admin_url, "p21_window")
+    cfg = _alembic_cfg(pg_url, monkeypatch)
+    command.upgrade(cfg, "head")
+    engine = create_engine(pg_url, future=True)
+    try:
+        with Session(engine) as session:
+            from app.db.models import DocumentNode, Segment
+
+            reviewer = _seed_member(session, "window@pg16.local")
+            framework_version, profile_version = _seed_framework_and_profile(session, key_suffix="-win")
+            project, document, first_segment = _seed_document(session, project_tag="window")
+            # Extend the document so there are segments outside the window to place findings on.
+            node = session.get(DocumentNode, first_segment.node_id)
+            assert node is not None
+            segments = [first_segment]
+            for index in range(2, 13):
+                segment = Segment(
+                    organisation_id=ORG_ID,
+                    project_id=project.id,
+                    document_id=document.id,
+                    node_id=node.id,
+                    natural_key=f"k{index}",
+                    ordinal=index,
+                    ordinal_in_node=index,
+                    source_text=f"Clause {index} governs requirement {index}.",
+                    source_plain=f"Clause {index} governs requirement {index}.",
+                    source_norm=f"clause {index} governs requirement {index}.",
+                    current_target_text="",
+                    current_target_plain="",
+                    status="translated",
+                    word_count=5,
+                    char_count=40,
+                    source_hash=f"{index:064d}",
+                    context_hash=f"{index + 100:064d}",
+                )
+                session.add(segment)
+                segments.append(segment)
+            session.flush()
+
+            evaluation = _evaluation(
+                session,
+                project=project,
+                document=document,
+                reviewer_id=reviewer.id,
+                framework_version=framework_version,
+                profile_version=profile_version,
+            )
+            evaluation.state = "submitted"
+            session.flush()
+
+            # Findings inside the window (segments 1-3) and outside it (segments 8-12).
+            window_segments = segments[:3]
+            outside_segments = segments[7:]
+            assert outside_segments
+            for segment, severity in zip(window_segments, ("critical", "major", "minor"), strict=True):
+                _finding(
+                    session, eval_row=evaluation, segment=segment, reviewer_id=reviewer.id, severity=severity
+                )
+            for segment in outside_segments:
+                _finding(
+                    session, eval_row=evaluation, segment=segment, reviewer_id=reviewer.id, severity="major"
+                )
+            session.commit()
+
+            window_ids = [segment.id for segment in window_segments]
+
+            # 1. The window query returns only the window's findings.
+            windowed = open_finding_counts(
+                session, organisation_id=ORG_ID, segment_ids=window_ids
+            )
+            assert set(windowed) == set(window_ids), windowed
+            assert sum(entry["open_findings"] for entry in windowed.values()) == 3
+            # 2. The same rows outside the window are invisible to it…
+            for segment in outside_segments:
+                assert segment.id not in windowed
+            # 3. …but still present, and visible to a whole-document rollup.
+            rollup = document_quality_index(
+                session, organisation_id=ORG_ID, document_id=document.id
+            )["segments"]
+            assert sum(entry["open_findings"] for entry in rollup.values()) == 3 + len(outside_segments)
+            assert all(rollup.get(segment.id, empty_segment_quality())["open_findings"] == 1 for segment in outside_segments)
+
+            # 4. A page whose window excludes everything returns nothing rather than the document's findings.
+            quiet = open_finding_counts(
+                session, organisation_id=ORG_ID, segment_ids=[segments[4].id]
+            )
+            assert quiet == {}
+            assert (
+                segment_quality_summary(session, organisation_id=ORG_ID, segment_id=segments[4].id)
+                == empty_segment_quality()
+            )
+            # 5. The panel's single-id window equals the badge's multi-id window for the same segment.
+            for segment in window_segments:
+                assert segment_quality_summary(
+                    session, organisation_id=ORG_ID, segment_id=segment.id
+                ) == windowed[segment.id]
+            # 6. An empty window is a no-op, not an unbounded query.
+            assert open_finding_counts(session, organisation_id=ORG_ID, segment_ids=[]) == {}
+            # 7. Tenant isolation still holds within a window: another organisation's ids match nothing.
+            assert (
+                open_finding_counts(
+                    session,
+                    organisation_id="00000000-0000-4000-8000-0000000000ff",
+                    segment_ids=window_ids,
+                )
+                == {}
+            )
+    finally:
+        engine.dispose()
+
+
 def test_pg16_analytics_scope_is_document_level_not_project_level(
     pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
