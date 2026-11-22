@@ -15,6 +15,7 @@ import {
   ReportsView,
   SettingsView,
 } from "./components/GovernanceAndAdminViews";
+import { ReportingWorkspaceView } from "./components/ReportingWorkspaceView";
 import {
   TermbaseManagementView,
   TmManagementView,
@@ -278,7 +279,17 @@ const ProtectedWorkspaceShell: React.FC = () => {
       </RequireAuth>
     );
   } else if (pathname === "/reports") {
-    breadcrumbs = [{ label: "Governance", to: "/reports" }, { label: "Reports" }];
+    breadcrumbs = [
+      { label: "Governance", to: "/reports" },
+      { label: "Enterprise reporting" },
+    ];
+    content = (
+      <RequireAuth allowedRoles={["admin", "pm"]}>
+        <ReportingWorkspaceView />
+      </RequireAuth>
+    );
+  } else if (pathname === "/reports/summary") {
+    breadcrumbs = [{ label: "Governance", to: "/reports" }, { label: "Operational reports" }];
     content = (
       <RequireAuth allowedRoles={["admin", "pm"]}>
         <ReportsView />

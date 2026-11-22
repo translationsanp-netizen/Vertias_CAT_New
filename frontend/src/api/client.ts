@@ -38,6 +38,12 @@ import {
   NotificationDeliveryOperationRow,
   NotificationDeliveryOperationsResponse,
   NotificationDeliveryTopologyResponse,
+  ReportDrillDownResponse,
+  ReportPayload,
+  ReportQueryParams,
+  ReportingCatalogueResponse,
+  ReportSnapshotDto,
+  ReportSnapshotListResponse,
   NotificationItem,
   NotificationPreferencesResponse,
   NotificationPreferencesUpdatePayload,
@@ -383,6 +389,30 @@ export function resolveDownloadFilename(
   }
 
   return resolved;
+}
+
+/**
+ * Build a report query string once, so every reporting call omits empty filters identically (an empty
+ * `project_id=` would be rejected by the API rather than ignored).
+ */
+function reportQueryString(
+  query: ReportQueryParams & { kind?: string } = {},
+  format?: "csv" | "pdf"
+): string {
+  const params = new URLSearchParams();
+  if (query.kind) params.set("kind", query.kind);
+  if (format) params.set("format", format);
+  if (query.projectId) params.set("project_id", query.projectId);
+  if (query.windowPreset) params.set("window_preset", query.windowPreset);
+  if (query.startDate) params.set("start_date", query.startDate);
+  if (query.endDate) params.set("end_date", query.endDate);
+  if (query.timezone) params.set("timezone", query.timezone);
+  if (query.bucket) params.set("bucket", query.bucket);
+  if (query.sections && query.sections.length > 0) {
+    for (const section of query.sections) params.append("sections", section);
+  }
+  const text = params.toString();
+  return text ? `?${text}` : "";
 }
 
 export async function fetchAuthenticatedBlob(path: string): Promise<Blob> {
@@ -2310,6 +2340,82 @@ export const api = {
 
   getReportsSummary: () => requestJson<ReportsSummaryResponse>("/api/v1/reports/summary"),
 
+  /* Phase 22 — enterprise reporting & business intelligence */
+  getReportingCatalogue: () => requestJson<ReportingCatalogueResponse>("/api/v1/reports/catalogue"),
+
+  getExecutiveReport: (query: ReportQueryParams = {}) =>
+    requestJson<ReportPayload>(`/api/v1/reports/executive${reportQueryString(query)}`),
+
+  getProjectReport: (query: ReportQueryParams = {}) =>
+    requestJson<ReportPayload>(`/api/v1/reports/project${reportQueryString(query)}`),
+
+  getQualityReport: (query: ReportQueryParams = {}) =>
+    requestJson<ReportPayload>(`/api/v1/reports/quality${reportQueryString(query)}`),
+
+  getClientDeliveryReport: (query: ReportQueryParams = {}) =>
+    requestJson<ReportPayload>(`/api/v1/reports/client-delivery${reportQueryString(query)}`),
+
+  getReportDrillDown: (
+    section: string,
+    kind: string,
+    query: ReportQueryParams & { offset?: number; limit?: number } = {}
+  ) => {
+    const params = reportQueryString({ ...query, kind } as ReportQueryParams & { kind: string });
+    return requestJson<ReportDrillDownResponse>(
+      `/api/v1/reports/drill-down/${encodeURIComponent(section)}${params}`
+    );
+  },
+
+  createReportSnapshot: (body: {
+    report_kind: string;
+    title?: string;
+    note?: string;
+    window_preset?: string | null;
+    start_date?: string | null;
+    end_date?: string | null;
+    timezone?: string | null;
+    project_id?: string | null;
+    sections?: string[];
+    bucket?: string;
+  }) =>
+    requestJson<ReportSnapshotDto>("/api/v1/reports/snapshots", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  listReportSnapshots: (query: { kind?: string; project_id?: string; limit?: number } = {}) => {
+    const params = new URLSearchParams();
+    if (query.kind) params.set("report_kind", query.kind);
+    if (query.project_id) params.set("project_id", query.project_id);
+    if (query.limit) params.set("limit", String(query.limit));
+    const suffix = params.toString() ? `?${params.toString()}` : "";
+    return requestJson<ReportSnapshotListResponse>(`/api/v1/reports/snapshots${suffix}`);
+  },
+
+  getReportSnapshot: (snapshotId: string) =>
+    requestJson<ReportSnapshotDto>(`/api/v1/reports/snapshots/${encodeURIComponent(snapshotId)}`),
+
+  revokeReportSnapshot: (snapshotId: string, reason: string) =>
+    requestJson<ReportSnapshotDto>(
+      `/api/v1/reports/snapshots/${encodeURIComponent(snapshotId)}/revoke`,
+      { method: "POST", body: JSON.stringify({ reason }) }
+    ),
+
+  downloadReportExport: (
+    kind: string,
+    format: "csv" | "pdf",
+    query: ReportQueryParams = {},
+    snapshotId?: string
+  ) => {
+    const path = snapshotId
+      ? `/api/v1/reports/snapshots/${encodeURIComponent(snapshotId)}/export?format=${format}`
+      : `/api/v1/reports/export${reportQueryString({ ...query, kind } as ReportQueryParams & { kind: string }, format)}`;
+    return downloadAuthenticatedFile(path, {
+      fallbackFilename: `${kind}_report.${format}`,
+      expectedExtension: `.${format}`,
+    });
+  },
+
   adminListUsers: () => requestJson<{ items: UserProfile[] }>("/api/v1/admin/users"),
 
   adminCreateUser: (payload: {
@@ -2594,6 +2700,25 @@ export const api = {
 
   getClientHandoverDelivery: (packageId: string) =>
     requestJson<ClientHandoverPackageDto>(`/api/v1/handover/deliveries/${packageId}`),
+
+  /**
+   * The client-visible delivery report. It lives under the handover prefix because that is the only prefix
+   * the client portal boundary permits — the `/api/v1/reports/*` surface is refused to a client account,
+   * and the backend re-checks the same rule regardless of which URL is used.
+   */
+  getClientHandoverReport: (query: ReportQueryParams = {}) =>
+    requestJson<ReportPayload>(
+      `/api/v1/handover/reports/client-delivery${reportQueryString(query)}`
+    ),
+
+  downloadClientHandoverReport: (format: "csv" | "pdf", query: ReportQueryParams = {}) =>
+    downloadAuthenticatedFile(
+      `/api/v1/handover/reports/client-delivery/export${reportQueryString(query, format)}`,
+      {
+        fallbackFilename: `delivery_report.${format}`,
+        expectedExtension: `.${format}`,
+      }
+    ),
 
   /** Read-only, sanitized verification evidence for one authorized delivery package. */
   getClientHandoverDeliveryEvidence: (packageId: string) =>

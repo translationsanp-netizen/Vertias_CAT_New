@@ -23,6 +23,7 @@ from app.api.mt_routes import build_mt_router
 from app.api.notification_routes import build_notification_router
 from app.api.operations_routes import build_operations_router
 from app.api.quality_routes import build_quality_router
+from app.api.reporting_routes import build_client_reporting_router, build_reporting_router
 from app.api.sla_routes import build_sla_router
 from app.api.workflow_routes import build_workflow_router
 from app.api.schemas import (
@@ -1745,6 +1746,23 @@ def create_app(
     # the deterministic QA gate (`qa_findings`) is untouched and still blocks export on its own terms.
     app.include_router(
         build_quality_router(
+            get_db=get_db,
+            get_actor=get_actor,
+        )
+    )
+
+    # Phase 22 — enterprise reporting, business intelligence and client reporting. Read-only aggregation:
+    # no scheduler, no worker, and the only write is a deliberate, audited snapshot or export.
+    app.include_router(
+        build_reporting_router(
+            get_db=get_db,
+            get_actor=get_actor,
+        )
+    )
+    # The client-safe delivery report lives under the handover prefix the portal boundary already permits,
+    # so a client account can reach it without widening that boundary.
+    app.include_router(
+        build_client_reporting_router(
             get_db=get_db,
             get_actor=get_actor,
         )

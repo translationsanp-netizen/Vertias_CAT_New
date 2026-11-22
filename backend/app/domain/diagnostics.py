@@ -143,6 +143,14 @@ class DiagnosticErrorCode(StrEnum):
     QUALITY_ADJUDICATION_INVALID = "QUALITY_ADJUDICATION_INVALID"
     QUALITY_SEPARATION_OF_DUTIES = "QUALITY_SEPARATION_OF_DUTIES"
     QUALITY_CLIENT_VISIBILITY_DISABLED = "QUALITY_CLIENT_VISIBILITY_DISABLED"
+    # Phase 22 — enterprise reporting, business intelligence and client reporting.
+    # Each code names a distinct remediation: "the request is malformed", "the period is not expressible",
+    # "this snapshot is no longer current", "this snapshot cannot be served because its bytes changed".
+    REPORT_INVALID_REQUEST = "REPORT_INVALID_REQUEST"
+    REPORT_WINDOW_INVALID = "REPORT_WINDOW_INVALID"
+    REPORT_SNAPSHOT_REVOKED = "REPORT_SNAPSHOT_REVOKED"
+    REPORT_SNAPSHOT_INTEGRITY_FAILED = "REPORT_SNAPSHOT_INTEGRITY_FAILED"
+    REPORT_REASON_REQUIRED = "REPORT_REASON_REQUIRED"
     # Phase 20 — managed operations scheduling and run governance
     OPERATIONS_SCHEDULE_INVALID = "OPERATIONS_SCHEDULE_INVALID"
     OPERATIONS_EXECUTION_RETRY_REFUSED = "OPERATIONS_EXECUTION_RETRY_REFUSED"

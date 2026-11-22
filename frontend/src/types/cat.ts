@@ -3507,3 +3507,117 @@ export interface QualityCalibrationExerciseDto {
   created_at: string | null;
   submissions: QualityCalibrationSubmissionDto[];
 }
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   PHASE 22 — ENTERPRISE REPORTING & BUSINESS INTELLIGENCE
+   The shapes below mirror the payloads `app/services/reporting_service.py`
+   actually returns. Everything except the snapshot fields is read-only output.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/** One calendar period, already resolved to half-open UTC instants by the backend. */
+export interface ReportWindowDto {
+  preset: string;
+  timezone: string;
+  start: string;
+  end: string;
+  start_date?: string;
+  end_date?: string;
+  days?: number;
+  interval: string;
+}
+
+export interface ReportSectionCatalogueEntry {
+  name: string;
+  label: string;
+}
+
+export interface ReportKindCatalogueEntry {
+  kind: string;
+  label: string;
+  sections: ReportSectionCatalogueEntry[];
+  drill_down_sections: string[];
+}
+
+export interface ReportingCatalogueResponse {
+  role: string;
+  report_kinds: ReportKindCatalogueEntry[];
+  window_presets: string[];
+  export_formats: string[];
+  default_timezone: string;
+  max_window_days: number;
+  identities_visible: boolean;
+  time_window_contract: string;
+}
+
+export interface ReportGeneratedByDto {
+  user_id?: string | null;
+  role: string;
+}
+
+/** A report payload. Section bodies are typed as loose records on purpose: the catalogue is the
+ *  authority on which sections exist, and every figure carries a `metric_definitions` entry. */
+export interface ReportPayload {
+  report_kind: string;
+  report_label: string;
+  generated_at: string;
+  generated_by: ReportGeneratedByDto;
+  scope: string;
+  project_id: string | null;
+  window: ReportWindowDto;
+  sections_included: string[];
+  sections_available_for_kind: string[];
+  sections: Record<string, Record<string, unknown>>;
+  metric_definitions: Record<string, string>;
+  content_sha256: string;
+}
+
+export interface ReportSnapshotDto {
+  id: string;
+  organisation_id: string;
+  project_id: string | null;
+  report_kind: string;
+  title: string;
+  note: string;
+  status: "final" | "revoked";
+  sections: string[];
+  window: ReportWindowDto;
+  content_sha256: string;
+  generated_at: string;
+  generated_by: ReportGeneratedByDto;
+  generated_by_id?: string | null;
+  generated_by_role?: string;
+  revoked_at: string | null;
+  revoked_reason: string;
+  /** Present only on a single-snapshot read; verified against `content_sha256` server-side. */
+  integrity?: "verified" | "mismatch";
+  payload?: ReportPayload;
+}
+
+export interface ReportSnapshotListResponse {
+  items: ReportSnapshotDto[];
+  total: number;
+  offset: number;
+  limit: number;
+}
+
+export interface ReportDrillDownResponse {
+  report_kind: string;
+  section: string;
+  items: Array<Record<string, unknown>>;
+  total: number;
+  offset: number;
+  limit: number;
+  scope?: string;
+  identities_visible?: boolean;
+  window: ReportWindowDto;
+}
+
+export interface ReportQueryParams {
+  projectId?: string | null;
+  windowPreset?: string | null;
+  startDate?: string | null;
+  endDate?: string | null;
+  timezone?: string | null;
+  sections?: string[];
+  bucket?: string;
+}
