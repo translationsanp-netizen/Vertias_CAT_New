@@ -2494,9 +2494,15 @@ def document_quality_index(
 
     Two deliberate decisions:
 
-    * **Superseded and withdrawn findings are excluded from the editor indicator.** They remain in the
-      database as evidence of what was judged, but an indicator is a "what needs attention now" signal;
-      re-surfacing a defect that an adjudicator explicitly did not uphold would be misleading.
+    * **Only *open* findings are an editor indicator.** ``open_findings`` is the count of findings still
+      needing attention, so a finding that was resolved, accepted, rejected or withdrawn is excluded along
+      with those belonging to a superseded evaluation. This is a correction: the first implementation
+      filtered only ``withdrawn``, which meant a finding a reviewer had already marked **resolved** (or an
+      adjudicator had **rejected**) still drove the segment badge, and the panel said "no open finding"
+      while the badge said "MQM 1" — two different claims about the same segment. Those rows all remain in
+      the database and in the click-through panel as evidence of what was judged; they are simply not
+      outstanding work. ``severities`` therefore also counts only open findings, so the badge, its tooltip
+      and the panel can never disagree.
     * **The deterministic QA signal is not merged into this structure.** ``has_blocking_qa`` /
       ``qa_warning_count`` / ``qa_findings`` stay exactly as they are, so the editor can render machine
       findings and human findings as visually distinct things. A single blended "quality score" per
@@ -2508,35 +2514,16 @@ def document_quality_index(
         .where(
             QualityFinding.organisation_id == organisation_id,
             QualityFinding.document_id == document_id,
-            QualityFinding.resolution.not_in(("withdrawn",)),
+            # "Open" is exactly the resolution state that means "nobody has settled this yet". Listing the
+            # included state rather than excluding one is deliberate: a future resolution added to
+            # ``RESOLUTIONS`` is then *not* silently counted as outstanding work.
+            QualityFinding.resolution == "open",
             QualityEvaluation.state != "superseded",
         )
         .group_by(QualityFinding.segment_id, QualityFinding.severity)
     ).all()
 
-    per_segment: dict[str, dict[str, Any]] = {}
-    for segment_id, severity, count in grouped:
-        entry = per_segment.setdefault(
-            str(segment_id),
-            {
-                "open_findings": 0,
-                "critical": 0,
-                "major": 0,
-                "minor": 0,
-                "neutral": 0,
-                "max_severity": None,
-            },
-        )
-        severity_key = str(severity)
-        entry[severity_key] = entry.get(severity_key, 0) + int(count)
-        entry["open_findings"] += int(count)
-        current = entry["max_severity"]
-        # Worst wins: lower rank == more severe. `.get` keeps a future severity addition from crashing here
-        # rather than simply ranking it last.
-        if current is None or framework_def.SEVERITY_RANK.get(
-            severity_key, 99
-        ) < framework_def.SEVERITY_RANK.get(current, 99):
-            entry["max_severity"] = severity_key
+    per_segment = _fold_quality_rows(grouped)
 
     evaluations = session.scalars(
         select(QualityEvaluation).where(
@@ -2582,8 +2569,37 @@ def document_quality_index(
     }
 
 
+def _fold_quality_rows(
+    rows: Iterable[tuple[str, str, int]],
+) -> dict[str, dict[str, Any]]:
+    """Fold ``(segment_id, severity, count)`` rows from the grouped query into per-segment summaries.
+
+    Shared by the document window and the single-segment panel so the two can never disagree about what
+    "open" means or about how the worst severity is picked.
+    """
+    per_segment: dict[str, dict[str, Any]] = {}
+    for segment_id, severity, count in rows:
+        entry = per_segment.setdefault(str(segment_id), empty_segment_quality())
+        severity_key = str(severity)
+        entry[severity_key] = entry.get(severity_key, 0) + int(count)
+        entry["open_findings"] += int(count)
+        current = entry["max_severity"]
+        # Worst wins: lower rank == more severe. `.get` keeps a future severity addition from crashing here
+        # rather than simply ranking it last.
+        if current is None or framework_def.SEVERITY_RANK.get(
+            severity_key, 99
+        ) < framework_def.SEVERITY_RANK.get(current, 99):
+            entry["max_severity"] = severity_key
+    return per_segment
+
+
 def empty_segment_quality() -> dict[str, Any]:
-    """The zero-signal shape a segment carries when nothing has been evaluated."""
+    """The zero-signal shape a segment carries when nothing has been evaluated (**or nothing open**).
+
+    "Zero open findings" is not "zero defects": a segment can carry resolved or rejected findings that were
+    removed from this count on purpose. Callers that need to say so must present the settled rows as evidence
+    rather than letting the zero read as a clean bill of health.
+    """
     return {
         "open_findings": 0,
         "critical": 0,
@@ -2592,6 +2608,30 @@ def empty_segment_quality() -> dict[str, Any]:
         "neutral": 0,
         "max_severity": None,
     }
+
+
+def segment_quality_summary(
+    session: Session, *, organisation_id: str, segment_id: str
+) -> dict[str, Any]:
+    """The same "open findings" signal for ONE segment, in one grouped query.
+
+    The click-through panel used to call :func:`document_quality_index` and then index into its result, which
+    re-scanned every finding in the document and every evaluation in it to display one segment. This narrows
+    the scan to the segment being inspected and reuses the identical open-only predicate, so the panel's
+    number is guaranteed to equal the badge's number.
+    """
+    grouped = session.execute(
+        select(QualityFinding.segment_id, QualityFinding.severity, func.count(QualityFinding.id))
+        .join(QualityEvaluation, QualityEvaluation.id == QualityFinding.evaluation_id)
+        .where(
+            QualityFinding.organisation_id == organisation_id,
+            QualityFinding.segment_id == segment_id,
+            QualityFinding.resolution == "open",
+            QualityEvaluation.state != "superseded",
+        )
+        .group_by(QualityFinding.segment_id, QualityFinding.severity)
+    ).all()
+    return _fold_quality_rows(grouped).get(str(segment_id), empty_segment_quality())
 
 
 def list_segment_findings(
@@ -2654,9 +2694,11 @@ def list_segment_findings(
         "revision_no": segment.current_revision_no,
         "items": active,
         "evidence": evidence,
-        "quality": document_quality_index(
-            session, organisation_id=actor.organisation_id, document_id=segment.document_id
-        )["segments"].get(segment.id, empty_segment_quality()),
+        # Narrowed to this segment: the panel must show the same number as the badge it was opened from,
+        # without re-aggregating the whole document on every click.
+        "quality": segment_quality_summary(
+            session, organisation_id=actor.organisation_id, segment_id=segment.id
+        ),
     }
 
 
@@ -2672,6 +2714,7 @@ __all__ = [
     "create_scoring_profile_version",
     "document_quality_index",
     "empty_segment_quality",
+    "segment_quality_summary",
     "get_evaluation",
     "get_framework",
     "list_adjudications",

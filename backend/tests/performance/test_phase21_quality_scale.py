@@ -237,3 +237,163 @@ def test_1200_segment_document_serves_a_quality_laden_window_in_one_query(tmp_pa
                 )
                 == 300
             )
+
+
+def test_click_through_panel_scans_the_segment_not_the_document(tmp_path: Path) -> None:
+    """Opening the panel for one segment must not re-aggregate the whole document.
+
+    The first implementation built the panel's ``quality`` block by calling the document-wide index and then
+    indexing into it, so a single click rescanned 300 findings and every evaluation in the document. This
+    asserts the narrowed query (a) still issues exactly one ``quality_findings`` statement, (b) filters on the
+    segment id rather than the document id, and (c) returns the same number the badge showed.
+    """
+    app = create_app(_settings(tmp_path))
+    with TestClient(app) as client:
+        pm = _login(client, "pm@tmu.local")
+        project = client.post(
+            "/api/v1/projects",
+            headers=pm,
+            json={"name": "Panel Scale", "source_locale": "en-US", "target_locale": "fa-AF"},
+        )
+        assert project.status_code in (200, 201), project.text
+        project_id = project.json()["id"]
+        upload = client.post(
+            f"/api/v1/projects/{project_id}/documents",
+            headers=pm,
+            files={
+                "file": (
+                    "panel.docx",
+                    _docx_bytes(300),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        assert upload.status_code == 201, upload.text
+        document_id = upload.json()["id"]
+
+        framework = client.post(
+            "/api/v1/quality/frameworks",
+            headers=pm,
+            json={"framework_key": f"panel-{uuid.uuid4().hex[:6]}", "name": "Panel MQM"},
+        ).json()
+        framework_version = client.post(
+            f"/api/v1/quality/frameworks/{framework['id']}/versions", headers=pm, json={}
+        ).json()
+        profile = client.post(
+            "/api/v1/quality/scoring-profiles",
+            headers=pm,
+            json={"profile_key": f"panel-prof-{uuid.uuid4().hex[:6]}", "name": "Panel profile"},
+        ).json()
+        profile_version = client.post(
+            f"/api/v1/quality/scoring-profiles/{profile['id']}/versions",
+            headers=pm,
+            params={"framework_version_id": framework_version["id"]},
+            json={},
+        ).json()
+
+        engine = app.state.db_manager.engine
+        with Session(engine) as session:
+            organisation_id = session.scalar(
+                select(QualityFramework.organisation_id).where(QualityFramework.id == framework["id"])
+            )
+            reviewer_id = session.scalar(select(User.id).where(User.email == "reviewer@tmu.local"))
+            evaluation = QualityEvaluation(
+                organisation_id=organisation_id,
+                project_id=project_id,
+                document_id=document_id,
+                reviewer_id=reviewer_id,
+                framework_version_id=framework_version["id"],
+                scoring_profile_version_id=profile_version["id"],
+                framework_sha256=framework_version["definition_sha256"],
+                profile_sha256=profile_version["definition_sha256"],
+                evaluation_unit="document",
+                segments_evaluated=600,
+                words_evaluated=6_000,
+                state="submitted",
+                counts_json={},
+                outcome="fail",
+                calculation_json={},
+            )
+            session.add(evaluation)
+            session.flush()
+            targets = session.execute(
+                select(Segment.id, Segment.ordinal, Segment.current_revision_no)
+                .where(Segment.document_id == document_id)
+                .order_by(Segment.ordinal.asc())
+                .limit(250)
+            ).all()
+            assert len(targets) >= 200
+            for segment_id, ordinal, revision_no in targets:
+                session.add(
+                    QualityFinding(
+                        organisation_id=organisation_id,
+                        project_id=project_id,
+                        document_id=document_id,
+                        segment_id=segment_id,
+                        evaluation_id=evaluation.id,
+                        reviewer_id=reviewer_id,
+                        revision_no=revision_no,
+                        segment_ordinal=ordinal,
+                        category="accuracy",
+                        severity="major",
+                        explanation="Terminology is inconsistent with the approved glossary.",
+                        evidence_source_text="calibration",
+                        evidence_target_text="تنظیم",
+                        resolution="open",
+                    )
+                )
+            session.commit()
+            inspected = targets[7][0]
+
+        statements: list[str] = []
+        parameters: list[object] = []
+
+        def _record(_conn, _cursor, statement, params, _context, _executemany):  # type: ignore[no-untyped-def]
+            statements.append(statement)
+            parameters.append(params)
+
+        started = time.perf_counter()
+        event.listen(engine, "before_cursor_execute", _record)
+        try:
+            panel = client.get(f"/api/v1/quality/segments/{inspected}/findings", headers=pm)
+        finally:
+            event.remove(engine, "before_cursor_execute", _record)
+        elapsed = time.perf_counter() - started
+
+        assert panel.status_code == 200, panel.text
+        body = panel.json()
+        assert body["segment_id"] == inspected
+        # The panel and the badge are derived from the same predicate, so they cannot disagree.
+        assert body["quality"]["open_findings"] == 1
+        assert body["quality"]["max_severity"] == "major"
+        assert len(body["items"]) == 1
+        assert elapsed < SEGMENT_BUDGET_SECONDS, f"Panel took {elapsed:.2f}s"
+
+        # The panel legitimately reads the segment's own finding rows (that is its purpose), so the
+        # contract to defend is the *aggregation*: exactly one grouped statement, scoped to the segment,
+        # rather than a document-wide rollup recomputed on every click.
+        aggregates = [
+            statement
+            for statement in statements
+            if "quality_findings" in statement and "GROUP BY quality_findings.segment_id" in statement
+        ]
+        assert len(aggregates) == 1, (
+            "The single-segment panel must aggregate in one statement. "
+            f"Executed {len(aggregates)} grouped quality_findings statement(s)."
+        )
+        padded = f" {aggregates[0]} "
+        assert "quality_findings.segment_id = " in padded, aggregates[0]
+        # And nothing in the request re-ran the whole-document rollup.
+        assert not any(
+            "quality_findings.document_id = " in statement
+            and "GROUP BY quality_findings.segment_id" in statement
+            for statement in statements
+        ), "the panel must not recompute the document-wide quality index"
+
+        # Compare against the badge the user clicked from: identical numbers, same segment.
+        window = client.get(
+            f"/api/v1/documents/{document_id}/segments?limit=300", headers=pm
+        ).json()["items"]
+        badge = {item["id"]: item["linguistic_quality"] for item in window}
+        assert badge[inspected] == body["quality"]
+        assert sum(value["open_findings"] for value in badge.values()) == len(targets)

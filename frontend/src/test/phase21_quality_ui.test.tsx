@@ -777,3 +777,190 @@ describe("Phase 21 linguistic quality console", () => {
     );
   });
 });
+
+/* ── Editor integration: a real API payload lands on the right row ─────────── */
+
+describe("Phase 21 editor integration with the real segment API payload", () => {
+  /**
+   * These tests do not hand a component a convenient object. They capture the exact JSON body
+   * `GET /api/v1/documents/{id}/segments` returns (the shape asserted by the backend integration tests,
+   * including the zeroed object on every unevaluated segment) and feed it through `api.querySegments`, so
+   * the association the user sees — badge on *this* row, nothing on the others — is proved end to end at
+   * the browser boundary.
+   */
+  const apiPayload = {
+    document_id: "doc-1",
+    total_in_document: 4,
+    total_matching: 4,
+    matched_count: 4,
+    status_counts: { translated: 4 },
+    pending_tracked_changes_total: 0,
+    tracked_changes_total: 0,
+    offset: 0,
+    limit: 1500,
+    items: [
+      makeSegment({ id: "seg-1", ordinal: 1 }),
+      // The one segment a reviewer actually recorded a finding against.
+      makeSegment({
+        id: "seg-2",
+        ordinal: 2,
+        has_blocking_qa: true,
+        linguistic_quality: {
+          open_findings: 2,
+          critical: 1,
+          major: 1,
+          minor: 0,
+          neutral: 0,
+          max_severity: "critical",
+        },
+      }),
+      // A segment whose only findings were settled (resolved/accepted/rejected): evidence, not work.
+      makeSegment({ id: "seg-3", ordinal: 3 }),
+      // A segment with ordinary deterministic warnings and no human finding at all.
+      makeSegment({ id: "seg-4", ordinal: 4, qa_warning_count: 3 }),
+    ],
+  };
+
+  function renderFromApiPayload(items: SegmentDto[] = apiPayload.items) {
+    const onInspect = vi.fn();
+    render(
+      <SegmentGrid
+        segments={items}
+        activeSegmentId={null}
+        draftText=""
+        saveState="saved"
+        sourceLocale="en-US"
+        targetLocale="fa-AF"
+        sourceRtl={false}
+        targetRtl={true}
+        currentRole="reviewer"
+        onSelectSegment={vi.fn()}
+        onChangeDraft={vi.fn()}
+        onInsertAtCursor={vi.fn()}
+        onConfirmAndNext={vi.fn()}
+        onSaveDraft={vi.fn()}
+        onCopySourceToTarget={vi.fn()}
+        onInsertMissingTags={vi.fn()}
+        onReviewerAction={vi.fn()}
+        onInspectQualityFindings={onInspect}
+        textareaRef={{ current: null }}
+      />
+    );
+    return onInspect;
+  }
+
+  it("serves the API payload through the client and badges only the segment that has findings", async () => {
+    requestedUrls.length = 0;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      requestedUrls.push(String(input));
+      return jsonResponse(apiPayload);
+    }) as unknown as typeof fetch;
+
+    const response = await apiClient.api.querySegments("doc-1", { limit: 1500 });
+    expect(requestedUrls[0]).toContain("/api/v1/documents/doc-1/segments");
+    // The client preserves the server's per-segment quality object untouched.
+    expect(response.items[1].linguistic_quality?.open_findings).toBe(2);
+
+    cleanup();
+    renderFromApiPayload(response.items);
+
+    // Exactly one MQM badge exists, and it is on ordinal 2.
+    expect(screen.getByTestId("seg-mqm-badge-2")).toHaveTextContent("MQM 2");
+    expect(screen.getByTestId("seg-mqm-badge-2").className).toContain("mqm-critical");
+    for (const ordinal of [1, 3, 4]) {
+      expect(screen.queryByTestId(`seg-mqm-badge-${ordinal}`)).not.toBeInTheDocument();
+    }
+
+    // The machine signal on the same row is a different element with a different class family.
+    const mqm = screen.getByTestId("seg-mqm-badge-2");
+    expect(mqm.className).not.toContain("badge-danger");
+    expect(mqm.className).not.toContain("badge-warning");
+    expect(screen.getByText("QA Error").className).toContain("badge-danger");
+    // The unrelated warning-only row keeps its own machine badge and gains no human one.
+    expect(screen.getByText("3 warn").className).toContain("badge-warning");
+    expect(screen.queryByTestId("seg-mqm-badge-4")).not.toBeInTheDocument();
+
+    // The tooltip counts the same numbers the server sent, per severity.
+    expect(mqm.title).toBe("Human MQM findings — 1 critical, 1 major. Click to open the finding panel.");
+  });
+
+  it("opens the panel for the segment the badge belongs to, not the row above it", async () => {
+    const user = userEvent.setup();
+    const onInspect = renderFromApiPayload();
+    await user.click(screen.getByTestId("seg-mqm-badge-2"));
+    expect(onInspect).toHaveBeenCalledTimes(1);
+    expect(onInspect.mock.calls[0][0].id).toBe("seg-2");
+    expect(onInspect.mock.calls[0][0].ordinal).toBe(2);
+  });
+
+  it("renders no badge at all when the API returns only zeroed quality objects", () => {
+    renderFromApiPayload(
+      apiPayload.items.map((item) => ({
+        ...item,
+        linguistic_quality: {
+          open_findings: 0,
+          critical: 0,
+          major: 0,
+          minor: 0,
+          neutral: 0,
+          max_severity: null,
+        },
+      }))
+    );
+    for (const ordinal of [1, 2, 3, 4]) {
+      expect(screen.queryByTestId(`seg-mqm-badge-${ordinal}`)).not.toBeInTheDocument();
+    }
+    expect(screen.getByText("QA Error")).toBeInTheDocument();
+    expect(screen.getByText("3 warn")).toBeInTheDocument();
+  });
+
+  it("labels a settled finding as settled and never as outstanding in the panel", () => {
+    const settled: QualitySegmentFindingsResponse = {
+      ...segmentFindings,
+      items: [{ ...segmentFindings.items[0], resolution: "resolved" }],
+      quality: {
+        ...segmentFindings.quality,
+        segments: {
+          "seg-1": { open_findings: 0, critical: 0, major: 0, minor: 0, neutral: 0, max_severity: null },
+        },
+      },
+    };
+    render(<SegmentQualityFindingsPanel segmentId="seg-1" findings={settled} />);
+    const badge = screen.getByTestId("segment-quality-resolution-finding-1");
+    expect(badge).toHaveTextContent("resolved");
+    expect(badge.className).toContain("mqm-settled");
+    expect(badge.title).toMatch(/Settled/);
+    // The row is still shown: a resolved finding is evidence, so it is not hidden.
+    expect(screen.getByTestId("segment-quality-finding-finding-1")).toBeInTheDocument();
+  });
+
+  it("distinguishes 'nothing was recorded' from 'everything was settled'", () => {
+    const neverRecorded: QualitySegmentFindingsResponse = {
+      ...segmentFindings,
+      items: [],
+      evidence: [],
+    };
+    render(<SegmentQualityFindingsPanel segmentId="seg-1" findings={neverRecorded} />);
+    expect(screen.getByText(/No open human finding on this segment\. That means no reviewer recorded one/)).toBeInTheDocument();
+    cleanup();
+
+    const allSettled: QualitySegmentFindingsResponse = {
+      ...segmentFindings,
+      segment_id: "seg-1",
+      items: [],
+      evidence: [
+        {
+          ...segmentFindings.items[0],
+          id: "evidence-1",
+          evaluation_state: "superseded",
+        },
+      ],
+    };
+    render(<SegmentQualityFindingsPanel segmentId="seg-1" findings={allSettled} />);
+    expect(
+      screen.getByText(/1 finding\(s\) were recorded and are retained below as evidence/)
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/That means no reviewer recorded one/)).not.toBeInTheDocument();
+    expect(screen.getByTestId("segment-quality-evidence")).toBeInTheDocument();
+  });
+});

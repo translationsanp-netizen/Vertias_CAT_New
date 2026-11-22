@@ -2023,3 +2023,316 @@ def test_a_merge_is_refused_when_the_two_evaluations_used_different_policies(
     # Upholding one side is still legitimate: it does not combine anything.
     allowed = _adjudicate(env, a=first_submitted["id"], b=second_submitted["id"], decision="uphold_a")
     assert allowed.status_code == 201, allowed.text
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Editor integration: the real segment API carries the real finding
+# ══════════════════════════════════════════════════════════════════════════════
+def test_a_real_finding_appears_on_the_correct_editor_segment_only(env: dict[str, Any]) -> None:
+    """The editor window is the actual data path, not a service unit.
+
+    A finding recorded through the HTTP API on segment N must appear on segment N's ``linguistic_quality``
+    in ``GET /api/v1/documents/{id}/segments`` and on no other segment. Association is by
+    ``quality_findings.segment_id`` — the grouped query keys its result by that column, so a wrong join or a
+    positional mix-up would show up here as a badge on the wrong row.
+    """
+    config = _configure(env)
+    _project_id, document_id = _project_and_document(env)
+    segments = _segments(env, document_id)
+    assert len(segments) >= 3
+    evaluation = _start(env, document_id, config)
+    marker = segments[1]
+    added = _add_finding(env, evaluation, marker["id"], severity="major")
+    assert added.status_code == 201, added.text
+
+    window = env["client"].get(
+        f"/api/v1/documents/{document_id}/segments", headers=env["headers"]("reviewer")
+    )
+    assert window.status_code == 200, window.text
+    items = {item["id"]: item for item in window.json()["items"]}
+
+    assert items[marker["id"]]["linguistic_quality"]["open_findings"] == 1
+    assert items[marker["id"]]["linguistic_quality"]["major"] == 1
+    assert items[marker["id"]]["linguistic_quality"]["critical"] == 0
+    assert items[marker["id"]]["linguistic_quality"]["max_severity"] == "major"
+    for other in segments:
+        if other["id"] == marker["id"]:
+            continue
+        quality = items[other["id"]]["linguistic_quality"]
+        assert quality["open_findings"] == 0, (other["ordinal"], quality)
+        assert quality["max_severity"] is None
+
+    # The click-through panel agrees with the badge, and points at the same segment.
+    panel = env["client"].get(
+        f"{BASE}/segments/{marker['id']}/findings", headers=env["headers"]("reviewer")
+    ).json()
+    assert panel["segment_id"] == marker["id"]
+    assert panel["quality"]["open_findings"] == 1
+    assert [row["id"] for row in panel["items"]] == [added.json()["finding"]["id"]]
+
+    # Two findings from two evaluations on the *same* segment aggregate into one badge with the worst
+    # severity, rather than replacing each other.
+    second = _start(env, document_id, config, actor="admin")
+    _add_finding(env, second, marker["id"], severity="critical", actor="admin")
+    refreshed = {
+        item["id"]: item
+        for item in env["client"]
+        .get(f"/api/v1/documents/{document_id}/segments", headers=env["headers"]("reviewer"))
+        .json()["items"]
+    }
+    quality = refreshed[marker["id"]]["linguistic_quality"]
+    assert quality["open_findings"] == 2
+    assert (quality["major"], quality["critical"]) == (1, 1)
+    assert quality["max_severity"] == "critical"
+
+
+def test_editor_window_reports_no_findings_without_inventing_any(env: dict[str, Any]) -> None:
+    """An unevaluated document serves a zeroed signal, never a missing field and never a fake badge."""
+    _project_id, document_id = _project_and_document(env)
+    window = env["client"].get(
+        f"/api/v1/documents/{document_id}/segments", headers=env["headers"]("pm")
+    )
+    assert window.status_code == 200, window.text
+    payload = window.json()
+    assert payload["items"], "the fixture document must contain segments"
+    for item in payload["items"]:
+        assert "linguistic_quality" in item
+        assert item["linguistic_quality"] == {
+            "open_findings": 0,
+            "critical": 0,
+            "major": 0,
+            "minor": 0,
+            "neutral": 0,
+            "max_severity": None,
+        }
+        # Deterministic QA is still its own, unchanged signal.
+        assert item["has_blocking_qa"] is False
+        assert item["qa_warning_count"] == 0
+        assert item["qa_findings"] == []
+
+
+def test_settled_findings_stop_driving_the_editor_badge(env: dict[str, Any]) -> None:
+    """Resolved, accepted and rejected findings are evidence, not outstanding work.
+
+    This is a correction found while completing the editor data path: the badge filtered only ``withdrawn``,
+    so a finding a reviewer had already marked **resolved** (or that an adjudicator had **rejected**) still
+    produced ``MQM 1``. The badge, its severity counts and the panel now all report *open* findings only,
+    while the settled rows remain readable through the click-through panel.
+    """
+    config = _configure(env)
+    _project_id, document_id = _project_and_document(env)
+    segments = _segments(env, document_id)
+    evaluation = _start(env, document_id, config)
+    version = evaluation["version"]
+    made: dict[str, str] = {}
+    for index, severity in enumerate(("critical", "major", "minor")):
+        added = env["client"].post(
+            f"{BASE}/evaluations/{evaluation['id']}/findings",
+            headers=env["headers"]("reviewer"),
+            json={
+                "segment_id": segments[index]["id"],
+                "category": "accuracy",
+                "severity": severity,
+                "explanation": "The qualification is omitted in the target.",
+                "expected_version": version,
+            },
+        )
+        assert added.status_code == 201, added.text
+        version = added.json()["evaluation"]["version"]
+        made[severity] = added.json()["finding"]["id"]
+
+    def quality_by_ordinal() -> dict[int, dict[str, Any]]:
+        window = env["client"].get(
+            f"/api/v1/documents/{document_id}/segments", headers=env["headers"]("reviewer")
+        )
+        assert window.status_code == 200, window.text
+        return {item["ordinal"]: item["linguistic_quality"] for item in window.json()["items"]}
+
+    open_state = quality_by_ordinal()
+    assert [open_state[segments[i]["ordinal"]]["open_findings"] for i in range(3)] == [1, 1, 1]
+
+    # Settle each one differently: resolved (fixed), accepted (agreed, then fixed) and withdrawn (retracted).
+    for severity, resolution, note in (
+        ("critical", "resolved", "Fixed in revision two, verified."),
+        ("major", "accepted", "Agreed; the translator will correct it."),
+        ("minor", "withdrawn", "The reviewer retracted this one."),
+    ):
+        res = env["client"].post(
+            f"{BASE}/evaluations/{evaluation['id']}/findings/{made[severity]}/resolve",
+            headers=env["headers"]("reviewer"),
+            json={
+                "expected_version": version,
+                "resolution": resolution,
+                "resolution_note": note,
+            },
+        )
+        assert res.status_code == 200, res.text
+        version = res.json()["evaluation"]["version"]
+
+    settled = quality_by_ordinal()
+    for index in range(3):
+        assert settled[segments[index]["ordinal"]]["open_findings"] == 0, settled[
+            segments[index]["ordinal"]
+        ]
+        assert settled[segments[index]["ordinal"]]["max_severity"] is None
+
+    # The settings are still evidence, not deleted: the panel still lists them, labelled by resolution.
+    for severity, resolution in (
+        ("critical", "resolved"),
+        ("major", "accepted"),
+        ("minor", "withdrawn"),
+    ):
+        segment_id = segments[("critical", "major", "minor").index(severity)]["id"]
+        panel = env["client"].get(
+            f"{BASE}/segments/{segment_id}/findings",
+            headers=env["headers"]("reviewer"),
+            params={"include_resolved": True},
+        ).json()
+        assert [row["resolution"] for row in panel["items"]] == [resolution]
+        # …while the badge the editor renders from the same response stays at zero.
+        assert panel["quality"]["open_findings"] == 0
+
+    # A rejected finding is settled too: an adjudicator saying "not a defect" must clear the badge.
+    reopened = _add_finding(
+        env, evaluation, segments[0]["id"], severity="neutral", expected_version=version
+    )
+    assert reopened.status_code == 201, reopened.text
+    version = reopened.json()["evaluation"]["version"]
+    rejected = env["client"].post(
+        f"{BASE}/evaluations/{evaluation['id']}/findings/{reopened.json()['finding']['id']}/resolve",
+        headers=env["headers"]("reviewer"),
+        json={
+            "expected_version": version,
+            "resolution": "rejected",
+            "resolution_note": "This is style, not an accuracy defect.",
+        },
+    )
+    assert rejected.status_code == 200, rejected.text
+    assert quality_by_ordinal()[segments[0]["ordinal"]]["open_findings"] == 0
+
+
+def test_withdrawn_and_superseded_findings_never_reach_the_editor_badge(env: dict[str, Any]) -> None:
+    """The badge is a "needs attention now" signal, so settled evidence must not resurface."""
+    config = _configure(env)
+    document_id, first, second = _two_submitted_evaluations(env, config)
+    decided = _adjudicate(env, a=first["id"], b=second["id"], decision="uphold_b")
+    assert decided.status_code == 201, decided.text
+
+    window = env["client"].get(
+        f"/api/v1/documents/{document_id}/segments", headers=env["headers"]("pm")
+    ).json()
+    segments = _segments(env, document_id)
+    quality = window["items"][0]["linguistic_quality"]
+    # The upheld critical finding is the only outstanding signal; the superseded minor one is evidence.
+    assert quality == {
+        "open_findings": 1,
+        "critical": 1,
+        "major": 0,
+        "minor": 0,
+        "neutral": 0,
+        "max_severity": "critical",
+    }
+    assert all(
+        item["linguistic_quality"]["open_findings"] == 0 for item in window["items"][1:]
+    ), "no other segment may inherit a finding"
+    assert segments  # the document itself is unchanged
+
+
+def test_a_large_editor_window_associates_every_finding_with_its_own_segment(
+    env: dict[str, Any],
+) -> None:
+    """Association must hold at scale, not just for three segments.
+
+    Seeds findings on a periodic subset of a real 400+ segment document and checks every segment's badge
+    against the segment ids recorded on the findings — a positional or off-by-one association bug shows up
+    immediately at this size, and the response is still served in one window.
+    """
+    config = _configure(env)
+    project_id, _document_id = _project_and_document(env)
+    upload = env["client"].post(
+        f"/api/v1/projects/{project_id}/documents",
+        headers=env["headers"]("pm"),
+        files={
+            "file": (
+                "large.docx",
+                _docx_bytes([f"Clause {index} governs operational requirement {index * 7}." for index in range(220)]),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert upload.status_code in (200, 201), upload.text
+    document_id = upload.json()["id"]
+    assert upload.json()["progress"]["total_segments"] >= 200
+
+    with Session(env["engine"]) as session:
+        segments = session.execute(
+            select(Segment.id, Segment.ordinal)
+            .where(Segment.document_id == document_id)
+            .order_by(Segment.ordinal.asc())
+        ).all()
+        assert len(segments) >= 200
+        reviewer_id = session.scalar(select(User.id).where(User.email == EMAILS["reviewer"]))
+        framework_version_id = config["framework_version_id"]
+        profile_version_id = config["profile_version_id"]
+        project_row = session.get(Project, project_id)
+        assert project_row is not None
+        evaluation = QualityEvaluation(
+            organisation_id=project_row.organisation_id,
+            project_id=project_id,
+            document_id=document_id,
+            reviewer_id=reviewer_id,
+            framework_version_id=framework_version_id,
+            scoring_profile_version_id=profile_version_id,
+            framework_sha256="a" * 64,
+            profile_sha256="b" * 64,
+            evaluation_unit="document",
+            segments_evaluated=len(segments),
+            words_evaluated=len(segments) * 8,
+            state="submitted",
+            counts_json={},
+            outcome="fail",
+            calculation_json={},
+        )
+        session.add(evaluation)
+        session.flush()
+        expected: dict[str, int] = {}
+        for index, (segment_id, ordinal) in enumerate(segments):
+            if index % 25 != 0:
+                continue  # every 25th segment carries findings, everything else must stay clean
+            for severity in (("critical", "minor") if index % 50 == 0 else ("major",)):
+                session.add(
+                    QualityFinding(
+                        organisation_id=project_row.organisation_id,
+                        project_id=project_id,
+                        document_id=document_id,
+                        segment_id=segment_id,
+                        evaluation_id=evaluation.id,
+                        reviewer_id=reviewer_id,
+                        revision_no=0,
+                        segment_ordinal=ordinal,
+                        category="accuracy",
+                        severity=severity,
+                        explanation="Recorded for the large-window association check.",
+                        evidence_source_text="Clause.",
+                        evidence_target_text="",
+                        resolution="open",
+                    )
+                )
+                expected[segment_id] = expected.get(segment_id, 0) + 1
+        session.commit()
+        expected_by_ordinal = {ordinal: expected.get(segment_id, 0) for segment_id, ordinal in segments}
+        assert sum(expected_by_ordinal.values()) >= 8
+
+    window = env["client"].get(
+        f"/api/v1/documents/{document_id}/segments",
+        headers=env["headers"]("pm"),
+        params={"limit": 2000},
+    )
+    assert window.status_code == 200, window.text
+    items = window.json()["items"]
+    assert len(items) == len(expected_by_ordinal)
+    for item in items:
+        assert item["linguistic_quality"]["open_findings"] == expected_by_ordinal[item["ordinal"]], (
+            item["ordinal"],
+            item["linguistic_quality"],
+        )
