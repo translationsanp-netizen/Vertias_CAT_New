@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 import re
-from typing import Any
+from typing import Any, Callable
 import uuid
 
 from sqlalchemy import and_, func, or_, select, text
@@ -258,7 +258,16 @@ def query_document_segments(
     offset: int = 0,
     limit: int = 500,
     quality_by_segment: dict[str, dict[str, Any]] | None = None,
+    quality_loader: Callable[[list[str]], dict[str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
+    """One page of segments, with the human-quality signal attached to exactly the rows returned.
+
+    ``quality_loader`` receives the ids of the rows in this page and returns their summaries. It is called
+    with the window *after* the page is read, so the caller's grouped quality query is bounded by the page
+    rather than by the document: a 100-segment request aggregates at most those 100 segments' findings,
+    however large the document is. ``quality_by_segment`` remains as the pre-computed form for callers that
+    already hold the numbers (it is also what the loader result is merged into).
+    """
     # 1. Document-wide status breakdown & total count (1 grouped query)
     status_counts_raw = session.execute(
         select(Segment.status, func.count(Segment.id))
@@ -418,6 +427,14 @@ def query_document_segments(
         ).all():
             origins_by_seg_id[str(sid)] = str(orig)
 
+    # Phase 21 — the human-quality signal is loaded for *this page's* segment ids only, in one grouped
+    # query, after the page has been read. Nothing outside the returned window is aggregated.
+    window_quality = dict(quality_by_segment or {})
+    if quality_loader is not None:
+        window_ids = [str(seg.id) for seg, _, _, _ in rows]
+        if window_ids:
+            window_quality.update(quality_loader(window_ids))
+
     items = [
         serialize_segment_dto(
             seg,
@@ -429,7 +446,7 @@ def query_document_segments(
             last_origin=origins_by_seg_id.get(seg.id, ""),
             tracked_changes=tcs_by_seg_id.get(seg.id, []),
             locator_json=loc_json,
-            linguistic_quality=(quality_by_segment or {}).get(seg.id),
+            linguistic_quality=window_quality.get(seg.id),
         )
         for seg, crumb, skind, loc_json in rows
     ]

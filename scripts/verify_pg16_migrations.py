@@ -70,6 +70,8 @@ DEFAULT_REQUIRED = (
     # Phase 21 acceptance correction: the editor badge counts *open* findings only, and the click-through
     # panel and the badge are derived from the same SQL predicate.
     "test_pg16_editor_signal_counts_only_open_findings",
+    # Phase 21 P2 correction: the editor window aggregates only the requested segment ids.
+    "test_pg16_window_scope_aggregates_only_the_requested_segments",
 )
 
 

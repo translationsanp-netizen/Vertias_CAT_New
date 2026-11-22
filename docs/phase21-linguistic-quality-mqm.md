@@ -8,9 +8,10 @@ merge provenance; **no new table**; downgrade fails closed while a merged outcom
 **Review corrections:** §1.5.1 (a real `merged` outcome), §1.7 (document-level analytics scope, revision
 author attribution, assignment-checked client summary) and §5.1 (what changed after review and how it was
 verified).
-**Acceptance correction (editor integration):** §1.6.1 traces the exact `quality_by_segment` data path and
-records the two defects it exposed — the frontend mapper dropped the field, and `open_findings` counted
-settled findings — both fixed, with the test matrix in §1.6.1 and the summary in §5.2.
+**Acceptance correction (editor integration):** §1.6.1 traces the exact editor data path and records the
+three defects it exposed — the frontend mapper dropped the field, `open_findings` counted settled findings,
+and the grouped query was not bounded by the requested window — all fixed, with the test matrix in §1.6.1 and
+the summary in §5.2.
 **Deployment state (stated precisely, see §1.10):** this phase was **not** deployed to staging or
 production, and no hosting configuration, `render.yaml`, scheduler or infrastructure was changed. It does
 **not** follow that "no deployment of any kind occurred": pushing the branch caused CI to build **automated
@@ -206,31 +207,49 @@ Exported helpers (`linguisticQualityBadgeText`, `linguisticQualityBadgeClass`, `
 badge class never reuses the filled `badge-danger` / `badge-warning` machine classes.
 
 Performance: the segment query gains **one** grouped aggregate over `quality_findings` joined to
-evaluations for the current document — not a per-segment query — and the DTO gains a small
-`linguistic_quality` object. The large-document performance test asserts the added cost is bounded.
+evaluations, **scoped to the requested window** (`segment_id IN (this page)`) — not a per-segment query, and
+not a whole-document rollup either. The DTO gains a small `linguistic_quality` object. Both the
+large-document performance test and the PostgreSQL 16 suite assert that the aggregation is bounded by the
+page rather than by the document.
 
 #### 1.6.1 The exact data path (traced, not assumed)
 
 ```
 GET /api/v1/documents/{document_id}/segments?offset=&limit=
   → routers/documents.py::list_document_segments           (document access check)
-  → quality_service.document_quality_index(org, document)  — ONE grouped SELECT
+  → segment_service.query_document_segments(…, quality_loader=_window_quality)
+        1. reads the page (the existing segment query, unchanged)
+        2. calls quality_loader([ids of the rows just read])
+  → quality_service.open_finding_counts(org, segment_ids=window) — ONE grouped SELECT
         SELECT quality_findings.segment_id, severity, count(*)
           FROM quality_findings JOIN quality_evaluations ON …
-         WHERE organisation_id = :org AND document_id = :doc
+         WHERE organisation_id = :org
+           AND segment_id IN (:this_page_segment_ids)      ← bounded by the window
            AND resolution = 'open' AND quality_evaluations.state != 'superseded'
          GROUP BY quality_findings.segment_id, quality_findings.severity
-  → segment_service.query_document_segments(…, quality_by_segment=index["segments"])
-  → segment_service.serialize_segment_dto(…, linguistic_quality=per_segment.get(segment.id))
+  → segment_service.serialize_segment_dto(…, linguistic_quality=window_quality.get(segment.id))
   → SegmentDto.linguistic_quality {open_findings, critical, major, minor, neutral, max_severity}
 ```
+
+The window is read first and the aggregation is loaded afterwards, from the ids actually returned. That
+ordering is deliberate: the page is defined by filters the quality query must not duplicate (search, status,
+story, QA, origin, repetition, comments, tracked changes, ordering, offset and limit), so deriving the ids
+from the page is the only way to guarantee the aggregation covers exactly the rows the caller receives. A
+`segment_id IN (…)` filter also uses the `quality_findings(document_id, segment_id)` index rather than
+scanning every finding in the document.
+
+`document_quality_index()` still exists and still returns a document-wide rollup (per-segment map plus the
+evaluation-state summary) for callers that genuinely want one; the paginated editor no longer calls it, and
+the click-through panel routes through `open_finding_counts` with a one-segment window. All three paths share
+one predicate, so the number in the badge, the number in the panel and the number in a rollup cannot
+disagree about what "open" means.
 
 Association is by `quality_findings.segment_id` — the grouping key — so a finding can only ever decorate
 the segment it was recorded against; the map is looked up by `segment.id` when the DTO is serialised.
 Deterministic QA stays in `qa_findings` / `has_blocking_qa` / `qa_warning_count` and is never folded into
 `linguistic_quality`.
 
-Two defects were found while tracing that path, and both are fixed here:
+Three defects were found while tracing that path, and all three are fixed here:
 
 1. **The frontend mapper silently dropped the field.** `mapSegmentDto` in `frontend/src/api/client.ts`
    copied every other property but not `linguistic_quality`, so the badge could never appear in the running
@@ -251,6 +270,15 @@ recorded anything" from "everything recorded was settled". The panel's own `qual
 `segment_quality_summary` — the same predicate, narrowed to the inspected segment — instead of recomputing
 the whole-document index on every click.
 
+3. **The aggregate was not window-scoped.** It filtered by `organisation_id` and `document_id`, so every
+   paginated editor request aggregated the findings of the **entire document** before returning 100 rows — one
+   statement (no N+1), and functionally correct, but a scan whose cost grew with the document rather than with
+   the page. The query is now filtered by `segment_id IN (the ids of the rows being returned)`
+   (`open_finding_counts`), still one grouped statement, with the same open-only predicate and the same
+   segment-id association. The page is read first and the aggregation loaded from the ids it returned, so the
+   window is exactly what the caller receives — filters, ordering, offset and limit included.
+   `document_quality_index()` remains available as an explicit whole-document rollup.
+
 Test evidence (all run on this branch):
 
 | Claim | Test |
@@ -262,7 +290,9 @@ Test evidence (all run on this branch):
 | Association holds across a 200+ segment window | `…::test_a_large_editor_window_associates_every_finding_with_its_own_segment` |
 | The badge appears on the right row from a real API payload; no badge on clean rows | `src/test/phase21_quality_ui.test.tsx` → "Phase 21 editor integration with the real segment API payload" |
 | Panel distinguishes "nothing recorded" from "everything settled" | same file, `distinguishes 'nothing was recorded' from 'everything was settled'` |
-| One grouped statement per editor window (1,200 segments) | `tests/performance/test_phase21_quality_scale.py::test_1200_segment_document_serves_a_quality_laden_window_in_one_query` |
+| One grouped statement per editor window (1,200 segments), filtered by `segment_id IN (…)` with exactly the page's ids bound and `document_id` absent | `tests/performance/test_phase21_quality_scale.py::test_1200_segment_document_serves_a_quality_laden_window_in_one_query` |
+| Findings inside and outside the requested window: the SQL is window-scoped, the badges are correct, and a later page slices a different 100 segments | `tests/integration/test_phase21_linguistic_quality.py::test_the_quality_query_is_scoped_to_the_requested_window` |
+| Window scope is real SQL on PostgreSQL 16, and the same rows are invisible to the window query but visible to the whole-document rollup | `tests/postgres/test_postgresql16_linguistic_quality.py::test_pg16_window_scope_aggregates_only_the_requested_segments` |
 | The click-through panel scopes to the segment, not the document | `…::test_click_through_panel_scans_the_segment_not_the_document` |
 | "Open only" is enforced by PostgreSQL 16, on real rows | `tests/postgres/test_postgresql16_linguistic_quality.py::test_pg16_editor_signal_counts_only_open_findings` |
 
@@ -514,12 +544,12 @@ review-correction cases — so a silently skipped PostgreSQL run fails the CI st
 | Suite | File | Result |
 | --- | --- | --- |
 | Domain/unit | `backend/tests/unit/test_phase21_mqm_domain.py` | 33 passed |
-| Integration | `backend/tests/integration/test_phase21_linguistic_quality.py` | 40 passed (24 original + 11 review-correction + 5 editor-integration) |
-| Performance | `backend/tests/performance/test_phase21_quality_scale.py` | 2 passed — exactly **one** `quality_findings` statement per 100-segment editor window of a 1 200-segment document holding 300 findings, and exactly one grouped statement, scoped to the inspected segment, for the click-through panel; both inside the budget |
-| PostgreSQL 16 | `backend/tests/postgres/test_postgresql16_linguistic_quality.py` | 8 passed (5 original + 2 review-correction + 1 editor-signal); whole `tests/postgres/` directory 61 passed, 0 skipped |
+| Integration | `backend/tests/integration/test_phase21_linguistic_quality.py` | 41 passed (24 original + 11 review-correction + 5 editor-integration + 1 window-scope) |
+| Performance | `backend/tests/performance/test_phase21_quality_scale.py` | 2 passed — exactly **one** `quality_findings` statement per 100-segment editor window of a 1 200-segment document holding 300 findings, **filtered by `segment_id IN (…)` with only that page's ids bound** (200 findings outside the window stay unread), and one segment-scoped grouped statement for the click-through panel; both inside the budget |
+| PostgreSQL 16 | `backend/tests/postgres/test_postgresql16_linguistic_quality.py` | 9 passed (5 original + 2 review-correction + 1 editor-signal + 1 window-scope); whole `tests/postgres/` directory 62 passed, 0 skipped |
 | Frontend | `frontend/src/test/phase21_quality_ui.test.tsx` | 27 passed (22 + 5 editor-integration); whole frontend suite 168 passed, 3 skipped |
 
-Whole-suite results on this head: backend unit + integration + performance + concurrency **1581 passed,
+Whole-suite results on this head: backend unit + integration + performance + concurrency **1582 passed,
 1 skipped** (the skip is the optional real-Argos engine, unrelated); `scripts/verify_migrations.sh` PASSED
 at head `0035_quality_adjudication_pair`; `scripts/verify_postgres16.sh` PASSED (24 passed, embedded
 PostgreSQL 16.2); `tsc --noEmit` clean; `npm run build` ✓.
@@ -566,12 +596,15 @@ or translator sees the same console with anonymised participant rows; a client a
 A second review asked for the editor integration to be **proved**, not asserted: trace the existing
 `quality_by_segment` path, connect the grouped query to the real editor response, keep the single grouped
 query per window, keep human and machine findings visually distinct, and test a real finding on the correct
-segment (plus empty / resolved / withdrawn / large windows). §1.6.1 records the traced path and the two
-defects it exposed. Both are corrected here:
+segment (plus empty / resolved / withdrawn / large windows). §1.6.1 records the traced path and the
+defects it exposed. A follow-up review of that work raised one more: the aggregate was one statement, but
+not *bounded* by the requested window (§1.6.1, defect 3) — the 1,200-segment test proved the statement count,
+not its scope. All are corrected here:
 
 | # | Defect | Correction | Evidence |
 | --- | --- | --- | --- |
 | 6 | `frontend/src/api/client.ts::mapSegmentDto` copied every other segment field but **not** `linguistic_quality`, so the MQM badge could never render in the running application although the API served the data | The field is mapped (`mapSegmentLinguisticQuality`), numbers coerced and `max_severity` validated against the closed severity set; the human finding stays in its own field, never merged into `qa_findings` | `phase21_quality_ui.test.tsx` → "serves the API payload through the client and badges only the segment that has findings" (asserts against a captured API body, then asserts the badge exists on ordinal 2 only) |
+| 8 | The grouped quality query was **not** window-scoped: it filtered by `document_id`, so every paginated editor request aggregated every finding in the document before returning one page | The page is read first, then `open_finding_counts(segment_ids=this page)` runs one grouped `segment_id IN (…)` statement with the same open-only predicate and segment-id association; `document_quality_index` remains the explicit whole-document rollup, and the panel uses a one-id window | `test_the_quality_query_is_scoped_to_the_requested_window`, `test_pg16_window_scope_aggregates_only_the_requested_segments`, and the strengthened 1,200-segment performance case |
 | 7 | `open_findings` counted `resolved`, `accepted` and `rejected` findings — only `withdrawn` and superseded evaluations were excluded — so a settled finding still produced `MQM 1` while the panel showed it as settled: two claims about one segment | The predicate is `resolution = 'open'` (allow-list, so a future resolution cannot silently count as outstanding); severity counts use the same predicate; the panel's `quality` block comes from `segment_quality_summary` (same predicate, narrowed to the inspected segment) instead of recomputing the whole-document index per click; settled rows stay visible as evidence, rendered muted and labelled "Settled" | `test_settled_findings_stop_driving_the_editor_badge`, `test_withdrawn_and_superseded_findings_never_reach_the_editor_badge`, `test_pg16_editor_signal_counts_only_open_findings`, and the panel tests in `phase21_quality_ui.test.tsx` |
 
 Association is proved by segment *identity*, not by position: the integration tests place findings on
