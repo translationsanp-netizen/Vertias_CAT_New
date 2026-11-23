@@ -398,7 +398,7 @@ Every count below was produced by a fresh run at the current head, not carried f
 
 Aggregate at the current head:
 
-* backend `tests/unit` + `tests/integration`: **1870 passed, 1 skipped** (the skip is pre-existing and unrelated);
+* backend `tests/unit` + `tests/integration`: **1883 passed, 1 skipped** (the skip is pre-existing and unrelated);
 * the *whole* backend tree — `tests/unit`, `tests/security`, `tests/integration`, `tests/e2e`, `tests/postgres`,
   `tests/performance`, `tests/fidelity`, `tests/concurrency` — as CI runs it: **2695 passed, 1 skipped**;
 * backend `tests/postgres` (live PostgreSQL 16 via `pgserver`): **78 passed**, and
