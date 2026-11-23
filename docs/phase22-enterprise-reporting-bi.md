@@ -323,7 +323,7 @@ Every one names a different remediation, which is the test for whether a code is
 | `backend/tests/integration/test_phase22_enterprise_reporting.py` | 50 passed |
 | `backend/tests/integration/test_phase22_reporting_scope_regressions.py` | 16 passed |
 | `backend/tests/integration/test_phase22_stage_scope_regressions.py` | 12 passed |
-| `backend/tests/performance/test_phase22_reporting_scale.py` | 6 passed |
+| `backend/tests/performance/test_phase22_reporting_scale.py` | 7 passed |
 | `backend/tests/postgres/test_postgresql16_enterprise_reporting.py` | 7 passed |
 | `tests/postgres` (whole directory, PostgreSQL 16) | 69 passed, 0 skipped |
 | `scripts/verify_migrations.sh` | PASSED, head `0036_report_snapshots` |
@@ -461,11 +461,13 @@ Recorded from the runs that produced this document; see the repository for the c
 
 Recorded from the run on head `e6009d3` plus the review-correction runs that follow it.
 
-* backend full suite: **2,496 passed / 1 skipped** (the optional real-Argos engine) — the whole `backend/tests` tree
+* backend full suite: **2,497 passed / 1 skipped** (of 2,498 collected; the skip is the optional real-Argos
+  engine) — the whole `backend/tests` tree: unit 657, security 720, integration 1023, postgres 69, performance 10,
+  fidelity 12, e2e 5, concurrency 1, 1 collected at package root
 * Phase 22 unit: 24 passed
 * Phase 22 integration: 50 passed, plus 16 delivery/escalation scope regression tests and 12 stage-scope
   regression tests
-* Phase 22 performance: 6 passed
+* Phase 22 performance: 7 passed
 * Phase 22 PostgreSQL 16: 7 passed
 * `tests/postgres`: 69 passed / 0 skipped
 * frontend: 183 passed / 3 skipped (the pre-existing skipped set)

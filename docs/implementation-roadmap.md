@@ -1320,10 +1320,10 @@ reason, revoked rows kept and labelled) and a metric-definitions disclosure. The
 moved to `/reports/summary`; the `admin`/`pm` route guard on `/reports` is unchanged (a new feature must not
 widen an existing access rule — the pre-existing RBAC test is what caught an early attempt to do so).
 
-**Verification.** Backend full suite **2,496 passed / 1 skipped** (optional real-Argos engine, whole
-`backend/tests` tree: unit 657, security 720, integration 1023, postgres 69, performance 9, fidelity 12, e2e 5,
-concurrency 1, and 1 collected at package root); Phase 22 unit 24,
-integration 50 + 16 + 12, performance 6; PostgreSQL 16 Phase 22 7 and the whole `tests/postgres` directory 69
+**Verification.** Backend full suite **2,497 passed / 1 skipped** (of 2,498 collected; the skip is the optional
+real-Argos engine. Whole `backend/tests` tree: unit 657, security 720, integration 1023, postgres 69,
+performance 10, fidelity 12, e2e 5, concurrency 1, and 1 collected at package root); Phase 22 unit 24,
+integration 50 + 16 + 12, performance 7; PostgreSQL 16 Phase 22 7 and the whole `tests/postgres` directory 69
 passed / 0 skipped; `verify_migrations.sh` PASSED at head `0036_report_snapshots` (86 tables at the Phase 21
 merge, 85 tables at `0036` — the count at head, excluding `alembic_version`); frontend 183 passed / 3 skipped,
 `tsc` clean, `npm run build` ✓. Adversarial coverage: tenant leakage (identical 404s, disjoint portfolios), role
