@@ -397,6 +397,8 @@ Every count below was produced by a fresh run at the current head, not carried f
 Aggregate at the current head:
 
 * backend `tests/unit` + `tests/integration`: **1870 passed, 1 skipped** (the skip is pre-existing and unrelated);
+* the *whole* backend tree — `tests/unit`, `tests/security`, `tests/integration`, `tests/e2e`, `tests/postgres`,
+  `tests/performance`, `tests/fidelity`, `tests/concurrency` — as CI runs it: **2695 passed, 1 skipped**;
 * backend `tests/postgres` (live PostgreSQL 16 via `pgserver`): **76 passed**, and
   `scripts/verify_pg16_migrations.py` reports `tests=76 failed=0 skipped=0` with every registered name present;
 * `scripts/verify_migrations.sh`: forward → rollback → re-upgrade at head `0037_report_subscriptions`, **passed**;
@@ -413,6 +415,30 @@ Two findings from this verification pass are worth recording because they were *
    delivery key unparseable and silently disabled the delivery-time re-authorisation. The outbox now rewrites
    `rsubn:{subscription}:{execution}:{user}` into `rsub:{subscription}:{execution}:{user}:{channel}`, and a unit
    test pins that transformation as a contract.
+
+CI then found three more, all of which local runs had missed because they ran a narrower set of trees:
+
+3. **A second workflow still pinned the previous migration head.** `idml-format-verify.yml` carries its own
+   `EXPECTED_HEAD`, so it failed at the migration-chain step even after the Phase 5 workflow was updated. Both
+   workflows now name `0037_report_subscriptions`. The lesson is recorded rather than glossed: a head revision
+   reaches CI in more than one place, and a local `verify_migrations.sh` cannot prove a workflow variable.
+4. **A Phase 22 guard asserted the wrong property.** `test_the_database_tables_are_the_only_source_of_reporting_figures`
+   compared *table names* containing `report` to the single snapshot table. It was wrong in both directions: it
+   forbade legitimate policy tables (which is how Phase 23 broke it) and it would have passed a metric table called
+   `metric_daily`. It now asserts the property it means, on columns — any reporting table is either the snapshot
+   store or holds no payload, no content digest and no metric/aggregate/cache column — and was mutation-tested with
+   a `report_metric_cache` table and a `report_snapshot_copy` table, both of which it rejects.
+5. **A Phase 18 fixture was date-dependent.** It backdated an overdue stage by 4,000 wall-clock minutes, but the
+   deadline is recomputed against a Mon–Fri business calendar, so a stage entered near a weekend could leave the
+   next rule (measured in minutes *after* the deadline) still in the future. The suite therefore passed or failed
+   depending on the weekday CI ran on. The fixture now backdates two weeks, and a new test pins that the default
+   clears the reference policy's 1,440-minute offset for an entry at every hour across four consecutive weeks.
+   Running that test against the old 4,000-minute default fails, which is how the fix is shown to address the cause
+   rather than the symptom.
+
+Findings 4 and 5 were both failures that a narrow local run could not have shown: 4 needed the `performance` tree
+and 5 needed the `integration` tree on a particular day of the week. That is the argument for the whole-tree run
+listed above being the number reported, not the subset.
 
 ---
 

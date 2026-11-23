@@ -1454,9 +1454,22 @@ endpoints give. (4) `_channel_state` could not label `partial`. (5) The health p
 real pass. (6) Migration `0037` used `sa.inspect` in offline (`--sql`) mode, where there is no connection to
 inspect.
 
+CI then surfaced three more, each invisible to a narrower local run. (7) A **second** workflow,
+`idml-format-verify.yml`, carries its own `EXPECTED_HEAD` and still named `0036_report_snapshots`; both workflows
+now name the new head. (8) Phase 22's "no second copy of report data" guard asserted on *table names* containing
+`report`, which forbade legitimate policy tables — and would have passed a metric table called `metric_daily`; it
+now asserts on columns (no payload, no digest, no metric/aggregate/cache column outside `report_snapshots`) and
+was mutation-tested against a `report_metric_cache` and a `report_snapshot_copy` table, both rejected. (9) A
+Phase 18 fixture backdated an overdue stage by 4,000 wall-clock minutes while the deadline is recomputed against a
+Mon–Fri business calendar, so the "a day late" rule had not fired when the stage was entered near a weekend — the
+suite passed or failed depending on the weekday CI ran. It now backdates two weeks, and a new test proves the
+default clears the 1,440-minute offset for an entry at every hour across four consecutive weeks (and fails against
+the old default).
+
 **Verification.** Backend `tests/unit` + `tests/integration`: **1870 passed, 1 skipped** (the skip is the
-pre-existing optional real-Argos engine). Phase 23 suites: unit 27 (scheduling) + 73 (policy) + 46 (recipients and
-delivery state), integration 44, PostgreSQL 16 7. Whole `tests/postgres` directory on live PostgreSQL 16 via
+pre-existing optional real-Argos engine); the whole backend tree as CI runs it (adding `security`, `e2e`,
+`postgres`, `performance`, `fidelity` and `concurrency`): **2695 passed, 1 skipped**. Phase 23 suites: unit 27
+(scheduling) + 73 (policy) + 46 (recipients and delivery state), integration 44, PostgreSQL 16 7. Whole `tests/postgres` directory on live PostgreSQL 16 via
 `pgserver`: **76 passed**, and `scripts/verify_pg16_migrations.py` reports `tests=76 failed=0 skipped=0` with every
 registered name present; `verify_migrations.sh` PASSED forward → rollback → re-upgrade at head
 `0037_report_subscriptions` (88 tables excluding `alembic_version`). Frontend: `tsc` clean, **204 passed / 3
