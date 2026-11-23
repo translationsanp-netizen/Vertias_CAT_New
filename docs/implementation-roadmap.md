@@ -1454,7 +1454,26 @@ endpoints give. (4) `_channel_state` could not label `partial`. (5) The health p
 real pass. (6) Migration `0037` used `sa.inspect` in offline (`--sql`) mode, where there is no connection to
 inspect.
 
-CI then surfaced three more, each invisible to a narrower local run. (7) A **second** workflow,
+A second independent review then found two P1 defects in failure paths the suite did not exercise, and both
+were fixed on the same branch without reopening the phase. (10) **A PM recipient was authorised by the wrong
+rule.** `_project_access` resolved a PM through `is_org_manager`, which includes PM, so a PM was authorised as
+a recipient for *every* project in the tenant — the reported symptom was a refusal, but the real defect was an
+over-grant in the more serious direction. The audience rule is now ownership
+(`projects.project_manager_id == user.id`), checked before the manager branch; admins are unchanged and
+cross-tenant or unmanaged projects stay refused. Eight tests were added and five fail against the old rule.
+(11) **Snapshot creation and execution finalisation were not crash-atomic.** `create_snapshot` committed the
+snapshot and Phase 23 patched provenance on afterwards, so a worker dying between the two left evidence that
+did not name its execution — and the retry was then refused by the partial `UNIQUE (execution_id)`, stranding
+the execution. `create_snapshot` now takes optional provenance and writes it in the INSERT before committing;
+`_recover_stale` reconciles an existing snapshot rather than abandoning the window; `_execute_one` checks for
+one before generating. Both recovery paths are conditional `UPDATE`s fenced on owner, expired lease and
+`snapshot_id IS NULL` — the last predicate added because the first version failed its own new PostgreSQL test,
+where two concurrent recoverers both adopted and wrote two ledger events. A fault-injection test commits a real
+snapshot and raises, then proves the next tick produces exactly one snapshot with the original
+`content_sha256` and payload, finalised onto the execution; two PG16 tests cover concurrent recovery and
+provenance visible on a fresh connection. All five fail against the pre-fix code.
+
+CI had earlier surfaced three more, each invisible to a narrower local run. (7) A **second** workflow,
 `idml-format-verify.yml`, carries its own `EXPECTED_HEAD` and still named `0036_report_snapshots`; both workflows
 now name the new head. (8) Phase 22's "no second copy of report data" guard asserted on *table names* containing
 `report`, which forbade legitimate policy tables — and would have passed a metric table called `metric_daily`; it
@@ -1466,10 +1485,10 @@ suite passed or failed depending on the weekday CI ran. It now backdates two wee
 default clears the 1,440-minute offset for an entry at every hour across four consecutive weeks (and fails against
 the old default).
 
-**Verification.** Backend `tests/unit` + `tests/integration`: **1870 passed, 1 skipped** (the skip is the
+**Verification.** Backend `tests/unit` + `tests/integration`: **1883 passed, 1 skipped** (the skip is the
 pre-existing optional real-Argos engine); the whole backend tree as CI runs it (adding `security`, `e2e`,
-`postgres`, `performance`, `fidelity` and `concurrency`): **2695 passed, 1 skipped**. Phase 23 suites: unit 27
-(scheduling) + 73 (policy) + 46 (recipients and delivery state), integration 44, PostgreSQL 16 7. Whole `tests/postgres` directory on live PostgreSQL 16 via
+`postgres`, `performance`, `fidelity` and `concurrency`): **2709 passed, 1 skipped**. Phase 23 suites: unit 27
+(scheduling) + 73 (policy) + 55 (recipients and delivery state), integration 47, PostgreSQL 16 9. Whole `tests/postgres` directory on live PostgreSQL 16 via
 `pgserver`: **76 passed**, and `scripts/verify_pg16_migrations.py` reports `tests=76 failed=0 skipped=0` with every
 registered name present; `verify_migrations.sh` PASSED forward → rollback → re-upgrade at head
 `0037_report_subscriptions` (88 tables excluding `alembic_version`). Frontend: `tsc` clean, **204 passed / 3
