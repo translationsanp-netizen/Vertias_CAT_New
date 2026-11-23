@@ -1320,17 +1320,36 @@ reason, revoked rows kept and labelled) and a metric-definitions disclosure. The
 moved to `/reports/summary`; the `admin`/`pm` route guard on `/reports` is unchanged (a new feature must not
 widen an existing access rule — the pre-existing RBAC test is what caught an early attempt to do so).
 
-**Verification.** Backend full suite **2,467 passed / 1 skipped** (optional real-Argos engine, whole
-`backend/tests` tree: unit 657, security 720, integration 995, postgres 68, performance 9, fidelity 12, e2e 5,
-concurrency 1); Phase 22 unit 24,
-integration 50, performance 6; PostgreSQL 16 Phase 22 6 and the whole `tests/postgres` directory 68 passed /
-0 skipped; `verify_migrations.sh` PASSED at head `0036_report_snapshots` (86 tables at the Phase 21 merge, 85
-tables at `0036` — the count at head, excluding `alembic_version`); frontend 182 passed / 3 skipped, `tsc`
-clean, `npm run build` ✓. Adversarial coverage: tenant leakage (identical 404s, disjoint portfolios), role
+**Verification.** Backend full suite **2,496 passed / 1 skipped** (optional real-Argos engine, whole
+`backend/tests` tree: unit 657, security 720, integration 1023, postgres 69, performance 9, fidelity 12, e2e 5,
+concurrency 1, and 1 collected at package root); Phase 22 unit 24,
+integration 50 + 16 + 12, performance 6; PostgreSQL 16 Phase 22 7 and the whole `tests/postgres` directory 69
+passed / 0 skipped; `verify_migrations.sh` PASSED at head `0036_report_snapshots` (86 tables at the Phase 21
+merge, 85 tables at `0036` — the count at head, excluding `alembic_version`); frontend 183 passed / 3 skipped,
+`tsc` clean, `npm run build` ✓. Adversarial coverage: tenant leakage (identical 404s, disjoint portfolios), role
 escalation (403s including the catalogue, and no partial write), time-window boundaries (exclusive end, Kabul
 offset, a real DST day, five impossible windows), empty datasets (`null` not 0 %), 300-document scale (bounded
 statement count, budget, honest truncation, paged drill-down), and concurrent snapshot generation (ten parallel
 writers, one digest, zero rows lost — on SQLite and on live PostgreSQL 16).
+
+**Review corrections, second round (independent review, before merge).** One finding, and it is the same
+class of mistake one level down. The first round scoped workflow facts to the actor's *projects*; a project is
+worked by several people and one instance runs per project, so `sla_compliance`, `blockers`
+(blocked instance ids and reasons, overdue stage keys), `progress.workflow_stages` and the two drill-downs all
+still described every stage in a project to everyone holding one of its documents. Stage visibility is now
+`workflow_stage_executions.assignee_id = actor` (`_stage_scope_clause`) — the column the workflow surface
+already uses to decide whether an actor may see an instance — with an unassigned stage visible to nobody, since
+the model has no way to attribute it. Escalations follow the same reasoning through their non-null
+`stage_execution_id`. Delivery packages gained a stated boundary rule: a contributor may see that a bundle
+exists when it carries their document, and the totals *of their own documents* in it, but the per-package
+document and word counts are recomputed over their scope and each row says which basis it used
+(`document_count_basis`, `includes_documents_outside_scope`) — a mixed bundle must not let either half infer the
+other's size. `delivery_performance` now measures on-time against the package's own visible documents instead of
+the earliest due date across the whole project. `backend/tests/integration/test_phase22_stage_scope_regressions.py`
+adds 12 tests on one project with two contributors holding different documents and different stage assignments,
+plus overdue stages, an escalation per stage and a blocked instance; 10 of the 12 fail against the previous
+service. A seventh PostgreSQL 16 test runs the new predicates and the mixed-package aggregate on a real server,
+and is registered as required migration evidence.
 
 **Review corrections (independent review, before merge).** Two findings, both fixed on the same branch:
 (1) four project-report sections — delivery performance, delivery history, the SLA escalation count and the

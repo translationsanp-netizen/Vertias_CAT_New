@@ -318,12 +318,24 @@ def _ready_package(
     return package_id
 
 
-def _escalation(env: dict[str, Any], project_id: str, *, stage_key: str, level: int = 1) -> str:
-    """Record one SLA escalation for a project, with the provenance chain the schema requires.
+def _escalation(
+    env: dict[str, Any],
+    project_id: str,
+    *,
+    stage_key: str,
+    level: int = 1,
+    assignee: str | None = None,
+) -> str:
+    """Record one SLA escalation against a *stage execution*, with the provenance chain the schema requires.
 
     Written directly because the alternative — driving the Phase 18 worker — would mean activating a
     scheduler, which this phase is expressly not permitted to do. The *reporting* code under test only ever
     reads the row, so the row is the thing to create.
+
+    ``assignee`` names the user the stage belongs to, which is what makes the escalation attributable. The
+    report scopes escalations by ``stage_execution_id`` — an escalation is a statement about one person's
+    stage — so a fixture that leaves the stage unassigned is testing a row no contributor may see. Passing the
+    assignee is how these tests mirror the real auto-assignment the workflow service performs.
     """
     with Session(env["engine"]) as session:
         instance = session.scalar(
@@ -357,6 +369,9 @@ def _escalation(env: dict[str, Any], project_id: str, *, stage_key: str, level: 
             .order_by(WorkflowStageExecution.stage_sequence.asc())
         )
         assert stage is not None
+        if assignee is not None:
+            stage.assignee_id = _user_id(env, assignee)
+            session.flush()
 
         policy = session.scalar(
             select(EscalationPolicy).where(EscalationPolicy.organisation_id == env["org_id"])
@@ -590,8 +605,12 @@ def two_contributors(scope_env: dict[str, Any]) -> dict[str, Any]:
         reviewer=REVIEWER_B,
     )
 
-    alpha_escalation = _escalation(env, alpha_project, stage_key="review")
-    beta_escalation = _escalation(env, beta_project, stage_key="qa", level=2)
+    alpha_escalation = _escalation(
+        env, alpha_project, stage_key="review", assignee=EMAILS["reviewer"]
+    )
+    beta_escalation = _escalation(
+        env, beta_project, stage_key="qa", level=2, assignee=REVIEWER_B
+    )
 
     return {
         **env,
@@ -789,16 +808,26 @@ def test_the_contributor_csv_export_matches_its_json_view(two_contributors: dict
 
 
 # ── P1: SLA escalation counts ───────────────────────────────────────────────
-def test_sla_escalation_counts_are_scoped_to_the_actors_projects(
+def test_sla_escalation_counts_are_scoped_to_the_actors_own_stages(
     two_contributors: dict[str, Any],
 ) -> None:
+    """An escalation belongs to the stage it was raised against, and a stage belongs to its assignee.
+
+    The Alpha escalation sits on a stage assigned to the tenant reviewer; the Beta one on a stage assigned to
+    the second reviewer. The reviewer therefore counts exactly one and the translator — who is assigned
+    documents but no workflow stage in this fixture — counts zero. The zero is the point, not an accident: the
+    model attaches a stage execution to a user, never to a document, so there is no reliable way to attribute
+    a stage to a translator who was not assigned it, and reporting it to them anyway is what this correction
+    removes.
+    """
     env = two_contributors
-    for role in ("translator", "reviewer"):
-        sla = _report(env, "project", role=role)["sections"]["sla_compliance"]
-        assert sla["escalations_raised_in_window"] == 1, (
-            f"{role} counted {sla['escalations_raised_in_window']} escalations; only its own project's one "
-            "is authorised"
-        )
+    reviewer_sla = _report(env, "project", role="reviewer")["sections"]["sla_compliance"]
+    assert reviewer_sla["escalations_raised_in_window"] == 1
+    translator_sla = _report(env, "project", role="translator")["sections"]["sla_compliance"]
+    assert translator_sla["escalations_raised_in_window"] == 0
+    # Nothing else leaked into the translator's stage figures either.
+    assert translator_sla["stages_with_sla"] == 0
+    assert translator_sla["completed_stages"] == 0
     # The manager sees both, which proves the count is not simply broken.
     manager = _report(env, "project", role="pm")["sections"]["sla_compliance"]
     assert manager["escalations_raised_in_window"] == 2

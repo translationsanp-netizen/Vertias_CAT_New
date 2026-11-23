@@ -79,6 +79,9 @@ DEFAULT_REQUIRED = (
     "test_pg16_stored_payload_round_trips_so_the_hash_still_verifies",
     "test_pg16_concurrent_snapshots_of_one_period_all_commit_with_the_same_digest",
     "test_pg16_reporting_tenant_isolation_is_structural",
+    # Phase 22 review corrections: the stage-authorisation predicate and the mixed-package aggregate must be
+    # PostgreSQL SQL, not SQLite-shaped SQL — the NULL-assignee semantics in particular only fail on a server.
+    "test_pg16_reporting_stage_and_package_scopes_run_on_postgresql",
 )
 
 
