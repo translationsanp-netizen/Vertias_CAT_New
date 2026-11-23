@@ -1982,12 +1982,23 @@ def create_snapshot(
     project_id: str | None = None,
     sections: list[str] | None = None,
     bucket: str = "month",
+    subscription_id: str | None = None,
+    execution_id: str | None = None,
+    report_window_key: str | None = None,
 ) -> dict[str, Any]:
     """Generate a report and freeze it as evidence.
 
     The payload is stored verbatim. Reading a snapshot never recomputes anything: that is the difference
     between evidence and a cache, and it is why a client-facing figure can be traced to the moment it was
     produced even after the underlying data changes.
+
+    ``subscription_id``/``execution_id``/``report_window_key`` are written **on the inserted row, before this
+    function commits**. They are optional so every ad-hoc Phase 22 caller is unchanged, and accepting them
+    here rather than patching the row afterwards is what makes a scheduled report's provenance atomic: there
+    is no committed state in which a snapshot exists but does not yet name the execution that produced it.
+    The failure that shape prevents is concrete — a worker dying between the insert and the patch would leave
+    orphan evidence, and the retry would be refused by ``UNIQUE (execution_id)``, so the execution could
+    never be finalised against its own report.
     """
     require_roles(
         actor,
@@ -2023,6 +2034,9 @@ def create_snapshot(
         status="final",
         generated_by_id=actor.user_id,
         generated_by_role=actor.role,
+        subscription_id=subscription_id,
+        execution_id=execution_id,
+        report_window_key=report_window_key,
     )
     session.add(row)
     session.flush()
@@ -2040,6 +2054,9 @@ def create_snapshot(
             "sections": list(payload["sections_included"]),
             "window": window,
             "content_sha256": row.content_sha256,
+            "subscription_id": subscription_id,
+            "execution_id": execution_id,
+            "report_window_key": report_window_key,
         },
     )
     session.commit()

@@ -638,3 +638,175 @@ def test_the_severity_order_is_stated_and_total() -> None:
     assert _STATE_SEVERITY[-1] == "delivered"
     for state in _STATE_SEVERITY:
         assert state in DELIVERY_STATE_LABELS
+
+
+# ── A PM's project audience: ownership, not portfolio visibility ────────────
+# ``ROLE_TOKEN_PROJECT_MANAGERS`` is an offered audience for ``project`` and ``client_delivery``. The rule
+# that makes it safe is ownership (``projects.project_manager_id``), not ``is_org_manager`` — a PM may
+# aggregate the tenant's portfolio but must not be *sent* another manager's project report.
+def _unmanaged_project(world: dict[str, Any], *, manager_id: str | None) -> str:
+    """A second project in the same tenant, managed by somebody else (or by nobody)."""
+    session = world["session"]
+    project = Project(
+        organisation_id=world["org_id"],
+        name=f"Another Manager's Project {uuid.uuid4().hex[:6]}",
+        source_locale="en-US",
+        target_locale="fa-AF",
+        created_by=world["users"]["admin"],
+        project_manager_id=manager_id,
+    )
+    session.add(project)
+    session.commit()
+    return project.id
+
+
+@pytest.mark.parametrize("kind", ["project", "client_delivery"])
+def test_a_pm_is_authorised_for_a_project_it_manages(world: dict[str, Any], kind: str) -> None:
+    """The positive half: both supported project-shaped kinds, resolved by role token."""
+    pm_id = world["users"]["pm"]
+    verdicts = _resolve(
+        world, kind=kind, entries=[ROLE_TOKEN_PROJECT_MANAGERS], mode="role",
+        project_id=world["project_id"],
+    )
+    pm_verdicts = [verdict for verdict in verdicts if verdict.user_id == pm_id]
+    assert len(pm_verdicts) == 1, [verdict.verdict for verdict in verdicts]
+    assert pm_verdicts[0].verdict == VERDICT_AUTHORIZED
+    assert pm_verdicts[0].authorized is True
+    assert pm_verdicts[0].email_eligible is True
+
+
+@pytest.mark.parametrize("kind", ["project", "client_delivery"])
+def test_a_pm_is_refused_for_a_project_managed_by_someone_else(
+    world: dict[str, Any], kind: str
+) -> None:
+    """The negative half: the same PM, the same kinds, a project that is not theirs.
+
+    This is the assertion that fails against a rule written as ``is_org_manager``. A PM reading the
+    tenant's portfolio is a Phase 22 read decision; *delivering* one project's figures to a PM who
+    manages a different one is a Phase 23 audience decision, and the audience is narrower.
+    """
+    pm_id = world["users"]["pm"]
+    other_project = _unmanaged_project(world, manager_id=world["users"]["admin"])
+    verdict = reauthorize_recipient(
+        world["session"],
+        organisation_id=world["org_id"],
+        report_kind=kind,
+        project_id=other_project,
+        user_id=pm_id,
+    )
+    assert verdict.verdict == VERDICT_PROJECT_ACCESS
+    assert verdict.authorized is False
+
+
+def test_a_pm_is_refused_for_a_project_with_no_manager(world: dict[str, Any]) -> None:
+    """Unassigned is not "everybody's": an empty ``project_manager_id`` authorises nobody by ownership."""
+    pm_id = world["users"]["pm"]
+    orphan = _unmanaged_project(world, manager_id=None)
+    verdict = reauthorize_recipient(
+        world["session"],
+        organisation_id=world["org_id"],
+        report_kind="project",
+        project_id=orphan,
+        user_id=pm_id,
+    )
+    assert verdict.verdict == VERDICT_PROJECT_ACCESS
+
+
+def test_a_pm_is_refused_for_another_tenants_project_even_if_it_names_them(
+    world: dict[str, Any],
+) -> None:
+    """Ownership does not cross the tenant wall, even with a (storable) cross-tenant manager reference."""
+    session = world["session"]
+    pm_id = world["users"]["pm"]
+    foreign = Project(
+        organisation_id=world["other_org_id"],
+        name="Foreign Project",
+        source_locale="en-US",
+        target_locale="fa-AF",
+        created_by=world["users"]["other_admin"],
+        project_manager_id=pm_id,  # storable: a plain FK, which is why the check is explicit
+    )
+    session.add(foreign)
+    session.commit()
+    verdict = reauthorize_recipient(
+        session,
+        organisation_id=world["other_org_id"],
+        report_kind="project",
+        project_id=foreign.id,
+        user_id=pm_id,
+    )
+    assert verdict.verdict == VERDICT_CROSS_TENANT
+    assert verdict.authorized is False
+
+
+def test_a_pm_losing_the_project_at_delivery_time_refuses_the_send(world: dict[str, Any]) -> None:
+    """The delivery-time half of the ownership rule.
+
+    Generation says yes because the PM manages the project. Between generation and delivery the project is
+    reassigned — the exact event the double check exists for — and the second resolution must say no. A
+    cached verdict would still say yes, which is why this is asserted through ``reauthorize_recipient``.
+    """
+    session = world["session"]
+    pm_id = world["users"]["pm"]
+    project_id = world["project_id"]
+    assert reauthorize_recipient(
+        session,
+        organisation_id=world["org_id"],
+        report_kind="client_delivery",
+        project_id=project_id,
+        user_id=pm_id,
+    ).authorized
+
+    project = session.get(Project, project_id)
+    project.project_manager_id = world["users"]["admin"]
+    session.commit()
+
+    after = reauthorize_recipient(
+        session,
+        organisation_id=world["org_id"],
+        report_kind="client_delivery",
+        project_id=project_id,
+        user_id=pm_id,
+    )
+    assert after.verdict == VERDICT_PROJECT_ACCESS
+    assert after.authorized is False
+
+
+def test_a_newly_assigned_pm_gains_the_audience_at_delivery_time(world: dict[str, Any]) -> None:
+    """Ownership is live in both directions: an assignment *grants* the send, it is not only a revocation."""
+    session = world["session"]
+    pm_id = world["users"]["pm"]
+    project_id = _unmanaged_project(world, manager_id=world["users"]["admin"])
+    assert not reauthorize_recipient(
+        session,
+        organisation_id=world["org_id"],
+        report_kind="project",
+        project_id=project_id,
+        user_id=pm_id,
+    ).authorized
+
+    project = session.get(Project, project_id)
+    project.project_manager_id = pm_id
+    session.commit()
+
+    assert reauthorize_recipient(
+        session,
+        organisation_id=world["org_id"],
+        report_kind="project",
+        project_id=project_id,
+        user_id=pm_id,
+    ).authorized
+
+
+def test_an_admin_remains_authorised_for_any_project_in_the_tenant(world: dict[str, Any]) -> None:
+    """The PM narrowing must not narrow admins: they are organisation-wide by design."""
+    other_project = _unmanaged_project(world, manager_id=None)
+    for kind in ("project", "client_delivery"):
+        verdict = reauthorize_recipient(
+            world["session"],
+            organisation_id=world["org_id"],
+            report_kind=kind,
+            project_id=other_project,
+            user_id=world["users"]["admin"],
+        )
+        assert verdict.verdict == VERDICT_AUTHORIZED, kind

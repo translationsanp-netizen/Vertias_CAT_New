@@ -1106,3 +1106,247 @@ def _project(phase23: dict[str, Any], *, manager: str = "pm") -> str:
             project.project_manager_id = phase23["admin_user_id"]
             session.commit()
     return project_id
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Crash atomicity — the window between a committed snapshot and a finalised execution
+# ══════════════════════════════════════════════════════════════════════════════
+def _tick_with_worker_killed_after_generation(
+    env: dict[str, Any], *, now: Any
+) -> dict[str, Any]:
+    """Run one real tick, but kill the worker immediately after ``create_snapshot`` commits.
+
+    This is genuine fault injection rather than a hand-built row: the tick really claims a window, really
+    renders the Phase 22 report, really commits the snapshot, and only then raises — which is exactly the
+    process-death point the finding describes. Everything after that point (``_finalise``, distribution) never
+    runs, so the database is left in the state a ``kill -9`` at that instant would leave.
+
+    The raised exception is returned rather than propagated, because the point of the test is the *next* tick.
+    """
+    from app.services import report_subscription_service as service
+
+    real_create = service.reporting_service.create_snapshot
+    killed = {"raised": False}
+
+    def create_then_die(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        snapshot = real_create(*args, **kwargs)  # commits the row, exactly like production
+        killed["raised"] = True
+        raise RuntimeError("simulated_worker_death_after_snapshot_commit")
+
+    service.reporting_service.create_snapshot = create_then_die  # type: ignore[assignment]
+    try:
+        summary = run_tick(env, now_fn=lambda: now)
+    finally:
+        service.reporting_service.create_snapshot = real_create  # type: ignore[assignment]
+    assert killed["raised"], "the fault injection point was never reached"
+    return summary
+
+
+def test_a_worker_killed_after_snapshot_commit_leaves_exactly_one_report(
+    phase23: dict[str, Any],
+) -> None:
+    """Fault injection: the process dies between the snapshot commit and the execution's finalisation.
+
+    The requirements this pins, in order:
+
+    1. the snapshot is committed *with its provenance*, so it already names the execution — there is no
+       orphan state in which a committed report does not say what produced it;
+    2. the damaged execution row is left visibly unfinished (``failed``, retryable), not silently succeeded;
+    3. the next tick reconciles instead of regenerating: exactly **one** snapshot exists for the window, it is
+       *the same row* as the first one (compared by content hash, so a regenerated report would fail), and the
+       execution ends ``succeeded`` naming that snapshot.
+    """
+    from datetime import timedelta
+
+    created = create_subscription(phase23)
+    _tick_with_worker_killed_after_generation(phase23, now=TICK_NOW)
+
+    with phase23["session_factory"]() as session:
+        first_snapshot = session.scalar(
+            select(ReportSnapshot).where(ReportSnapshot.subscription_id == created["id"])
+        )
+        assert first_snapshot is not None, "the injected crash must happen *after* the snapshot commits"
+        # (1) Provenance was written before the commit that the worker died after.
+        assert first_snapshot.execution_id, (
+            "a committed snapshot must already name its execution; provenance patched on afterwards is "
+            "precisely the crash window this test injects"
+        )
+        assert first_snapshot.subscription_id == created["id"]
+        assert first_snapshot.report_window_key
+        execution_id = first_snapshot.execution_id
+        first_sha = first_snapshot.content_sha256
+        first_window = (first_snapshot.window_start, first_snapshot.window_end)
+        first_payload = first_snapshot.payload_json
+
+    damaged = next(row for row in _executions(phase23, created["id"]) if row["id"] == execution_id)
+    # (2) The interrupted attempt is recorded as a failure with a retry scheduled — not as success.
+    assert damaged["status"] == scheduling.STATUS_FAILED, damaged
+    assert damaged["generation_status"] == "failed"
+    assert damaged["error_class"] == "RuntimeError"
+    assert damaged["snapshot_id"] in (None, ""), (
+        "finalisation never ran, so the execution must not claim a snapshot it did not record"
+    )
+
+    # Move past the retry delay, then run the real recovery path.
+    from app.domain import scheduling as sched
+
+    later = TICK_NOW + timedelta(seconds=int(damaged["next_attempt_at"] is not None) * 86400 + 60)
+    summary = run_tick(phase23, now_fn=lambda: later)
+    assert summary["status"] == "succeeded", summary
+
+    with phase23["session_factory"]() as session:
+        snapshots = session.scalars(
+            select(ReportSnapshot).where(ReportSnapshot.subscription_id == created["id"])
+        ).all()
+        executions = session.scalars(
+            select(ReportSubscriptionExecution).where(
+                ReportSubscriptionExecution.subscription_id == created["id"]
+            )
+        ).all()
+        # (3) Exactly one snapshot, exactly one execution, and the snapshot is the *original* evidence.
+        assert len(snapshots) == 1, f"recovery must not generate a second report: {len(snapshots)}"
+        assert snapshots[0].id == first_snapshot.id
+        assert snapshots[0].content_sha256 == first_sha
+        assert (snapshots[0].window_start, snapshots[0].window_end) == first_window
+        assert snapshots[0].payload_json == first_payload, (
+            "recovery adopted a re-rendered report; the frozen evidence must be byte-identical"
+        )
+        assert len(executions) == 1
+        assert executions[0].id == execution_id
+        assert executions[0].status == sched.STATUS_SUCCEEDED, executions[0].status
+        assert executions[0].generation_status == "succeeded"
+        assert executions[0].snapshot_id == first_snapshot.id, (
+            "the finalised execution must name the report that was actually produced"
+        )
+        assert executions[0].error_class == ""
+
+
+def test_recovery_adopts_an_orphaned_snapshot_instead_of_abandoning_the_window(
+    phase23: dict[str, Any],
+) -> None:
+    """Stale recovery reconciles a committed-but-unrecorded snapshot rather than marking the window lost.
+
+    This is the narrower half of the same guarantee, tested through ``_recover_stale`` directly so the
+    reconciliation is the thing under test: a `claimed` row whose lease has expired, plus a real snapshot for
+    that execution. The correct outcome is adoption — *not* abandonment, which is what the previous code did
+    and which would have stranded a perfectly good report and recorded the window as failed.
+    """
+    from datetime import timedelta
+
+    from app.services import report_subscription_service as service
+
+    created = create_subscription(phase23)
+    with phase23["session_factory"]() as session:
+        subscription = session.get(ReportSubscription, created["id"])
+        actor = service._authorising_actor(session, subscription)
+        execution = ReportSubscriptionExecution(
+            id=str(uuid.uuid4()),
+            organisation_id=phase23["org_id"],
+            subscription_id=created["id"],
+            subscription_version=int(subscription.version),
+            report_window_key="m:2026-02",
+            window_start_at=TICK_NOW - timedelta(days=30),
+            scheduled_for=TICK_NOW,
+            trigger=scheduling.TRIGGER_SCHEDULED,
+            status=scheduling.STATUS_CLAIMED,
+            attempt_count=1,
+            max_attempts=3,
+            lease_owner="worker-that-died",
+            lease_expires_at=TICK_NOW - timedelta(minutes=5),  # already expired
+            heartbeat_at=TICK_NOW - timedelta(minutes=30),
+            started_at=TICK_NOW - timedelta(minutes=30),
+            generation_status="running",
+            delivery_status="",
+            recipient_summary_json={},
+        )
+        session.add(execution)
+        session.flush()
+        snapshot = service.reporting_service.create_snapshot(
+            session,
+            actor=actor,
+            kind="executive",
+            title="Orphaned report",
+            preset="custom",
+            start_date=(TICK_NOW - timedelta(days=30)).date(),
+            end_date=TICK_NOW.date(),
+            timezone_name="UTC",
+            subscription_id=created["id"],
+            execution_id=execution.id,
+            report_window_key="m:2026-02",
+        )
+        session.commit()
+        execution_id = execution.id
+        snapshot_id = snapshot["id"]
+        sha = snapshot["content_sha256"]
+
+    with phase23["session_factory"]() as session:
+        recovered = service._recover_stale(
+            session, organisation_id=phase23["org_id"], now=TICK_NOW
+        )
+
+    adopted = [row for row in recovered if row["execution_id"] == execution_id]
+    assert adopted, [row.get("execution_id") for row in recovered]
+    assert adopted[0]["reconciled"] is True
+    assert adopted[0]["snapshot_id"] == snapshot_id
+
+    with phase23["session_factory"]() as session:
+        execution = session.get(ReportSubscriptionExecution, execution_id)
+        assert execution.status == scheduling.STATUS_SUCCEEDED
+        assert execution.generation_status == "succeeded"
+        assert execution.snapshot_id == snapshot_id
+        assert execution.lease_owner == ""
+        assert execution.next_attempt_at is None
+        snapshots = session.scalars(
+            select(ReportSnapshot).where(ReportSnapshot.execution_id == execution_id)
+        ).all()
+        assert len(snapshots) == 1
+        assert snapshots[0].content_sha256 == sha
+        events = session.scalars(
+            select(ReportSubscriptionEvent).where(
+                ReportSubscriptionEvent.execution_id == execution_id
+            )
+        ).all()
+        assert "execution_recovered" in {event.event for event in events}, (
+            "adoption must be recorded in the append-only ledger, not applied silently"
+        )
+
+
+def test_executing_a_window_that_already_has_a_snapshot_adopts_it(phase23: dict[str, Any]) -> None:
+    """The execution path is idempotent on its own, independent of the recovery sweep.
+
+    A retry can reach generation without the recovery pass having run (a second worker, or a manual retry).
+    In that case ``_execute_one`` must still not render a second report: it finds the existing snapshot, adopts
+    it, and proceeds to distribution — which is why the guard is *before* generation rather than a handler for
+    the unique-index violation afterwards.
+    """
+    created = create_subscription(phase23)
+    run_tick(phase23, now_fn=lambda: TICK_NOW)
+
+    execution = _executions(phase23, created["id"])[0]
+    snapshot_id = execution["snapshot_id"]
+    with phase23["session_factory"]() as session:
+        snapshot = session.get(ReportSnapshot, snapshot_id)
+        sha = snapshot.content_sha256
+        # Put the execution back into a claimable state, exactly as a retry would find it, while leaving the
+        # snapshot in place — the inconsistent pair a crash produces.
+        row = session.get(ReportSubscriptionExecution, execution["id"])
+        row.status = scheduling.STATUS_ABANDONED
+        row.snapshot_id = None
+        row.generation_status = "failed"
+        row.lease_owner = ""
+        row.lease_expires_at = None
+        row.attempt_count = 1
+        row.next_attempt_at = TICK_NOW
+        session.commit()
+
+    run_tick(phase23, now_fn=lambda: TICK_NOW)
+
+    with phase23["session_factory"]() as session:
+        snapshots = session.scalars(
+            select(ReportSnapshot).where(ReportSnapshot.subscription_id == created["id"])
+        ).all()
+        assert len(snapshots) == 1, "the retry regenerated instead of adopting the existing report"
+        assert snapshots[0].content_sha256 == sha
+        row = session.get(ReportSubscriptionExecution, execution["id"])
+        assert row.snapshot_id == snapshot_id
+        assert row.status == scheduling.STATUS_SUCCEEDED

@@ -11,9 +11,11 @@ Phase 22 scope predicates (``_scoped_document_ids``/``_client_project_ids``) and
 than introducing a parallel notion of "can read reports":
 
 * ``admin``/``platform_admin`` — organisation-wide; may receive any kind.
-* ``pm`` — manager-scoped: may receive ``project``, ``operational`` and ``client_delivery``, and for a
-  project-scoped subscription must be the project's manager (or a manager of the tenant, which is what
-  ``is_org_manager`` already encodes via project management).
+* ``pm`` — may receive ``project``, ``operational`` and ``client_delivery``, and for a project-scoped
+  subscription must be **that project's manager**. This is deliberately narrower than the read rule:
+  ``is_org_manager`` includes PM because a PM may aggregate the tenant's portfolio, but a *recipient* is a
+  push, so the test is ownership (``projects.project_manager_id``), not portfolio visibility. Being an
+  organisation manager is not a licence to receive another manager's project report.
 * ``reviewer``/``translator`` — may receive ``project`` only, and only for a project holding a document
   assigned to them. Their report is document-scoped by Phase 22, so what they actually receive is their own
   work.
@@ -155,7 +157,13 @@ def _actor_for(user: User) -> ActorContext:
 def _project_access(
     session: Session, *, user: User, project_id: str, organisation_id: str
 ) -> bool:
-    """Whether ``user`` holds access to ``project_id``, by the same rule their own report would use."""
+    """Whether ``user`` may *receive a report about* ``project_id``.
+
+    This is not the same question as "may this actor read this project", and the difference is the point.
+    Phase 22 answers the read question with ``is_org_manager``, which includes PM because a PM may aggregate
+    the tenant's portfolio. A recipient is a push of one project's figures, so the bar is ownership for a PM
+    and membership for a client — narrower than read access, never wider.
+    """
     project = session.get(Project, project_id)
     if project is None or project.organisation_id != organisation_id:
         return False
@@ -170,6 +178,14 @@ def _project_access(
             )
             is not None
         )
+    if user.role == ROLE_PM:
+        # A PM is an "org manager" for *reading* aggregates, but not for *receiving* a project report.
+        # Phase 22 scopes a manager's portfolio to the tenant, so ``is_org_manager`` would say yes to every
+        # project in the organisation — which would deliver one project's figures to a PM who manages a
+        # different one. The audience rule is narrower than the read rule on purpose: the recipient is
+        # authorised only for a project they actually manage, and only as a live fact (re-checked at delivery,
+        # so a reassignment revokes the report before the next send).
+        return str(project.project_manager_id or "") == user.id
     if is_org_manager(_Actor(user.role)):
         return True
     if user.role in (ROLE_REVIEWER, ROLE_TRANSLATOR):

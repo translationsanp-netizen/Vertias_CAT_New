@@ -1607,6 +1607,12 @@ def generate_report_for_execution(
         definition, scheduled_for=execution.scheduled_for, spec=spec
     )
 
+    # Provenance goes in with the insert, not through a follow-up UPDATE. ``create_snapshot`` commits, so a
+    # patch afterwards would leave a window in which a committed snapshot exists that does not yet name the
+    # execution that produced it: a crash there orphans the evidence, and the retry is then refused by
+    # ``uq_report_snapshot_execution`` because a report for this execution already exists. Passing the three
+    # fields in means every committed snapshot names its execution, and there is no orphan state to recover
+    # from in the first place.
     snapshot = reporting_service.create_snapshot(
         session,
         actor=actor,
@@ -1622,9 +1628,10 @@ def generate_report_for_execution(
         timezone_name=row.timezone,
         project_id=row.project_id,
         sections=list(row.sections_json or []) or None,
+        subscription_id=row.id,
+        execution_id=execution.id,
+        report_window_key=execution.report_window_key,
     )
-    # Provenance written on the *same* row the reporting service just committed: the snapshot is the report,
-    # and these three columns say which standing instruction and which scheduled window produced it.
     snapshot_row = session.get(ReportSnapshot, snapshot["id"])
     if snapshot_row is None:  # pragma: no cover - create_snapshot returns a committed row
         raise CatDomainError(
@@ -1632,10 +1639,9 @@ def generate_report_for_execution(
             "The generated snapshot could not be reloaded.",
             http_status=500,
         )
-    snapshot_row.subscription_id = row.id
-    snapshot_row.execution_id = execution.id
-    snapshot_row.report_window_key = execution.report_window_key
-    session.flush()
+    # The snapshot is the only thing committed by the call above; the execution's own
+    # ``snapshot_id``/``generation_status`` are written by ``_finalise`` in its own transaction. That window
+    # is covered by recovery, not by hope — see ``_recover_stale``.
     return {
         "snapshot_id": snapshot_row.id,
         "content_sha256": snapshot_row.content_sha256,
@@ -2045,14 +2051,69 @@ def _heartbeat_finish(
         session.commit()
 
 
+def _generation_from_snapshot(
+    *, row: ReportSubscription, snapshot: ReportSnapshot
+) -> dict[str, Any]:
+    """The generation result a previously-created snapshot implies, in the shape callers expect.
+
+    Used when an attempt finds that a prior attempt already produced this window's report. Nothing is
+    recomputed: the frozen payload is the evidence, and these are the fields the distribution and
+    finalisation paths read.
+    """
+    period = snapshot.payload_json.get("window") if isinstance(snapshot.payload_json, dict) else None
+    report_period: dict[str, str] = {}
+    if isinstance(period, dict):
+        start = str(period.get("start") or "")
+        end = str(period.get("end") or "")
+        if start[:10] and end[:10]:
+            report_period = {"start_date": start[:10], "end_date": end[:10]}
+    return {
+        "snapshot_id": snapshot.id,
+        "content_sha256": snapshot.content_sha256,
+        "window_start": ensure_utc(snapshot.window_start),
+        "window_end": ensure_utc(snapshot.window_end),
+        "sections": list(snapshot.sections_json or []),
+        "report_period": report_period,
+        "adopted_existing_snapshot": True,
+        "subscription_key": row.subscription_key,
+    }
+
+
+def _snapshot_for_execution(
+    session: Session, *, execution: ReportSubscriptionExecution
+) -> ReportSnapshot | None:
+    """The report this execution already produced, if any.
+
+    Asked of the database rather than of the execution row, because the two can disagree: a worker that
+    committed its snapshot and died before ``_finalise`` wrote ``snapshot_id`` leaves a real report and an
+    execution row that does not mention it. The partial unique index ``uq_report_snapshot_execution`` is what
+    makes this lookup authoritative — at most one row can ever match.
+    """
+    return session.scalars(
+        select(ReportSnapshot).where(
+            ReportSnapshot.execution_id == execution.id,
+            ReportSnapshot.organisation_id == execution.organisation_id,
+        )
+    ).first()
+
+
 def _recover_stale(
     session: Session, *, organisation_id: str, now: datetime
 ) -> list[dict[str, Any]]:
-    """Turn expired ``claimed``/``running`` rows into visible ``abandoned`` evidence.
+    """Recover expired ``claimed``/``running`` rows — by adopting a report, or by abandoning the window.
 
-    Conditional on the lease still being expired *and* the owner still being the recorded one, so a worker
-    that finished half a second ago is never rewritten underneath itself. Recovery does not generate a
-    second report: the retry policy decides whether the window is attempted again, on the same row.
+    Two outcomes, decided by the database rather than by this function's preferences:
+
+    * **a report already exists** for the execution (a worker committed its snapshot and died before
+      finalising): the snapshot *is* the evidence for this window, so it is adopted and the execution is
+      finalised as succeeded. Regenerating would produce different figures for a period that has already been
+      reported, and ``uq_report_snapshot_execution`` would refuse to store them anyway;
+    * **no report exists**: the window is marked ``abandoned`` with the retry policy deciding what happens
+      next, on the same row. A crash before generation is not evidence that anything was produced.
+
+    Both paths are conditional ``UPDATE``s fenced on the recorded owner, the expired lease and — for adoption
+    — ``snapshot_id IS NULL``, so two recoverers racing the same row produce exactly one reconciliation and
+    exactly one ledger event. A worker that finished half a second ago is never rewritten underneath itself.
     """
     stale = session.scalars(
         select(ReportSubscriptionExecution).where(
@@ -2067,6 +2128,78 @@ def _recover_stale(
     recovered: list[dict[str, Any]] = []
     for row in stale:
         previous_owner = row.lease_owner
+
+        # Reconcile first, and *before* deciding the row is abandoned. A worker that died after committing
+        # its snapshot leaves a real report that the execution row does not mention; regenerating would
+        # produce different evidence and the partial unique index would refuse it, so the report would be
+        # stranded and the execution would be marked failed against a window that actually succeeded.
+        # Adoption is the only outcome consistent with both facts, and it is decided from the database
+        # rather than from the row's own (possibly stale) ``snapshot_id``.
+        existing_snapshot = _snapshot_for_execution(session, execution=row)
+        if existing_snapshot is not None:
+            # Fenced exactly like the abandonment below. Two recoverers running at once both see the stale
+            # row; without the conditional UPDATE both would adopt it and both would write an
+            # ``execution_recovered`` event, so the append-only ledger would claim the same reconciliation
+            # happened twice. The WHERE clause makes exactly one recoverer win and the other a no-op.
+            adopted = session.execute(
+                update(ReportSubscriptionExecution)
+                .where(
+                    ReportSubscriptionExecution.id == row.id,
+                    ReportSubscriptionExecution.lease_owner == previous_owner,
+                    ReportSubscriptionExecution.status.in_(
+                        (scheduling.STATUS_CLAIMED, scheduling.STATUS_RUNNING)
+                    ),
+                    ReportSubscriptionExecution.lease_expires_at < now,
+                    ReportSubscriptionExecution.snapshot_id.is_(None),
+                )
+                .values(
+                    status=scheduling.STATUS_SUCCEEDED,
+                    generation_status="succeeded",
+                    delivery_status="pending",
+                    snapshot_id=existing_snapshot.id,
+                    error_class="",
+                    lease_owner="",
+                    lease_expires_at=None,
+                    finished_at=now,
+                    updated_at=now,
+                    next_attempt_at=None,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if adopted.rowcount != 1:
+                continue
+            session.refresh(row)
+            subscription = session.get(ReportSubscription, row.subscription_id)
+            if subscription is not None:
+                _record_event(
+                    session,
+                    subscription=subscription,
+                    event="execution_recovered",
+                    summary=(
+                        f"Execution for window {row.report_window_key} was reconciled: its report had "
+                        "already been generated and frozen, so the existing snapshot was adopted instead "
+                        "of generating a second one."
+                    ),
+                    actor_id=None,
+                    execution_id=row.id,
+                    metadata={
+                        "window_key": row.report_window_key,
+                        "snapshot_id": existing_snapshot.id,
+                        "content_sha256": existing_snapshot.content_sha256,
+                        "reconciled_from": "snapshot_present_execution_unfinalised",
+                    },
+                )
+            recovered.append(
+                {
+                    "execution_id": row.id,
+                    "subscription_id": row.subscription_id,
+                    "window_key": row.report_window_key,
+                    "reconciled": True,
+                    "snapshot_id": existing_snapshot.id,
+                }
+            )
+            continue
+
         result = session.execute(
             update(ReportSubscriptionExecution)
             .where(
@@ -2546,9 +2679,18 @@ def _execute_one(
             execution = session.get(ReportSubscriptionExecution, claimed.execution_id)
             if subscription is None or execution is None:  # pragma: no cover - FK integrity
                 raise RuntimeError("subscription_or_execution_missing")
-            generation = generate_report_for_execution(
-                session, row=subscription, execution=execution, settings=settings
-            )
+            # Idempotent *before* generating, not after a constraint violation. If this execution already
+            # produced a report — because a previous attempt committed one and died before finalising —
+            # regenerating would either duplicate evidence or, more likely, be refused by
+            # ``uq_report_snapshot_execution`` and report a failure for a window that partly succeeded.
+            # The existing snapshot is the truth; adopt it and continue to distribution.
+            adopted = _snapshot_for_execution(session, execution=execution)
+            if adopted is not None:
+                generation = _generation_from_snapshot(row=subscription, snapshot=adopted)
+            else:
+                generation = generate_report_for_execution(
+                    session, row=subscription, execution=execution, settings=settings
+                )
             snapshot = session.get(ReportSnapshot, generation["snapshot_id"])
             distribution = distribute_report(
                 session,

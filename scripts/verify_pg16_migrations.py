@@ -91,6 +91,11 @@ DEFAULT_REQUIRED = (
     "test_pg16_one_execution_can_never_produce_two_reports",
     "test_pg16_concurrent_ticks_claim_a_window_once",
     "test_pg16_report_subscription_tenant_isolation_is_structural",
+    # Phase 23 review: crash atomicity. The provenance must be committed with the snapshot's INSERT, and a
+    # worker that died between that commit and finalisation must be *reconciled* (one snapshot, one ledger
+    # event, even with two recoverers racing) rather than regenerated or abandoned.
+    "test_pg16_snapshot_provenance_is_present_in_the_same_statement_as_the_insert",
+    "test_pg16_recovery_reconciles_a_snapshot_committed_before_finalisation",
 )
 
 
