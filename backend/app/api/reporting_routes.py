@@ -142,6 +142,36 @@ def build_reporting_router(
             bucket=bucket,
         )
 
+    @router.get("/api/v1/reports/operational")
+    def read_operational_report(
+        window_preset: str | None = Query(default=None),
+        start_date: str | None = Query(default=None),
+        end_date: str | None = Query(default=None),
+        timezone: str | None = Query(default=None),
+        bucket: str = Query(default="month"),
+        sections: list[str] | None = Query(default=None),
+        session: Session = db_dep,
+        actor: ActorContext = actor_dep,
+    ) -> dict[str, Any]:
+        """Phase 23 — the operational execution report (manager-only, like ``executive``).
+
+        Composed entirely of Phase 22 sections (``operational_health``, ``sla_compliance``,
+        ``delivery_performance``): it answers "is the platform's own execution healthy, and are we meeting our
+        SLA and delivery commitments" for an operations lead who subscribes to it weekly. No new aggregation
+        exists for it.
+        """
+        return reporting_service.build_report(
+            session,
+            actor=actor,
+            kind="operational",
+            preset=window_preset,
+            start_date=start_date,
+            end_date=end_date,
+            timezone_name=timezone,
+            sections=sections,
+            bucket=bucket,
+        )
+
     @router.get("/api/v1/reports/client-delivery")
     def read_client_delivery_report(
         project_id: str | None = Query(default=None),

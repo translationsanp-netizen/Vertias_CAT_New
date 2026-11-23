@@ -247,6 +247,22 @@ def _in_app_attempt_values(
     }
 
 
+#: Phase 23 scheduled reports pass *one* notification key (``rsubn:{subscription}:{execution}:{user}``)
+#: and expect the ledger to hold a **per-channel delivery key**
+#: ``rsub:{subscription}:{execution}:{user}:{channel}``.
+#:
+#: That shape is a contract, not a convention: ``notification_worker`` parses these keys back to
+#: ``(subscription, execution, recipient, channel)`` so it can re-authorise the recipient at send time. If
+#: the outbox appended its own ``:channel`` suffix the keys would be unparseable and the delivery-time
+#: re-authorisation — the reason Phase 23 checks recipients twice — would silently never run. The email
+#: template's report labels read the same key, so this also keeps "what arrived" consistent with "what was
+#: authorised".
+PHASE23_NOTIFICATION_KEY_PREFIX = "rsubn:"
+PHASE23_DELIVERY_KEY_PREFIX = "rsub:"
+#: ``rsubn:`` → ``rsub:`` is a 5-character prefix swap; the longest key is therefore bounded by
+#: ``5 + 36 + 36 + 36 + 1 + len(channel)``, comfortably inside the 160-character column.
+
+
 def _scoped_idempotency_key(base: str, channel: str) -> str:
     """Scope an event key to one channel, keeping it inside the 160-character column.
 
@@ -255,7 +271,19 @@ def _scoped_idempotency_key(base: str, channel: str) -> str:
     The channel suffix makes "one delivery per event per channel" explicit; an over-long key is
     replaced by a stable digest of the full value rather than truncated, so two different events can
     never collapse onto the same truncated prefix.
+
+    A Phase 23 scheduled report is a special case (see ``PHASE23_NOTIFICATION_KEY_PREFIX``): its
+    notification key is rewritten into the per-channel *delivery* key the worker parses back, rather than
+    being suffixed.
     """
+    if base.startswith(PHASE23_NOTIFICATION_KEY_PREFIX):
+        return (
+            f"{PHASE23_DELIVERY_KEY_PREFIX}"
+            f"{base[len(PHASE23_NOTIFICATION_KEY_PREFIX):]}:{channel}"
+        )
+    if base.startswith(PHASE23_DELIVERY_KEY_PREFIX):
+        # Already a per-channel Phase 23 delivery key: suffixing it again would break the parser.
+        return base
     suffix = f":{channel}"
     candidate = f"{base}{suffix}"
     if len(candidate) <= IDEMPOTENCY_KEY_MAX_LENGTH:

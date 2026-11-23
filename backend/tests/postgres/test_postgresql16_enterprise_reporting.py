@@ -42,10 +42,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
-HEAD = "0036_report_snapshots"
+HEAD = "0037_report_subscriptions"
 BASE_OF_PHASE = "0035_quality_adjudication_pair"
 ORG_ID = "00000000-0000-4000-8000-000000000001"
-TABLES_AT_HEAD = 85
+TABLES_AT_HEAD = 88
 TABLES_AT_BASE = 84
 SNAPSHOT_INDEXES = {
     "ix_report_snapshot_org_created",
@@ -194,7 +194,12 @@ def test_pg16_report_snapshot_migration_is_additive_and_fails_closed(
             head_tables = set(inspect(conn).get_table_names()) - {"alembic_version"}
             assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
             assert len(head_tables) == TABLES_AT_HEAD
-            assert head_tables - base_tables == {"report_snapshots"}, "0036 must add exactly one table"
+            assert head_tables - base_tables == {
+                "report_snapshots",
+                "report_subscriptions",
+                "report_subscription_executions",
+                "report_subscription_events",
+            }, "0036/0037 must only ever add tables"
             columns = {column["name"] for column in inspect(conn).get_columns("report_snapshots")}
             assert {
                 "organisation_id",

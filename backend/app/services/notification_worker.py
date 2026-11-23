@@ -517,7 +517,93 @@ def _template_context(
         "preferences_url": _link_url(settings, "/settings/notifications"),
         "app_name": "TMU VeritasCAT",
     }
+    if delivery.category == "report_delivery":
+        # Two *closed, platform-generated* labels: the report kind and the calendar period. No figure, no
+        # title typed by a user, no project or client name, no attachment. The report stays behind the login
+        # where the reader's access is re-checked.
+        from app.reporting.subscriptions import parse_delivery_key
+
+        parsed = parse_delivery_key(delivery.idempotency_key)
+        if parsed is not None:
+            from app.db.models import ReportSubscription, ReportSubscriptionExecution
+            from app.reporting.catalogue import REPORT_KIND_LABELS
+
+            execution = session.get(ReportSubscriptionExecution, parsed[1])
+            subscription = (
+                session.get(ReportSubscription, execution.subscription_id)
+                if execution is not None
+                else None
+            )
+            if subscription is not None:
+                context["report_kind_label"] = REPORT_KIND_LABELS.get(
+                    subscription.report_kind, subscription.report_kind
+                )
+            if execution is not None and execution.window_start_at is not None:
+                moment = execution.window_start_at
+                context["report_window_label"] = (
+                    moment.strftime("%d %B %Y") if hasattr(moment, "strftime") else ""
+                )
     return context
+
+
+def _report_context(session: Session, execution_id: str):
+    """Resolve ``(subscription, execution)`` for a Phase 23 delivery, or ``(None, None)``."""
+    from app.db.models import ReportSubscription, ReportSubscriptionExecution
+
+    execution = session.get(ReportSubscriptionExecution, execution_id)
+    if execution is None:
+        return None, None
+    return session.get(ReportSubscription, execution.subscription_id), execution
+
+
+def _scheduled_report_denial(session: Session, delivery: NotificationDelivery) -> str:
+    """Re-authorise a Phase 23 scheduled-report delivery at send time.
+
+    Returns an empty string when the delivery is not a scheduled-report delivery, or when the recipient is
+    still authorised. Returns a **sanitised reason class** otherwise, which the caller turns into a terminal
+    failure: the message is not sent and the ledger says why.
+
+    A delivery whose execution or snapshot can no longer be resolved is refused too. That is deliberate: an
+    unresolvable report delivery is one nobody can demonstrate the authorisation of, and "send it anyway"
+    is precisely the failure mode this check exists to prevent.
+    """
+    from app.reporting.subscriptions import parse_delivery_key
+
+    parsed = parse_delivery_key(delivery.idempotency_key)
+    if parsed is None:
+        return ""
+    _subscription_id, execution_id, user_id, _channel = parsed
+    if user_id != delivery.recipient_user_id:  # pragma: no cover - the key is written from this id
+        return "report_recipient_mismatch"
+    from app.db.models import ReportSnapshot, ReportSubscription, ReportSubscriptionExecution
+    from app.reporting import recipients as recipient_policy
+
+    subscription, execution = _report_context(session, execution_id)
+    if execution is None or subscription is None:
+        return "report_execution_missing"
+    if execution.organisation_id != delivery.organisation_id:
+        return "report_execution_missing"
+    if subscription.organisation_id != delivery.organisation_id:
+        return "report_subscription_missing"
+    if subscription.status == "revoked":
+        return "report_subscription_revoked"
+    snapshot = session.get(ReportSnapshot, execution.snapshot_id) if execution.snapshot_id else None
+    if snapshot is None:
+        return "report_snapshot_missing"
+    if snapshot.status != "final":
+        # A revoked snapshot is withheld from everybody, including people who were already authorised: the
+        # revocation is the newer decision.
+        return "report_snapshot_revoked"
+    verdict = recipient_policy.reauthorize_recipient(
+        session,
+        organisation_id=subscription.organisation_id,
+        report_kind=subscription.report_kind,
+        project_id=subscription.project_id,
+        user_id=delivery.recipient_user_id,
+    )
+    if verdict.authorized:
+        return ""
+    return f"recipient_{verdict.verdict}"
 
 
 def _assert_recipient_binding(
@@ -591,6 +677,24 @@ def process_delivery(
         return DeliveryOutcome(kind="failed", error_class=binding_error or "binding_unresolved")
 
     channel = delivery.channel
+
+    # ── Phase 23: scheduled-report deliveries are re-authorised here ─────────
+    #
+    # A standing subscription must not outlive the access that justified it. A report delivery can sit
+    # queued for hours; in that time the recipient may have been reassigned off the project, deactivated,
+    # or removed from the client membership. The key encodes which execution produced it, so the same
+    # recipient-resolution the generator used is applied again — now — before anything is sent.
+    report_denial = _scheduled_report_denial(session, delivery)
+    if report_denial:
+        _fail_terminal(
+            session,
+            delivery,
+            worker_id=worker_id,
+            now=now,
+            error_class=report_denial,
+            provider_name=transport.backend_name,
+        )
+        return DeliveryOutcome(kind="failed", error_class=report_denial)
 
     # ── Preference evaluation at delivery time ───────────────────────────────
     if channel == channels.CHANNEL_EMAIL and binding_error:

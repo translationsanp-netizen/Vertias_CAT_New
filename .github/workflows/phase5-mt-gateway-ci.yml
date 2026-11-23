@@ -68,7 +68,7 @@ jobs:
       # Live PostgreSQL 16 chain, explicit about the head revision: the aggregate suite above also
       # touches tests/postgres, and this step makes the migration evidence a named, reported result
       # instead of being buried in that run. It covers every format constraint and downgrade guard
-      # up to the current head (`0036_report_snapshots`), plus the Phase 18 evidence that only a real
+      # up to the current head (`0037_report_subscriptions`), plus the Phase 18 evidence that only a real
       # server can provide: the fail-closed 0031 downgrade guard, the escalation-identity and
       # lease-uniqueness constraints, `SELECT … FOR UPDATE SKIP LOCKED` claim disjointness between
       # two concurrent workers, cross-tenant calendar/escalation isolation; the Phase 19 fail-closed
@@ -82,16 +82,16 @@ jobs:
       # structural tenant isolation of quality records; plus the review corrections in 0035 — the
       # canonical (order-independent) adjudication pair, merge provenance constraints, the fail-closed
       # 0035 downgrade and document-level analytics scope proved against real SQL.
-      - name: PostgreSQL 16 migration chain (0001 -> 0036_report_snapshots)
+      - name: PostgreSQL 16 migration chain (0001 -> 0037_report_subscriptions)
         run: |
           cd backend
           ./.venv/bin/pytest -v tests/postgres --junitxml=/tmp/pg16-migrations.xml
           cd ..
           python3 scripts/verify_pg16_migrations.py /tmp/pg16-migrations.xml
 
-      - name: Verify reversible migration chain (0036_report_snapshots head)
+      - name: Verify reversible migration chain (0037_report_subscriptions head)
         env:
-          EXPECTED_HEAD: "0036_report_snapshots"
+          EXPECTED_HEAD: "0037_report_subscriptions"
         run: ./scripts/verify_migrations.sh
 
   frontend-mt-gateway:

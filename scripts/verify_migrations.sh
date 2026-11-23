@@ -23,7 +23,7 @@
 # ==============================================================================
 set -euo pipefail
 
-EXPECTED_HEAD="${EXPECTED_HEAD:-0036_report_snapshots}"
+EXPECTED_HEAD="${EXPECTED_HEAD:-0037_report_subscriptions}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_MIG_DIR="$(mktemp -d -t tmu-cat-mig-check-XXXXXX)"

@@ -3621,3 +3621,305 @@ export interface ReportQueryParams {
   sections?: string[];
   bucket?: string;
 }
+
+/* ── Phase 23 — scheduled reporting, subscription governance & automated distribution ───────────────
+ *
+ * The types mirror the API exactly, including its honesty: there is no `sent` boolean anywhere, because a
+ * channel has a *state* (`deferred`, `suppressed`, `delivered`, …) and a UI that reduced that to a boolean
+ * would be able to claim a message was sent when the transport was disabled.
+ */
+
+export type ReportSubscriptionStatus = "active" | "paused" | "revoked";
+
+/** Delivery state vocabulary. `deferred` is a first-class outcome, not an error. */
+export type ReportDeliveryState =
+  | "not_run"
+  | "pending"
+  | "processing"
+  | "delivered"
+  | "retryable_failed"
+  | "failed"
+  | "suppressed"
+  | "unknown"
+  | "deferred"
+  | "disabled"
+  | "withheld"
+  | "partial";
+
+export interface ReportChannelState {
+  channel: string;
+  state: ReportDeliveryState;
+  label: string;
+  counts?: Record<string, number>;
+  /** Why the channel is in this state, in words. Empty when the state speaks for itself. */
+  detail?: string;
+}
+
+export interface ReportDeliverySummary {
+  state: ReportDeliveryState;
+  label: string;
+  channels: Record<string, ReportChannelState> | ReportChannelState[];
+}
+
+export interface ReportRecipientVerdict {
+  user_id: string;
+  display_name: string;
+  role: string;
+  verdict: string;
+  verdict_label: string;
+  authorized: boolean;
+  email_eligible: boolean;
+}
+
+export interface ReportAudienceSummary {
+  requested: number;
+  authorized: number;
+  denied: number;
+  verdict_counts: Record<string, number>;
+  denied_by_verdict: Record<string, number>;
+  recipients: Array<{ user_id: string; display_name: string; email_eligible: boolean }>;
+}
+
+export interface ReportSubscriptionExecutionDto {
+  id: string;
+  subscription_id: string;
+  subscription_version: number;
+  report_window_key: string;
+  window_start_at: string;
+  scheduled_for: string;
+  trigger: string;
+  status: string;
+  attempt_count: number;
+  max_attempts: number;
+  next_attempt_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  duration_ms: number;
+  snapshot_id: string | null;
+  generation_status: string;
+  delivery_status: string;
+  error_class: string;
+  requested_by_id: string | null;
+  recipients: Array<{ user_id: string; display_name: string; email_eligible: boolean }>;
+  recipient_counts: {
+    requested: number;
+    authorized: number;
+    denied: number;
+    denied_by_verdict: Record<string, number>;
+  };
+  channel_outcomes: Record<string, Record<string, number>>;
+  delivery: ReportDeliverySummary;
+  created_at: string;
+}
+
+export interface ReportSubscriptionDto {
+  id: string;
+  subscription_key: string;
+  name: string;
+  description: string;
+  status: ReportSubscriptionStatus;
+  status_label: string;
+  report_kind: string;
+  report_label: string;
+  project_id: string | null;
+  sections: string[];
+  period: {
+    window_preset: string;
+    window_days: number;
+    window_end_offset_days: number;
+    description: string;
+  };
+  cadence: string;
+  cadence_summary: string | null;
+  timezone: string;
+  next_window: { window_key: string; window_start_at: string; scheduled_for: string } | null;
+  next_window_at: string | null;
+  latest_window: { window_key: string; window_start_at: string; scheduled_for: string } | null;
+  day_clamped?: boolean | null;
+  channels: string[];
+  email_configured: boolean;
+  channels_detail: ReportChannelState[];
+  recipient_mode: string;
+  recipients: string[];
+  last_execution: ReportSubscriptionExecutionDto | null;
+  delivery: ReportDeliverySummary;
+  running: boolean;
+  retry: {
+    execution_id: string;
+    attempt_count: number;
+    max_attempts: number;
+    next_attempt_at: string | null;
+    error_class: string;
+  } | null;
+  condition: string;
+  version: number;
+  paused_at: string | null;
+  revoked_at: string | null;
+  revoked_reason: string;
+  created_by_id: string | null;
+  updated_by_id: string | null;
+  created_at: string;
+  updated_at: string;
+  audience?: ReportAudienceSummary;
+  audience_detail?: ReportRecipientVerdict[];
+}
+
+export interface ReportSubscriptionListResponse {
+  items: ReportSubscriptionDto[];
+  total: number;
+  offset: number;
+  limit: number;
+}
+
+export interface ReportSubscriptionCatalogueResponse {
+  report_kinds: Array<{
+    key: string;
+    label: string;
+    project_scoped: boolean;
+    manager_audience: boolean;
+    client_visible: boolean;
+    default_sections: string[];
+    sections: string[];
+    authorable: boolean;
+  }>;
+  cadences: string[];
+  window_presets: string[];
+  timezones: string[];
+  channels: string[];
+  recipient_modes: string[];
+  role_tokens: Array<{ key: string; label: string }>;
+  catch_up_policies: string[];
+  limits: {
+    max_recipients: number;
+    max_sections: number;
+    max_name_length: number;
+    max_attempts: number;
+    max_catchup_hours: number;
+    min_reason_length: number;
+  };
+  authority: {
+    role: string;
+    allowed_kinds: string[];
+    can_manage_project_scoped: boolean;
+    can_manage_organisation_wide: boolean;
+    can_manually_run: boolean;
+    can_pause_resume_revoke: boolean;
+    can_read: boolean;
+  };
+  honesty: { scheduler: string; email: string; clients: string };
+}
+
+export interface ReportSubscriptionPreviewWindow {
+  window_key: string;
+  window_start_at: string;
+  scheduled_for: string;
+  report_period: {
+    start_date: string;
+    end_date: string;
+    days: number;
+    timezone: string;
+    description: string;
+  };
+}
+
+export interface ReportSubscriptionPreviewResponse {
+  draft: boolean;
+  status: string;
+  definition: Record<string, unknown>;
+  cadence_summary: string;
+  windows: ReportSubscriptionPreviewWindow[];
+  audience: ReportAudienceSummary;
+  audience_detail: ReportRecipientVerdict[];
+  channel_plan: ReportChannelState[];
+  would_run: boolean;
+  notes: string[];
+}
+
+export interface ReportSubscriptionHealthResponse {
+  provider: Record<string, unknown> | null;
+  provider_problem: string;
+  invocation: string;
+  scheduler_running: boolean;
+  /** Explicit: the platform installs and starts no scheduler for reports. */
+  scheduler_installed: boolean;
+  /** The most recent *real* reporting pass, or `null` if none has happened. */
+  last_tick: ReportSubscriptionInvocationDto | null;
+  /** The most recent dry run, kept separate so it can never be mistaken for a real pass. */
+  last_dry_run: ReportSubscriptionInvocationDto | null;
+  /** The newest invocation of either kind — the honest answer to "when did anything last run?". */
+  last_invocation: ReportSubscriptionInvocationDto | null;
+  /** True only for a recent, successful, non-dry-run pass. */
+  verified: boolean;
+  heartbeat_stale_after_seconds: number;
+  subscriptions: Record<string, number>;
+  execution_counts: Record<string, number>;
+  executions_total: number;
+  email_configured: boolean;
+  email_channel_state: ReportDeliveryState;
+  email_channel_label: string;
+  notes: string[];
+}
+
+export interface ReportSubscriptionInvocationDto {
+  id: string;
+  mode: string;
+  status: string;
+  worker_id: string;
+  started_at: string | null;
+  finished_at: string | null;
+  age_seconds: number | null;
+  stale: boolean;
+  executed: boolean;
+  executions_claimed: number;
+  executions_completed: number;
+  executions_failed: number;
+  missed_windows: number;
+  error_class: string;
+  is_dry_run: boolean;
+  verified: boolean;
+  verified_definition: string;
+}
+
+export interface ReportSubscriptionEventDto {
+  id: string;
+  event: string;
+  summary: string;
+  actor_id: string | null;
+  execution_id: string | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface ReportSubscriptionEventListResponse {
+  items: ReportSubscriptionEventDto[];
+  total: number;
+  offset: number;
+  limit: number;
+}
+
+export interface ReportSubscriptionDefinitionPayload {
+  subscription_key?: string;
+  name?: string;
+  description?: string;
+  report_kind?: string;
+  project_id?: string | null;
+  sections?: string[] | null;
+  window_preset?: string | null;
+  window_days?: number | null;
+  window_end_offset_days?: number | null;
+  cadence?: string | null;
+  timezone?: string | null;
+  interval_minutes?: number | null;
+  daily_at?: string | null;
+  weekdays?: number[] | null;
+  day_of_month?: number | null;
+  channels?: string[] | null;
+  recipient_mode?: string | null;
+  recipients?: string[] | null;
+  catch_up_policy?: string | null;
+  grace_seconds?: number | null;
+  max_catchup_hours?: number | null;
+  max_attempts?: number | null;
+  retry_base_seconds?: number | null;
+  retry_max_seconds?: number | null;
+}

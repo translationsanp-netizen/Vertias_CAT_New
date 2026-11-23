@@ -151,6 +151,17 @@ class DiagnosticErrorCode(StrEnum):
     REPORT_SNAPSHOT_REVOKED = "REPORT_SNAPSHOT_REVOKED"
     REPORT_SNAPSHOT_INTEGRITY_FAILED = "REPORT_SNAPSHOT_INTEGRITY_FAILED"
     REPORT_REASON_REQUIRED = "REPORT_REASON_REQUIRED"
+    # Phase 23 — scheduled reporting, subscription governance and automated distribution.
+    # Each code names a distinct remediation: "the definition is invalid and the problems are listed",
+    # "somebody else changed this subscription first", "this subscription is terminal", "the reason is
+    # missing or too short", "there is no such execution", "this recipient may not receive this report",
+    # "the window cannot be queued yet because it is not due".
+    REPORT_SUBSCRIPTION_INVALID = "REPORT_SUBSCRIPTION_INVALID"
+    REPORT_SUBSCRIPTION_CONFLICT = "REPORT_SUBSCRIPTION_CONFLICT"
+    REPORT_SUBSCRIPTION_REVOKED = "REPORT_SUBSCRIPTION_REVOKED"
+    REPORT_EXECUTION_NOT_FOUND = "REPORT_EXECUTION_NOT_FOUND"
+    REPORT_RECIPIENT_NOT_AUTHORIZED = "REPORT_RECIPIENT_NOT_AUTHORIZED"
+    REPORT_MANUAL_RUN_NOT_READY = "REPORT_MANUAL_RUN_NOT_READY"
     # Phase 20 — managed operations scheduling and run governance
     OPERATIONS_SCHEDULE_INVALID = "OPERATIONS_SCHEDULE_INVALID"
     OPERATIONS_EXECUTION_RETRY_REFUSED = "OPERATIONS_EXECUTION_RETRY_REFUSED"

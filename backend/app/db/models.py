@@ -3938,7 +3938,7 @@ class ReportSnapshot(Base):
     __tablename__ = "report_snapshots"
     __table_args__ = (
         CheckConstraint(
-            "report_kind IN ('executive','project','quality','client_delivery')",
+            "report_kind IN ('executive','project','quality','operational','client_delivery')",
             name="ck_report_snapshot_kind",
         ),
         CheckConstraint("status IN ('final','revoked')", name="ck_report_snapshot_status"),
@@ -3948,6 +3948,16 @@ class ReportSnapshot(Base):
         Index("ix_report_snapshot_org_kind_created", "organisation_id", "report_kind", "created_at"),
         Index("ix_report_snapshot_project", "project_id", "created_at"),
         Index("ix_report_snapshot_generated_by", "organisation_id", "generated_by_id", "created_at"),
+        # Phase 23 — one execution can produce at most one report. Partial, so the ad-hoc Phase 22
+        # snapshots (``execution_id IS NULL``) are entirely unaffected by the new constraint.
+        Index(
+            "uq_report_snapshot_execution",
+            "execution_id",
+            unique=True,
+            sqlite_where=text("execution_id IS NOT NULL"),
+            postgresql_where=text("execution_id IS NOT NULL"),
+        ),
+        Index("ix_report_snapshot_subscription", "subscription_id", "window_end"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
@@ -3977,6 +3987,21 @@ class ReportSnapshot(Base):
         String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     generated_by_role: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    # ── Phase 23 provenance ─────────────────────────────────────────────────
+    #: Which subscription produced this report, and which of its scheduled windows. Both are NULL for an
+    #: ad-hoc report a person generated in the workspace — which is most of them — so no existing row
+    #: acquires a meaning it did not have.
+    subscription_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("report_subscriptions.id", ondelete="SET NULL"), nullable=True
+    )
+    execution_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("report_subscription_executions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    #: The subscription's own local-calendar window key (``m:2026-03``), kept beside the UTC instants so a
+    #: reader can see which *scheduled* window this report answers, not just which interval it covers.
+    report_window_key: Mapped[str | None] = mapped_column(String(48), nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_by_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
@@ -3986,5 +4011,294 @@ class ReportSnapshot(Base):
         DateTime(timezone=True), nullable=False, default=utcnow
     )
     updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Phase 23 — scheduled reporting, subscription governance and automated distribution
+# ══════════════════════════════════════════════════════════════════════════════
+class ReportSubscription(Base):
+    """An administrator-owned *policy*: which report, over which period, for whom, on what cadence.
+
+    This table deliberately stores **no figures and no email addresses**. The report itself is produced by
+    the Phase 22 reporting service and frozen in ``report_snapshots``; the recipient list holds user ids,
+    because an address stored once is an address that can outlive the access that justified it (Phase 19
+    resolves the address at send time, from the user row, after re-checking the binding).
+
+    ``version`` is the compare-and-set token: an edit names the version it read, so two administrators
+    editing one subscription cannot silently overwrite each other. ``status`` is a closed set and
+    ``revoked`` is terminal — a revoked subscription is never planned again, and reviving one means
+    authoring a new subscription, which is exactly the audit trail a governance decision deserves.
+    """
+
+    __tablename__ = "report_subscriptions"
+    __table_args__ = (
+        UniqueConstraint(
+            "organisation_id", "subscription_key", name="uq_report_subscription_key"
+        ),
+        CheckConstraint(
+            "report_kind IN ('executive','project','quality','operational','client_delivery')",
+            name="ck_report_subscription_kind",
+        ),
+        CheckConstraint(
+            "cadence IN ('interval','daily','weekly','monthly')",
+            name="ck_report_subscription_cadence",
+        ),
+        CheckConstraint(
+            "status IN ('active','paused','revoked')", name="ck_report_subscription_status"
+        ),
+        CheckConstraint(
+            "recipient_mode IN ('explicit','role')", name="ck_report_subscription_recipient_mode"
+        ),
+        CheckConstraint(
+            "catch_up_policy IN ('skip','run_once')", name="ck_report_subscription_catchup"
+        ),
+        CheckConstraint(
+            "report_kind NOT IN ('project','client_delivery') OR project_id IS NOT NULL",
+            name="ck_report_subscription_project_required",
+        ),
+        CheckConstraint(
+            "day_of_month >= 1 AND day_of_month <= 31",
+            name="ck_report_subscription_day_of_month",
+        ),
+        CheckConstraint(
+            "interval_minutes >= 1 AND interval_minutes <= 1440",
+            name="ck_report_subscription_interval",
+        ),
+        CheckConstraint(
+            "max_attempts >= 1 AND max_attempts <= 50", name="ck_report_subscription_max_attempts"
+        ),
+        CheckConstraint("grace_seconds >= 0", name="ck_report_subscription_grace"),
+        CheckConstraint(
+            "max_catchup_hours >= 0", name="ck_report_subscription_catchup_hours"
+        ),
+        CheckConstraint("version >= 1", name="ck_report_subscription_version"),
+        CheckConstraint(
+            "status != 'revoked' OR revoked_at IS NOT NULL",
+            name="ck_report_subscription_revoked_at",
+        ),
+        Index("ix_report_subscription_org_status", "organisation_id", "status"),
+        Index("ix_report_subscription_org_kind", "organisation_id", "report_kind"),
+        Index("ix_report_subscription_project", "project_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    subscription_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    report_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    project_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=True
+    )
+    #: Validated against the Phase 22 catalogue for ``report_kind``. Empty means "the kind's default set".
+    sections_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+
+    # ── Reporting period ───────────────────────────────────────────────────
+    #: A Phase 22 window preset, or ``relative`` for "the N days ending N days ago" (the shape a monthly
+    #: report needs: the *previous* calendar month, not the last 30 days).
+    window_preset: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="relative"
+    )
+    window_days: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
+    #: How far the window end lags the run instant. ``1`` for a monthly report run on the 1st, so the
+    #: window covers the month that has just finished rather than including today.
+    window_end_offset_days: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    #: Calendar-month granularity: when true the window is the whole previous calendar month in the
+    #: subscription's timezone. Expressed as a distinct flag because "last 31 days" is a different period
+    #: from "March", and a report that claims to cover March must cover March.
+    window_calendar_month: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+    # ── Cadence (Phase 20 vocabulary + weekly/monthly) ──────────────────────
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="UTC")
+    cadence: Mapped[str] = mapped_column(String(16), nullable=False, default="monthly")
+    interval_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
+    daily_at: Mapped[str] = mapped_column(String(8), nullable=False, default="06:00")
+    #: CSV of 0-6 (Mon-Sun). Exactly one entry for ``weekly``; empty for ``monthly``.
+    weekdays: Mapped[str] = mapped_column(String(20), nullable=False, default="")
+    day_of_month: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    anchor_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # ── Distribution ───────────────────────────────────────────────────────
+    #: Subset of ``in_app`` / ``email``. Email is only ever *attempted*; a disabled transport leaves the
+    #: delivery queued and the payload says ``deferred``.
+    channels_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    recipient_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="explicit")
+    #: Explicit user ids, or role tokens (``org_admin``, ``project_manager``, ``project_client``). Bounded
+    #: and re-validated on every change and at every generation.
+    recipients_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+
+    # ── Execution policy (Phase 20 semantics) ──────────────────────────────
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    catch_up_policy: Mapped[str] = mapped_column(String(16), nullable=False, default="skip")
+    grace_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=300)
+    max_catchup_hours: Mapped[int] = mapped_column(Integer, nullable=False, default=72)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    retry_base_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=600)
+    retry_max_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=3600)
+
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    paused_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    revoked_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    last_enabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    updated_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class ReportSubscriptionExecution(Base):
+    """One row per ``(subscription, scheduled window)``: the claim, the lease, the attempts, the outcome.
+
+    ``UNIQUE (subscription_id, report_window_key)`` is the whole exactly-one-report-per-window guarantee.
+    It is enforced by the database rather than by a read-then-write check, so it holds against two
+    concurrent ticks on SQLite and on PostgreSQL 16 alike. A retry updates this row; it never inserts a
+    second one, and the report it eventually produces is referenced by ``snapshot_id`` rather than copied.
+
+    ``generation_status`` and ``delivery_status`` are recorded separately on purpose: a failed generation
+    must never be hidden behind a later delivery step that happened to succeed (Phase 20's rule, applied
+    to a phase where the two steps are much more likely to diverge).
+    """
+
+    __tablename__ = "report_subscription_executions"
+    __table_args__ = (
+        UniqueConstraint(
+            "subscription_id", "report_window_key", name="uq_report_execution_window"
+        ),
+        CheckConstraint(
+            "status IN ('claimed','running','succeeded','failed','abandoned',"
+            "'skipped_overlap','missed','withheld','deferred')",
+            name="ck_report_execution_status",
+        ),
+        CheckConstraint(
+            "trigger IN ('scheduled','catch_up','operator_retry','manual')",
+            name="ck_report_execution_trigger",
+        ),
+        CheckConstraint(
+            "generation_status IN ('','pending','running','succeeded','failed','skipped')",
+            name="ck_report_execution_generation_status",
+        ),
+        CheckConstraint(
+            "delivery_status IN ('','pending','delivered','deferred','partial','failed',"
+            "'suppressed','withheld')",
+            name="ck_report_execution_delivery_status",
+        ),
+        CheckConstraint("attempt_count >= 0", name="ck_report_execution_attempts"),
+        Index("ix_report_execution_org_started", "organisation_id", "window_start_at"),
+        Index("ix_report_execution_subscription", "subscription_id", "window_start_at"),
+        Index("ix_report_execution_due", "status", "next_attempt_at"),
+        Index("ix_report_execution_lease", "status", "lease_expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    subscription_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("report_subscriptions.id", ondelete="CASCADE"), nullable=False
+    )
+    #: The definition version this execution was claimed under; a later edit does not rewrite history.
+    subscription_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    report_window_key: Mapped[str] = mapped_column(String(48), nullable=False)
+    window_start_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    scheduled_for: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    trigger: Mapped[str] = mapped_column(String(16), nullable=False, default="scheduled")
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="claimed")
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    lease_owner: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    #: The frozen Phase 22 report this execution produced. NULL means "nothing was produced", which is a
+    #: different and equally reportable fact.
+    snapshot_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("report_snapshots.id", ondelete="SET NULL"), nullable=True
+    )
+    generation_status: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    delivery_status: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    #: Per-recipient authorisation verdicts and per-channel outcome counts. **Never an address, never a
+    #: figure, never report content** — this is operational metadata a support engineer may read.
+    recipient_summary_json: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
+    #: Sanitised exception **class name only** — never a message, a payload or an address.
+    error_class: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    requested_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class ReportSubscriptionEvent(Base):
+    """Append-only governance history for one subscription, in addition to the platform audit row.
+
+    The platform-wide ``audit_events`` table answers "what happened in this tenant"; this table answers
+    "what happened to **this subscription**", which the workspace renders as a ledger and which a reviewer
+    needs in order without paging through tenant-wide audit noise.
+
+    No update or delete path exists in the service. ``actor_id`` is nullable because tick-driven events
+    (retry scheduling, stale recovery, a missed window) have no human actor — and inventing one would be a
+    lie about who decided something.
+    """
+
+    __tablename__ = "report_subscription_events"
+    __table_args__ = (
+        Index("ix_report_sub_event_org_created", "organisation_id", "created_at"),
+        Index("ix_report_sub_event_subscription", "subscription_id", "created_at"),
+        Index("ix_report_sub_event_execution", "execution_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    subscription_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("report_subscriptions.id", ondelete="CASCADE"), nullable=False
+    )
+    execution_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("report_subscription_executions.id", ondelete="SET NULL"), nullable=True
+    )
+    actor_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    event: Mapped[str] = mapped_column(String(64), nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )

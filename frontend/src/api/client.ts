@@ -44,6 +44,14 @@ import {
   ReportingCatalogueResponse,
   ReportSnapshotDto,
   ReportSnapshotListResponse,
+  ReportSubscriptionCatalogueResponse,
+  ReportSubscriptionDefinitionPayload,
+  ReportSubscriptionDto,
+  ReportSubscriptionEventListResponse,
+  ReportSubscriptionExecutionDto,
+  ReportSubscriptionHealthResponse,
+  ReportSubscriptionListResponse,
+  ReportSubscriptionPreviewResponse,
   NotificationItem,
   NotificationPreferencesResponse,
   NotificationPreferencesUpdatePayload,
@@ -2339,6 +2347,131 @@ export const api = {
   },
 
   getReportsSummary: () => requestJson<ReportsSummaryResponse>("/api/v1/reports/summary"),
+
+  /* Phase 23 — scheduled reporting, subscription governance & automated distribution.
+   *
+   * There is deliberately no "send now" call that generates a report in the request: `runReportSubscription`
+   * *queues* a window for the reporting tick, and the UI reports the queued execution id. A control that
+   * claimed to have produced and delivered a report synchronously would be lying about both. */
+  getReportSubscriptionCatalogue: () =>
+    requestJson<ReportSubscriptionCatalogueResponse>("/api/v1/reports/subscriptions/catalogue"),
+
+  getReportSubscriptionHealth: () =>
+    requestJson<ReportSubscriptionHealthResponse>("/api/v1/reports/subscriptions/health"),
+
+  listReportSubscriptions: (query: {
+    status?: string;
+    report_kind?: string;
+    project_id?: string;
+    offset?: number;
+    limit?: number;
+  } = {}) => {
+    const params = new URLSearchParams();
+    if (query.status) params.set("status", query.status);
+    if (query.report_kind) params.set("report_kind", query.report_kind);
+    if (query.project_id) params.set("project_id", query.project_id);
+    if (typeof query.offset === "number") params.set("offset", String(query.offset));
+    if (typeof query.limit === "number") params.set("limit", String(query.limit));
+    const suffix = params.toString() ? `?${params.toString()}` : "";
+    return requestJson<ReportSubscriptionListResponse>(`/api/v1/reports/subscriptions${suffix}`);
+  },
+
+  getReportSubscription: (subscriptionId: string) =>
+    requestJson<ReportSubscriptionDto>(
+      `/api/v1/reports/subscriptions/${encodeURIComponent(subscriptionId)}`,
+    ),
+
+  createReportSubscription: (body: ReportSubscriptionDefinitionPayload & { reason: string }) =>
+    requestJson<ReportSubscriptionDto>("/api/v1/reports/subscriptions", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  updateReportSubscription: (
+    subscriptionId: string,
+    body: {
+      reason: string;
+      expected_version?: number;
+      changes: ReportSubscriptionDefinitionPayload;
+    },
+  ) =>
+    requestJson<ReportSubscriptionDto>(
+      `/api/v1/reports/subscriptions/${encodeURIComponent(subscriptionId)}`,
+      { method: "PATCH", body: JSON.stringify(body) },
+    ),
+
+  pauseReportSubscription: (subscriptionId: string, reason: string) =>
+    requestJson<ReportSubscriptionDto>(
+      `/api/v1/reports/subscriptions/${encodeURIComponent(subscriptionId)}/pause`,
+      { method: "POST", body: JSON.stringify({ reason }) },
+    ),
+
+  resumeReportSubscription: (subscriptionId: string, reason: string) =>
+    requestJson<ReportSubscriptionDto>(
+      `/api/v1/reports/subscriptions/${encodeURIComponent(subscriptionId)}/resume`,
+      { method: "POST", body: JSON.stringify({ reason }) },
+    ),
+
+  revokeReportSubscription: (subscriptionId: string, reason: string) =>
+    requestJson<ReportSubscriptionDto>(
+      `/api/v1/reports/subscriptions/${encodeURIComponent(subscriptionId)}/revoke`,
+      { method: "POST", body: JSON.stringify({ reason }) },
+    ),
+
+  previewReportSubscription: (subscriptionId: string) =>
+    requestJson<ReportSubscriptionPreviewResponse>(
+      `/api/v1/reports/subscriptions/${encodeURIComponent(subscriptionId)}/preview`,
+      { method: "POST", body: JSON.stringify({}) },
+    ),
+
+  previewReportSubscriptionDraft: (draft: ReportSubscriptionDefinitionPayload) =>
+    requestJson<ReportSubscriptionPreviewResponse>("/api/v1/reports/subscriptions/preview", {
+      method: "POST",
+      body: JSON.stringify({ draft }),
+    }),
+
+  runReportSubscription: (subscriptionId: string, reason: string) =>
+    requestJson<{
+      execution_id: string;
+      subscription_id: string;
+      report_window_key: string;
+      trigger: string;
+      status: string;
+      reused_execution: boolean;
+      note: string;
+    }>(`/api/v1/reports/subscriptions/${encodeURIComponent(subscriptionId)}/run`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
+
+  listReportSubscriptionExecutions: (
+    subscriptionId: string,
+    query: { offset?: number; limit?: number } = {},
+  ) => {
+    const params = new URLSearchParams();
+    if (typeof query.offset === "number") params.set("offset", String(query.offset));
+    if (typeof query.limit === "number") params.set("limit", String(query.limit));
+    const suffix = params.toString() ? `?${params.toString()}` : "";
+    return requestJson<{
+      items: ReportSubscriptionExecutionDto[];
+      total: number;
+      offset: number;
+      limit: number;
+    }>(`/api/v1/reports/subscriptions/${encodeURIComponent(subscriptionId)}/executions${suffix}`);
+  },
+
+  listReportSubscriptionEvents: (
+    subscriptionId: string,
+    query: { offset?: number; limit?: number } = {},
+  ) => {
+    const params = new URLSearchParams();
+    if (typeof query.offset === "number") params.set("offset", String(query.offset));
+    if (typeof query.limit === "number") params.set("limit", String(query.limit));
+    const suffix = params.toString() ? `?${params.toString()}` : "";
+    return requestJson<ReportSubscriptionEventListResponse>(
+      `/api/v1/reports/subscriptions/${encodeURIComponent(subscriptionId)}/events${suffix}`,
+    );
+  },
 
   /* Phase 22 — enterprise reporting & business intelligence */
   getReportingCatalogue: () => requestJson<ReportingCatalogueResponse>("/api/v1/reports/catalogue"),

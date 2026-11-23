@@ -461,10 +461,15 @@ def test_a_non_manager_cannot_generate_a_quality_report(env: dict[str, Any], rol
 
 def test_the_catalogue_only_lists_what_the_role_can_actually_generate(env: dict[str, Any]) -> None:
     manager = env["client"].get(f"{REPORTS}/catalogue", headers=env["headers"]("pm")).json()
+    # Phase 23 adds the fifth kind, ``operational`` — the platform's own execution evidence plus SLA and
+    # delivery performance. It is manager-only, composed entirely of Phase 22 sections, and computes no new
+    # aggregation, so the property this test protects (the catalogue lists exactly what the role may
+    # generate) still holds for every kind.
     assert {entry["kind"] for entry in manager["report_kinds"]} == {
         "executive",
         "project",
         "quality",
+        "operational",
         "client_delivery",
     }
     reviewer = env["client"].get(f"{REPORTS}/catalogue", headers=env["headers"]("reviewer")).json()

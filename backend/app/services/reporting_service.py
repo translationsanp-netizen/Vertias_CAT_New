@@ -450,7 +450,9 @@ def _client_project_ids(session: Session, actor: ActorContext) -> list[str]:
 
 #: Kinds that aggregate people or the whole portfolio, and are therefore manager-only. ``project`` is the
 #: only report an individual contributor receives, and it is scoped to their own documents.
-_MANAGER_ONLY_KINDS: frozenset[str] = frozenset({"executive", "quality", "client_delivery"})
+_MANAGER_ONLY_KINDS: frozenset[str] = frozenset(
+    {"executive", "quality", "operational", "client_delivery"}
+)
 
 
 def _require_report_access(actor: ActorContext, kind: str) -> None:
@@ -465,6 +467,9 @@ def _require_report_access(actor: ActorContext, kind: str) -> None:
       per-translator attribution, calibration statistics and adjudication outcomes. A reviewer or translator
       may read the documents they are assigned, but a *quality* report aggregates people, and a per-person
       row is a judgement about a colleague that only a manager is entitled to draw.
+    * ``operational`` — managers only. It aggregates the platform's own execution evidence (which windows
+      ran, which were missed, which deliveries failed) and every project's SLA and delivery performance; a
+      contributor scoped to their own documents would be reading a governance view of colleagues' work.
     * ``project`` — any internal workspace role, scoped to the actor's own documents. It is the only report a
       reviewer or translator receives, and it is scoped rather than merely filtered.
     """
