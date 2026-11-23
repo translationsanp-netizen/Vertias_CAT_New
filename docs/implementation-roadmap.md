@@ -1324,7 +1324,8 @@ widen an existing access rule — the pre-existing RBAC test is what caught an e
 real-Argos engine. Whole `backend/tests` tree: unit 657, security 720, integration 1023, postgres 69,
 performance 10, fidelity 12, e2e 5, concurrency 1, and 1 collected at package root); Phase 22 unit 24,
 integration 50 + 16 + 12, performance 7; PostgreSQL 16 Phase 22 7 and the whole `tests/postgres` directory 69
-passed / 0 skipped; `verify_migrations.sh` PASSED at head `0036_report_snapshots` (86 tables at the Phase 21
+passed / 0 skipped; `verify_migrations.sh` PASSED at head `0036_report_snapshots` at the time of that merge
+(later superseded by `0037_report_subscriptions`; 86 tables at the Phase 21
 merge, 85 tables at `0036` — the count at head, excluding `alembic_version`); frontend 183 passed / 3 skipped,
 `tsc` clean, `npm run build` ✓. Adversarial coverage: tenant leakage (identical 404s, disjoint portfolios), role
 escalation (403s including the catalogue, and no partial write), time-window boundaries (exclusive end, Kabul
@@ -1383,3 +1384,90 @@ preview); those are previews of a static bundle, not a backend deployment, and n
 them. No scheduled or e-mailed reports (that would require activating a scheduler); no BI query language or
 user-defined dashboards (the section catalogue is closed); no data warehouse or ETL; no change to any existing
 table, endpoint or migration.
+
+### Post-v1 Phase 23 — Scheduled Reporting, Subscription Governance & Automated Distribution (IMPLEMENTED, migration `0037_report_subscriptions`)
+
+**Status.** Implemented on branch `arena/16d4e8f4-vertias-cat-new`, branched from `main` @
+`58b220118fe4a2c0fa5a77d893101313f55da614` (Phase 22 merged, PR #62). Pull request open and **unmerged** for
+independent review. Full architecture decision record: `docs/phase23-scheduled-reporting.md`.
+
+**The central decision: a subscription is policy, not storage.** Phase 22 made a report an *issued* object — a
+frozen `report_snapshots` row whose hash is re-derived on read. Phase 23 adds the standing instruction that
+produces one on a cadence, and splits the two cleanly: a subscription stores "which report, over which period
+rule, for whom, on what cadence" and nothing else; the report it produces is an ordinary Phase 22 snapshot with
+added provenance (`subscription_id`, `execution_id`, `report_window_key`) and a **partial** `UNIQUE (execution_id)`
+so one execution can never produce two reports while every ad-hoc Phase 22 snapshot is untouched. A test asserts
+authoring a subscription produces zero snapshots.
+
+**Cadence is a bounded extension, not a second scheduler.** Phase 20's `ScheduleSpec` gained `weekly` and
+`monthly` (keys `w:` and `m:`) with the same properties the existing cadences have: a key is unique per calendar
+unit so DST can neither duplicate nor skip a run, `fold=0` resolves an ambiguous local time to its first
+occurrence, a non-existent local time resolves forward under the same local-date key, and a monthly rule on day
+29–31 is **clamped** to the last day of a shorter month and reports `day_clamped: true` rather than skipping.
+
+**Execution is a command; the platform owns no scheduler.** `python -m app.workers.reporting --once` claims
+bounded work, generates, queues distribution, writes a heartbeat and exits 0/1/2/3. Nothing in the lifespan, a
+request or a thread calls it — exactly the Phase 18–20 contract. What follows is stated rather than glossed: an
+active subscription on a deployment nobody invokes accumulates `missed` executions, and the health payload
+separates `last_tick` (a real pass), `last_dry_run`, `last_invocation` and a narrow `verified` flag that is true
+only for a recent, successful, **non-dry-run** pass. A test drives real traffic through the app and asserts no
+snapshot was produced.
+
+**Distribution is Phase 19's outbox, and the platform says when it cannot deliver.** Generation writes
+notifications and delivery rows; sending is the Phase 19 worker's job. With no transport configured the email
+channel records `deferred` and the UI says `Deferred — transport not configured` — the vocabulary has no word for
+"sent" that a disabled transport can borrow. `_channel_state` maps each channel's own ledger counts to the worst
+thing that actually happened, and a unit test enumerates the combinations that would otherwise flatter the system.
+
+**A recipient list is a declaration, never a grant.** `app/reporting/recipients.py` resolves the audience against
+live access at generation **and** again at delivery, from the same functions, so the two answers cannot drift. A
+closed verdict vocabulary says *why* somebody will not receive a report instead of dropping them silently, and the
+stored summary counts refusals without naming them. A membership revoked after generation produces a terminal
+failure at send time, which is the property the phase exists for.
+
+**Governance is evidence.** Separation of duties in the authority matrix (admins author all five kinds
+organisation-wide and may run by hand; a PM authors only project-shaped kinds for projects they manage and may
+not run by hand; reviewers, translators and clients may not author at all), CAS on `version` so a stale edit is a
+409 rather than a silent overwrite, a mandatory reason on every change, and two append-only ledgers (the
+per-subscription event table and the tenant-wide audit log) written with the same actor. Revocation is terminal.
+
+**API.** `/api/v1/reports/subscriptions` — `catalogue`, `health`, collection `GET`/`POST`, `GET`/`PATCH /{id}`,
+`/{id}/pause|resume|revoke|preview|run`, `/{id}/executions`, `/{id}/events`, `/executions/{id}`; plus Phase 22's
+`GET /api/v1/reports/operational`. Eight new diagnostic codes, each naming a different remediation; a role that
+may not author is a 403 (`AUTHORIZATION_DENIED`) rather than a 422, because the definition was well formed.
+
+**Frontend.** `/reports/subscriptions` behind the *unchanged* `RequireAuth allowedRoles={["admin","pm"]}` guard,
+with controls derived from the API catalogue (a PM has no "run now" button because the service would refuse it),
+per-channel delivery chips rather than one blended badge, a configuration preview that writes nothing, and an
+execution list whose empty state says "this does not mean the subscription is healthy".
+
+**Defects found and fixed while verifying.** Six, and two of them were behavioural rather than cosmetic.
+(1) `_live_execution` treated *any* `claimed` row as live, so a window queued by "Run now" (no owner, no lease)
+left the subscription permanently deferred — the planner skipped it every pass because it looked busy with work
+that did not exist; "live" now means an owned claim with an unexpired lease, and the retry claim was narrowed the
+same way so a tick cannot take a window another worker holds. (2) The Phase 19 outbox re-suffixed Phase 23
+delivery keys with `:{channel}`, which made every scheduled-report key unparseable and therefore **silently
+disabled the delivery-time re-authorisation**; the outbox now rewrites `rsubn:…` into `rsub:…:{channel}` and a
+unit test pins the transformation as a contract. (3) `_project_access` joined `source_file_versions` to
+`document_models` without `projects`, producing a cartesian product — a *wider* access answer than the document
+endpoints give. (4) `_channel_state` could not label `partial`. (5) The health payload conflated a dry run with a
+real pass. (6) Migration `0037` used `sa.inspect` in offline (`--sql`) mode, where there is no connection to
+inspect.
+
+**Verification.** Backend `tests/unit` + `tests/integration`: **1870 passed, 1 skipped** (the skip is the
+pre-existing optional real-Argos engine). Phase 23 suites: unit 27 (scheduling) + 73 (policy) + 46 (recipients and
+delivery state), integration 44, PostgreSQL 16 7. Whole `tests/postgres` directory on live PostgreSQL 16 via
+`pgserver`: **76 passed**, and `scripts/verify_pg16_migrations.py` reports `tests=76 failed=0 skipped=0` with every
+registered name present; `verify_migrations.sh` PASSED forward → rollback → re-upgrade at head
+`0037_report_subscriptions` (88 tables excluding `alembic_version`). Frontend: `tsc` clean, **204 passed / 3
+skipped** across 24 files, `vite build` ✓. The worker CLI exits 2 without `--once` and 0 for a dry run and a real
+pass, and its scope lock key (`reporting-tick`) is distinct from Phase 20's.
+
+**Non-goals honoured.** No deployment of any kind: no staging or production backend deploy, no
+Cloudflare/Neon/R2/Render configuration change, `render.yaml` and `vercel.json` untouched, **no scheduler
+activated** (no cron, timer, `while True`, and `TMU_CAT_OPERATIONS_SCHEDULING_PROVIDER` remains `none`), **no
+delivery provider activated** (`TMU_CAT_EMAIL_BACKEND` unchanged; no SMTP host, credential or sender address was
+created, and no real customer address appears in any test). No change to an existing table's meaning, endpoint or
+behaviour: `0037` is additive and performs no backfill, and the existing `/reports` route guard is unchanged.
+Pushing the branch produces automated frontend **preview** builds; those are previews of a static bundle, not a
+backend deployment.
