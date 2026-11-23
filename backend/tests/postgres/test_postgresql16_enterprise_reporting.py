@@ -539,3 +539,330 @@ def test_pg16_reporting_tenant_isolation_is_structural(
             assert their_project_id not in visible_projects
     finally:
         engine.dispose()
+
+
+# ── Review corrections: stage scope and mixed-package figures, on a real server ─
+def test_pg16_reporting_stage_and_package_scopes_run_on_postgresql(
+    pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The corrected queries are PostgreSQL SQL, not SQLite-shaped SQL.
+
+    Three expressions in the review correction are the kind that a SQLite-only suite can pass while a real
+    server rejects or silently answers differently:
+
+    * ``count(DISTINCT delivery_package_items.document_id)`` grouped per package — the recomputed
+      ``document_count``;
+    * a ``SUM`` over the same grouped join with a correlated ``IN (SELECT …)`` scope predicate;
+    * the boolean ``includes_documents_outside_scope`` composed in Python from two grouped results, and the
+      ``stage_execution_id IN (SELECT …)`` escalation scope.
+
+    Building and executing an authorisation predicate on a real server is also where NULL semantics bite: an
+    unassigned stage has ``assignee_id IS NULL``, and ``NULL = <uuid>`` is NULL, not false, so the predicate
+    must *exclude* rather than merely fail to include. This test asserts exactly that, with an unassigned
+    stage present.
+    """
+    from app.db.models import (
+        Artifact,
+        DeliveryPackage,
+        DeliveryPackageItem,
+        DocumentModel,
+        SourceFileVersion,
+        WorkflowInstance,
+        WorkflowStageExecution,
+        WorkflowTemplate,
+        WorkflowTemplateVersion,
+    )
+    from app.security.auth import ActorContext
+    from app.services import reporting_service
+
+    url = _create_database(pg16_admin_url, "reporting_stage_scope")
+    cfg = _alembic_cfg(url, monkeypatch)
+    engine = _engine(url)
+    try:
+        command.upgrade(cfg, HEAD)
+        with Session(engine) as session:
+            reviewer_a = _seed_member(session, "stage-a@example.local", "reviewer")
+            reviewer_b = _seed_member(session, "stage-b@example.local", "reviewer")
+            pm = _seed_member(session, "stage-pm@example.local", "pm")
+            project = Project(
+                organisation_id=ORG_ID,
+                name="Shared project",
+                client_name="Ministry",
+                source_locale="en-US",
+                target_locale="fa-AF",
+                status="active",
+            )
+            session.add(project)
+            session.flush()
+
+            template = WorkflowTemplate(
+                organisation_id=ORG_ID,
+                template_key=f"pg16-scope-{uuid.uuid4().hex[:6]}",
+                name="PG16 scope",
+                description="",
+                state="active",
+            )
+            session.add(template)
+            session.flush()
+            version = WorkflowTemplateVersion(
+                organisation_id=ORG_ID,
+                template_id=template.id,
+                version_number=1,
+                status="published",
+                definition_json=[
+                    {
+                        "stage_key": "translation",
+                        "display_name": "Translation",
+                        "stage_type": "translation",
+                        "sequence": 1,
+                        "responsible_roles": ["translator"],
+                        "predecessor_keys": [],
+                        "completion_criteria": "manual",
+                        "is_mandatory": True,
+                        "sla_target_minutes": 60,
+                        "sla_warning_pct": 75,
+                    }
+                ],
+                definition_sha256="c" * 64,
+                stage_count=1,
+                published_at=utcnow(),
+            )
+            session.add(version)
+            session.flush()
+            instance = WorkflowInstance(
+                organisation_id=ORG_ID,
+                project_id=project.id,
+                template_id=template.id,
+                template_version_id=version.id,
+                template_version_number=1,
+                definition_sha256="c" * 64,
+                status="active",
+                current_stage_key="translation",
+                started_at=utcnow(),
+                created_at=utcnow(),
+                updated_at=utcnow(),
+            )
+            session.add(instance)
+            session.flush()
+
+            mine = WorkflowStageExecution(
+                organisation_id=ORG_ID,
+                instance_id=instance.id,
+                stage_key="translation",
+                stage_sequence=1,
+                attempt=1,
+                status="active",
+                assignee_id=reviewer_a.id,
+                due_at=utcnow() - timedelta(days=1),
+                created_at=utcnow(),
+                updated_at=utcnow(),
+            )
+            theirs = WorkflowStageExecution(
+                organisation_id=ORG_ID,
+                instance_id=instance.id,
+                stage_key="independent_review",
+                stage_sequence=2,
+                attempt=1,
+                status="active",
+                assignee_id=reviewer_b.id,
+                due_at=utcnow() - timedelta(days=1),
+                created_at=utcnow(),
+                updated_at=utcnow(),
+            )
+            unassigned = WorkflowStageExecution(
+                organisation_id=ORG_ID,
+                instance_id=instance.id,
+                stage_key="qa_resolution",
+                stage_sequence=3,
+                attempt=1,
+                status="pending",
+                assignee_id=None,
+                due_at=utcnow() - timedelta(days=1),
+                created_at=utcnow(),
+                updated_at=utcnow(),
+            )
+            session.add_all([mine, theirs, unassigned])
+            session.flush()
+
+            # One two-document package, so the per-package document aggregate has something to group.
+            package = DeliveryPackage(
+                organisation_id=ORG_ID,
+                project_id=project.id,
+                delivery_ref=f"DLV-PG16-{uuid.uuid4().hex[:8]}",
+                title="Mixed bundle",
+                status="delivered",
+                source_locale="en-US",
+                target_locale="fa-AF",
+                client_name="Ministry",
+                prepared_at=utcnow(),
+                delivered_at=utcnow(),
+                document_count=2,
+                total_words=200,
+                package_sha256="d" * 64,
+                package_filename="bundle.zip",
+                updated_at=utcnow(),
+            )
+            session.add(package)
+            session.flush()
+            # Two real documents, each assigned to a different reviewer: the bundle is genuinely mixed.
+            document_ids: list[str] = []
+            for index, (owner, filename) in enumerate(
+                ((reviewer_a, "doc-a.docx"), (reviewer_b, "doc-b.docx"))
+            ):
+                source = Artifact(
+                    organisation_id=ORG_ID,
+                    project_id=project.id,
+                    kind="source",
+                    object_key=f"pg16/scope/source-{index}.docx",
+                    original_filename=filename,
+                    sha256="f" * 64,
+                    size_bytes=10,
+                )
+                session.add(source)
+                session.flush()
+                sfv = SourceFileVersion(
+                    organisation_id=ORG_ID,
+                    project_id=project.id,
+                    source_artifact_id=source.id,
+                    logical_filename=filename,
+                    version_number=1,
+                    detected_format="docx",
+                    filter_id="docx",
+                    filter_version="1.0",
+                    segmentation_profile_version="srx-default-v1",
+                    source_locale="en-US",
+                    target_locale="fa-AF",
+                    state="ready",
+                    assigned_translator_id=owner.id,
+                    assigned_reviewer_id=owner.id,
+                )
+                session.add(sfv)
+                session.flush()
+                document = DocumentModel(
+                    source_file_version_id=sfv.id,
+                    format="docx",
+                    part_inventory_json=[],
+                    warnings_json=[],
+                    stats_json={},
+                )
+                session.add(document)
+                session.flush()
+                document_ids.append(document.id)
+
+            for index, (words, document_id) in enumerate(zip((80, 120), document_ids)):
+                artifact = Artifact(
+                    organisation_id=ORG_ID,
+                    project_id=project.id,
+                    kind="export",
+                    object_key=f"pg16/scope/doc-{index}.docx",
+                    original_filename=f"doc-{index}.docx",
+                    sha256="e" * 64,
+                    size_bytes=100,
+                )
+                session.add(artifact)
+                session.flush()
+                session.add(
+                    DeliveryPackageItem(
+                        organisation_id=ORG_ID,
+                        package_id=package.id,
+                        project_id=project.id,
+                        item_kind="deliverable",
+                        document_id=document_id,
+                        artifact_id=artifact.id,
+                        logical_filename=f"doc-{index}.docx",
+                        deliverable_filename=f"doc-{index}.docx",
+                        archive_member_path=f"deliverables/doc-{index}.docx",
+                        file_format="docx",
+                        total_words=words,
+                        sha256="e" * 64,
+                        size_bytes=100,
+                        created_at=utcnow(),
+                    )
+                )
+            session.commit()
+            mine_id, theirs_id, unassigned_id = mine.id, theirs.id, unassigned.id
+            instance_id = instance.id
+            package_id = package.id
+            project_id = project.id
+            reviewer_a_id, reviewer_b_id = reviewer_a.id, reviewer_b.id
+            pm_id = pm.id
+            pm_role = pm.role
+
+        from app.reporting.windows import resolve_window
+
+        actor_a = ActorContext(
+            user_id=reviewer_a_id,
+            organisation_id=ORG_ID,
+            role="reviewer",
+            email="stage-a@example.local",
+            display_name="stage-a",
+        )
+        actor_manager = ActorContext(
+            user_id=pm_id,
+            organisation_id=ORG_ID,
+            role=pm_role,
+            email="stage-pm@example.local",
+            display_name="stage-pm",
+        )
+        window = resolve_window(preset="last_90_days", timezone_name=None)
+
+        with Session(engine) as session:
+            # ── the scope predicate itself, on the server, with a NULL assignee present ──
+            stage_scope = reporting_service._stage_scope_clause(actor_a)
+            assert stage_scope is not None, "a reviewer is not a manager and must be scoped"
+            scoped_ids = set(
+                session.scalars(
+                    select(WorkflowStageExecution.id).where(
+                        WorkflowStageExecution.instance_id == instance_id, stage_scope
+                    )
+                ).all()
+            )
+            assert scoped_ids == {mine_id}, (
+                "the predicate must select exactly the assignee's stage: the colleague's stage and the "
+                "unassigned stage (assignee_id IS NULL, which SQL compares as NULL, not false) are excluded"
+            )
+            assert theirs_id not in scoped_ids and unassigned_id not in scoped_ids
+
+            # ── the sections that use it ──
+            sla = reporting_service._section_sla_compliance(
+                session, actor=actor_a, window=window, project_id=project_id
+            )
+            assert sla["stages_with_sla"] == 1
+            assert sla["open_overdue"] == 1
+
+            blockers = reporting_service._section_blockers(
+                session, actor=actor_a, window=window, project_id=project_id
+            )
+            assert blockers["overdue_open_stages"] == 1
+
+            manager_sla = reporting_service._section_sla_compliance(
+                session, actor=actor_manager, window=window, project_id=project_id
+            )
+            assert manager_sla["stages_with_sla"] == 3, "the manager sees all three, including unassigned"
+
+            # ── the mixed-package aggregate, on PostgreSQL ──
+            totals = reporting_service._package_document_totals(
+                session, actor=actor_a, package_ids=[package_id]
+            )
+            # The bundle carries one document of the reviewer's and one of the colleague's.
+            entry = totals[package_id]
+            assert entry["document_count"] == 1
+            assert entry["document_count_basis"] == "assigned_documents"
+            assert entry["includes_documents_outside_scope"] is True
+
+            manager_totals = reporting_service._package_document_totals(
+                session, actor=actor_manager, package_ids=[package_id]
+            )
+            assert manager_totals[package_id]["document_count_basis"] == "package"
+
+            # ── the drill-down query composes the same predicate on the server ──
+            page = reporting_service.drill_down(
+                session,
+                actor=actor_a,
+                kind="project",
+                section="sla_compliance",
+                project_id=project_id,
+            )
+            assert [row["stage_execution_id"] for row in page["items"]] == [mine_id]
+    finally:
+        engine.dispose()

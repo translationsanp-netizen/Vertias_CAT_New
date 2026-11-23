@@ -260,6 +260,14 @@ def _package_scope_clause(actor: ActorContext):
     package may legitimately mix documents from two contributors, and neither of them may read the other's
     document metadata.
 
+    **Visibility is not the same as entitlement to the package's totals.** This predicate answers "may this
+    actor see that the delivery exists, because they were part of it". It deliberately does *not* entitle
+    them to the package's document-level figures: ``document_count`` and ``total_words`` sum over every
+    document in the bundle, including a colleague's, and reporting them unmodified would disclose the size
+    of work the actor may not read. :func:`_package_document_scope` therefore recomputes those figures over
+    the actor's own documents, and each reported row states which basis it used. A multi-document package is
+    the case that matters, and it is tested with two contributors' documents in one bundle.
+
     ``None`` means "no restriction from *this* function", and only two roles get it:
 
     * an **organisation manager**, whose scope genuinely is the tenant;
@@ -287,23 +295,144 @@ def _package_scope_clause(actor: ActorContext):
     )
 
 
-def _escalation_scope_clause(actor: ActorContext):
-    """Which SLA escalations this actor may count.
+def _package_document_scope(actor: ActorContext):
+    """Which *documents inside a package* this actor may be shown, as a SQL predicate on the item's document.
 
-    An escalation is a record *about a stage of a project*. A contributor is only working on the documents
-    they are assigned, so counting every escalation raised anywhere in the tenant would tell them that
-    colleagues are breaching internal deadlines they have no visibility into. The scope is therefore the set
-    of projects they hold a document in — the same rule :func:`_scoped_project_ids` applies to the stages.
+    The rule is deliberately the same one :func:`_package_scope_clause` uses, applied at document granularity:
+    an item belongs to the actor when its document is in ``_scoped_document_ids``. Managers are the only role
+    that may see a whole bundle; for them the predicate is ``None`` (no restriction). Clients are restricted
+    by ``client_project_ids`` at the package level and receive the package as delivered, so they also get
+    ``None`` here — a client was handed the bundle and its totals are its own evidence.
 
-    Managers see the tenant; a contributor sees the projects they hold a document in. Every other role —
-    including a client, which no client-facing section reaches this from — is refused outright rather than
-    given an unrestricted count.
+    Every other role gets the document predicate, and a role with no assignment scope at all gets ``false()``
+    rather than an unrestricted read of every item's word count.
+    """
+    if is_org_manager(actor) or actor.role == ROLE_CLIENT:
+        return None
+    if actor.role not in (ROLE_REVIEWER, ROLE_TRANSLATOR):
+        return false()
+    return DeliveryPackageItem.document_id.in_(_scoped_document_ids(actor))
+
+
+def _package_document_totals(
+    session: Session, *, actor: ActorContext, package_ids: Sequence[str]
+) -> dict[str, dict[str, Any]]:
+    """Deliverable count and word count per package, over the documents this actor may see.
+
+    One grouped query for every package on the page (never one query per package). The result is keyed by
+    package id and always states its basis, because a contributor's ``document_count`` is not the package's:
+    it is the part of the bundle that is theirs, which is the only figure the platform can honestly show
+    them. ``includes_documents_outside_scope`` is true when the bundle carries documents they cannot read —
+    a boolean, so the row cannot be misread as complete, and no count, name or hash of those documents is
+    disclosed.
+    """
+    ids = list(dict.fromkeys(str(pid) for pid in package_ids))
+    if not ids:
+        return {}
+    scope = _package_document_scope(actor)
+    visible_stmt = (
+        select(
+            DeliveryPackageItem.package_id,
+            func.count(func.distinct(DeliveryPackageItem.document_id)),
+            func.coalesce(func.sum(DeliveryPackageItem.total_words), 0),
+        )
+        .where(
+            DeliveryPackageItem.organisation_id == actor.organisation_id,
+            DeliveryPackageItem.package_id.in_(ids),
+            DeliveryPackageItem.item_kind == "deliverable",
+            DeliveryPackageItem.document_id.is_not(None),
+        )
+        .group_by(DeliveryPackageItem.package_id)
+    )
+    if scope is not None:
+        visible_stmt = visible_stmt.where(scope)
+    # Total deliverable count per package, used only to decide whether the visible part is the whole bundle.
+    total_stmt = (
+        select(
+            DeliveryPackageItem.package_id,
+            func.count(func.distinct(DeliveryPackageItem.document_id)),
+        )
+        .where(
+            DeliveryPackageItem.organisation_id == actor.organisation_id,
+            DeliveryPackageItem.package_id.in_(ids),
+            DeliveryPackageItem.item_kind == "deliverable",
+            DeliveryPackageItem.document_id.is_not(None),
+        )
+        .group_by(DeliveryPackageItem.package_id)
+    )
+    visible = {str(pid): (int(count), int(words)) for pid, count, words in session.execute(visible_stmt).all()}
+    totals = {str(pid): int(count) for pid, count in session.execute(total_stmt).all()}
+    managed = scope is None
+    return {
+        pid: {
+            "document_count": visible.get(pid, (0, 0))[0],
+            "total_words": visible.get(pid, (0, 0))[1],
+            "document_count_basis": "package" if managed else "assigned_documents",
+            "includes_documents_outside_scope": (not managed) and totals.get(pid, 0) > visible.get(pid, (0, 0))[0],
+        }
+        for pid in ids
+    }
+
+
+def _stage_scope_clause(actor: ActorContext):
+    """Which workflow-stage executions this actor may aggregate, as a SQL predicate.
+
+    ``None`` means "no restriction from this function", and it is returned only to a manager — whose scope
+    genuinely is the tenant. A client is *not* returned ``None`` here: unlike delivery packages, no client
+    section reports workflow stages, and returning ``false()`` keeps a future client-facing caller from
+    inheriting an unrestricted stage query.
+
+    **The rule is the assignment, not the project.** ``_scoped_project_ids`` answers "does this actor hold at
+    least one document in this project", which is the right question for a *portfolio row* and entirely the
+    wrong question for a stage record. A project has one workflow instance whose stages are handed to
+    different people — a translation stage to the translator, a review stage to the reviewer, a QA stage to
+    whoever was assigned it — so project membership says nothing about whether a given stage is the actor's
+    work, and reporting every stage of a project to anyone holding one of its documents discloses colleagues'
+    deadlines, breaches and blockers.
+
+    The predicate is ``WorkflowStageExecution.assignee_id == actor.user_id``. That column is the platform's
+    own record of who is responsible for a stage: ``workflow_service`` auto-assigns it from the project
+    default when an instance starts, ``assign_stage`` writes it under a compare-and-set guard with an audit
+    row, and completing a stage assigned to somebody else is refused unless an administrator performs an
+    audited override. ``workflow_service._can_view_instance`` and ``get_project_workflow`` use the same
+    column as their participation test, so this is not a new rule invented for reporting — it is the rule the
+    workflow surface already enforces, applied to the same rows.
+
+    An **unassigned** stage therefore belongs to nobody and is visible to no contributor. That is the
+    fail-closed reading the model supports: there is no column that attributes an unassigned project-level
+    stage to a particular contributor's authorised work, and a fact the model cannot attribute should not be
+    disclosed. Managers are unrestricted; every other role, including a client (which no project-report route
+    reaches), is refused outright rather than given an unrestricted query.
     """
     if is_org_manager(actor):
         return None
     if actor.role not in (ROLE_REVIEWER, ROLE_TRANSLATOR):
         return false()
-    return SlaEscalationEvent.project_id.in_(_scoped_project_ids(actor))
+    return WorkflowStageExecution.assignee_id == actor.user_id
+
+
+def _escalation_scope_clause(actor: ActorContext):
+    """Which SLA escalations this actor may count.
+
+    An escalation is a record *about one stage execution* — ``SlaEscalationEvent.stage_execution_id`` is
+    required and non-null — so it can be attributed exactly, without falling back to the project. A
+    contributor counts the escalations raised against stages assigned to them; an escalation against a
+    colleague's stage is that colleague's business, and the project it happens to sit in does not make it
+    theirs. Scoping by project instead (the previous version of this function) told a reviewer the breach
+    count of every stage in a project they held a single document in.
+
+    Managers see the tenant. Every other role — including a client, which no project-report section reaches
+    this from — is refused outright rather than given an unrestricted count.
+    """
+    if is_org_manager(actor):
+        return None
+    if actor.role not in (ROLE_REVIEWER, ROLE_TRANSLATOR):
+        return false()
+    return SlaEscalationEvent.stage_execution_id.in_(
+        select(WorkflowStageExecution.id)
+        .where(WorkflowStageExecution.assignee_id == actor.user_id)
+        .distinct()
+    )
 
 
 def _client_project_ids(session: Session, actor: ActorContext) -> list[str]:
@@ -512,20 +641,31 @@ def _section_delivery_performance(
             base = base.where(DeliveryPackage.project_id.in_(list(project_ids)))
 
     packages = list(session.scalars(base.order_by(DeliveryPackage.prepared_at.asc())).all())
-    # Due dates for the documents each package's project covers: one grouped query, no N+1.
-    package_project_ids = {pkg.project_id for pkg in packages}
-    due_rows = session.execute(
-        select(SourceFileVersion.project_id, func.min(SourceFileVersion.due_at))
+
+    # Due dates, per package, over the documents **the actor may see inside that package** — not over every
+    # document in the project. One grouped query, no N+1. Using the project instead was wrong in two ways: it
+    # measured a delivery against documents the package does not carry, and it measured it against documents
+    # the caller may not read. The due date of somebody else's document is not a fact this report can use.
+    package_ids = [pkg.id for pkg in packages]
+    due_stmt = (
+        select(DeliveryPackageItem.package_id, func.min(SourceFileVersion.due_at))
+        .join(SourceFileVersion, SourceFileVersion.id == DeliveryPackageItem.source_file_version_id)
         .where(
-            SourceFileVersion.id.in_(
-                select(DocumentModel.source_file_version_id).join(
-                    SourceFileVersion, SourceFileVersion.id == DocumentModel.source_file_version_id
-                ).where(SourceFileVersion.project_id.in_(package_project_ids or {""}))
-            )
+            DeliveryPackageItem.organisation_id == actor.organisation_id,
+            DeliveryPackageItem.package_id.in_(package_ids or [""]),
+            DeliveryPackageItem.item_kind == "deliverable",
+            SourceFileVersion.due_at.is_not(None),
         )
-        .group_by(SourceFileVersion.project_id)
-    ).all()
-    earliest_due = {str(pid): ensure_utc(due) for pid, due in due_rows if due is not None}
+        .group_by(DeliveryPackageItem.package_id)
+    )
+    package_document_scope = _package_document_scope(actor)
+    if package_document_scope is not None:
+        due_stmt = due_stmt.where(package_document_scope)
+    earliest_due = {
+        str(pid): ensure_utc(due)
+        for pid, due in session.execute(due_stmt).all()
+        if due is not None
+    }
 
     delivered = [pkg for pkg in packages if pkg.delivered_at is not None]
     on_time = 0
@@ -533,7 +673,7 @@ def _section_delivery_performance(
     unmeasurable = 0
     late_by_days: list[float] = []
     for pkg in delivered:
-        due = earliest_due.get(str(pkg.project_id))
+        due = earliest_due.get(str(pkg.id))
         if due is None:
             unmeasurable += 1
             continue
@@ -565,7 +705,9 @@ def _section_delivery_performance(
         "max_days_late": round(max(late_by_days), 2) if late_by_days else None,
         "definition": (
             "A package is on time when delivered_at is not later than the earliest due_at among the "
-            "documents it covers. Packages with no due date are counted as unmeasurable, never as on time."
+            "documents it covers. For a contributor, 'the documents it covers' means the documents in the "
+            "package they are assigned; a package whose visible documents carry no due date is counted as "
+            "unmeasurable, never as on time."
         ),
         "window": window.as_payload(),
     }
@@ -581,8 +723,13 @@ def _section_sla_compliance(
 
     ``sla_target_minutes`` is the deadline the platform recorded when the stage was entered; a stage without
     one is not an SLA failure, it is a stage nobody set an SLA on, and the two are reported separately.
+
+    The rows are scoped to the **stages assigned to the caller**, not to the projects they participate in:
+    a project's translation, review and QA stages are different people's work, and a contributor's compliance
+    percentage over a colleague's deadlines would be a figure about somebody else. See
+    :func:`_stage_scope_clause` for why ``assignee_id`` is the reliable column and what an unassigned stage
+    means (nothing is disclosed).
     """
-    scoped_projects = _scoped_project_ids(actor)
     stmt = (
         select(
             WorkflowStageExecution.status,
@@ -595,9 +742,11 @@ def _section_sla_compliance(
         .join(WorkflowInstance, WorkflowInstance.id == WorkflowStageExecution.instance_id)
         .where(
             WorkflowStageExecution.organisation_id == actor.organisation_id,
-            WorkflowInstance.project_id.in_(scoped_projects),
         )
     )
+    stage_scope = _stage_scope_clause(actor)
+    if stage_scope is not None:
+        stmt = stmt.where(stage_scope)
     if project_id:
         stmt = stmt.where(WorkflowInstance.project_id == project_id)
     rows = session.execute(stmt).all()
@@ -933,27 +1082,28 @@ def _section_progress(
     for entry in pairs.values():
         entry["completion_pct"] = _pct(entry["segments_completed"], entry["segments_total"])
 
-    # Workflow stage progress for the same projects, in one grouped query.
+    # Workflow stage progress for the same projects, in one grouped query — scoped to the caller's own stage
+    # assignments, because a stage is a person's work and not a project property (see `_stage_scope_clause`).
     project_ids = sorted({str(row[2]) for row in doc_rows})
-    stage_rows = (
-        session.execute(
-            select(
-                WorkflowInstance.project_id,
-                WorkflowStageExecution.stage_key,
-                WorkflowStageExecution.status,
-                func.count(WorkflowStageExecution.id),
-            )
-            .join(WorkflowInstance, WorkflowInstance.id == WorkflowStageExecution.instance_id)
-            .where(WorkflowInstance.project_id.in_(project_ids or [""]))
-            .group_by(
-                WorkflowInstance.project_id,
-                WorkflowStageExecution.stage_key,
-                WorkflowStageExecution.status,
-            )
-        ).all()
-        if project_ids
-        else []
+    stage_stmt = (
+        select(
+            WorkflowInstance.project_id,
+            WorkflowStageExecution.stage_key,
+            WorkflowStageExecution.status,
+            func.count(WorkflowStageExecution.id),
+        )
+        .join(WorkflowInstance, WorkflowInstance.id == WorkflowStageExecution.instance_id)
+        .where(WorkflowInstance.project_id.in_(project_ids or [""]))
+        .group_by(
+            WorkflowInstance.project_id,
+            WorkflowStageExecution.stage_key,
+            WorkflowStageExecution.status,
+        )
     )
+    progress_stage_scope = _stage_scope_clause(actor)
+    if progress_stage_scope is not None:
+        stage_stmt = stage_stmt.where(progress_stage_scope)
+    stage_rows = session.execute(stage_stmt).all() if project_ids else []
     stages: dict[str, dict[str, int]] = {}
     for proj_id, stage_key, status, count in stage_rows:
         stages.setdefault(str(stage_key), {})[str(status)] = (
@@ -995,20 +1145,41 @@ def _section_blockers(
 
     Blockers are *reported*, never inferred: a blocked workflow instance is blocked because a named actor
     blocked it, and an overdue stage is overdue because its recorded due date has passed.
+
+    Everything workflow-shaped here is scoped to the caller's **own stage assignments**, for the reason in
+    :func:`_stage_scope_clause`: a project is worked by several people, and a blocked instance id, a blocked
+    reason or a colleague's overdue deadline is a fact about their work. A blocked instance is therefore
+    reported to a contributor only when a stage of it is assigned to them — the same condition on which the
+    workflow surface lets them see the instance at all. Managers still see the tenant's blockers.
     """
-    scoped_projects = _scoped_project_ids(actor)
-    instance_stmt = (
-        select(WorkflowInstance.id, WorkflowInstance.status, WorkflowInstance.current_stage_key,
-               WorkflowInstance.due_at, WorkflowInstance.project_id, WorkflowInstance.blocked_reason)
-        .where(
-            WorkflowInstance.organisation_id == actor.organisation_id,
-            WorkflowInstance.project_id.in_(scoped_projects),
+    now = utcnow()
+    stage_scope = _stage_scope_clause(actor)
+
+    instance_stmt = select(
+        WorkflowInstance.id,
+        WorkflowInstance.status,
+        WorkflowInstance.current_stage_key,
+        WorkflowInstance.due_at,
+        WorkflowInstance.project_id,
+        WorkflowInstance.blocked_reason,
+    ).where(WorkflowInstance.organisation_id == actor.organisation_id)
+    if stage_scope is not None:
+        # A contributor sees only the instances that carry one of their own stages — the same condition the
+        # workflow surface uses to let them see the instance at all. Scoping by *project* instead would hand
+        # a blocked instance id (and its project) to anyone holding a single document in that project, even
+        # when every stage in it belongs to somebody else. Using the same predicate for both roles keeps the
+        # blocked view and the overdue view consistent: a blocked instance a contributor can see is one whose
+        # stages they can see.
+        instance_stmt = instance_stmt.where(
+            WorkflowInstance.id.in_(
+                select(WorkflowStageExecution.instance_id)
+                .where(stage_scope)
+                .distinct()
+            )
         )
-    )
     if project_id:
         instance_stmt = instance_stmt.where(WorkflowInstance.project_id == project_id)
     instances = session.execute(instance_stmt).all()
-    now = utcnow()
     blocked = [row for row in instances if row[1] == "blocked"]
 
     stage_stmt = (
@@ -1024,9 +1195,10 @@ def _section_blockers(
             WorkflowStageExecution.status.in_(("pending", "active")),
             WorkflowStageExecution.due_at.is_not(None),
             WorkflowStageExecution.due_at < now,
-            WorkflowInstance.project_id.in_(scoped_projects),
         )
     )
+    if stage_scope is not None:
+        stage_stmt = stage_stmt.where(stage_scope)
     if project_id:
         stage_stmt = stage_stmt.where(WorkflowInstance.project_id == project_id)
     overdue_stages = session.execute(stage_stmt).all()
@@ -1128,8 +1300,23 @@ def _section_delivery_history(
             select(Project.id, Project.name).where(Project.id.in_({row.project_id for row in rows} or {""}))
         ).all()
     }
+    # Document-level figures, recomputed over the actor's own documents (one grouped query). A contributor
+    # is part of a package, not entitled to a summary of a colleague's half of it.
+    page_rows = rows[:500]
+    document_totals = _package_document_totals(
+        session, actor=actor, package_ids=[pkg.id for pkg in page_rows]
+    )
     items = []
-    for pkg in rows[:500]:
+    for pkg in page_rows:
+        totals = document_totals.get(
+            pkg.id,
+            {
+                "document_count": pkg.document_count,
+                "total_words": pkg.total_words,
+                "document_count_basis": "package",
+                "includes_documents_outside_scope": False,
+            },
+        )
         entry: dict[str, Any] = {
             # The package id is already visible to a client that received the package: it is the key the
             # handover endpoints use. Exposing it is what lets a report link to its own evidence.
@@ -1141,8 +1328,12 @@ def _section_delivery_history(
             "project_id": pkg.project_id,
             "project_name": project_names.get(str(pkg.project_id), ""),
             "client_name": pkg.client_name,
-            "document_count": pkg.document_count,
-            "total_words": pkg.total_words,
+            # Scoped figures, with the basis stated: a contributor's count covers their own documents and
+            # `includes_documents_outside_scope` says so rather than letting the number read as the whole.
+            "document_count": totals["document_count"],
+            "total_words": totals["total_words"],
+            "document_count_basis": totals["document_count_basis"],
+            "includes_documents_outside_scope": totals["includes_documents_outside_scope"],
             "prepared_at": _iso(pkg.prepared_at),
             "delivered_at": _iso(pkg.delivered_at),
             "acknowledged_at": _iso(pkg.acknowledged_at),
@@ -2347,7 +2538,10 @@ def drill_down(
         }
 
     if section in ("sla_compliance", "blockers"):
-        scoped_projects = _scoped_project_ids(actor)
+        # Same rule as the sections above, and the same helper: a stage row belongs to the person it is
+        # assigned to. Applying it here is what stops the drill-down from being the wider view — returning
+        # stage_execution_id and due_at for a colleague's stage would disclose exactly what the section was
+        # scoped not to disclose.
         stmt = (
             select(
                 WorkflowStageExecution.id,
@@ -2358,12 +2552,12 @@ def drill_down(
                 WorkflowInstance.project_id,
             )
             .join(WorkflowInstance, WorkflowInstance.id == WorkflowStageExecution.instance_id)
-            .where(
-                WorkflowStageExecution.organisation_id == actor.organisation_id,
-                WorkflowInstance.project_id.in_(scoped_projects),
-            )
+            .where(WorkflowStageExecution.organisation_id == actor.organisation_id)
             .order_by(WorkflowStageExecution.due_at.desc())
         )
+        drill_stage_scope = _stage_scope_clause(actor)
+        if drill_stage_scope is not None:
+            stmt = stmt.where(drill_stage_scope)
         if project_id:
             stmt = stmt.where(WorkflowInstance.project_id == project_id)
         if section == "blockers":

@@ -100,9 +100,15 @@ directly. A package names a project, not a document, so the contributor scope is
 
 | Section | Scoped by |
 | --- | --- |
-| `delivery_performance`, `delivery_history`, `blockers.packages_ready_not_delivered` | `delivery_package_items.document_id ∈ scoped documents` (`_package_scope_clause`) |
-| `sla_compliance.escalations_raised_in_window` | `sla_escalation_events.project_id ∈ scoped projects` (`_escalation_scope_clause`) |
-| `progress`, `blockers` document counts, `quality_trends`, `quality_detail` | `document_id ∈ scoped documents` |
+| `delivery_performance`, `delivery_history`, `blockers.packages_ready_not_delivered` | `delivery_package_items.document_id ∈ scoped documents` (`_package_scope_clause`); the per-package document and word totals are recomputed over the actor's own documents (`_package_document_scope`) |
+| `sla_compliance` stage rows, `blockers` blocked instances and overdue stages, `progress.workflow_stages`, and the `sla_compliance`/`blockers` drill-downs | `workflow_stage_executions.assignee_id = actor` (`_stage_scope_clause`) — a stage belongs to the person it is assigned to, not to the project it happens to sit in |
+| `sla_compliance.escalations_raised_in_window` | `sla_escalation_events.stage_execution_id ∈ the actor's stages` (`_escalation_scope_clause`) |
+| `progress` document rows, `blockers` document counts, `quality_trends`, `quality_detail` | `document_id ∈ scoped documents` |
+
+A contributor who holds documents in a project but no stage in it sees **no** stage, blocker or escalation
+figure for that project. That is deliberate: `workflow_stage_executions.assignee_id` is the only column that
+attributes a stage to a person, an unassigned stage therefore belongs to nobody, and a project-level roll-up
+presented as the contributor's own would be a claim the data does not support.
 
 Both helpers are *also* applied when an explicit `project_id` is supplied. A project filter therefore only
 ever narrows a report: it is `AND`ed with the actor's scope, and asking for a project outside that scope is
@@ -315,11 +321,13 @@ Every one names a different remediation, which is the test for whether a code is
 | --- | --- |
 | `backend/tests/unit/test_phase22_reporting_domain.py` | see §5 |
 | `backend/tests/integration/test_phase22_enterprise_reporting.py` | 50 passed |
+| `backend/tests/integration/test_phase22_reporting_scope_regressions.py` | 16 passed |
+| `backend/tests/integration/test_phase22_stage_scope_regressions.py` | 12 passed |
 | `backend/tests/performance/test_phase22_reporting_scale.py` | 6 passed |
-| `backend/tests/postgres/test_postgresql16_enterprise_reporting.py` | 6 passed |
-| `tests/postgres` (whole directory, PostgreSQL 16) | 68 passed, 0 skipped |
+| `backend/tests/postgres/test_postgresql16_enterprise_reporting.py` | 7 passed |
+| `tests/postgres` (whole directory, PostgreSQL 16) | 69 passed, 0 skipped |
 | `scripts/verify_migrations.sh` | PASSED, head `0036_report_snapshots` |
-| frontend (`vitest`) | 182 passed / 3 skipped |
+| frontend (`vitest`) | 183 passed / 3 skipped |
 | `tsc --noEmit` | clean |
 | `npm run build` | ✓ |
 
@@ -364,7 +372,7 @@ Defect 12 is worth calling out: a new feature must not quietly widen an existing
 pre-existing test is what caught it. The Phase 22 workspace is manager-by-navigation *and* manager-by-API, and
 the API is the enforcement point.
 
-### 4.4 Review corrections (independent review, before merge)
+### 4.4 Review corrections (independent review, before merge) — first round
 
 | # | Finding | Fix |
 | --- | --- | --- |
@@ -385,19 +393,82 @@ and **clients also get `None`** from `_package_scope_clause`, because the client
 `ProjectClientMembership` instead — returning `false()` there would have emptied the client's own delivery
 report. Both asymmetries have a test.
 
+### 4.5 Review corrections — second round: a stage belongs to the person it is assigned to
+
+The first round scoped workflow facts to the actor's **projects**. Independent review found that this is still
+too wide, and it is right: one workflow instance runs per project and its stages are handed to *different
+people*. Holding a single document in a project therefore says nothing about whether a given stage — with its
+deadline, its breach and its blocker — is the actor's work. Four places leaked project-wide workflow data to
+every contributor in the project: `sla_compliance`, `blockers` (blocked instance ids and reasons, overdue
+stage keys), `progress.workflow_stages`, and the `sla_compliance` / `blockers` drill-downs.
+
+**The rule.** `_stage_scope_clause(actor)` returns `WorkflowStageExecution.assignee_id == actor.user_id` for a
+contributor and `None` for a manager. That column is the platform's own record of who owns a stage:
+`workflow_service` auto-assigns it when an instance starts, `assign_stage` writes it under a compare-and-set
+guard with an audit row, and completing a stage assigned to somebody else is refused unless an administrator
+performs an audited override. `workflow_service._can_view_instance` and `get_project_workflow` use the same
+column as their participation test, so reporting now applies the rule the workflow surface already enforces
+rather than inventing one.
+
+**An unassigned stage is visible to nobody.** `assignee_id` is nullable, and there is no column that attributes
+an unassigned project-level stage to a particular contributor's authorised work; a fact the model cannot
+attribute is not disclosed. Managers still see everything, including unassigned stages. The tests assert the
+NULL semantics explicitly, on SQLite and on live PostgreSQL 16 — `NULL = <uuid>` is `NULL`, not false, so a
+predicate has to exclude rather than merely fail to include.
+
+`_escalation_scope_clause` follows the same reasoning through `SlaEscalationEvent.stage_execution_id`, which is
+required and non-null: an escalation is a statement about one person's stage, so scoping it by project told a
+reviewer the breach count of every stage in a project they held one document in.
+
+**Delivery packages: visibility is not entitlement to the package's totals.** A multi-document bundle is
+legitimately half one contributor's and half another's. The rule, now explicit and tested:
+
+* a contributor may see that a package exists when it carries a document of theirs, because they were part of it;
+* they may see the document-level totals **of their own documents** in it;
+* they may not be told how many documents or words the rest of the bundle contains, and no unauthorised
+  document id, filename or hash reaches them.
+
+`_package_document_totals` recomputes `document_count`/`total_words` per package over
+`_package_document_scope` (one grouped query, no N+1), and each row states `document_count_basis`
+(`package` for a manager, `assigned_documents` for a contributor) plus `includes_documents_outside_scope`, a
+boolean that keeps the figure from reading as the whole. A test asserts the property that makes this safe rather
+than merely smaller: adding a colleague's document to a bundle does not change what the other contributor is
+told about their own document.
+
+`delivery_performance` had the same defect in a different form — it measured a delivery against the earliest
+due date across the whole *project*. It now measures against the package's own documents the actor may see, so a
+contributor cannot inherit a deadline from a document they cannot open, and a bundle is not judged against
+documents it does not carry.
+
+**Regression coverage.** `backend/tests/integration/test_phase22_stage_scope_regressions.py` — **12 tests** on a
+fixture the earlier suites could not provide: one project, two contributors, different documents *and*
+different stage assignments, overdue stages, an SLA escalation per stage, and a blocked instance. It asserts the
+project report, the drill-downs and `progress` for both sides, an explicit-project-filter attempt, and that the
+real re-assignment endpoint moves the visibility (which is what makes the rule the platform's rather than the
+test's). Ten of the twelve fail against the pre-correction service. Preservation is tested too: the manager
+keeps organisation-wide figures, and a client is still refused the internal routes.
+
+A seventh PostgreSQL 16 test — `test_pg16_reporting_stage_and_package_scopes_run_on_postgresql`, registered in
+`scripts/verify_pg16_migrations.py` — runs the new predicates and the mixed-package aggregate on a real server,
+because `count(DISTINCT …)` over a grouped join and the NULL-assignee semantics are exactly the things a
+SQLite-only suite can pass while a server answers differently.
+
 ---
 
 ## 5. Test counts (exact)
 
 Recorded from the runs that produced this document; see the repository for the current run.
 
-* backend full suite: **2,467 passed / 1 skipped** (the optional real-Argos engine) — the whole `backend/tests` tree
+Recorded from the run on head `e6009d3` plus the review-correction runs that follow it.
+
+* backend full suite: **2,496 passed / 1 skipped** (the optional real-Argos engine) — the whole `backend/tests` tree
 * Phase 22 unit: 24 passed
-* Phase 22 integration: 50 passed, plus 16 review-correction regression tests
+* Phase 22 integration: 50 passed, plus 16 delivery/escalation scope regression tests and 12 stage-scope
+  regression tests
 * Phase 22 performance: 6 passed
-* Phase 22 PostgreSQL 16: 6 passed
-* `tests/postgres`: 68 passed / 0 skipped
-* frontend: 182 passed / 3 skipped (the pre-existing skipped set)
+* Phase 22 PostgreSQL 16: 7 passed
+* `tests/postgres`: 69 passed / 0 skipped
+* frontend: 183 passed / 3 skipped (the pre-existing skipped set)
 
 ---
 

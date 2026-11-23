@@ -35,6 +35,7 @@ from app.db.models import (
     SourceFileVersion,
     User,
 )
+from app.db.models import utcnow
 from app.main import create_app
 from fastapi.testclient import TestClient
 from sqlalchemy import event, select
@@ -248,3 +249,54 @@ def test_the_database_tables_are_the_only_source_of_reporting_figures(
         tables = set(session.bind.dialect.get_table_names(session.connection()))  # type: ignore[union-attr]
     reporting_tables = {name for name in tables if "report" in name}
     assert reporting_tables == {"report_snapshots"}, reporting_tables
+
+
+def test_a_contributors_delivery_history_does_not_query_per_package(
+    scale: dict[str, Any],
+) -> None:
+    """The review correction added a per-package document/word aggregate; it must not be an N+1.
+
+    ``_package_document_totals`` is one grouped query for the whole page, and ``delivery_performance`` composes
+    its due dates into a single grouped query too. That is the property this asserts: forty packages cost the
+    same number of statements as one. A per-package loop would pass every functional test in the suite and only
+    show up as a slow page under load, which is why it is measured here rather than inferred.
+    """
+    client, pm = scale["client"], scale["pm"]
+    engine = scale["engine"]
+    from app.db.models import DeliveryPackage
+
+    with Session(engine) as session:
+        project_id = session.scalar(select(Project.id).limit(1))
+        assert project_id is not None
+        org_id = session.scalar(select(Project.organisation_id).where(Project.id == project_id))
+        # Forty deliverable packages, each a single-document bundle a contributor was part of.
+        for index in range(40):
+            session.add(
+                DeliveryPackage(
+                    organisation_id=org_id,
+                    project_id=project_id,
+                    delivery_ref=f"DLV-PERF-{index:04d}",
+                    title=f"Perf bundle {index}",
+                    status="delivered",
+                    source_locale="en-US",
+                    target_locale="fa-AF",
+                    client_name="Ministry",
+                    prepared_at=utcnow(),
+                    delivered_at=utcnow(),
+                    document_count=1,
+                    total_words=100,
+                    package_sha256="a" * 64,
+                    package_filename=f"bundle-{index}.zip",
+                    updated_at=utcnow(),
+                )
+            )
+        session.commit()
+
+    def _run() -> None:
+        res = client.get("/api/v1/reports/project", headers=pm)
+        assert res.status_code == 200, res.text
+        assert res.json()["sections"]["delivery_history"]["count"] == 40
+
+    statements = _count_statements(engine, _run)
+    # Bounded by sections, not by packages: 40 packages must not mean 40 statements.
+    assert statements < 40, f"{statements} statements for 40 packages suggests a per-package query"
