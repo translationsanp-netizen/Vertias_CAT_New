@@ -83,6 +83,11 @@ def _error_code(res: Any) -> str:
     return str(payload.get("error_code") or f"<no error_code: {res.text[:200]}>")
 
 
+# Two weeks of wall-clock time: comfortably past any business-calendar deadline computed from a
+# 60-minute target, whichever weekday the suite happens to run on. See ``_prepare_overdue_stage``.
+TWO_WEEKS = 14 * 24 * 60
+
+
 def _weekdays(start: str = "09:00", end: str = "17:00") -> dict[str, Any]:
     return {day: {"intervals": [{"start": start, "end": end}]} for day in
             ("mon", "tue", "wed", "thu", "fri")}
@@ -836,9 +841,17 @@ def test_escalation_policy_is_org_scoped(env: dict[str, Any]) -> None:
 
 
 def _prepare_overdue_stage(
-    env: dict[str, Any], *, name: str, sla_minutes: int = 60, backdate_minutes: int = 4000
+    env: dict[str, Any], *, name: str, sla_minutes: int = 60, backdate_minutes: int = TWO_WEEKS
 ) -> dict[str, Any]:
-    """Create a live workflow whose first stage is genuinely overdue, and return its identifiers."""
+    """Create a live workflow whose first stage is genuinely overdue, and return its identifiers.
+
+    The stage runs on a Mon–Fri 09:00–17:00 UTC calendar, so business hours are not a fixed multiple
+    of wall-clock hours: the suite's older default of 4,000 wall-clock minutes (about 2.8 days) put
+    the recomputed deadline far enough into the future when the stage was entered near a weekend
+    that a rule measured in minutes *after the deadline* had not fired yet. That made the worker
+    suite pass or fail depending on the weekday it ran on. Every caller that wants "well past due"
+    now uses the same generous default.
+    """
     client, admin, settings = env["client"], env["admin"], env["settings"]
     _clear_org_default_calendar(env["engine"], env["org_ids"]["pm@tmu.local"])
     created = _create_calendar(
@@ -1020,7 +1033,7 @@ def test_worker_never_notifies_clients_and_stays_inside_the_tenant(env: dict[str
 
     # 2. Even if a client account somehow becomes the stage assignee (written directly here, which
     #    the product's assignment governance would refuse), delivery still skips it.
-    target = _prepare_overdue_stage(env, name="Client boundary project", backdate_minutes=4000)
+    target = _prepare_overdue_stage(env, name="Client boundary project")
     with Session(env["engine"]) as session:
         execution = session.get(WorkflowStageExecution, target["execution_id"])
         assert execution is not None
@@ -1085,7 +1098,7 @@ def test_worker_never_notifies_clients_and_stays_inside_the_tenant(env: dict[str
 
 def test_worker_run_scoped_to_another_organisation_claims_nothing(env: dict[str, Any]) -> None:
     client, admin = env["client"], env["admin"]
-    target = _prepare_overdue_stage(env, name="Scoped worker project", backdate_minutes=4000)
+    target = _prepare_overdue_stage(env, name="Scoped worker project")
     # Ensure a default policy exists so an unscoped run would escalate.
     client.post(
         "/api/v1/sla/escalation-policies",
@@ -1109,7 +1122,7 @@ def test_worker_run_scoped_to_another_organisation_claims_nothing(env: dict[str,
 
 
 def test_lease_claim_is_a_compare_and_set(env: dict[str, Any]) -> None:
-    target = _prepare_overdue_stage(env, name="Lease claim project", backdate_minutes=4000)
+    target = _prepare_overdue_stage(env, name="Lease claim project")
     org_id = env["org_ids"]["pm@tmu.local"]
     now = datetime.now(UTC)
     with Session(env["engine"]) as session:
@@ -1135,7 +1148,7 @@ def test_lease_claim_is_a_compare_and_set(env: dict[str, Any]) -> None:
 
 
 def test_worker_recovers_an_expired_lease(env: dict[str, Any]) -> None:
-    target = _prepare_overdue_stage(env, name="Lease recovery project", backdate_minutes=4000)
+    target = _prepare_overdue_stage(env, name="Lease recovery project")
     org_id = env["org_ids"]["pm@tmu.local"]
     now = datetime.now(UTC)
 
@@ -1174,7 +1187,7 @@ def test_worker_recovers_an_expired_lease(env: dict[str, Any]) -> None:
 def test_worker_retries_with_backoff_then_fails_terminally(
     env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    target = _prepare_overdue_stage(env, name="Retry project", backdate_minutes=4000)
+    target = _prepare_overdue_stage(env, name="Retry project")
     org_id = env["org_ids"]["pm@tmu.local"]
     settings = env["settings"].model_copy(update={"sla_worker_max_attempts": 2})
 
@@ -1277,7 +1290,7 @@ def test_cli_refuses_to_start_a_loop(env: dict[str, Any], capsys: pytest.Capture
 
 def test_acknowledgement_and_resolution_record_the_actor(env: dict[str, Any]) -> None:
     client, admin, pm = env["client"], env["admin"], env["pm"]
-    target = _prepare_overdue_stage(env, name="Acknowledgement project", backdate_minutes=4000)
+    target = _prepare_overdue_stage(env, name="Acknowledgement project")
     client.post(
         "/api/v1/sla/escalation-policies",
         headers=admin,
@@ -1405,7 +1418,7 @@ def test_worker_health_before_any_run_is_honest(env: dict[str, Any]) -> None:
 
 def test_workflow_instance_payload_exposes_business_time_metadata(env: dict[str, Any]) -> None:
     client = env["client"]
-    target = _prepare_overdue_stage(env, name="Metadata project", backdate_minutes=4000)
+    target = _prepare_overdue_stage(env, name="Metadata project")
     detail = client.get(
         f"/api/v1/workflows/instances/{target['instance_id']}", headers=env["pm"]
     )
@@ -1972,3 +1985,44 @@ def test_closed_and_failed_leases_are_never_rediscovered(env: dict[str, Any]) ->
     )
     assert summary["discovered"] == 0
     assert _live_lease_count(env, org_id) == before
+
+
+def test_the_overdue_fixture_is_past_due_on_every_weekday() -> None:
+    """The fixture's backdating must not depend on the day the suite runs.
+
+    ``_backdate`` shifts ``entered_at`` and ``due_at`` by the same *wall-clock* amount, and the
+    deadline is then recomputed against a Mon-Fri business calendar. So "N minutes back" is not "N
+    minutes past the deadline": a stage entered on a Friday night has its deadline recomputed onto
+    Monday, and the gap shrinks by a whole weekend. This test pins that the default backdate clears
+    the reference policy's ``overdue_extension`` offset (1,440 minutes) for an entry at every hour of
+    every weekday - the failing case being the one the worker suite used to hit only on some days.
+    """
+    from datetime import datetime, timedelta, timezone as tz
+
+    from app.domain.business_time import CalendarDefinition, add_business_minutes
+
+    # Built through the same parser the API uses, so the shape under test is the stored shape:
+    # integer weekday keys 0 (Monday) to 4 (Friday) and intervals as minutes past local midnight.
+    calendar = CalendarDefinition.from_payload(
+        {
+            "timezone": "UTC",
+            "weekdays": {
+                str(day): [{"start_minute": 9 * 60, "end_minute": 17 * 60}] for day in range(5)
+            },
+            "holidays": [],
+        }
+    )
+    offset_minutes = 1440  # the reference policy's overdue_extension offset
+
+    # 20 October 2025 is a Monday; four whole weeks cover every weekday and both weekend boundaries.
+    start = datetime(2025, 10, 20, tzinfo=tz.utc)
+    for step in range(28 * 24):
+        entered_at = start + timedelta(hours=step)
+        due_at = add_business_minutes(calendar, entered_at, 60)
+        # What the fixture leaves behind: both instants moved back by the same wall-clock amount.
+        backdated_due = due_at - timedelta(minutes=TWO_WEEKS)
+        recomputed = add_business_minutes(calendar, entered_at - timedelta(minutes=TWO_WEEKS), 60)
+        assert recomputed == backdated_due, (entered_at, recomputed, backdated_due)
+        assert backdated_due + timedelta(minutes=offset_minutes) < entered_at, (
+            f"a stage entered at {entered_at} would not reach the overdue_extension offset"
+        )

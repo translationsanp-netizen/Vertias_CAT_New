@@ -26,6 +26,8 @@ from typing import Any
 
 import docx
 import pytest
+from sqlalchemy import inspect
+
 from app.config import Settings
 from app.db.models import (
     DocumentModel,
@@ -244,11 +246,42 @@ def test_the_snapshot_listing_is_one_scoped_statement(scale: dict[str, Any]) -> 
 def test_the_database_tables_are_the_only_source_of_reporting_figures(
     scale: dict[str, Any],
 ) -> None:
-    """Nothing but snapshots stores report data: proving there is no second copy to drift."""
-    with Session(scale["engine"]) as session:
-        tables = set(session.bind.dialect.get_table_names(session.connection()))  # type: ignore[union-attr]
-    reporting_tables = {name for name in tables if "report" in name}
-    assert reporting_tables == {"report_snapshots"}, reporting_tables
+    """Nothing but snapshots stores *figures*: proving there is no second copy to drift.
+
+    The property is "no table other than ``report_snapshots`` holds report data", not "no table has
+    ``report`` in its name" — a name match would forbid a policy table and, worse, would still pass
+    a metric table called ``metric_daily``. The assertion is therefore made on columns: every
+    reporting table must either be the snapshot store (which owns the frozen payload) or hold only
+    *policy* columns — a description, a schedule, an audience — and never a payload, a digest, a
+    metric or an aggregate. Phase 23 added ``report_subscriptions`` and its two ledgers, and none of
+    them may become a place where a figure is cached.
+    """
+    inspector = inspect(scale["engine"])
+    reporting_tables = {name for name in inspector.get_table_names() if "report" in name}
+    assert reporting_tables == {
+        "report_snapshots",
+        "report_subscriptions",
+        "report_subscription_executions",
+        "report_subscription_events",
+    }, reporting_tables
+    columns = {
+        table: {column["name"] for column in inspector.get_columns(table)}
+        for table in reporting_tables
+    }
+
+    # Only the snapshot store may hold a rendered payload or its digest. ``sections_json`` is
+    # deliberately absent from this set: on a snapshot it holds the rendered sections, on a
+    # subscription it holds the *requested* ones, and both are the right column for their table —
+    # which is why the guard is about the payload, the thing that cannot be re-derived.
+    rendered = {"payload_json", "content_sha256"}
+    for table in reporting_tables - {"report_snapshots"}:
+        assert not (columns[table] & rendered), (table, columns[table] & rendered)
+
+    # And no reporting table may look like a metric store.
+    markers = ("metric", "figure", "aggregate", "kpi", "cache")
+    for table, names in columns.items():
+        suspicious = {name for name in names if any(marker in name for marker in markers)}
+        assert not suspicious, (table, suspicious)
 
 
 def test_a_contributors_delivery_history_does_not_query_per_package(
