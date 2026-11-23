@@ -722,3 +722,208 @@ def test_pg16_report_subscription_tenant_isolation_is_structural(
             )
     finally:
         engine.dispose()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Crash atomicity, proved on the server
+# ══════════════════════════════════════════════════════════════════════════════
+def test_pg16_recovery_reconciles_a_snapshot_committed_before_finalisation(
+    pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The crash window, end to end on PostgreSQL 16 — and the recovery of it.
+
+    Reproduces the exact real-world state: a worker committed its snapshot (provenance included, because
+    ``create_snapshot`` now persists it in the insert) and died before ``_finalise`` recorded it on the
+    execution. The relationship is a genuine foreign key on a real server, so the two rows must agree.
+
+    Then it runs the production recovery sweep — twice, concurrently, from two connections — and asserts the
+    guarantees that a row-level race could break:
+
+    * exactly one snapshot for the execution, and it is the *original* bytes (same ``content_sha256``);
+    * the execution is finalised as ``succeeded`` naming that snapshot, with no lease left behind;
+    * exactly one ``execution_recovered`` ledger event, not two — the second recoverer must find the row no
+      longer stale and do nothing, which is what makes the sweep safe to run from more than one worker;
+    * no second report can be generated for the window, because the partial unique index refuses it.
+    """
+    from app.services import report_subscription_service as service
+
+    url, engine, user_id = _prepared_database(pg16_admin_url, monkeypatch, "subs_crash_recovery")
+    try:
+        with Session(engine) as session:
+            user = session.get(User, user_id)
+            subscription = _subscription(session, user=user)
+            expired = utcnow().replace(year=utcnow().year - 1)
+            execution = ReportSubscriptionExecution(
+                organisation_id=ORG_ID,
+                subscription_id=subscription.id,
+                subscription_version=1,
+                report_window_key="m:2026-04",
+                window_start_at=expired,
+                scheduled_for=expired,
+                trigger="scheduled",
+                status="claimed",
+                attempt_count=1,
+                max_attempts=3,
+                lease_owner="worker-that-died",
+                lease_expires_at=expired,
+                heartbeat_at=expired,
+                started_at=expired,
+                generation_status="running",
+                delivery_status="",
+                recipient_summary_json={},
+                created_at=expired,
+                updated_at=expired,
+            )
+            session.add(execution)
+            session.flush()
+            snapshot = _snapshot(session, user=user, execution=execution, marker="crash")
+            session.commit()
+            execution_id = execution.id
+            snapshot_id = snapshot.id
+            sha = snapshot.content_sha256
+            subscription_id = subscription.id
+
+        # The execution does *not* yet mention the report: this is the state the crash leaves.
+        with Session(engine) as session:
+            fresh = session.get(ReportSubscriptionExecution, execution_id)
+            assert fresh.snapshot_id is None
+            assert fresh.status == "claimed"
+
+        outcome: list[list[dict[str, object]]] = []
+        errors: list[BaseException] = []
+
+        def recover() -> None:
+            try:
+                with Session(engine) as session:
+                    outcome.append(
+                        service._recover_stale(
+                            session, organisation_id=ORG_ID, now=utcnow()
+                        )
+                    )
+            except BaseException as exc:  # noqa: BLE001 - surfaced below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=recover) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        assert not errors, errors
+        assert len(outcome) == 2
+        reconciled = [
+            row for rows in outcome for row in rows if row.get("execution_id") == execution_id
+        ]
+        # One recoverer adopts; the other finds nothing stale. Never two adoptions.
+        assert len(reconciled) == 1, reconciled
+        assert reconciled[0]["reconciled"] is True
+        assert reconciled[0]["snapshot_id"] == snapshot_id
+
+        with Session(engine) as session:
+            final = session.get(ReportSubscriptionExecution, execution_id)
+            assert final.status == "succeeded"
+            assert final.generation_status == "succeeded"
+            assert final.snapshot_id == snapshot_id
+            assert final.lease_owner == ""
+            assert final.lease_expires_at is None
+            assert final.next_attempt_at is None
+
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM report_snapshots WHERE execution_id = :eid"
+                    ),
+                    {"eid": execution_id},
+                ).scalar_one()
+                == 1
+            )
+            assert (
+                conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM report_snapshots WHERE execution_id = :eid "
+                        "AND content_sha256 = :sha AND subscription_id = :sid"
+                    ),
+                    {"eid": execution_id, "sha": sha, "sid": subscription_id},
+                ).scalar_one()
+                == 1
+            ), "recovery must keep the original evidence, not write a new report"
+            assert (
+                conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM report_subscription_events "
+                        "WHERE execution_id = :eid AND event = 'execution_recovered'"
+                    ),
+                    {"eid": execution_id},
+                ).scalar_one()
+                == 1
+            ), "adoption must be recorded exactly once"
+
+        # A regenerated report for the same execution is refused by the server, not by application code.
+        with Session(engine) as session:
+            user = session.get(User, user_id)
+            execution = session.get(ReportSubscriptionExecution, execution_id)
+            with pytest.raises(IntegrityError):
+                _snapshot(session, user=user, execution=execution, marker="regenerated")
+            session.rollback()
+    finally:
+        engine.dispose()
+
+
+def test_pg16_snapshot_provenance_is_present_in_the_same_statement_as_the_insert(
+    pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Provenance is part of the INSERT, so no committed row can exist without it.
+
+    The property that makes the crash window unreachable rather than merely recoverable. Asserted on the
+    server's own row: after ``create_snapshot`` returns — and it commits before returning — the snapshot
+    already names its execution and window. Nothing can observe the intermediate state, because the
+    intermediate state is never committed.
+    """
+    from app.security.auth import ActorContext
+    from app.services import reporting_service
+
+    url, engine, user_id = _prepared_database(pg16_admin_url, monkeypatch, "subs_provenance_atomic")
+    try:
+        with Session(engine) as session:
+            user = session.get(User, user_id)
+            subscription = _subscription(session, user=user)
+            execution = _execution(session, subscription=subscription, window_key="m:2026-06")
+            session.commit()
+            subscription_id = subscription.id
+            execution_id = execution.id
+            actor = ActorContext(
+                user_id=user.id,
+                organisation_id=ORG_ID,
+                email=user.email,
+                display_name=user.display_name,
+                role=user.role,
+                auth_method="service",
+            )
+            result = reporting_service.create_snapshot(
+                session,
+                actor=actor,
+                kind="executive",
+                title="Atomic provenance",
+                preset="custom",
+                start_date=utcnow().date().replace(month=1, day=1),
+                end_date=utcnow().date(),
+                timezone_name="UTC",
+                subscription_id=subscription_id,
+                execution_id=execution_id,
+                report_window_key="m:2026-06",
+            )
+
+        # A *fresh* connection sees the provenance: it was committed with the row, not patched on after.
+        with engine.connect() as conn:
+            row = conn.execute(
+                text(
+                    "SELECT subscription_id, execution_id, report_window_key "
+                    "FROM report_snapshots WHERE id = :sid"
+                ),
+                {"sid": result["id"]},
+            ).one()
+        assert row[0] == subscription_id
+        assert row[1] == execution_id
+        assert row[2] == "m:2026-06"
+    finally:
+        engine.dispose()
