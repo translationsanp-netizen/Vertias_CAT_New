@@ -16,6 +16,7 @@ import {
   SettingsView,
 } from "./components/GovernanceAndAdminViews";
 import { ReportingWorkspaceView } from "./components/ReportingWorkspaceView";
+import { ReportSubscriptionsView } from "./components/ReportSubscriptionsView";
 import {
   TermbaseManagementView,
   TmManagementView,
@@ -286,6 +287,19 @@ const ProtectedWorkspaceShell: React.FC = () => {
     content = (
       <RequireAuth allowedRoles={["admin", "pm"]}>
         <ReportingWorkspaceView />
+      </RequireAuth>
+    );
+  } else if (pathname === "/reports/subscriptions") {
+    // Phase 23 — the subscription workspace. The guard is the *same* rule as `/reports` (admin/pm); a new
+    // feature must not widen an existing access rule. What a given admin or PM may actually change inside
+    // is decided by the service layer and reflected by the API catalogue, never by this route guard.
+    breadcrumbs = [
+      { label: "Governance", to: "/reports" },
+      { label: "Scheduled reporting" },
+    ];
+    content = (
+      <RequireAuth allowedRoles={["admin", "pm"]}>
+        <ReportSubscriptionsView currentRole={currentRole} />
       </RequireAuth>
     );
   } else if (pathname === "/reports/summary") {

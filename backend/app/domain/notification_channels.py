@@ -174,6 +174,12 @@ CATEGORY_SPECS: tuple[CategorySpec, ...] = (
         template_key="notification_delivery_available",
     ),
     CategorySpec(
+        key="report_delivery",
+        label="Scheduled report",
+        description="A report you are subscribed to was generated and is available.",
+        template_key="notification_report_delivery",
+    ),
+    CategorySpec(
         key="security",
         label="Security and administrative",
         description=(
@@ -207,6 +213,10 @@ DEFAULT_CATEGORY = "system"
 #: Roles that may receive email. Client portal accounts are deliberately excluded: email must never
 #: become an alternate route around the handover/download authorisation checks, and their in-app
 #: notification already links to the authenticated workspace.
+#:
+#: Phase 23 depends on this set and deliberately does **not** widen it: a scheduled client-delivery
+#: report reaches a client through the in-app notification, which links to the authenticated handover
+#: surface. Widening it would make a standing subscription an email route around that boundary.
 EMAIL_ELIGIBLE_ROLES: frozenset[str] = frozenset(
     {"platform_admin", "admin", "pm", "reviewer", "translator"}
 )
@@ -238,6 +248,8 @@ _KIND_TO_CATEGORY: dict[str, str] = {
     "delivery_released": "delivery_available",
     "delivery_acknowledged": "delivery_available",
     "revision_opened": "delivery_available",
+    "scheduled_report": "report_delivery",
+    "scheduled_report_failed": "report_delivery",
     "security": "security",
     "account_security": "security",
 }

@@ -329,6 +329,14 @@ class Settings(BaseSettings):
     operations_scheduler_retry_max_seconds: int = 3600
     operations_scheduler_batch_size: int = 100
 
+    # ── Phase 23 — scheduled reporting tick ─────────────────────────────────
+    #: Upper bound on windows claimed per reporting tick, so one invocation can never become an unbounded
+    #: run. There is no scheduler setting here on purpose: the tick is a command, not a daemon, and whether
+    #: anything invokes it is the operator's declared provider (``operations_scheduling_provider``).
+    reporting_tick_max_windows: int = 25
+    #: Lease on one claimed report window. A crashed worker's window becomes recoverable after this long.
+    reporting_tick_lease_seconds: int = 900
+
     # Reset email delivery abstraction & durable outbox ("auto" -> "dev_safe_log" in dev, "disabled" fail-closed in hardened envs)
     password_reset_delivery_backend: str = "auto"  # "auto" | "disabled" | "dev_safe_log" | "memory_test" | "smtp"
     password_reset_url_template: str = "http://localhost:5173/reset-password?token={token}"

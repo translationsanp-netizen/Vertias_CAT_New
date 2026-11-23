@@ -895,21 +895,29 @@ def health(
         resolved_settings.operations_scheduling_provider
     )
 
-    def _latest_heartbeat(*, operational_only: bool) -> SchedulerHeartbeat | None:
+    def _latest_heartbeat(*, mode_scope: frozenset[str]) -> SchedulerHeartbeat | None:
         statement = select(SchedulerHeartbeat).where(
             or_(
                 SchedulerHeartbeat.organisation_id == org_id,
                 SchedulerHeartbeat.organisation_id.is_(None),
             )
         )
-        if operational_only:
-            # A dry run proves the command was invoked and nothing more. It never establishes worker
-            # health, so the "is this working?" question is answered only by a real tick.
-            statement = statement.where(SchedulerHeartbeat.mode != "dry_run")
+        # A dry run proves the command was invoked and nothing more. It never establishes worker health,
+        # so the "is this working?" question is answered only by a real tick. Phase 23's reporting ticks
+        # share this table, so the scope is an explicit mode set: otherwise a reporting tick would make
+        # this page claim an operations cycle had run.
+        statement = statement.where(
+            SchedulerHeartbeat.mode.in_(tuple(sorted(mode_scope)))
+        )
         return session.scalar(statement.order_by(SchedulerHeartbeat.started_at.desc()).limit(1))
 
-    heartbeat = _latest_heartbeat(operational_only=False)
-    operational_heartbeat = _latest_heartbeat(operational_only=True)
+    # Phase 23 shares ``scheduler_heartbeats``. This page is the *operations* scheduler's page, so its
+    # "last tick" is the last operations tick: a reporting tick proves something else entirely and must not
+    # be presented here as an operations run.
+    heartbeat = _latest_heartbeat(mode_scope=scheduling.OPERATIONAL_HEARTBEAT_MODES)
+    # A real tick's evidence: a dry run proves the command was invoked and nothing more, so "is this
+    # working?" is answered only by a non-dry-run operations tick.
+    operational_heartbeat = _latest_heartbeat(mode_scope=frozenset({scheduling.MODE_ONCE}))
     stale_after = max(60, int(resolved_settings.operations_scheduler_heartbeat_stale_seconds))
     finished = ensure_utc(heartbeat.finished_at) if heartbeat is not None else None
     reference = finished or (ensure_utc(heartbeat.started_at) if heartbeat is not None else None)

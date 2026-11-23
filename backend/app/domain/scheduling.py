@@ -16,6 +16,11 @@ Three rules are encoded deliberately and are covered by unit tests:
    platform *could* be driven by; selecting one changes reporting only. Nothing here can install, enable
    or pay for a scheduler.
 
+Phase 23 extends the same vocabulary — it does not add a second scheduler. ``weekly`` is ``daily``
+restricted to one weekday and ``monthly`` is ``daily`` restricted to one day of the month, so both reuse
+the local-date window key, the ``fold=0`` rule and the bounded enumeration below. An unknown cadence is
+still a ``ScheduleSpecError``: the set of supported cadences is closed and stated, never guessed.
+
 DST semantics (``zoneinfo``, ``fold=0``):
 
 * **Spring forward** — a nominal local time that does not exist resolves to the instant that
@@ -36,7 +41,17 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 # ── Cadence vocabulary ──────────────────────────────────────────────────────
 CADENCE_INTERVAL = "interval"
 CADENCE_DAILY = "daily"
-CADENCES: tuple[str, ...] = (CADENCE_INTERVAL, CADENCE_DAILY)
+#: Phase 23 — a weekly cadence is a daily cadence restricted to one weekday.
+CADENCE_WEEKLY = "weekly"
+#: Phase 23 — a monthly cadence is a daily cadence restricted to one day of the month.
+CADENCE_MONTHLY = "monthly"
+CADENCES: tuple[str, ...] = (CADENCE_INTERVAL, CADENCE_DAILY, CADENCE_WEEKLY, CADENCE_MONTHLY)
+#: Cadences whose windows are keyed by a local calendar date (so DST cannot produce two runs for one day).
+LOCAL_DATE_CADENCES: frozenset[str] = frozenset({CADENCE_DAILY, CADENCE_WEEKLY, CADENCE_MONTHLY})
+
+#: Days in a month, for the monthly clamp. A monthly run on day 31 runs on the last day of February
+#: rather than being skipped: a scheduling rule nobody receives is a silent breach.
+_DAYS_IN_MONTH: tuple[int, ...] = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 
 #: Smallest supported interval. Anything faster than a minute would spend more time on claims than on
 #: the work the cycle exists to do, and would make the heartbeat noisy rather than informative.
@@ -64,13 +79,44 @@ EXECUTION_STATUSES: tuple[str, ...] = (
     STATUS_SKIPPED_OVERLAP,
     STATUS_MISSED,
 )
+#: Scheduler-heartbeat modes. One mechanism, several callers: a heartbeat is evidence that *something*
+#: invoked a tick, and the mode is what lets each surface read only its own invocations. Without the split,
+#: a reporting tick would make the operations health page claim an operations cycle had run.
+MODE_ONCE = "once"
+MODE_DRY_RUN = "dry_run"
+MODE_REPORT = "report"
+MODE_REPORT_DRY_RUN = "report_dry_run"
+HEARTBEAT_MODES: tuple[str, ...] = (MODE_ONCE, MODE_DRY_RUN, MODE_REPORT, MODE_REPORT_DRY_RUN)
+#: Modes that belong to the Phase 20 operations scheduler.
+OPERATIONAL_HEARTBEAT_MODES: frozenset[str] = frozenset({MODE_ONCE, MODE_DRY_RUN})
+#: Modes that belong to the Phase 23 reporting tick.
+REPORT_HEARTBEAT_MODES: frozenset[str] = frozenset({MODE_REPORT, MODE_REPORT_DRY_RUN})
+
+#: Phase 23 — outcomes that only a *report* execution can have. Kept out of :data:`EXECUTION_STATUSES`
+#: on purpose: that tuple is the CHECK constraint of the Phase 20 ``schedule_executions`` table, and widening
+#: it would weaken a constraint the operations scheduler relies on for no benefit to it.
+STATUS_WITHHELD = "withheld"
+STATUS_DEFERRED = "deferred"
+REPORT_EXECUTION_STATUSES: tuple[str, ...] = (
+    *EXECUTION_STATUSES,
+    STATUS_WITHHELD,
+    STATUS_DEFERRED,
+)
+
 LIVE_STATUSES: frozenset[str] = frozenset({STATUS_CLAIMED, STATUS_RUNNING})
 RETRYABLE_STATUSES: frozenset[str] = frozenset({STATUS_FAILED, STATUS_ABANDONED})
 
 TRIGGER_SCHEDULED = "scheduled"
 TRIGGER_CATCH_UP = "catch_up"
 TRIGGER_OPERATOR_RETRY = "operator_retry"
-TRIGGERS: tuple[str, ...] = (TRIGGER_SCHEDULED, TRIGGER_CATCH_UP, TRIGGER_OPERATOR_RETRY)
+#: Phase 23 — an administrator asked for this window explicitly, rather than a cadence deciding it.
+TRIGGER_MANUAL = "manual"
+TRIGGERS: tuple[str, ...] = (
+    TRIGGER_SCHEDULED,
+    TRIGGER_CATCH_UP,
+    TRIGGER_OPERATOR_RETRY,
+    TRIGGER_MANUAL,
+)
 
 CATCH_UP_SKIP = "skip"
 CATCH_UP_RUN_ONCE = "run_once"
@@ -100,6 +146,8 @@ class ScheduleSpec:
     daily_at: str = "06:00"
     weekdays: tuple[int, ...] = ()
     anchor_at: datetime | None = None
+    #: Phase 23 — day of the month for a ``monthly`` cadence (1-31, clamped to the month's length).
+    day_of_month: int = 1
 
     # ── Validation ─────────────────────────────────────────────────────────
     @classmethod
@@ -112,6 +160,7 @@ class ScheduleSpec:
         daily_at: str | None = None,
         weekdays: Iterable[int] | None = None,
         anchor_at: datetime | None = None,
+        day_of_month: int | None = None,
     ) -> "ScheduleSpec":
         problems: list[str] = []
         resolved_cadence = str(cadence or "").strip().lower()
@@ -139,10 +188,28 @@ class ScheduleSpec:
         hour, minute = _parse_daily_at(resolved_daily_at, problems)
 
         resolved_weekdays = _normalise_weekdays(weekdays, problems)
+        resolved_day_of_month = int(day_of_month) if day_of_month is not None else 1
         if resolved_cadence == CADENCE_DAILY and resolved_weekdays == ():
             # An empty mask means "every day" for storage, but a daily schedule that named weekdays
             # and ended up with none (e.g. [9]) is a mistake, not an instruction.
             pass
+        if resolved_cadence == CADENCE_WEEKLY:
+            # A weekly cadence names exactly one weekday. Accepting a mask here would make "weekly"
+            # indistinguishable from "daily on some days", which is what ``daily`` already means.
+            if len(resolved_weekdays) != 1:
+                problems.append(
+                    "a weekly cadence requires exactly one weekday (0=Mon .. 6=Sun) "
+                    f"(received {list(resolved_weekdays)})."
+                )
+        if resolved_cadence == CADENCE_MONTHLY:
+            if not (1 <= resolved_day_of_month <= 31):
+                problems.append(
+                    f"day_of_month must be between 1 and 31 (received {resolved_day_of_month})."
+                )
+            if resolved_weekdays:
+                problems.append(
+                    "a monthly cadence cannot also select weekdays; use a weekly cadence instead."
+                )
 
         resolved_anchor = _as_utc(anchor_at) if anchor_at is not None else None
         if resolved_cadence == CADENCE_INTERVAL and resolved_anchor is None:
@@ -160,6 +227,7 @@ class ScheduleSpec:
             daily_at=f"{hour:02d}:{minute:02d}",
             weekdays=resolved_weekdays,
             anchor_at=resolved_anchor,
+            day_of_month=resolved_day_of_month,
         )
 
     # ── Derived values ─────────────────────────────────────────────────────
@@ -182,6 +250,7 @@ class ScheduleSpec:
             "interval_minutes": self.interval_minutes,
             "daily_at": self.daily_at,
             "weekdays": list(self.weekdays),
+            "day_of_month": self.day_of_month if self.cadence == CADENCE_MONTHLY else None,
             "anchor_at": _as_utc(self.anchor_at).isoformat() if self.anchor_at else None,
         }
 
@@ -252,6 +321,21 @@ def window_key_for_daily(local_date: date) -> str:
     return "d:" + local_date.isoformat()
 
 
+def window_key_for_weekly(local_date: date) -> str:
+    """ISO week key (``w:2026-W14``). One key per calendar week, in the schedule's own timezone.
+
+    Derived from the local *date* the run is due on, not from an ISO-week-of-instant: an ISO week is a
+    calendar concept, and computing it from a UTC instant after a DST transition could attribute a run to
+    the wrong week.
+    """
+    iso = local_date.isocalendar()
+    return f"w:{iso.year}-W{iso.week:02d}"
+
+
+def window_key_for_monthly(local_date: date) -> str:
+    return f"m:{local_date.year}-{local_date.month:02d}"
+
+
 def aligned_interval_start(spec: ScheduleSpec, now: datetime) -> datetime | None:
     """The interval-grid bucket containing ``now`` (``None`` when ``now`` precedes the anchor)."""
     if spec.cadence != CADENCE_INTERVAL or spec.anchor_at is None:
@@ -274,16 +358,25 @@ def latest_window(spec: ScheduleSpec, now: datetime) -> Window | None:
             return None
         return Window(key=window_key_for_interval(start), start_at=start, scheduled_for=start)
 
-    if spec.cadence == CADENCE_DAILY:
+    if spec.cadence in LOCAL_DATE_CADENCES:
         for local_day in _candidate_daily_dates(spec, now):
             instant = _daily_instant(spec, local_day)
             if instant is not None and instant <= _as_utc(now):
-                return Window(
-                    key=window_key_for_daily(local_day), start_at=instant, scheduled_for=instant
-                )
+                return _local_date_window(spec, local_day, instant)
         return None
 
     raise ScheduleSpecError([f"cadence {spec.cadence!r} has no window arithmetic."])
+
+
+def _local_date_window(spec: ScheduleSpec, local_day: date, instant: datetime) -> Window:
+    """The window for one local calendar date, keyed by the cadence's own calendar unit."""
+    if spec.cadence == CADENCE_WEEKLY:
+        key = window_key_for_weekly(local_day)
+    elif spec.cadence == CADENCE_MONTHLY:
+        key = window_key_for_monthly(local_day)
+    else:
+        key = window_key_for_daily(local_day)
+    return Window(key=key, start_at=instant, scheduled_for=instant)
 
 
 def next_window(spec: ScheduleSpec, after: datetime) -> Window | None:
@@ -301,7 +394,7 @@ def next_window(spec: ScheduleSpec, after: datetime) -> Window | None:
         start = anchor + buckets * step
         return Window(key=window_key_for_interval(start), start_at=start, scheduled_for=start)
 
-    if spec.cadence == CADENCE_DAILY:
+    if spec.cadence in LOCAL_DATE_CADENCES:
         # Forward search: today's local date first, then the following days. The bounded horizon keeps a
         # schedule with an empty weekday mask from looping for ever.
         local_today = moment.astimezone(spec.zone).date()
@@ -309,9 +402,7 @@ def next_window(spec: ScheduleSpec, after: datetime) -> Window | None:
             local_day = local_today + timedelta(days=offset)
             instant = _daily_instant(spec, local_day)
             if instant is not None and instant > moment:
-                return Window(
-                    key=window_key_for_daily(local_day), start_at=instant, scheduled_for=instant
-                )
+                return _local_date_window(spec, local_day, instant)
         return None
 
     raise ScheduleSpecError([f"cadence {spec.cadence!r} has no window arithmetic."])
@@ -343,7 +434,7 @@ def windows_since(spec: ScheduleSpec, since: datetime, until: datetime) -> list[
             cursor += step
         return list(reversed(windows))
 
-    if spec.cadence == CADENCE_DAILY:
+    if spec.cadence in LOCAL_DATE_CADENCES:
         # Candidate dates are newest-first, so the walk starts at the most recent occurrence and stops as
         # soon as it steps outside the requested range.
         for local_day in _candidate_daily_dates(spec, end):
@@ -352,9 +443,7 @@ def windows_since(spec: ScheduleSpec, since: datetime, until: datetime) -> list[
                 continue
             if instant <= start:
                 break
-            windows.append(
-                Window(key=window_key_for_daily(local_day), start_at=instant, scheduled_for=instant)
-            )
+            windows.append(_local_date_window(spec, local_day, instant))
             if len(windows) >= MAX_WINDOW_ENUMERATION:
                 break
         # Newest first, matching the interval branch: catch-up claims ``windows[0]`` and must therefore
@@ -375,8 +464,16 @@ def _daily_instant(spec: ScheduleSpec, local_day: date) -> datetime | None:
 
     ``fold=0`` is the first occurrence of an ambiguous wall-clock time; a non-existent time resolves
     forward past the DST gap. Both stay on the same local-date window key, so exactly one run happens.
+
+    ``weekly`` selects by weekday (exactly one) and ``monthly`` selects by day of the month, clamped to
+    the month's length: 31 February is 28 or 29 February, recorded as a clamp rather than skipped.
     """
-    if spec.weekdays and local_day.weekday() not in spec.weekdays:
+    if spec.cadence == CADENCE_MONTHLY:
+        if local_day.day != monthly_run_day(local_day.year, local_day.month, spec.day_of_month):
+            return None
+        if spec.weekdays and local_day.weekday() not in spec.weekdays:
+            return None
+    elif spec.weekdays and local_day.weekday() not in spec.weekdays:
         return None
     wall_clock = datetime.combine(
         local_day,
@@ -386,15 +483,77 @@ def _daily_instant(spec: ScheduleSpec, local_day: date) -> datetime | None:
     return wall_clock.astimezone(UTC)
 
 
+def days_in_month(year: int, month: int) -> int:
+    days = _DAYS_IN_MONTH[month - 1]
+    if month == 2 and _is_leap(year):
+        return 29
+    return days
+
+
+def _is_leap(year: int) -> bool:
+    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+
+
+def monthly_run_day(year: int, month: int, day_of_month: int) -> int:
+    """The day a ``monthly`` cadence actually runs on, clamped to the month's length.
+
+    A rule of "the 31st" must still produce one run in February, and silently skipping is not an option:
+    a client who expects a monthly report and receives eleven of them is worse off than one who receives
+    twelve with the last one a day early.
+    """
+    return max(1, min(int(day_of_month), days_in_month(year, month)))
+
+
+def monthly_day_clamped(local_day: date, day_of_month: int) -> bool:
+    """Whether the run for ``local_day`` fell on a clamped day rather than the requested one."""
+    return int(local_day.day) != int(day_of_month)
+
+
 def describe_schedule_window(spec: ScheduleSpec, now: datetime) -> dict[str, Any]:
     """The "is it due, when is it next" block of a schedule payload (no database access)."""
     latest = latest_window(spec, now)
     upcoming = next_window(spec, now)
-    return {
+    payload: dict[str, Any] = {
         "latest_window": latest.to_dict() if latest else None,
         "next_window": upcoming.to_dict() if upcoming else None,
         "next_window_at": _as_utc(upcoming.start_at).isoformat() if upcoming else None,
+        "cadence": spec.cadence,
+        "cadence_summary": describe_cadence(spec),
     }
+    if spec.cadence == CADENCE_MONTHLY and latest is not None:
+        local_day = _as_utc(latest.start_at).astimezone(spec.zone).date()
+        payload["day_clamped"] = monthly_day_clamped(local_day, spec.day_of_month)
+        payload["effective_day"] = monthly_run_day(
+            local_day.year, local_day.month, spec.day_of_month
+        )
+    return payload
+
+
+_ORDINALS: dict[int, str] = {
+    1: "1st", 2: "2nd", 3: "3rd", 4: "4th", 5: "5th", 6: "6th", 7: "7th", 8: "8th", 9: "9th",
+    10: "10th", 11: "11th", 12: "12th", 13: "13th", 14: "14th", 15: "15th", 16: "16th", 17: "17th",
+    18: "18th", 19: "19th", 20: "20th", 21: "21st", 22: "22nd", 23: "23rd", 24: "24th", 25: "25th",
+    26: "26th", 27: "27th", 28: "28th", 29: "29th", 30: "30th", 31: "31st",
+}
+
+
+def describe_cadence(spec: ScheduleSpec) -> str:
+    """A human sentence an operator can check without decoding the fields."""
+    if spec.cadence == CADENCE_INTERVAL:
+        return f"Every {spec.interval_minutes} minutes (timezone {spec.timezone})."
+    if spec.cadence == CADENCE_DAILY:
+        if spec.weekdays:
+            days = ", ".join(WEEKDAY_NAMES[day] for day in spec.weekdays)
+            return f"Every {days} at {spec.daily_at} ({spec.timezone})."
+        return f"Every day at {spec.daily_at} ({spec.timezone})."
+    if spec.cadence == CADENCE_WEEKLY:
+        weekday = WEEKDAY_NAMES[spec.weekdays[0]] if spec.weekdays else "Mon"
+        return f"Every {weekday} at {spec.daily_at} ({spec.timezone})."
+    if spec.cadence == CADENCE_MONTHLY:
+        ordinal = _ORDINALS.get(int(spec.day_of_month), f"{spec.day_of_month}")
+        suffix = ", or the last day of a shorter month" if int(spec.day_of_month) > 28 else ""
+        return f"Monthly on the {ordinal}{suffix}, at {spec.daily_at} ({spec.timezone})."
+    return f"Unsupported cadence {spec.cadence!r}."
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -564,12 +723,22 @@ __all__ = [
     "CADENCES",
     "CADENCE_DAILY",
     "CADENCE_INTERVAL",
+    "CADENCE_MONTHLY",
+    "CADENCE_WEEKLY",
+    "LOCAL_DATE_CADENCES",
     "CATCH_UP_POLICIES",
     "CATCH_UP_RUN_ONCE",
     "CATCH_UP_SKIP",
     "DEFAULT_PROVIDER",
     "EXECUTION_STATUSES",
+    "HEARTBEAT_MODES",
     "LIVE_STATUSES",
+    "MODE_DRY_RUN",
+    "MODE_ONCE",
+    "MODE_REPORT",
+    "MODE_REPORT_DRY_RUN",
+    "OPERATIONAL_HEARTBEAT_MODES",
+    "REPORT_HEARTBEAT_MODES",
     "MAX_INTERVAL_MINUTES",
     "MIN_INTERVAL_MINUTES",
     "ProviderSpec",
@@ -582,22 +751,32 @@ __all__ = [
     "STATUS_RUNNING",
     "STATUS_SKIPPED_OVERLAP",
     "STATUS_SUCCEEDED",
+    "STATUS_WITHHELD",
+    "STATUS_DEFERRED",
+    "REPORT_EXECUTION_STATUSES",
     "ScheduleSpec",
     "ScheduleSpecError",
     "TRIGGERS",
     "TRIGGER_CATCH_UP",
+    "TRIGGER_MANUAL",
     "TRIGGER_OPERATOR_RETRY",
     "TRIGGER_SCHEDULED",
     "WEEKDAY_NAMES",
     "Window",
     "aligned_interval_start",
+    "days_in_month",
+    "describe_cadence",
     "describe_schedule_window",
     "latest_window",
+    "monthly_day_clamped",
+    "monthly_run_day",
     "next_window",
     "provider_catalogue",
     "resolve_provider",
     "retry_delay_seconds",
     "window_key_for_daily",
     "window_key_for_interval",
+    "window_key_for_monthly",
+    "window_key_for_weekly",
     "windows_since",
 ]

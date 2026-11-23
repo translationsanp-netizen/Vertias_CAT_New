@@ -82,6 +82,15 @@ DEFAULT_REQUIRED = (
     # Phase 22 review corrections: the stage-authorisation predicate and the mixed-package aggregate must be
     # PostgreSQL SQL, not SQLite-shaped SQL — the NULL-assignee semantics in particular only fail on a server.
     "test_pg16_reporting_stage_and_package_scopes_run_on_postgresql",
+    # Phase 23: subscriptions are policy, executions are ledger, and the report stays a Phase 22 snapshot.
+    # Only a server can prove the additive 0037 migration, the exactly-one-report-per-window guarantee under
+    # two concurrent ticks, the fail-closed downgrade and the structural tenant isolation.
+    "test_pg16_report_subscription_migration_is_additive_and_fails_closed",
+    "test_pg16_report_subscription_migration_chain_from_phase22_head_applies_cleanly",
+    "test_pg16_one_window_can_never_produce_two_executions",
+    "test_pg16_one_execution_can_never_produce_two_reports",
+    "test_pg16_concurrent_ticks_claim_a_window_once",
+    "test_pg16_report_subscription_tenant_isolation_is_structural",
 )
 
 

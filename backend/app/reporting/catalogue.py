@@ -18,11 +18,17 @@ from __future__ import annotations
 
 from typing import Final
 
-#: The four report kinds. One per view in the reporting workspace.
+#: The report kinds. One per view in the reporting workspace.
+#:
+#: ``operational`` (Phase 23) is a first-class kind rather than a fourth section bolted onto ``executive``
+#: because the question it answers — "is the platform's own execution healthy, and are we meeting our SLA
+#: and delivery commitments" — is the one an operations lead subscribes to on a weekly cadence. It is
+#: composed *entirely of Phase 22 sections*; no new aggregation exists for it.
 REPORT_KINDS: Final[tuple[str, ...]] = (
     "executive",
     "project",
     "quality",
+    "operational",
     "client_delivery",
 )
 
@@ -30,16 +36,17 @@ REPORT_KIND_LABELS: Final[dict[str, str]] = {
     "executive": "Executive portfolio report",
     "project": "Project reporting",
     "quality": "Linguistic quality reporting",
+    "operational": "Operational execution report",
     "client_delivery": "Client delivery report",
 }
 
 #: Every section a report can carry, with the kinds that may contain it.
 REPORT_SECTIONS: Final[dict[str, tuple[str, ...]]] = {
     "portfolio_health": ("executive",),
-    "delivery_performance": ("executive", "project", "client_delivery"),
-    "sla_compliance": ("executive", "project"),
+    "delivery_performance": ("executive", "project", "operational", "client_delivery"),
+    "sla_compliance": ("executive", "project", "operational"),
     "quality_trends": ("executive", "quality"),
-    "operational_health": ("executive",),
+    "operational_health": ("executive", "operational"),
     "progress": ("project", "client_delivery"),
     "blockers": ("project",),
     "delivery_history": ("project", "client_delivery"),
@@ -76,6 +83,7 @@ DEFAULT_SECTIONS: Final[dict[str, tuple[str, ...]]] = {
     ),
     "project": ("progress", "delivery_performance", "sla_compliance", "blockers", "delivery_history"),
     "quality": ("quality_detail", "quality_trends", "calibration", "improvement"),
+    "operational": ("operational_health", "sla_compliance", "delivery_performance"),
     "client_delivery": ("progress", "delivery_history", "delivery_performance", "milestones"),
 }
 
@@ -86,6 +94,11 @@ SNAPSHOT_STATUSES: Final[tuple[str, ...]] = ("final", "revoked")
 #: Kinds a client account may ever request. Enforcement lives in the service; this is the declaration the
 #: service and the tests both read, so the two cannot drift apart.
 CLIENT_ALLOWED_KINDS: Final[tuple[str, ...]] = ("client_delivery",)
+
+#: Kinds a subscription may name, in the order the subscription workspace lists them. Identical to
+#: :data:`REPORT_KINDS`; declared separately so a test can assert the two never drift and so a future
+#: kind has to make a deliberate decision about being subscribable.
+SUBSCRIBABLE_KINDS: Final[tuple[str, ...]] = REPORT_KINDS
 
 
 def sections_for(kind: str) -> tuple[str, ...]:
@@ -115,6 +128,7 @@ def validate_sections(kind: str, requested: list[str] | tuple[str, ...] | None) 
 
 __all__ = [
     "CLIENT_ALLOWED_KINDS",
+    "SUBSCRIBABLE_KINDS",
     "DEFAULT_SECTIONS",
     "EXPORT_FORMATS",
     "REPORT_KINDS",

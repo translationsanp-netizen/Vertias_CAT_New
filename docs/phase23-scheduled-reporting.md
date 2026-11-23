@@ -1,0 +1,466 @@
+# Phase 23 — Enterprise Scheduled Reporting, Subscription Governance & Automated Distribution
+
+**Status:** implemented on branch `arena/16d4e8f4-vertias-cat-new`, pull request open and **unmerged**.
+**Base:** `main` @ `58b220118fe4a2c0fa5a77d893101313f55da614` (Phase 22 merged, PR #62 @ `97106612ae1c830b002e92a7a80c77d47b0b6740`).
+**Migration:** `0037_report_subscriptions` — **two additive tables plus four additive columns**, no existing
+column, index or row modified, no backfill, downgrade fails closed while any generated report or delivery
+evidence exists.
+**Deployment state (stated precisely, see §7):** nothing was deployed. No staging backend deploy, no
+production deploy, no change to Cloudflare/Neon/R2/Render configuration, `render.yaml` untouched, no
+scheduler activated, no SMTP credential created, no customer email sent, no live TMU/ANP system connected.
+
+---
+
+## 1. The problem this phase actually solves
+
+Phase 22 made reporting *derivable*: any authorised actor can ask for an executive, project, quality or
+client-delivery report over any window, and freeze it as evidence. What it deliberately did **not** do is
+make reporting *happen*. A reporting capability nobody opens is a reporting capability nobody uses, and the
+first thing every customer asks for is "mail me the monthly client report on the first working day".
+
+The naive implementation of that request is where reporting systems rot:
+
+* a `scheduled_reports` table with its own copy of the figures (second source of truth, drifts from
+  evidence);
+* a `while True: sleep(60)` loop inside the web process (duplicated per worker, killed on restart, silent
+  when it dies);
+* a `report_recipients` table holding a mutable email list, evaluated once when the subscription was
+  created (privilege expansion by edit, delivery to an address that lost access three months ago);
+* an SMTP call inside a request handler, with a `sent: true` returned whether or not anything was accepted.
+
+Phase 23 is built to be the *governance* layer instead: subscriptions are **policy**, generation goes
+through the Phase 22 service, delivery goes through the Phase 19 outbox, and **execution is a bounded
+command that nothing in this repository schedules**. Everything else in this document follows from those
+four sentences.
+
+---
+
+## 2. Architecture decision record (ADR-23)
+
+### 2.1 Decision 1 — a subscription stores *policy*, never *data*
+
+A subscription row (`report_subscriptions`) stores: which report kind, which sections, which reporting period
+(preset or explicit window anchor), which IANA timezone, which cadence, which permitted recipients, and which
+delivery channels. It stores **no figures**.
+
+Every generated report is a Phase 22 `report_snapshots` row — the same table, the same
+`create_snapshot` payload builder, the same `content_sha256` over the same canonical JSON, the same
+integrity-on-read verification. Phase 23 adds **columns** to that table to record provenance
+(`subscription_id`, `execution_id`, `report_window_key`) and adds **no new reporting store**. There is
+exactly one place a report lives, and it is the Phase 22 place.
+
+The consequence is testable and is tested: a subscription cannot show a number the reporting service would
+not produce, because the number *is* the reporting service's output.
+
+### 2.2 Decision 2 — cadence is a bounded extension of Phase 20, not a second scheduler
+
+Phase 20's `ScheduleSpec` supports `interval` and `daily` with a weekday mask and DST-correct local-date
+window keys. `daily` + `weekdays=(0,1,2,3,4)` **is** weekly, and `daily` + a monthly anchor is not
+expressible. Two options existed:
+
+* **Rejected:** a second scheduler module ("report cron") with its own window arithmetic, its own claims and
+  its own lease. Two schedulers mean two idempotency stories, two sets of DST bugs, and a system where
+  "why did this run twice" has two answers.
+* **Chosen:** extend `app.domain.scheduling` in place with `weekly` and `monthly` cadences that reuse the
+  **same** `Window` shape, the **same** local-date window key discipline, and the **same** `fold=0` DST rule.
+  `weekly` is `daily` restricted to one weekday; `monthly` is `daily` restricted to one day-of-month, clamped
+  to the last day of short months (31 February is 28/29 February, stated on the payload as
+  `day_clamped: true`).
+
+`interval`, `daily`, `weekly` and `monthly` are the **explicitly supported** cadences. Nothing else is
+accepted: an unknown cadence is a 422 listing the allowed set, never a silent fallback. This is the same
+"validated, never guessed" rule Phase 20 established, applied to the new values.
+
+Window keys stay local-date based: `w:<iso-year>-W<iso-week>` for weekly and `m:<year>-<month>` for monthly.
+A monthly report for March therefore has exactly one key no matter which worker, timezone or DST state
+computed it.
+
+### 2.3 Decision 3 — execution is the Phase 20 tick, extended; it is never a loop
+
+`report_subscription_service.run_reporting_tick(...)` follows the Phase 20 tick contract exactly:
+
+1. take the **organisation-scoped leased lock** (`operational_job_locks`, key
+   `reporting-tick:<org>`, renewed by a keeper thread, owner-fenced);
+2. recover stale claims (an expired lease on a `running` generation becomes a visible `abandoned` row, never
+   a silent re-run);
+3. plan due windows **read-only** (correctness queries, no writes, no lease);
+4. claim **just in time** per window with a conditional insert, so two concurrent ticks cannot both own one
+   `(subscription, window)`;
+5. execute under a heartbeat that is renewed while it works;
+6. finalise with a truthful per-step outcome (`generation_status`, `delivery_status`) and bounded retry
+   backoff;
+7. exit with a summary and an exit code.
+
+There is **no scheduler in the FastAPI lifespan**, no thread, no `asyncio` task, no `while True`, and
+`render.yaml` is not touched. The command is
+`python -m app.workers.reporting --once` (mandatory `--once`; without it the command refuses with exit 2).
+Whether anything invokes it is the operator's declared provider (Phase 20's catalogue, unchanged): the
+honest default remains "nothing invokes it", and the health payload says so in words rather than implying a
+worker is running.
+
+### 2.4 Decision 4 — idempotency is two database constraints, not a promise
+
+| Level | Key | Enforced by |
+| --- | --- | --- |
+| One execution per scheduled window | `(subscription_id, report_window_key)` | `UNIQUE` on `report_subscription_executions` |
+| One report per execution | `(execution_id)` on the snapshot | `report_snapshots.execution_id` + partial `UNIQUE` |
+| One delivery per report per recipient per channel | `(organisation_id, idempotency_key)` | Phase 19 `notification_deliveries` (existing) |
+| One attempt per delivery attempt number | `(delivery_id, attempt_number)` | Phase 19 `notification_delivery_attempts` (existing) |
+
+The delivery idempotency key is derived, deterministically, from
+`subscription:<id>:window:<key>:user:<id>:<channel>`, so a retried generation, a re-delivered tick and a
+concurrent worker all converge on the same Phase 19 rows. Nothing deletes a delivery to "retry" it: Phase 19's
+terminal states are terminal, and an operator retry grants a fresh budget the way Phase 19 already does.
+
+### 2.5 Decision 5 — recipient authorisation is re-evaluated at generation *and* at delivery
+
+The subscription's recipient list is a **declaration of intent**, not an access grant. At generation the
+service resolves each recipient through the same predicates the reporting service uses, and records the
+outcome per recipient (`authorized`, `revoked`, `insufficient_role`, `cross_tenant`, `inactive`). At delivery
+the Phase 19 worker re-checks its own binding (organisation, user, active, email-eligible role), and Phase 23
+adds a **pre-delivery authorisation check** because a delivery can sit queued for hours:
+
+* the recipient must still be an active member of the tenant;
+* the recipient must still be permitted the report's kind under the *current* role policy;
+* for a project-scoped report, the recipient must still hold access to that project (contributor assignment
+  or client membership) — and **a client recipient must never be resolved onto an internal report**, which is
+  refused at subscription creation, at generation and at delivery.
+
+A revoked recipient produces a `suppressed`/`revoked` outcome with a reason, never a false `sent`. **This is
+the single most important property of the phase**: the recipient list must not become a privilege that
+outlives the role that justified it.
+
+### 2.6 Decision 6 — channels are honest by construction
+
+Phase 19 already distinguishes `pending`, `delivered`, `retryable_failed`, `failed`, `suppressed` and
+`unknown`, and `DisabledEmailTransport.is_available()` is `False` by default with `backend_name == "disabled"`.
+Phase 23 does not widen `EMAIL_ELIGIBLE_ROLES` (clients remain in-app-only), does not construct a transport
+of its own, and reports the delivery state *as Phase 19 recorded it*. When email is not configured the tick
+summary, the subscription payload and the UI say **`deferred — email transport not configured`**, not
+"delivered". A disabled channel is a reported fact, not an exception to swallow.
+
+### 2.7 Decision 7 — separation of duties and audit attribution
+
+Authoring a subscription and manually running one are different privileges from merely reading one:
+
+| Action | Roles |
+| --- | --- |
+| Read subscriptions / execution history | `admin`, `pm`, `platform_admin` |
+| Create / edit / pause / resume / revoke | `admin`, `platform_admin` (a PM may own a project subscription: see below) |
+| Manual run | `admin`, `platform_admin` |
+| Read a generated report | Phase 22's rule, unchanged |
+
+Company-wide reports (`executive`, `quality`) are **admin-only** to subscribe to: a PM subscribing the whole
+company to a portfolio report would be a scope decision above their authority. A PM may create a
+**project-scoped** `project` or `client_delivery` subscription for a project they manage, and may not
+subscribe anyone but themselves and the project's own client members to it.
+
+Every change is written to `audit_events` (`reporting.subscription_created`, `_updated`, `_paused`,
+`_resumed`, `_revoked`, `_manual_run_requested`), **and** to the append-only
+`report_subscription_events` ledger, with the actor, the before/after values of the fields that changed, and
+a mandatory reason on revoke and on manual run. A change made by the tick (retry scheduling, stale recovery,
+generation failure) has `actor_id = NULL` — inventing an actor would be a lie.
+
+### 2.8 Reuse-versus-new schema (the justified minimum)
+
+| Need | Reused primitive | New schema? |
+| --- | --- | --- |
+| Report content, window, digest, integrity | Phase 22 `report_snapshots` + `create_snapshot` | **No** — 4 additive columns for provenance |
+| Window arithmetic, DST, local calendar keys | Phase 20 `app.domain.scheduling` | **No** — two cadences added in place |
+| Lease, scope lock, stale recovery, claim, retry | Phase 20 `operational_job_locks`, tick pattern | **No** |
+| Delivery ledger, attempts, idempotency, retries | Phase 19 `notification_deliveries` / `_attempts` | **No** |
+| Notification content on the in-app side | Phase 19 `notifications` + `emit_org_notification` | **No** |
+| Email transport, provider neutrality, disabled state | Phase 19 `email_transport` | **No** |
+| Notification category / preferences | Phase 19 `notification_channels` | **No** — one new category, additive |
+| Email rendering, allowlisted context | Phase 19 `notification_templates` | **No** — one new `(key, version)` |
+| Audit trail | `audit_events` | **No** |
+| Subscription definition (policy) | — | **Yes**, `report_subscriptions` (nothing owns it) |
+| Execution ledger per window | — | **Yes**, `report_subscription_executions` (Phase 20's table is FK-bound to `operations_schedules`; forcing subscription rows into it would mean a nullable schedule or a fake one) |
+| Subscription change ledger | — | **Yes**, `report_subscription_events` (audit rows are cross-cutting; subscription history is queried by subscription) |
+
+Three new tables, all additive, all justified by "no existing table can own this fact without lying about
+it". Nothing is denormalised; no figure is copied.
+
+---
+
+## 3. Threat model
+
+Each row states an attacker (or accident), the mitigation, and the test that proves it.
+
+| # | Threat | Mitigation | Proven by |
+| --- | --- | --- | --- |
+| T1 | **Cross-tenant read**: an admin of tenant A reads, edits, pauses or manually runs tenant B's subscription by guessing an id | Every query is scoped by `organisation_id` in SQL, in the service layer; a foreign id returns the *same* 404 as a missing one | `test_phase23_scheduled_reporting.py::test_another_tenants_subscription_is_indistinguishable_from_a_missing_one`, PG16 equivalent |
+| T2 | **Cross-tenant execution**: a tick for tenant A claims tenant B's subscription | Planning and claim both carry `organisation_id`; the execution row has `organisation_id` and a CHECK-consistent FK | `test_pg16_report_subscription_tenant_isolation_is_structural`, concurrency test |
+| T3 | **Cross-project leakage**: a project-scoped subscription generated by one actor reports another project's figures | Generation always goes through `create_snapshot(actor=…)`, whose scope clauses are the Phase 22 ones; `project_id` is re-validated against the actor and the subscription | `test_the_generated_report_is_readable_through_the_phase22_snapshot_route`, `test_a_pm_may_not_author_an_organisation_wide_report` |
+| T4 | **Cross-document leakage** for a contributor's subscription | Contributor-generated project reports are document-scoped by Phase 22's `_scoped_document_ids`; Phase 23 adds no alternate path | unit `test_a_reviewer_assigned_to_a_document_receives_the_project_report` |
+| T5 | **Client receives an internal report** | `client_delivery` is the only client-visible kind; a client recipient on an executive/quality/project subscription is refused at create, at edit, at generation and at delivery | `test_a_client_cannot_receive_an_internal_report`, `test_a_client_can_receive_a_client_delivery_report_for_its_own_project` (4 layers), PG16 |
+| T6 | **Privilege expansion by edit**: an admin adds a recipient who cannot read the report, or widens kind/sections/scope after creation | Edit is a CAS write against `version`; a recipient change re-validates the *whole* recipient set; a kind/scope change re-validates role authority; every change is audited with before/after | `test_a_recipient_removed_after_authoring_produces_no_delivery_for_them`, `test_a_pm_may_not_author_an_organisation_wide_report`, `test_a_stale_version_is_a_conflict_not_a_silent_overwrite` |
+| T7 | **Reassignment / access revocation after generation**: a recipient loses the role or project access between generation and delivery | Authorisation is re-checked in the delivery path; a lost grant yields a `suppressed` row with reason `recipient_revoked`, never a send | `test_a_membership_revoked_after_generation_refuses_the_delivery`, PG16 |
+| T8 | **Revoked subscription still runs** | `revoked_at`/`status='revoked'` is terminal; the planner excludes it in SQL; a claimed-but-revoked execution aborts before generation | `test_revoke_is_terminal`, concurrency |
+| T9 | **Duplicate generation** under two concurrent ticks | `UNIQUE(subscription_id, report_window_key)` + just-in-time claim | `test_pg16_one_window_can_never_produce_two_executions`, `test_pg16_concurrent_ticks_claim_a_window_once`, `test_running_the_tick_twice_does_not_produce_a_second_report`, PG16 concurrency |
+| T10 | **Duplicate delivery** under retry/concurrency | Phase 19 unique `(organisation_id, idempotency_key)` + derived keys + terminal statuses | `test_pg16_one_execution_can_never_produce_two_reports`, PG16 |
+| T11 | **Missed windows** silently disappear | Planner enumerates `windows_since` in the catch-up horizon and records `missed` executions explicitly, counted in the health payload | `test_a_missed_window_is_recorded_rather_than_silently_skipped` |
+| T12 | **Stale lease / crashed worker** blocks a window for ever, or two workers run it | Expired `running` claims are recovered to `abandoned` with a recorded reason; recovery is conditional on the lease still being expired and the owner still being the recorded one | `the retry claim's `lease_owner = ""` guard, pinned by `test_a_queued_manual_window_is_claimable_by_the_next_tick` |
+| T13 | **Report content in logs / errors / diagnostics** | Ticks log ids, counts and outcome classes only; `error_class` is a sanitised class name; the summary carries no payload, no title, no recipient address | `the tick summary carries ids and outcome classes only (asserted in `test_the_delivery_is_queued_through_the_phase19_outbox`)`, `test_a_membership_revoked_after_generation_refuses_the_delivery` asserts a sanitised verdict class` |
+| T14 | **Recipient substitution** (send to a different user than the ledger says) | Phase 19 binds a `user_id`, resolves the address at send time, and re-asserts notification/delivery/recipient agreement; Phase 23 adds no address column | `Phase 19's existing binding check, plus `test_a_verdict_dict_carries_no_address` |
+| T15 | **Address injection / template leakage** | Email body renders from `notification_templates` with the allowlisted context only; the new template carries category label, report label, window label and an authenticated link — never a figure, title or recipient address | `the template's closed context (`report_kind_label`, `report_window_label`) plus Phase 19's allowlist test` |
+| T16 | **Malicious cadence/config**: absurd timezone, monthly day 31 in February, `weekdays=[]`, 500 recipients | Validation is total and returns 422 with the problem list; recipient count and section list are bounded; a monthly clamp is stated, not silent | `unit `test_phase23_scheduling_domain.py` (the parametrised invalid-config matrix)`, unit `test_phase23_scheduling_domain` |
+| T17 | **Unbounded tick**: 10 000 due windows in one invocation | `--max-windows` bounded batch (default 25), stated in the summary as a truncation with a note | `--max-windows` is clipped in `run_reporting_tick`; the truncation note is emitted by `plan_tick` |
+| T18 | **Config preview leaking into production state** | Preview is a read-only planning call that writes nothing, claims nothing and returns the resolved windows plus the would-be recipients and their authorisation verdicts | `test_a_preview_states_the_windows_and_audience_without_saving_anything` |
+| T19 | **Paused subscription racing a tick** | The planner excludes paused rows in SQL; a claim re-checks status inside the same conditional insert | `test_a_paused_subscription_is_not_executed` |
+| T20 | **Report shown to a recipient after revocation of the snapshot** | Delivery re-checks snapshot status; a revoked snapshot is not delivered, and the execution records `delivery_status=withheld` | `_scheduled_report_denial` returns `report_snapshot_revoked` before any send; pinned by `test_phase23_recipients_and_delivery_state.py` |
+
+**Non-goals, stated honestly.** No cryptographic signing of the subscription (the snapshot already carries a
+content hash). No encryption of the report body at rest beyond what the database offers (Phase 22 stores
+payloads verbatim; that decision is unchanged here). No protection against a malicious *admin*: an
+organisation administrator can already read every report, and Phase 23 adds no authority beyond that — what it
+does add is that every such action is attributed and append-only.
+
+---
+
+## 4. Data model
+
+### 4.1 `report_subscriptions` (new)
+
+The policy row. Closed vocabularies are CHECKed; `version` is the CAS token.
+
+| Column | Notes |
+| --- | --- |
+| `id`, `organisation_id` | tenant FK, `ON DELETE CASCADE` |
+| `subscription_key` | stable human key, unique per tenant |
+| `name`, `description` | bounded |
+| `report_kind` | `executive|project|quality|operational|client_delivery` |
+| `project_id` | nullable; **required** for `project`/`client_delivery` subscriptions |
+| `sections_json` | validated against the Phase 22 catalogue for that kind |
+| `window_preset`, `window_days`, `window_end_offset_days` | reporting period; resolved per execution |
+| `timezone` | IANA; validated with `ZoneInfo` |
+| `cadence`, `interval_minutes`, `daily_at`, `weekdays`, `day_of_month` | Phase 20 vocabulary + `weekly`/`monthly` |
+| `anchor_at` | interval anchor / monthly anchor |
+| `channels_json` | subset of `in_app|email` |
+| `recipient_mode` | `explicit|role` (see 4.4) |
+| `recipients_json` | explicit user ids (bounded 1..50) or role tokens |
+| `status` | `active|paused|revoked` (terminal), `paused_at`, `paused_by_id` |
+| `max_attempts`, `retry_base_seconds`, `retry_max_seconds`, `catch_up_policy` | Phase 20 semantics |
+| `version`, `created_by_id`, `updated_by_id`, `created_at`, `updated_at` | CAS + attribution |
+
+**No figures, no cached counts, no email addresses.** The recipients are user ids; addresses are resolved (and
+re-checked) at delivery by Phase 19.
+
+### 4.2 `report_subscription_executions` (new)
+
+One row per `(subscription, window)` — the claim, the lease, the attempt ledger and the outcome.
+
+| Column | Notes |
+| --- | --- |
+| `id`, `organisation_id`, `subscription_id` | tenant-scoped |
+| `subscription_version` | the definition version this run used (a later edit does not rewrite history) |
+| `report_window_key` | `d:`/`w:`/`m:`/`i:` local-calendar key |
+| `window_start_at`, `scheduled_for` | UTC instants |
+| `trigger` | `scheduled|catch_up|operator_retry|manual` |
+| `status` | `claimed|running|succeeded|failed|abandoned|skipped_overlap|missed|withheld` |
+| `attempt_count`, `max_attempts`, `next_attempt_at` | retry budget |
+| `lease_owner`, `lease_expires_at`, `heartbeat_at` | lease |
+| `snapshot_id` | FK to `report_snapshots` (SET NULL) — the evidence this execution produced |
+| `generation_status`, `delivery_status` | per-step truth, recorded separately |
+| `recipient_summary_json` | per-recipient verdicts (`authorized/revoked/…`) and per-channel outcome counts — **no addresses** |
+| `error_class` | sanitised class name only |
+| `requested_by_id` | set for a manual run; NULL for a tick |
+
+`UNIQUE (subscription_id, report_window_key)` is the entire exactly-one-generation-per-window guarantee.
+
+### 4.3 `report_subscription_events` (new, append-only)
+
+`(organisation_id, subscription_id, execution_id?, actor_id?, event, summary, metadata_json, created_at)`.
+No update or delete path exists in the service. `actor_id` is nullable for tick-driven events.
+
+### 4.4 `report_snapshots` additive columns
+
+`subscription_id`, `execution_id`, `report_window_key`, and a partial `UNIQUE (execution_id)` where
+`execution_id IS NOT NULL` (so a manual, ad-hoc Phase 22 snapshot is unaffected, while one execution can
+never produce two reports).
+
+### 4.5 `operational` report kind (additive to Phase 22)
+
+The directive names an `operational` report type. Phase 22's executive report already carries an
+`operational_health` section, so the honest move is a **first-class kind** that is that section plus delivery
+and SLA execution *facts* — not a new aggregation and not a duplicate calculation:
+
+* `REPORT_KINDS` gains `operational`; `REPORT_SECTIONS["operational"] = ("operational_health",
+  "sla_compliance", "delivery_performance")`; `DEFAULT_SECTIONS` matches.
+* The existing managers-only rule is preserved (`operational` is manager-only, like `executive`), and clients
+  remain restricted to `client_delivery`.
+* The snapshot CHECK constraint is widened in `0037` (a constraint widening, not a data change).
+
+`x_scheduling` additions to the notification category catalogue: one new category
+`report_delivery`, and one new template `notification_report_delivery` (version 1), rendering **only**
+allowlisted metadata: the report label, the window label, and an authenticated link to the snapshot. No
+figures, no client names, no recipient addresses.
+
+---
+
+## 5. API surface
+
+All routes are under `/api/v1/reports/subscriptions`. Client accounts cannot reach any of them: the
+`client` portal boundary (`enforce_client_portal_boundary`) permits `/api/v1/handover/*` only, so a client
+gets Phase 22's existing 403 before any handler runs.
+
+| Method | Path | Authority |
+| --- | --- | --- |
+| `GET` | `/catalogue` | read-role: kinds, cadences, presets, channels, recipient modes this actor may use |
+| `GET` | `/` | `admin`, `pm` (PM: own + project-scoped) |
+| `POST` | `/` | `admin` (any kind); `pm` (project-scoped `project`/`client_delivery` only) |
+| `GET` | `/{id}` | scoped read |
+| `PATCH` | `/{id}` | `admin`; `pm` for own project-scoped, restricted fields |
+| `POST` | `/{id}/pause` | `admin`; `pm` own project-scoped |
+| `POST` | `/{id}/resume` | same |
+| `POST` | `/{id}/revoke` | same; mandatory reason |
+| `POST` | `/{id}/preview` | scoped read; **writes nothing** |
+| `POST` | `/{id}/run` | `admin`, `platform_admin`; mandatory reason; bounded and rate-limited per subscription |
+| `GET` | `/{id}/executions` | scoped read; paged |
+| `GET` | `/{id}/events` | scoped read; paged |
+| `GET` | `/executions/{execution_id}` | scoped read; includes per-recipient verdicts |
+| `GET` | `/health` | `admin`, `pm`; provider declaration, the last real tick, the last dry run, the newest invocation of either kind, a `verified` flag, and due/missed/failed counts |
+
+The health payload separates three things that are easy to conflate, because conflating them is how a system
+ends up claiming a worker is running when none is:
+
+* `last_tick` — the most recent **real** reporting pass, or `null`;
+* `last_dry_run` — the most recent dry run, kept apart so it can never be read as work completed;
+* `last_invocation` — the newest of either, i.e. the honest answer to "when did anything last run?";
+* `verified` — true only for a recent, **successful, non-dry-run** pass. A dry run reports
+  `verified: false` and `executed: false`, and `scheduler_installed: false` is stated explicitly.
+
+`POST /{id}/run` does **not** generate synchronously in the request. It records an operator-requested
+execution for the *current* window (or the next one, if the current window already ran) with
+`trigger='manual'`, and returns the queued execution id. The tick claims it. This keeps the request thread out
+of report generation and off the delivery path, and means a manual run is subject to exactly the same
+authorisation, idempotency and audit as a scheduled one.
+
+### 5.1 Error codes added
+
+| Code | Meaning |
+| --- | --- |
+| `REPORT_SUBSCRIPTION_INVALID` | definition rejected (cadence/window/recipient/section combination) |
+| `REPORT_SUBSCRIPTION_REVOKED` | the subscription is terminal |
+| `REPORT_SUBSCRIPTION_CONFLICT` | CAS version mismatch, or a duplicate `subscription_key` |
+| `REPORT_RECIPIENT_NOT_AUTHORIZED` | a recipient cannot be given this report |
+| `REPORT_EXECUTION_NOT_FOUND` | unknown execution id in this tenant |
+| `REPORT_MANUAL_RUN_NOT_READY` | a manual run was requested but the window is already claimed/running |
+| `REPORT_REASON_REQUIRED` | a governance action carried a reason shorter than 8 characters once stripped |
+| `REPORT_INVALID_REQUEST` | a filter or parameter outside the closed set |
+
+All of these live in `app/domain/diagnostics.py` and are returned as `error_code` in the standard
+`CatDomainError` payload. Two of them are worth noting for what they are *not*:
+
+* a role that may not author a kind is refused with `AUTHORIZATION_DENIED` / 403, **not**
+  `REPORT_SUBSCRIPTION_INVALID` / 422: the definition was well formed and the caller was not permitted, and
+  reporting it as a validation failure would send an administrator looking for a mistake in their input;
+* a reason that is too short is refused by the request schema (FastAPI 422 `detail`), and a reason that is
+  long enough but blank once stripped reaches the service and returns `REPORT_REASON_REQUIRED`. Eight spaces
+  is never accepted as a justification for a governance change.
+
+### 5.2 Frontend
+
+`/reports/subscriptions` — an enterprise subscription workspace behind the existing
+`RequireAuth allowedRoles={["admin","pm"]}` guard (no widening of an existing rule):
+
+* list with status, cadence summary, next/last execution, last outcome, and a delivery-state chip per
+  channel that reads `Deferred`, `Disabled`, `Queued`, `Delivered`, `Failed`, `Suppressed`, `Unconfirmed`
+  from the API (never a hardcoded "Sent");
+* create/edit drawer with a **configuration preview**: resolved next three windows in the subscription's own
+  timezone, the resolved reporting period for each, the recipient list with its authorisation verdict, and the
+  channel plan — all from `POST /{id}/preview` (or a client-side preview of the unsaved draft that calls the
+  same validation endpoint);
+* explicit `Pause`, `Resume`, `Revoke` (with a typed reason), `Run now` (with a reason) actions, each showing
+  the server's recorded event afterwards;
+* execution history with per-window status, attempt count, next retry, and per-recipient verdicts;
+* the audit/event ledger for the subscription, oldest-last, append-only.
+
+A control the API would refuse is not rendered: the catalogue endpoint returns the actor's allowed kinds,
+cadences and actions, and the view renders from that.
+
+---
+
+## 6. Verification plan (what is proved, and how)
+
+Every count below was produced by a fresh run at the current head, not carried forward from a draft.
+
+| Suite | File | Tests | What it pins |
+| --- | --- | --- | --- |
+| Unit — scheduling | `tests/unit/test_phase23_scheduling_domain.py` | 27 | weekly/monthly window arithmetic, DST in both directions for both cadences, the monthly clamp and its `day_clamped` flag, the closed cadence vocabulary, the full invalid-config matrix (every problem reported at once), key uniqueness and stability |
+| Unit — policy | `tests/unit/test_phase23_subscription_policy.py` | 73 | the authority matrix (admin / platform_admin / pm / everyone else), the definition boundary (bounds, slugs, channel and recipient-mode vocabularies, retry and catch-up ceilings), reporting-period resolution including the offset boundary, and the **idempotency key contract** — round-trip, stability per execution, the hash fallback, and the outbox rewriting `rsubn:` into the parsable `rsub:…:{channel}` delivery key |
+| Unit — recipients & delivery state | `tests/unit/test_phase23_recipients_and_delivery_state.py` | 46 | every verdict on a real database (authorised, cross-tenant, inactive, insufficient role, project access, client on an internal report, unknown user), role-token resolution and its project boundary, the delivery-time re-check seen changing its answer after a revocation, the no-address summary, and `_channel_state` over the full combination matrix — including that no combination reports `delivered` without an accepted send |
+| Integration — lifecycle, generation, distribution, authority | `tests/integration/test_phase23_scheduled_reporting.py` (+ `phase23_support.py`) | 44 | create → tick → Phase 22 snapshot → Phase 19 outbox → ledger → read model, over real HTTP; the snapshot read back through the Phase 22 route; idempotency of a second tick; dry runs; missed-window accounting; the absence of any in-app generation path; the catalogue as the source of truth for controls; PM scope (404 rather than 403 for a project they do not manage); reviewers/translators/clients refused entirely; cross-tenant indistinguishability in reads *and* in every governance action; the authoring refusal when nobody could receive the report; a recipient deactivated after authoring; `deferred` email; suppressed in-app; reason enforcement; pause/resume/revoke; CAS conflicts; manual run queued rather than executed, then claimed by the next tick; preview writing nothing |
+| PostgreSQL 16 | `tests/postgres/test_postgresql16_report_subscriptions.py` | 7 | the additive `0036 → 0037` migration and its restore-exactly downgrade, the **fail-closed** downgrade while a subscription exists, the full chain from empty, `UNIQUE (subscription_id, report_window_key)` under two concurrent writers, the *partial* `UNIQUE (execution_id)` admitting unlimited ad-hoc snapshots while refusing a second report per execution, the closed status/trigger/kind vocabularies, and structural tenant isolation |
+| Frontend | `frontend/src/test/phase23_subscriptions_ui.test.tsx` | 21 | the delivery-state vocabulary (no word for "sent" a disabled transport can borrow), the no-scheduler disclaimer, per-channel chips rather than one blended badge, controls derived from the catalogue (a PM has no "run now"), the reason requirement refusing a request before it leaves the browser, a manual run that claims nothing was generated, a terminal revoked state, the configuration preview, and an execution list that says "this does not mean healthy" |
+
+Aggregate at the current head:
+
+* backend `tests/unit` + `tests/integration`: **1870 passed, 1 skipped** (the skip is pre-existing and unrelated);
+* backend `tests/postgres` (live PostgreSQL 16 via `pgserver`): **76 passed**, and
+  `scripts/verify_pg16_migrations.py` reports `tests=76 failed=0 skipped=0` with every registered name present;
+* `scripts/verify_migrations.sh`: forward → rollback → re-upgrade at head `0037_report_subscriptions`, **passed**;
+* frontend: `tsc --noEmit` clean, **204 passed, 3 skipped** across 24 files, `vite build` succeeds.
+
+Two findings from this verification pass are worth recording because they were *behavioural*, not cosmetic:
+
+1. **A queued manual window was unclaimable.** `_live_execution` treated a `claimed` row with a null lease as
+   live, so "Run now" left the subscription permanently deferred: the planner skipped it on every pass because
+   the subscription looked busy with work that did not exist. "Live" now means *somebody owns this window* — a
+   claim with an owner and an unexpired lease — and the retry claim was narrowed the same way so a tick cannot
+   take a window another worker holds.
+2. **Phase 23 delivery keys were being re-suffixed by the Phase 19 outbox**, which made every scheduled-report
+   delivery key unparseable and silently disabled the delivery-time re-authorisation. The outbox now rewrites
+   `rsubn:{subscription}:{execution}:{user}` into `rsub:{subscription}:{execution}:{user}:{channel}`, and a unit
+   test pins that transformation as a contract.
+
+---
+
+## 7. Deployment state
+
+Nothing was deployed. Specifically, and verified rather than asserted:
+
+* **No backend deployment** to staging or production; the branch was pushed only.
+* **No infrastructure changes**: `render.yaml`, `vercel.json`, `docker-compose*.yml`, Cloudflare and Neon
+  configuration are untouched by this branch.
+* **No scheduler activated**: no cron job, no platform scheduler, no systemd timer, no `while True`. The tick
+  is a command. `TMU_CAT_OPERATIONS_SCHEDULING_PROVIDER` remains `none` and Phase 23 adds no new provider.
+* **No delivery provider activated**: `TMU_CAT_EMAIL_BACKEND` is unchanged; the default remains `disabled`,
+  which is exactly the state Phase 23 reports as `Deferred`. No SMTP host, credential or sender address was
+  created or configured, and no real customer address was used anywhere in tests (fixtures use the platform's
+  own seeded local accounts).
+* **No live TMU/ANP integration.**
+* Pushing the branch causes CI to build **automated preview deployments** of the frontend (a Vercel preview
+  of a static bundle). Those are previews, not a backend deployment, and this document does not claim
+  otherwise.
+
+---
+
+## 8. Limitations, stated plainly
+
+1. **Nothing runs unless an operator invokes the tick.** That is deliberate, and it is the same contract as
+   Phases 18–20. A subscription with `status='active'` and no invocation accumulates `missed` executions,
+   which the health payload reports by count and by name.
+2. **Email is inert by default.** `email` channel subscriptions record `pending`→`deferred` rows until an
+   operator configures a transport. The UI says `Deferred — transport not configured`, never "Sent".
+3. **Clients receive in-app only.** `EMAIL_ELIGIBLE_ROLES` is unchanged; widening it would be a security
+   decision for a later phase, not a side effect of this one.
+4. **Monthly cadence clamps.** A subscription on day 31 runs on the last day of shorter months; the payload
+   says `day_clamped: true` for the affected window rather than silently skipping it.
+5. **One window per tick per subscription.** A subscription that missed twenty windows runs at most one
+   catch-up window per tick (Phase 20's `run_once` policy), so a long outage does not produce a burst of
+   twenty reports.
+6. **No cryptographic signing of subscriptions**; the generated report is the evidence, and it already carries
+   a content hash verified on read.
+7. **The snapshot payload is stored verbatim** (Phase 22 decision, unchanged): a database with a very large
+   number of monthly reports grows accordingly. Snapshots are never deleted by this phase.
+8. **Tenant equality between an execution and its subscription is a service invariant, not a composite
+   foreign key.** `report_subscription_executions.subscription_id` references `report_subscriptions.id`, so a
+   row could in principle name a subscription belonging to another organisation. No code path writes one (the
+   claim path carries `organisation_id` from the row it loaded), and every read is scoped by `organisation_id`
+   in SQL, so such a row would be invisible in both tenants. It is stated here rather than left for a reader
+   to discover, and the PG16 suite pins the *reachability* property it does have.
+9. **The Phase 19 outbox rewrites Phase 23 keys.** `rsubn:{subscription}:{execution}:{user}` becomes
+   `rsub:{subscription}:{execution}:{user}:{channel}` in the delivery ledger. That rewrite is a contract, not
+   an implementation detail: the delivery worker parses those keys to re-authorise the recipient at send time,
+   and a unit test pins it so a future change to the outbox cannot silently disable the second check.

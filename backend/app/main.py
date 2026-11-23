@@ -23,6 +23,7 @@ from app.api.mt_routes import build_mt_router
 from app.api.notification_routes import build_notification_router
 from app.api.operations_routes import build_operations_router
 from app.api.quality_routes import build_quality_router
+from app.api.report_subscription_routes import build_report_subscription_router
 from app.api.reporting_routes import build_client_reporting_router, build_reporting_router
 from app.api.sla_routes import build_sla_router
 from app.api.workflow_routes import build_workflow_router
@@ -1765,6 +1766,19 @@ def create_app(
         build_client_reporting_router(
             get_db=get_db,
             get_actor=get_actor,
+        )
+    )
+
+    # Phase 23 — scheduled reporting, subscription governance and automated distribution. Read/write
+    # *governance* only: authoring, pausing, revoking and previewing subscriptions. Generation and
+    # distribution are a bounded run-once command (`python -m app.workers.reporting --once`), deliberately
+    # not an HTTP endpoint and deliberately not registered in this lifespan, because the platform starts no
+    # scheduler of its own.
+    app.include_router(
+        build_report_subscription_router(
+            get_db=get_db,
+            get_actor=get_actor,
+            get_settings=lambda: settings,
         )
     )
 

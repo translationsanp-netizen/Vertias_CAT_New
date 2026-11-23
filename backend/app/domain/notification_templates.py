@@ -75,6 +75,11 @@ ALLOWED_CONTEXT_KEYS: frozenset[str] = frozenset(
         "project_name",
         "reason",
         "recipient_display_name",
+        # Phase 23 — a scheduled-report notice names the *kind* of report and the *period* it covers, and
+        # nothing else. Both are closed, platform-generated vocabulary (a report-kind label and a bounded
+        # window label), never a figure, a title typed by a user, or a recipient address.
+        "report_kind_label",
+        "report_window_label",
         "severity",
         "sla_state",
         "stage_name",
@@ -328,6 +333,33 @@ def _generic(context: Mapping[str, Any]) -> tuple[str, str]:
     return subject, body
 
 
+def _report_delivery(context: Mapping[str, Any]) -> tuple[str, str]:
+    """Phase 23 — "a report you subscribe to is ready", as metadata only.
+
+    No figure, no title, no project or client name, no recipient address and no attachment. The report is
+    behind the login, where the reader's access is re-checked; an email that carried the numbers would be a
+    copy of evidence that cannot be revoked or corrected.
+    """
+    kind = _clean(context.get("report_kind_label"), limit=64) or "Report"
+    window = _clean(context.get("report_window_label"), limit=96)
+    subject = f"Your {kind.lower()} is available"
+    if window:
+        subject = f"Your {kind.lower()} for {window} is available"
+    lines = [f"A {kind.lower()} you subscribe to has been generated.", ""]
+    if window:
+        lines.append(f"Reporting period: {window}")
+    lines += [
+        "",
+        "For confidentiality, the report itself is not included in this email. Sign in to the reporting "
+        "workspace to read it; access is re-checked there.",
+    ]
+    link = _link(context)
+    if link:
+        lines.append("")
+        lines.append(f"Open the reporting workspace: {link}")
+    return subject, "\n".join(lines)
+
+
 def _digest(context: Mapping[str, Any]) -> tuple[str, str]:
     """Batch email for a ``daily_digest`` user: one line per held notification (metadata only)."""
     items = context.get("items") or []
@@ -358,6 +390,7 @@ _CATALOGUE: dict[tuple[str, int], dict[str, RenderFn]] = {
     ("notification_escalation", 1): {DEFAULT_LOCALE: _escalation},
     ("notification_escalation_update", 1): {DEFAULT_LOCALE: _escalation_update},
     ("notification_delivery_available", 1): {DEFAULT_LOCALE: _delivery_available},
+    ("notification_report_delivery", 1): {DEFAULT_LOCALE: _report_delivery},
     ("notification_security", 1): {DEFAULT_LOCALE: _security},
     ("notification_generic", 1): {DEFAULT_LOCALE: _generic},
     ("notification_digest", 1): {DEFAULT_LOCALE: _digest},

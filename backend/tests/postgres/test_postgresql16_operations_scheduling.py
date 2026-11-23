@@ -12,7 +12,7 @@ What only a real PostgreSQL 16 server can prove (SQLite cannot):
   invocation records the execution, the other reports that it claimed nothing;
 * the status/trigger/attempt CHECK constraints are enforced by the server, so no code path — including a
   future one — can persist a status the platform does not understand;
-* the full chain (``0001`` → ``0036_report_snapshots``) applies cleanly on PostgreSQL 16 — Phase
+* the full chain (``0001`` → ``0037_report_subscriptions``) applies cleanly on PostgreSQL 16 — Phase
   21's ``0034`` and its ``0035`` correction are additive on top of ``0033``, so the Phase 20 guarantees below
   are still proved at head.
 
@@ -56,10 +56,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
-HEAD = "0036_report_snapshots"
+HEAD = "0037_report_subscriptions"
 BASE_OF_PHASE = "0032_notification_delivery"
 ORG_ID = "00000000-0000-4000-8000-000000000001"
-TABLES_AT_HEAD = 85
+TABLES_AT_HEAD = 88
 TABLES_AT_BASE = 70
 
 
