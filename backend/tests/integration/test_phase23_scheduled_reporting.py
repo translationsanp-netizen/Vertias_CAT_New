@@ -22,6 +22,7 @@ from typing import Any
 
 from app.db.models import (
     AuditEvent,
+    Notification,
     NotificationDelivery,
     NotificationPreference,
     Project,
@@ -1111,35 +1112,76 @@ def _project(phase23: dict[str, Any], *, manager: str = "pm") -> str:
 # ══════════════════════════════════════════════════════════════════════════════
 # Crash atomicity — the window between a committed snapshot and a finalised execution
 # ══════════════════════════════════════════════════════════════════════════════
+class _SimulatedProcessDeath(BaseException):
+    """A death the worker's own ``except Exception`` must not convert into a recorded failure."""
+
+
 def _tick_with_worker_killed_after_generation(
-    env: dict[str, Any], *, now: Any
+    env: dict[str, Any], *, now: Any, hard: bool = False
 ) -> dict[str, Any]:
-    """Run one real tick, but kill the worker immediately after ``create_snapshot`` commits.
+    """Run one real tick whose worker dies immediately after ``create_snapshot`` commits.
 
-    This is genuine fault injection rather than a hand-built row: the tick really claims a window, really
-    renders the Phase 22 report, really commits the snapshot, and only then raises — which is exactly the
-    process-death point the finding describes. Everything after that point (``_finalise``, distribution) never
-    runs, so the database is left in the state a ``kill -9`` at that instant would leave.
+    Genuine fault injection rather than a hand-built row: the tick really claims a window, really renders the
+    Phase 22 report, and the real service really commits the snapshot with its provenance. Everything after
+    that point — ``_finalise``, distribution — never happens.
 
-    The raised exception is returned rather than propagated, because the point of the test is the *next* tick.
+    Two deaths, because they leave **different database states** and only one is what a killed process leaves:
+
+    * ``hard=True`` — the process is gone. The exception is a ``BaseException`` so the tick's own
+      ``except Exception`` handler cannot turn it into a recorded failure, which is exactly the difference
+      between "the worker crashed" and "the worker reported an error". The execution row keeps the ``running``
+      status and the lease it took before generating; once that lease expires only ``_recover_stale`` can see
+      it. This is the scenario the review finding describes.
+    * ``hard=False`` — generation raises, ``_execute_one`` catches it and records ``failed`` with a retry
+      delay. That is the graceful failure path: the next tick retries through ``_execute_one``. A different
+      scenario, asserted separately.
     """
     from app.services import report_subscription_service as service
 
     real_create = service.reporting_service.create_snapshot
-    killed = {"raised": False}
+    state: dict[str, Any] = {"snapshot_written": False}
 
     def create_then_die(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        snapshot = real_create(*args, **kwargs)  # commits the row, exactly like production
-        killed["raised"] = True
+        snapshot = real_create(*args, **kwargs)
+        state["snapshot_written"] = True
+        state["snapshot_id"] = snapshot["id"]
+        if hard:
+            raise _SimulatedProcessDeath()
         raise RuntimeError("simulated_worker_death_after_snapshot_commit")
 
     service.reporting_service.create_snapshot = create_then_die  # type: ignore[assignment]
+    summary: dict[str, Any] = {}
     try:
         summary = run_tick(env, now_fn=lambda: now)
+    except _SimulatedProcessDeath:
+        # The process died: nothing after the snapshot commit ran, including the tick's own bookkeeping.
+        summary = {"injected_death": True, "stale_recovered": 0, "status": "died"}
     finally:
         service.reporting_service.create_snapshot = real_create  # type: ignore[assignment]
-    assert killed["raised"], "the fault injection point was never reached"
+    assert state["snapshot_written"], "the fault injection point was never reached"
+    summary["injected_snapshot_id"] = state["snapshot_id"]
     return summary
+
+
+def _recovery_time(env: dict[str, Any], *, subscription_id: str, after: Any) -> Any:
+    """The first moment recovery can act: past this execution's lease expiry, and past any retry delay."""
+    from datetime import timedelta
+
+    from app.db.models import ensure_utc
+
+    with env["session_factory"]() as session:
+        row = session.scalars(
+            select(ReportSubscriptionExecution).where(
+                ReportSubscriptionExecution.subscription_id == subscription_id
+            )
+        ).one()
+        candidates = [after + timedelta(days=1)]
+        # SQLite hands back naive datetimes; compare in UTC or the two kinds cannot be ordered.
+        for value in (row.lease_expires_at, row.next_attempt_at):
+            moment = ensure_utc(value)
+            if moment is not None:
+                candidates.append(moment + timedelta(seconds=5))
+        return max(candidates)
 
 
 def test_a_worker_killed_after_snapshot_commit_leaves_exactly_one_report(
@@ -1288,6 +1330,10 @@ def test_recovery_adopts_an_orphaned_snapshot_instead_of_abandoning_the_window(
     assert adopted, [row.get("execution_id") for row in recovered]
     assert adopted[0]["reconciled"] is True
     assert adopted[0]["snapshot_id"] == snapshot_id
+    # Recovery finishes the window rather than only adopting the report: distribution is resumed through the
+    # same function the normal path uses, and the outcome is reported rather than assumed.
+    assert adopted[0]["delivery_resumed"] is True
+    assert adopted[0]["delivery_status"] in {"delivered", "pending", "partial", "suppressed", "deferred"}
 
     with phase23["session_factory"]() as session:
         execution = session.get(ReportSubscriptionExecution, execution_id)
@@ -1350,3 +1396,254 @@ def test_executing_a_window_that_already_has_a_snapshot_adopts_it(phase23: dict[
         row = session.get(ReportSubscriptionExecution, execution["id"])
         assert row.snapshot_id == snapshot_id
         assert row.status == scheduling.STATUS_SUCCEEDED
+
+
+def _crash_and_recover(env: dict[str, Any], *, created: dict[str, Any]) -> dict[str, Any]:
+    """Hard-kill a worker after its snapshot commits, then let the next tick recover the window.
+
+    The recovery tick runs at the first instant recovery is legitimate — after the dead worker's lease has
+    expired — because that is when ``_recover_stale`` becomes able to see the row. A real deployment's next
+    scheduled pass is later than that; running earlier would prove nothing about recovery.
+    """
+    _tick_with_worker_killed_after_generation(env, now=TICK_NOW, hard=True)
+    moment = _recovery_time(env, subscription_id=created["id"], after=TICK_NOW)
+    return run_tick(env, now_fn=lambda: moment)
+
+
+def test_recovery_resumes_distribution_rather_than_leaving_the_window_silently_finished(
+    phase23: dict[str, Any],
+) -> None:
+    """The P1 finding: adopting a report must also deliver it.
+
+    A worker dies after committing its snapshot. Before this correction, recovery would adopt the report,
+    set ``status='succeeded'`` and ``delivery_status='pending'``, clear the lease and write an event — and
+    nothing would ever queue a delivery. The report existed, the execution said the window was done, and the
+    subscriber received nothing.
+
+    Asserted here: after recovery the Phase 19 ledger actually contains a delivery for the authorised
+    recipient, the execution's ``delivery_status`` matches the ledger rather than a hopeful constant, and the
+    recovery event records that distribution was resumed.
+    """
+    from datetime import timedelta
+
+    created = create_subscription(phase23)
+    admin_id = phase23["admin_user_id"]
+    summary = _crash_and_recover(phase23, created=created)
+    assert summary["status"] == "succeeded", summary
+    assert summary["stale_recovered"] == 1, summary
+
+    with phase23["session_factory"]() as session:
+        deliveries = session.scalars(
+            select(NotificationDelivery).where(
+                NotificationDelivery.idempotency_key.like(f"rsub:{created['id']}:%")
+            )
+        ).all()
+        notifications = session.scalars(
+            select(Notification).where(
+                Notification.kind == "scheduled_report",
+                Notification.recipient_user_id == admin_id,
+            )
+        ).all()
+        execution = session.scalars(
+            select(ReportSubscriptionExecution).where(
+                ReportSubscriptionExecution.subscription_id == created["id"]
+            )
+        ).one()
+        events = session.scalars(
+            select(ReportSubscriptionEvent).where(
+                ReportSubscriptionEvent.execution_id == execution.id,
+                ReportSubscriptionEvent.event == "execution_recovered",
+            )
+        ).all()
+        summary_json = dict(execution.recipient_summary_json or {})
+
+    assert deliveries, "recovery finalised the window without queueing any delivery"
+    assert {(d.channel, d.recipient_user_id) for d in deliveries} == {
+        (channels.CHANNEL_IN_APP, admin_id)
+    }
+    assert len(notifications) == 1, "recovery must notify the recipient exactly once"
+    assert execution.snapshot_id
+    assert execution.status == scheduling.STATUS_SUCCEEDED
+    assert execution.delivery_status == "delivered", execution.delivery_status
+    assert execution.error_class == ""
+    # The stored summary is the delivery decision, not an empty dict.
+    assert summary_json.get("authorized") == 1
+    assert summary_json.get("channel_outcomes"), summary_json
+    assert len(events) == 1
+    assert events[0].metadata_json.get("delivery_resumed") is True
+
+
+def test_recovery_queues_exactly_one_delivery_per_recipient_and_channel(
+    phase23: dict[str, Any],
+) -> None:
+    """Idempotency: recovery runs, then the tick runs again, and the ledger does not grow.
+
+    The deduplication that matters here is Phase 19's ``UNIQUE (organisation_id, idempotency_key)``. Recovery
+    seeds the queue; a subsequent normal tick must not add a second row for the same recipient and channel,
+    and must not create a second notification.
+    """
+    from datetime import timedelta
+
+    pm_id = user_id(phase23, EMAILS["pm"])
+    with phase23["session_factory"]() as session:
+        session.add(
+            NotificationPreference(
+                organisation_id=phase23["org_id"], user_id=pm_id, email_enabled=True
+            )
+        )
+        session.commit()
+
+    created = create_subscription(
+        phase23,
+        recipients=[pm_id, phase23["admin_user_id"]],
+        channels=["in_app", "email"],
+    )
+    summary = _crash_and_recover(phase23, created=created)
+    assert summary["status"] == "succeeded", summary
+    assert summary["stale_recovered"] == 1, summary
+
+    def _ledger() -> tuple[set[tuple[str, str, str]], int]:
+        with phase23["session_factory"]() as session:
+            rows = session.scalars(
+                select(NotificationDelivery).where(
+                    NotificationDelivery.idempotency_key.like(f"rsub:{created['id']}:%")
+                )
+            ).all()
+            count = session.scalar(
+                select(func.count())
+                .select_from(Notification)
+                .where(Notification.kind == "scheduled_report")
+            )
+            return {(r.recipient_user_id, r.channel, r.idempotency_key) for r in rows}, int(
+                count or 0
+            )
+
+    after_recovery, notifications_after = _ledger()
+    assert after_recovery, "recovery queued nothing to deduplicate"
+    # Exactly one row per eligible recipient/channel. Both are email-eligible internal members subscribed to
+    # both channels, so the full cross product is expected; the assertion is on the *set*, which is what
+    # catches a duplicate or a missing row.
+    admin_id = phase23["admin_user_id"]
+    assert {(r[0], r[1]) for r in after_recovery} == {
+        (pm_id, channels.CHANNEL_IN_APP),
+        (pm_id, channels.CHANNEL_EMAIL),
+        (admin_id, channels.CHANNEL_IN_APP),
+        (admin_id, channels.CHANNEL_EMAIL),
+    }
+    keys = [r[2] for r in after_recovery]
+    assert len(keys) == len(set(keys)), "two deliveries share an idempotency key"
+
+    # A second tick must not duplicate any of it.
+    run_tick(phase23, now_fn=lambda: TICK_NOW + timedelta(days=2))
+    after_second_tick, notifications_later = _ledger()
+    assert after_second_tick == after_recovery, "a later tick duplicated a recovered delivery"
+    assert notifications_later == notifications_after, "a later tick duplicated the notification"
+
+
+def test_recovery_suppresses_a_recipient_revoked_after_generation(
+    phase23: dict[str, Any],
+) -> None:
+    """The recipient re-authorisation still applies on the recovery path.
+
+    Recovery calls the same ``distribute_report``, so a recipient who lost access between generation and
+    resume is not sent the report — the adoption of a snapshot must not become a way around the live check.
+    The client membership is revoked after the snapshot exists but before recovery runs.
+    """
+    from datetime import timedelta
+
+    project_id = _project(phase23)
+    client_id = user_id(phase23, EMAILS["client"])
+    with phase23["session_factory"]() as session:
+        session.add(
+            ProjectClientMembership(
+                project_id=project_id, user_id=client_id, organisation_id=phase23["org_id"]
+            )
+        )
+        session.commit()
+
+    created = create_subscription(
+        phase23,
+        report_kind="client_delivery",
+        project_id=project_id,
+        window_preset="last_30_days",
+        recipients=[client_id],
+    )
+    _tick_with_worker_killed_after_generation(phase23, now=TICK_NOW, hard=True)
+
+    # Revoke the membership between generation and recovery.
+    with phase23["session_factory"]() as session:
+        membership = session.scalars(
+            select(ProjectClientMembership).where(
+                ProjectClientMembership.project_id == project_id,
+                ProjectClientMembership.user_id == client_id,
+            )
+        ).one()
+        session.delete(membership)
+        session.commit()
+
+    moment = _recovery_time(phase23, subscription_id=created["id"], after=TICK_NOW)
+    recovered = run_tick(phase23, now_fn=lambda: moment)
+    assert recovered["stale_recovered"] == 1, recovered
+
+    with phase23["session_factory"]() as session:
+        execution = session.scalars(
+            select(ReportSubscriptionExecution).where(
+                ReportSubscriptionExecution.subscription_id == created["id"]
+            )
+        ).one()
+        deliveries = session.scalars(
+            select(NotificationDelivery).where(
+                NotificationDelivery.idempotency_key.like(f"rsub:{created['id']}:%")
+            )
+        ).all()
+        summary_json = dict(execution.recipient_summary_json or {})
+
+    assert execution.snapshot_id, "the report is retained: it is evidence, not a delivery"
+    assert not deliveries, "a revoked recipient must not be sent anything by the recovery path"
+    assert summary_json.get("authorized") == 0
+    assert summary_json.get("denied") == 1
+    assert summary_json.get("denied_by_verdict", {}).get("project_access_required") == 1
+    assert execution.delivery_status == "suppressed", execution.delivery_status
+
+
+def test_recovery_withholds_delivery_for_a_subscription_revoked_after_generation(
+    phase23: dict[str, Any],
+) -> None:
+    """A revoked subscription is not resumed: the operator's instruction outranks the queued report.
+
+    The snapshot is kept (it is evidence of what was produced), but nothing is delivered and the execution is
+    recorded as ``withheld`` with a reason rather than silently ``delivered``.
+    """
+    from datetime import timedelta
+
+    created = create_subscription(phase23)
+    _tick_with_worker_killed_after_generation(phase23, now=TICK_NOW, hard=True)
+
+    revoked = phase23["client"].post(
+        f"{SUBSCRIPTIONS}/{created['id']}/revoke",
+        headers=phase23["headers"]("admin"),
+        json={"reason": "Revoked between generation and recovery."},
+    )
+    assert revoked.status_code == 200, revoked.text
+
+    moment = _recovery_time(phase23, subscription_id=created["id"], after=TICK_NOW)
+    run_tick(phase23, now_fn=lambda: moment)
+
+    with phase23["session_factory"]() as session:
+        execution = session.scalars(
+            select(ReportSubscriptionExecution).where(
+                ReportSubscriptionExecution.subscription_id == created["id"]
+            )
+        ).one()
+        deliveries = session.scalars(
+            select(NotificationDelivery).where(
+                NotificationDelivery.idempotency_key.like(f"rsub:{created['id']}:%")
+            )
+        ).all()
+        summary_json = dict(execution.recipient_summary_json or {})
+
+    assert not deliveries, "a revoked subscription must not deliver a queued report"
+    assert execution.delivery_status == "withheld"
+    assert summary_json.get("withheld_reason") == "subscription_revoked"
+    assert execution.status == scheduling.STATUS_WITHHELD
+    assert execution.snapshot_id, "the report is retained even though it is not delivered"

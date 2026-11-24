@@ -198,7 +198,7 @@ Each row states an attacker (or accident), the mitigation, and the test that pro
 | T7 | **Reassignment / access revocation after generation**: a recipient loses the role or project access between generation and delivery | Authorisation is re-checked in the delivery path; a lost grant yields a `suppressed` row with reason `recipient_revoked`, never a send | `test_a_membership_revoked_after_generation_refuses_the_delivery`, PG16 |
 | T8 | **Revoked subscription still runs** | `revoked_at`/`status='revoked'` is terminal; the planner excludes it in SQL; a claimed-but-revoked execution aborts before generation | `test_revoke_is_terminal`, concurrency |
 | T9 | **Duplicate generation** under two concurrent ticks | `UNIQUE(subscription_id, report_window_key)` + just-in-time claim | `test_pg16_one_window_can_never_produce_two_executions`, `test_pg16_concurrent_ticks_claim_a_window_once`, `test_running_the_tick_twice_does_not_produce_a_second_report`, PG16 concurrency |
-| T9a | **Crash between the snapshot commit and the execution's finalisation**: a worker dies after the report is frozen but before `_finalise` records it, leaving evidence detached from the window that produced it; the retry is then refused by the partial unique index and the execution is stranded | Provenance is written **in the snapshot's own INSERT** before `create_snapshot` commits, so no committed report can lack it. Recovery then reconciles rather than regenerates: `_recover_stale` adopts an existing snapshot onto its execution, and `_execute_one` checks for one *before* generating. Both are conditional `UPDATE`s fenced on owner + expired lease + `snapshot_id IS NULL`, so two recoverers produce one adoption and one ledger event | `test_a_worker_killed_after_snapshot_commit_leaves_exactly_one_report` (fault injection), `test_recovery_adopts_an_orphaned_snapshot_instead_of_abandoning_the_window`, `test_executing_a_window_that_already_has_a_snapshot_adopts_it`, `test_pg16_recovery_reconciles_a_snapshot_committed_before_finalisation` (two concurrent recoverers, real server), `test_pg16_snapshot_provenance_is_present_in_the_same_statement_as_the_insert` |
+| T9a | **Crash between the snapshot commit and the execution's finalisation**: a worker dies after the report is frozen but before `_finalise` records it, leaving evidence detached from the window that produced it; the retry is then refused by the partial unique index and the execution is stranded — **or the report is adopted and finalised while nobody is told about it** | Provenance is written **in the snapshot's own INSERT** before `create_snapshot` commits, so no committed report can lack it. Recovery reconciles rather than regenerates: `_recover_stale` adopts an existing snapshot onto its execution, `_execute_one` checks for one *before* generating, and both then **resume distribution** through the same `distribute_report` the normal path uses (live re-authorisation, ledger-derived status, outbox deduplication). Both are conditional `UPDATE`s fenced on owner + expired lease + `snapshot_id IS NULL` and a live recovery lease, so two recoverers produce one adoption, one ledger event and one delivery per recipient/channel. A paused or revoked subscription withholds instead of sending | `test_a_worker_killed_after_snapshot_commit_leaves_exactly_one_report` (fault injection), `test_recovery_adopts_an_orphaned_snapshot_instead_of_abandoning_the_window`, `test_executing_a_window_that_already_has_a_snapshot_adopts_it`, `test_pg16_recovery_reconciles_a_snapshot_committed_before_finalisation` (two concurrent recoverers, real server), `test_pg16_snapshot_provenance_is_present_in_the_same_statement_as_the_insert`, `test_recovery_resumes_distribution_rather_than_leaving_the_window_silently_finished`, `test_recovery_suppresses_a_recipient_revoked_after_generation`, `test_pg16_recovery_resumes_distribution_exactly_once_per_recipient_and_channel` |
 | T9b | **PM recipient over-grant**: a PM selected through `project_managers` receives a project report for a project they do not manage, because the recipient test reused the portfolio read rule | `_project_access` tests ownership (`projects.project_manager_id == user.id`) for a PM, before the `is_org_manager` branch; cross-tenant and unmanaged projects stay refused; nothing changes for admins, whose breadth is the intent | `test_a_pm_is_refused_for_a_project_managed_by_someone_else` (5 of the new unit tests fail against the previous rule), `test_a_pm_is_authorised_for_a_project_it_manages`, `test_a_pm_is_refused_for_another_tenants_project_even_if_it_names_them`, `test_a_newly_assigned_pm_gains_the_audience_at_delivery_time` |
 | T10 | **Duplicate delivery** under retry/concurrency | Phase 19 unique `(organisation_id, idempotency_key)` + derived keys + terminal statuses | `test_pg16_one_execution_can_never_produce_two_reports`, PG16 |
 | T11 | **Missed windows** silently disappear | Planner enumerates `windows_since` in the catch-up horizon and records `missed` executions explicitly, counted in the health payload | `test_a_missed_window_is_recorded_rather_than_silently_skipped` |
@@ -392,8 +392,8 @@ Every count below was produced by a fresh run at the current head, not carried f
 | Unit — scheduling | `tests/unit/test_phase23_scheduling_domain.py` | 27 | weekly/monthly window arithmetic, DST in both directions for both cadences, the monthly clamp and its `day_clamped` flag, the closed cadence vocabulary, the full invalid-config matrix (every problem reported at once), key uniqueness and stability |
 | Unit — policy | `tests/unit/test_phase23_subscription_policy.py` | 73 | the authority matrix (admin / platform_admin / pm / everyone else), the definition boundary (bounds, slugs, channel and recipient-mode vocabularies, retry and catch-up ceilings), reporting-period resolution including the offset boundary, and the **idempotency key contract** — round-trip, stability per execution, the hash fallback, and the outbox rewriting `rsubn:` into the parsable `rsub:…:{channel}` delivery key |
 | Unit — recipients & delivery state | `tests/unit/test_phase23_recipients_and_delivery_state.py` | 55 | every verdict on a real database (authorised, cross-tenant, inactive, insufficient role, project access, client on an internal report, unknown user), role-token resolution and its project boundary, the delivery-time re-check seen changing its answer after a revocation, the no-address summary, and `_channel_state` over the full combination matrix — including that no combination reports `delivered` without an accepted send |
-| Integration — lifecycle, generation, distribution, authority, crash recovery | `tests/integration/test_phase23_scheduled_reporting.py` (+ `phase23_support.py`) | 47 | create → tick → Phase 22 snapshot → Phase 19 outbox → ledger → read model, over real HTTP; the snapshot read back through the Phase 22 route; idempotency of a second tick; dry runs; missed-window accounting; the absence of any in-app generation path; the catalogue as the source of truth for controls; PM scope (404 rather than 403 for a project they do not manage); reviewers/translators/clients refused entirely; cross-tenant indistinguishability in reads *and* in every governance action; the authoring refusal when nobody could receive the report; a recipient deactivated after authoring; `deferred` email; suppressed in-app; reason enforcement; pause/resume/revoke; CAS conflicts; manual run queued rather than executed, then claimed by the next tick; preview writing nothing |
-| PostgreSQL 16 | `tests/postgres/test_postgresql16_report_subscriptions.py` | 9 | the additive `0036 → 0037` migration and its restore-exactly downgrade, the **fail-closed** downgrade while a subscription exists, the full chain from empty, `UNIQUE (subscription_id, report_window_key)` under two concurrent writers, the *partial* `UNIQUE (execution_id)` admitting unlimited ad-hoc snapshots while refusing a second report per execution, the closed status/trigger/kind vocabularies, and structural tenant isolation |
+| Integration — lifecycle, generation, distribution, authority, crash recovery | `tests/integration/test_phase23_scheduled_reporting.py` (+ `phase23_support.py`) | 51 | create → tick → Phase 22 snapshot → Phase 19 outbox → ledger → read model, over real HTTP; the snapshot read back through the Phase 22 route; idempotency of a second tick; dry runs; missed-window accounting; the absence of any in-app generation path; the catalogue as the source of truth for controls; PM scope (404 rather than 403 for a project they do not manage); reviewers/translators/clients refused entirely; cross-tenant indistinguishability in reads *and* in every governance action; the authoring refusal when nobody could receive the report; a recipient deactivated after authoring; `deferred` email; suppressed in-app; reason enforcement; pause/resume/revoke; CAS conflicts; manual run queued rather than executed, then claimed by the next tick; preview writing nothing |
+| PostgreSQL 16 | `tests/postgres/test_postgresql16_report_subscriptions.py` | 10 | the additive `0036 → 0037` migration and its restore-exactly downgrade, the **fail-closed** downgrade while a subscription exists, the full chain from empty, `UNIQUE (subscription_id, report_window_key)` under two concurrent writers, the *partial* `UNIQUE (execution_id)` admitting unlimited ad-hoc snapshots while refusing a second report per execution, the closed status/trigger/kind vocabularies, and structural tenant isolation |
 | Frontend | `frontend/src/test/phase23_subscriptions_ui.test.tsx` | 21 | the delivery-state vocabulary (no word for "sent" a disabled transport can borrow), the no-scheduler disclaimer, per-channel chips rather than one blended badge, controls derived from the catalogue (a PM has no "run now"), the reason requirement refusing a request before it leaves the browser, a manual run that claims nothing was generated, a terminal revoked state, the configuration preview, and an execution list that says "this does not mean healthy" |
 
 Aggregate at the current head:
@@ -401,8 +401,8 @@ Aggregate at the current head:
 * backend `tests/unit` + `tests/integration`: **1883 passed, 1 skipped** (the skip is pre-existing and unrelated);
 * the *whole* backend tree — `tests/unit`, `tests/security`, `tests/integration`, `tests/e2e`, `tests/postgres`,
   `tests/performance`, `tests/fidelity`, `tests/concurrency` — as CI runs it: **2695 passed, 1 skipped**;
-* backend `tests/postgres` (live PostgreSQL 16 via `pgserver`): **78 passed**, and
-  `scripts/verify_pg16_migrations.py` reports `tests=78 failed=0 skipped=0` with every registered name present;
+* backend `tests/postgres` (live PostgreSQL 16 via `pgserver`): **79 passed**, and
+  `scripts/verify_pg16_migrations.py` reports `tests=79 failed=0 skipped=0` with every registered name present;
 * `scripts/verify_migrations.sh`: forward → rollback → re-upgrade at head `0037_report_subscriptions`, **passed**;
 * frontend: `tsc --noEmit` clean, **204 passed, 3 skipped** across 24 files, `vite build` succeeds.
 
@@ -442,6 +442,51 @@ Findings 4 and 5 were both failures that a narrow local run could not have shown
 and 5 needed the `integration` tree on a particular day of the week. That is the argument for the whole-tree run
 listed above being the number reported, not the subset.
 
+### 6.2 Independent review, third round — recovery must deliver, not only adopt
+
+**P1 — stale recovery finalised a window without distributing its report.** When `_recover_stale` adopted a
+snapshot it also wrote `status='succeeded'`, `generation_status='succeeded'`, `delivery_status='pending'`, and
+cleared the lease — but it never called `distribute_report` or enqueued anything through the Phase 19 outbox.
+The normal path distributes in `_execute_one`; the recovery path did not. So a worker killed after its snapshot
+commit left a report that recovery adopted and declared finished while subscribers received nothing, and
+`delivery_status='pending'` recorded an intention nobody would ever act on.
+
+Fixed by adding `resume_distribution_for_execution`, called from recovery, which invokes **the same**
+`distribute_report` the normal path uses rather than a second implementation — so the live recipient
+re-authorisation, the refusal accounting and the outbox deduplication are identical by construction, not by
+parallel maintenance. Recovery now finalises honestly: the status is derived from the Phase 19 ledger
+(`delivered`/`partial`/`deferred`/`suppressed`), the recipient summary is stored, and the lease is released.
+
+Three details are worth recording because they were decisions, not mechanical edits:
+
+* **A withdrawn instruction withholds.** If the subscription was paused or revoked between generation and
+  recovery, the report is **retained as evidence** but nothing is sent, and the execution is recorded
+  `withheld` with `withheld_reason`. The same rule was then applied on the execution path, which is the path a
+  *graceful* failure actually retries through — until then the two disagreed, and which rule applied depended
+  on whether the failed row was lease-bound (recovery) or retryable (execution).
+* **Two recoverers must not both resume.** The fence is the recorded owner, the expired lease and the
+  delivery status — the acquiring `UPDATE` takes a short live lease, so a second recoverer's
+  `lease_expires_at < now` predicate fails. This needed no new status value: adding `delivering` to the closed
+  `delivery_status` vocabulary would have required a migration for a state no reader ever observes, so the
+  row stays `pending`, which is also the truth.
+* **The distribution guard was over-reporting.** On finding an existing in-app delivery, `distribute_report`
+  counted every configured channel as `delivered`. That value is normally overwritten by the ledger re-read
+  immediately afterwards, so it only ever surfaced for an in-app-suppressed recipient — and it claimed an
+  email had been delivered before the transport had run. It now asserts nothing and lets the ledger speak.
+
+**Evidence.** Fault injection now distinguishes the two deaths, because only one of them is a crash: a
+`BaseException` (which the tick's own `except Exception` must not catch) leaves the row `running` with a live
+lease, exactly as `kill -9` does, and recovery can only act after that lease expires; raising a normal
+exception is the *graceful* failure path, which retries through `_execute_one` instead. Both are tested as
+what they are. Four integration tests were added and one strengthened: recovery delivers; recovery delivers
+exactly once per recipient/channel and a later tick adds nothing; a recipient revoked between generation and
+recovery is **suppressed** (not delivered); a subscription revoked in that window is **withheld**. On
+PostgreSQL 16, `test_pg16_recovery_resumes_distribution_exactly_once_per_recipient_and_channel` proves the
+same on a real server with two eligible recipients and one revoked, asserting the exact set of
+recipient/channel pairs, that a second recovery pass adds nothing, and that the final `delivery_status` is
+`partial` — the honest answer, since in-app is recorded immediately while email is still queued behind the
+Phase 19 worker. All five tests fail against the pre-fix code.
+
 ### 6.1 Independent review, second round — two P1 findings
 
 Two defects were reported after the first green CI, both in failure paths that the suite did not exercise.
@@ -461,7 +506,12 @@ fail against the previous rule**, which is how the fix is shown to change behavi
 it. The module docstring already claimed the ownership rule — the defect was a contradiction between the
 documented intent and the code, so the docstring now says explicitly why the two rules differ.
 
-**P1 — snapshot creation and execution finalisation were not crash-atomic.** `create_snapshot` committed the
+**P1 — snapshot creation and execution finalisation were not crash-atomic.** (Precision, per review: this is
+**crash recovery**, not one transaction spanning both writes. `create_snapshot` still commits independently and
+the execution is finalised afterwards — that is deliberate, because the snapshot is Phase 22 evidence and must
+not be rolled back for a Phase 23 bookkeeping failure. What the correction removes is the *orphan* case: the
+provenance is committed with the snapshot, and the remaining window is reconciled by recovery rather than
+hoped away.) `create_snapshot` committed the
 snapshot, and Phase 23 then patched `subscription_id`/`execution_id` onto it in a second statement. A worker
 dying in that window left a committed report that did not name its execution; the retry would be refused by
 the partial `UNIQUE (execution_id)` and the execution would be stranded as failed against a window that had

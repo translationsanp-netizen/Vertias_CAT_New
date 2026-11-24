@@ -96,6 +96,8 @@ DEFAULT_REQUIRED = (
     # event, even with two recoverers racing) rather than regenerated or abandoned.
     "test_pg16_snapshot_provenance_is_present_in_the_same_statement_as_the_insert",
     "test_pg16_recovery_reconciles_a_snapshot_committed_before_finalisation",
+    # Phase 23 review, third round: recovery must *finish* the window, not only adopt its report.
+    "test_pg16_recovery_resumes_distribution_exactly_once_per_recipient_and_channel",
 )
 
 

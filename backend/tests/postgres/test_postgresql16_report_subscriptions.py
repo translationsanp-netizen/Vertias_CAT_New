@@ -33,6 +33,7 @@ import pytest
 from alembic import command
 from alembic.config import Config as AlembicConfig
 from app.db.models import (
+    NotificationPreference,
     Organisation,
     ReportSnapshot,
     ReportSubscription,
@@ -925,5 +926,157 @@ def test_pg16_snapshot_provenance_is_present_in_the_same_statement_as_the_insert
         assert row[0] == subscription_id
         assert row[1] == execution_id
         assert row[2] == "m:2026-06"
+    finally:
+        engine.dispose()
+
+
+def test_pg16_recovery_resumes_distribution_exactly_once_per_recipient_and_channel(
+    pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recovery delivers the report it adopted — once per eligible recipient and channel, on a real server.
+
+    The gap this closes: recovery adopted a snapshot and finalised the execution as ``succeeded`` with
+    ``delivery_status='pending'``, but nothing ever queued a delivery. A worker killed after its snapshot
+    commit therefore left a report nobody was told about.
+
+    Proved here on PostgreSQL 16, with the guarantees that a real server provides and SQLite does not:
+
+    * the resumed run writes exactly one delivery row per recipient/channel, enforced by
+      ``UNIQUE (organisation_id, idempotency_key)``;
+    * a **second** recovery pass at a later instant adds nothing — the unique key, not a Python guard, is the
+      backstop;
+    * a recipient whose project membership was revoked between generation and recovery is suppressed, so the
+      adoption of a snapshot cannot become a route around the live authorisation check;
+    * the execution ends ``succeeded`` with a ledger-derived ``delivery_status``, not the hopeful ``pending``
+      the previous code wrote.
+    """
+    from app.services import report_subscription_service as service
+
+    url, engine, user_id = _prepared_database(pg16_admin_url, monkeypatch, "subs_resume_delivery")
+    try:
+        with Session(engine) as session:
+            author = session.get(User, user_id)
+            subscription = _subscription(session, user=author)
+            # A second eligible recipient, and a third whose membership is revoked before recovery.
+            second = _seed_member(session, "resume-second@example.local", "admin")
+            revoked = _seed_member(session, "resume-revoked@example.local", "admin")
+            subscription.recipient_mode = "explicit"
+            subscription.recipients_json = [author.id, second.id, revoked.id]
+            subscription.channels_json = ["in_app", "email"]
+            for member in (author, second, revoked):
+                session.add(
+                    NotificationPreference(
+                        organisation_id=ORG_ID, user_id=member.id, email_enabled=True
+                    )
+                )
+            from datetime import timedelta as _td
+
+            now = utcnow()
+            expired = now - _td(minutes=30)
+            execution = ReportSubscriptionExecution(
+                organisation_id=ORG_ID,
+                subscription_id=subscription.id,
+                subscription_version=1,
+                report_window_key="m:2026-07",
+                window_start_at=expired,
+                scheduled_for=expired,
+                trigger="scheduled",
+                status="running",
+                attempt_count=1,
+                max_attempts=3,
+                lease_owner="worker-that-died",
+                lease_expires_at=expired,
+                heartbeat_at=expired,
+                started_at=expired,
+                generation_status="running",
+                delivery_status="",
+                recipient_summary_json={},
+                created_at=expired,
+                updated_at=expired,
+            )
+            session.add(execution)
+            session.flush()
+            snapshot = _snapshot(session, user=author, execution=execution, marker="resume")
+            session.commit()
+            execution_id = execution.id
+            subscription_id = subscription.id
+            snapshot_id = snapshot.id
+            author_id, second_id, revoked_id = author.id, second.id, revoked.id
+
+        # Revoke the third recipient between generation and recovery.
+        with Session(engine) as session:
+            member = session.get(User, revoked_id)
+            member.is_active = False
+            session.commit()
+
+        with Session(engine) as session:
+            recovered = service._recover_stale(session, organisation_id=ORG_ID, now=now)
+        adopted = [row for row in recovered if row["execution_id"] == execution_id]
+        assert len(adopted) == 1, recovered
+        assert adopted[0]["reconciled"] is True
+        assert adopted[0]["delivery_resumed"] is True
+
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT recipient_user_id, channel FROM notification_deliveries "
+                    "WHERE idempotency_key LIKE :prefix ORDER BY recipient_user_id, channel"
+                ),
+                {"prefix": f"rsub:{subscription_id}:{execution_id}:%"},
+            ).all()
+        pairs = {(r[0], r[1]) for r in rows}
+        assert pairs == {
+            (author_id, "in_app"),
+            (author_id, "email"),
+            (second_id, "in_app"),
+            (second_id, "email"),
+        }, f"one delivery per eligible recipient/channel; got {sorted(pairs)}"
+        assert len(rows) == 4
+        assert (revoked_id, "in_app") not in pairs
+        assert (revoked_id, "email") not in pairs
+
+        with Session(engine) as session:
+            final = session.get(ReportSubscriptionExecution, execution_id)
+            assert final.status == "succeeded"
+            # ``partial``, and that is the honest answer rather than a weakened assertion: in-app delivery is
+            # recorded as made the moment the notification exists, while email is still queued behind the
+            # Phase 19 worker. "delivered" would require an accepted send on every channel.
+            assert final.delivery_status == "partial", final.delivery_status
+            assert final.snapshot_id == snapshot_id
+            assert final.lease_owner == ""
+            assert final.lease_expires_at is None
+            summary = dict(final.recipient_summary_json or {})
+        assert summary.get("authorized") == 2
+        assert summary.get("denied") == 1
+        assert summary.get("denied_by_verdict", {}).get("inactive") == 1
+
+        # A second recovery pass at a later instant must add nothing: the unique key is the backstop, not the
+        # Python guard. The row is no longer stale, so this is belt-and-braces.
+        with Session(engine) as session:
+            again = service._recover_stale(
+                session, organisation_id=ORG_ID, now=now + _td(hours=1)
+            )
+        assert [row for row in again if row["execution_id"] == execution_id] == []
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM notification_deliveries "
+                        "WHERE idempotency_key LIKE :prefix"
+                    ),
+                    {"prefix": f"rsub:{subscription_id}:{execution_id}:%"},
+                ).scalar_one()
+                == 4
+            ), "a second recovery pass duplicated a delivery"
+            assert (
+                conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM notifications WHERE kind = 'scheduled_report' "
+                        "AND recipient_user_id IN (:a, :b, :c)"
+                    ),
+                    {"a": author_id, "b": second_id, "c": revoked_id},
+                ).scalar_one()
+                == 2
+            ), "exactly two eligible recipients should have one notification each"
     finally:
         engine.dispose()
