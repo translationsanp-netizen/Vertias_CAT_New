@@ -62,10 +62,10 @@ BACKEND_DIR = Path(__file__).resolve().parents[2]
 #: The Phase 21 head after the review corrections. ``0035`` adds **no table** — it canonicalises the
 #: adjudication pair, gives "merged" somewhere real to live and widens one CHECK — so the table counts stay
 #: the Phase 21 numbers.
-HEAD = "0037_report_subscriptions"
+HEAD = "0038_identity_federation"
 BASE_OF_PHASE = "0033_operations_scheduling"
 ORG_ID = "00000000-0000-4000-8000-000000000001"
-TABLES_AT_HEAD = 88
+TABLES_AT_HEAD = 95
 TABLES_AT_BASE = 74
 #: Table count at ``0034_linguistic_quality_mqm`` — the revision this suite's rollback lands on.
 TABLES_AT_0034 = 84

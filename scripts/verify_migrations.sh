@@ -10,7 +10,7 @@
 # "PostgreSQL 16 migration chain (0001 -> 0037_report_subscriptions)" CI step runs and
 # `scripts/verify_pg16_migrations.py` re-checks from its JUnit report (that checker requires
 # the 0020/0021/0022/0023/0024/0025/0026/0027/0028/0029/0030/0031/0032/0033/0034/0035 migration tests to be present, executed and passing).
-# Head here is 0037_report_subscriptions (Phase 23 scheduled reporting: three additive tables plus three
+# Head here is 0038_identity_federation (Phase 23 scheduled reporting: three additive tables plus three
 # provenance columns on report_snapshots, no backfill).
 # The chain below it is Phase 21 (0034 added ten
 # tables — quality_frameworks, quality_framework_versions, quality_scoring_profiles,
@@ -24,7 +24,7 @@
 # ==============================================================================
 set -euo pipefail
 
-EXPECTED_HEAD="${EXPECTED_HEAD:-0037_report_subscriptions}"
+EXPECTED_HEAD="${EXPECTED_HEAD:-0038_identity_federation}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_MIG_DIR="$(mktemp -d -t tmu-cat-mig-check-XXXXXX)"

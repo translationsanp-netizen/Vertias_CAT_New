@@ -1924,3 +1924,39 @@ a:hover {
 .report-definitions dd {
   margin: 2px 0 0;
 }
+
+/* ── Phase 24 — identity federation ─────────────────────────────────────────
+   `.inline-chips` and `.card-subtitle` were used by earlier views without ever being defined; they are
+   defined here because the federation console relies on both. `.spin` is the spinner the check and refresh
+   buttons show while a request is in flight — an operation that can take seconds must look like it is
+   working, not like it did nothing. */
+
+.inline-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.card-subtitle {
+  margin: 16px 0 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.spin {
+  animation: tmu-spin 0.72s linear infinite;
+}
+
+/* A federation diagnosis is a list of preconditions, not prose: each check keeps its own line so a failed one
+   can be pointed at without reading the whole report. */
+.identity-check-list {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}

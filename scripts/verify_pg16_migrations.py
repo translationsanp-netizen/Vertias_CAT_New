@@ -98,6 +98,25 @@ DEFAULT_REQUIRED = (
     "test_pg16_recovery_reconciles_a_snapshot_committed_before_finalisation",
     # Phase 23 review, third round: recovery must *finish* the window, not only adopt its report.
     "test_pg16_recovery_resumes_distribution_exactly_once_per_recipient_and_channel",
+    # Phase 24: identity federation. Only a server proves the additive 0038 migration (88 -> 95 tables), the
+    # fail-closed downgrade while a link or a provider is still live, the per-tenant uniqueness of a subject,
+    # the single-use authorization state and the idempotent SCIM create under concurrency.
+    "test_pg16_identity_federation_migration_is_additive_and_fails_closed",
+    "test_pg16_identity_link_uniqueness_is_scoped_per_tenant",
+    "test_pg16_one_issuer_per_tenant_and_one_active_provider_key",
+    "test_pg16_external_ids_are_unique_per_tenant_and_per_user",
+    "test_pg16_concurrent_callbacks_consume_an_authorization_state_exactly_once",
+    "test_pg16_concurrent_scim_creates_are_idempotent_by_external_id",
+    # A role mapping and the provider/token state machines are closed vocabularies, and both are wider than
+    # SQLite would ever complain about — the 20-character token prefix only overflowed on PostgreSQL.
+    "test_pg16_a_group_mapping_cannot_store_a_reserved_or_unknown_role",
+    "test_pg16_provider_and_token_vocabularies_are_server_side",
+    # Tenant isolation is structural, revocation must reach sessions, and the secret ciphertext must be bound
+    # to its own row by AAD so a copied value cannot be decrypted elsewhere.
+    "test_pg16_tenant_scoping_is_structural_in_sql",
+    "test_pg16_deactivation_revokes_sessions_and_unlink_does_too",
+    "test_pg16_provider_secret_ciphertext_is_bound_to_its_row",
+    "test_pg16_scim_token_columns_never_hold_the_raw_value",
 )
 
 

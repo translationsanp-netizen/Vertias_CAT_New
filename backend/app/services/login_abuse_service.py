@@ -1008,6 +1008,21 @@ def authenticate_with_login_abuse_protection(
             live_user.password_hash = hash_password(raw_password)
             rehashed_to_canonical = True
 
+        # Phase 24 — tenant-mandated SSO. Checked *after* credentials verified (so a uniform 401 still hides
+        # account existence from a wrong password) and *before* the MFA gate or any session (so a refusal can
+        # never leave a usable session behind). The decision and its lockout safeguards live in
+        # `app.identity.federation.sso_required_for_user`.
+        from app.security.auth import enforce_sso_only_login
+
+        try:
+            enforce_sso_only_login(
+                session, settings, user=live_user, client_meta=req_meta
+            )
+        except CatDomainError:
+            _maybe_opportunistic_cleanup(session, settings, phase3_now)
+            session.commit()
+            raise
+
         # WP-4 Pre-Session MFA Gate: if the user has MFA enabled OR their organisation policy
         # requires MFA for their role, issue a short-lived digest-only challenge (`L3`) and
         # NEVER create a usable `UserSession` (`L7`) before MFA completion.

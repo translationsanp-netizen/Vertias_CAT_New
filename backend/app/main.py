@@ -19,12 +19,16 @@ from sqlalchemy.orm import Session, selectinload
 from starlette.background import BackgroundTask
 
 from app.api.enterprise_routes import build_enterprise_router, parse_iso_datetime
+from app.api.identity_admin_routes import build_identity_admin_router
+from app.api.identity_sso_routes import build_identity_sso_router
 from app.api.mt_routes import build_mt_router
 from app.api.notification_routes import build_notification_router
 from app.api.operations_routes import build_operations_router
 from app.api.quality_routes import build_quality_router
 from app.api.report_subscription_routes import build_report_subscription_router
 from app.api.reporting_routes import build_client_reporting_router, build_reporting_router
+from app.api.scim_routes import build_scim_router
+from app.identity.scim.protocol import ScimError
 from app.api.sla_routes import build_sla_router
 from app.api.workflow_routes import build_workflow_router
 from app.api.schemas import (
@@ -296,6 +300,20 @@ def create_app(
             status_code=422,
             content={"detail": jsonable_encoder(sanitized_errors)},
         )
+
+    @app.exception_handler(ScimError)
+    async def _handle_scim_error(_request: Request, exc: ScimError) -> JSONResponse:
+        """Render a SCIM protocol failure as an RFC 7644 §3.12 body.
+
+        Registered globally rather than per-route because a SCIM error can be raised from the authentication
+        dependency, before any handler runs — a token that fails to resolve must still receive a SCIM-shaped
+        401 rather than the platform's default JSON error.
+        """
+        headers = dict(getattr(exc, "headers", None) or {})
+        headers.setdefault("Content-Type", "application/scim+json")
+        headers.setdefault("Cache-Control", "no-store")
+        body = exc.to_body() if exc.status != 304 else None
+        return JSONResponse(status_code=exc.status, content=body, headers=headers)
 
     @app.exception_handler(CatDomainError)
     async def _handle_domain_error(_request: Request, exc: CatDomainError) -> JSONResponse:
@@ -1669,16 +1687,19 @@ def create_app(
             headers={"Content-Disposition": f'attachment; filename="{tb.id[:8]}_glossary.csv"'},
         )
 
-    app.include_router(
-        build_enterprise_router(
-            settings=settings,
-            artifact_store=artifact_store,
-            get_db=get_db,
-            get_actor=get_actor,
-            serialize_project_summary=_serialize_project_summary,
-            default_password_reset_delivery_adapter=reset_delivery_adapter,
-        )
+    enterprise_router = build_enterprise_router(
+        settings=settings,
+        artifact_store=artifact_store,
+        get_db=get_db,
+        get_actor=get_actor,
+        serialize_project_summary=_serialize_project_summary,
+        default_password_reset_delivery_adapter=reset_delivery_adapter,
     )
+    app.include_router(enterprise_router)
+    #: Phase 24's SSO callback returns the *same* `user` shape as `POST /api/v1/auth/login`, reused from the
+    #: enterprise router. A federated session and a password session must be indistinguishable to the client,
+    #: or the frontend grows two user models.
+    _serialize_user_for_db = enterprise_router.serialize_user_for_db  # type: ignore[attr-defined]
     app.include_router(
         build_delivery_router(
             settings=settings,
@@ -1778,6 +1799,38 @@ def create_app(
         build_report_subscription_router(
             get_db=get_db,
             get_actor=get_actor,
+            get_settings=lambda: settings,
+        )
+    )
+
+    # Phase 24 — enterprise identity federation (OIDC SSO) and SCIM 2.0 provisioning.
+    #
+    # Three routers, deliberately separate because they have three different authorisation models:
+    #   * `identity_sso_router`  — unauthenticated (availability, start, callback). It never accepts a redirect
+    #                              URI, issuer, client id or scope from the caller; the callback URL is derived
+    #                              from configuration.
+    #   * `identity_admin_router` — tenant administrators only, via the platform's existing `require_roles`.
+    #   * `scim_router`          — provisioning bearer tokens, tenant-scoped, and no `ActorContext` at all: a
+    #                              provisioning credential is not a person and must not act as one.
+    # Providers are disabled by default, so registering these routes cannot make federation live.
+    app.include_router(
+        build_identity_sso_router(
+            get_db=get_db,
+            get_settings=lambda: settings,
+            # The *same* user shape `POST /api/v1/auth/login` returns, bound to the request's own session.
+            user_serializer=lambda db, user: _serialize_user_for_db(db)(user),
+        )
+    )
+    app.include_router(
+        build_identity_admin_router(
+            get_db=get_db,
+            get_actor=get_actor,
+            get_settings=lambda: settings,
+        )
+    )
+    app.include_router(
+        build_scim_router(
+            get_db=get_db,
             get_settings=lambda: settings,
         )
     )

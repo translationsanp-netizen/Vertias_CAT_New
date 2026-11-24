@@ -1520,3 +1520,74 @@ created, and no real customer address appears in any test). No change to an exis
 behaviour: `0037` is additive and performs no backfill, and the existing `/reports` route guard is unchanged.
 Pushing the branch produces automated frontend **preview** builds; those are previews of a static bundle, not a
 backend deployment.
+
+### Post-v1 Phase 24 — Identity Federation: SSO, Account Linking & Directory Provisioning (IMPLEMENTED, migration `0038_identity_federation`)
+
+**Status.** Implemented on branch `arena/e7eca60b-vertias-cat-new`, branched from `main` @
+`ebb8cb5fdd0081678f5fc6ca84f8e8943e9d06e4`. Pull request open and **unmerged** for independent review. Full
+architecture decision record: `docs/phase24-identity-federation.md`.
+
+**The central decision: a provider is configuration the platform *verifies* before it trusts it, and a person
+is their subject, not their e-mail address.** Phase 24 adds OIDC single sign-on and an inbound SCIM 2.0 subset,
+and refuses the four shapes that make enterprise SSO a liability: a callback URL taken from the request, an
+e-mail address treated as the identity, a "link or create" default nobody chose, and MFA quietly skipped because
+the provider said it did some. The callback is derived from configuration and only *displayed* to an operator;
+an `IdentityLink` is `(organisation, issuer, subject)` under `uq_identity_link_org_issuer_subject`; linking is an
+explicit four-value policy (`disabled` / `existing_only` / `verified_email` / `auto_provision`) of which exactly
+one creates accounts; and a federated sign-in passes through the *existing* `evaluate_login_mfa_gate_in_tx`, so a
+provider row can tighten MFA but can never switch off what the organisation requires. A challenge response
+carries no `access_token` at all, which the integration suite asserts by key absence.
+
+**Seven additive tables, no existing table touched.** `identity_providers`, `identity_links`,
+`identity_auth_states`, `scim_provisioning_tokens`, `scim_external_ids`, `scim_groups`, `scim_group_members` —
+`TABLES_AT_BASE = 88` → `TABLES_AT_HEAD = 95`, `users` unchanged, no backfill, and a downgrade that **fails
+closed** while any link or provider is still live. Because the head moved, the earlier phases' "this migration is
+additive" tests were pinned to *their own* revision (`PHASE_REVISION`) instead of the moving `head`: an assertion
+about what 0036 adds must not grow every time a later phase adds a table, and pinning it is what keeps 0037's
+three tables and 0038's seven asserted by the phase that introduced them.
+
+**Secrets are absent by construction, not by redaction.** The provider DTO has no field for the client secret or
+its ciphertext — only `has_client_secret`, `client_secret_key_version` and `secret_needs_rotation` — so no
+template can render one. At rest the secret is AES-256-GCM with AAD binding it to `(organisation_id, provider_id)`
+on the existing MFA keyring; the PostgreSQL suite copies a ciphertext onto another provider row and proves it
+fails `MfaSecretIntegrityError` and that the plaintext appears in no column. A SCIM token is
+`tmucat_scim_` + 20 characters, stored only as a SHA-256 hash plus a display prefix, returned exactly once in the
+201 that created it, and terminal on revocation (`409` on a second attempt, `401` — indistinguishable from
+unknown — to the directory).
+
+**Four real defects the integration tests found, all fixed.** (1) Federation refusal audit rows were rolled back
+with the request transaction, so a hostile callback stream left no evidence. (2) The same rollback un-consumed
+the authorization state, so "single-use" held only for *successful* exchanges — a captured callback was
+replayable. Both are fixed by committing in `_audit_failure`; a burned state is by design. (3) Enabling SSO
+locked out the administrator who enabled it, making an IdP outage unrecoverable by configuration — `admin` is now
+break-glass alongside `platform_admin` (non-escalation: `admin` already owns `allow_local_fallback`), while
+`pm`/`reviewer`/`translator` remain fully subject to the policy. (4) The injected transport's network error was
+not an `OidcTransportError`, so `/check` mis-classified "unreachable" as an internal failure.
+
+**Two defects only PostgreSQL exposed.** `scim_provisioning_tokens.token_prefix` was `VARCHAR(16)` against a
+20-character generated prefix — silently stored by SQLite, `StringDataRightTruncation` on every insert on a real
+server; and `ck_identity_provider_disabled_at` was an *implication*, permitting an `active` provider that also
+carried a `disabled_at`. The first is now `VARCHAR(32)`, the second a biconditional between status and timestamp.
+These two are the argument for the PG16 suite existing rather than trusting SQLite.
+
+**Verification.** Phase 24 suites: `test_phase24_oidc_protocol.py` **88**, `test_phase24_account_linking.py`
+**53**, `test_phase24_scim.py` **85**, `tests/integration/test_phase24_sso_scim.py` **67**, and the new
+`tests/postgres/test_postgresql16_identity_federation.py` **12 passed** on live PostgreSQL 16 (additive
+migration and fail-closed downgrade; per-tenant uniqueness of subject, issuer, active key and external id;
+**two concurrent callbacks consume one state exactly once** — one `consumed`, one `state_replayed`; four
+concurrent SCIM creates of one `externalId` yield one user and one external id; the closed role vocabulary
+refuses `platform_admin`, `client`, `''` and `ADMIN` but stores `admin`/`pm`/`reviewer`/`translator`/`NULL`;
+structural tenant scoping; unlink revoking sessions; AAD-bound secret; and a `token_hash` of 64 hex characters
+with the raw token in no column). `verify_migrations.sh` PASSED forward → rollback → re-upgrade at head
+`0038_identity_federation` (95 tables excluding `alembic_version`), and all twelve new tests are registered in
+`scripts/verify_pg16_migrations.py`. Frontend: `tsc` clean, **224 passed / 3 skipped** across 25 files including
+20 new federation-console tests, `vite build` ✓.
+
+**Non-goals honoured.** No deployment of any kind: no staging or production backend deploy, **no identity provider
+was contacted**, no tenant directory was connected, no Cloudflare/Neon/R2/Render configuration change, `render.yaml`
+and `vercel.json` untouched, and no customer credential, secret, token or real address exists in this repository
+or in any test (the integration suite's `FakeIdentityProvider` mints its own keys and enforces PKCE locally). No
+SAML, no SCIM write-back to the directory, no IdP-initiated sign-in, no password migration. `0038` is additive and
+performs no backfill; no existing endpoint changes behaviour, and the new `/admin/identity` route guard (`admin`)
+is **narrower** than the `/admin` area it sits in (`admin` + `pm`). Pushing the branch produces automated frontend
+**preview** builds; those are previews of a static bundle, not a backend deployment.
