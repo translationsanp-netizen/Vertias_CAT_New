@@ -3504,6 +3504,13 @@ export const api = {
       }
     ),
 
+  /** Redeem the one-shot handoff a `redirect=1` callback returned. The token arrives in a body, not a URL. */
+  redeemSsoHandoff: (handoff: string) =>
+    requestJson<SsoCallbackResponse>(
+      `/api/v1/auth/sso/handoff/${encodeURIComponent(handoff)}`,
+      { method: "POST", skipAuthExpiredEvent: true }
+    ),
+
   completeSso: (params: { providerKey: string; code?: string; state?: string; error?: string }) => {
     const qs = new URLSearchParams();
     if (params.code) qs.set("code", params.code);

@@ -711,3 +711,152 @@ def test_b64url_decode_refuses_non_canonical_input():
         with pytest.raises(OidcError):
             b64url_decode(bad)
     assert b64url_decode(b64url_encode(b"\x00\xff")) == b"\x00\xff"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# ORIGIN COMPARISON MUST INCLUDE THE PORT
+#
+# A hostname comparison is not an origin comparison. `https://idp.example.com` and
+# `https://idp.example.com:8443` share a host and nothing else: different listener, different TLS
+# certificate, frequently a different application. Accepting the second for the first would send a client
+# secret and an authorization code to something the operator never configured.
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+class TestOriginComparisonIncludesPort:
+    """The origin helpers and the two call sites that depend on them."""
+
+    def test_the_scheme_default_port_is_made_explicit(self) -> None:
+        from app.identity.oidc import effective_port
+        from urllib.parse import urlsplit
+
+        assert effective_port(urlsplit("https://idp.example.com")) == 443
+        assert effective_port(urlsplit("https://idp.example.com:443")) == 443
+        assert effective_port(urlsplit("https://idp.example.com:8443")) == 8443
+        assert effective_port(urlsplit("http://idp.example.com")) == 80
+
+    def test_a_scheme_default_port_is_the_same_origin(self) -> None:
+        from app.identity.oidc import same_origin
+
+        assert same_origin("https://idp.example.com/a", "https://idp.example.com:443/b")
+        assert same_origin("https://idp.example.com:443/a", "https://idp.example.com/b")
+        # Case in the host is not significant; a path never contributes to an origin.
+        assert same_origin("https://IDP.Example.com/x", "https://idp.example.com/y")
+
+    def test_a_different_port_is_a_different_origin(self) -> None:
+        from app.identity.oidc import same_origin
+
+        assert not same_origin("https://idp.example.com", "https://idp.example.com:8443")
+        assert not same_origin("https://idp.example.com:8443", "https://idp.example.com")
+        assert not same_origin("https://idp.example.com:443", "https://idp.example.com:8444")
+
+    def test_a_different_scheme_is_a_different_origin(self) -> None:
+        from app.identity.oidc import same_origin
+
+        assert not same_origin("https://idp.example.com", "http://idp.example.com")
+        # A scheme-only downgrade at the same host and port must not pass either.
+        assert not same_origin("https://idp.example.com:8443", "http://idp.example.com:8443")
+
+    def test_discovery_rejects_an_endpoint_on_a_different_port(self) -> None:
+        """The regression the review asked for: the same host at another port is refused."""
+        from app.identity.oidc import OidcError, parse_discovery_document
+
+        document = {
+            "issuer": "https://idp.example.com",
+            "authorization_endpoint": "https://idp.example.com/authorize",
+            "token_endpoint": "https://idp.example.com:8443/token",
+            "jwks_uri": "https://idp.example.com/jwks",
+            "response_types_supported": ["code"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+            "code_challenge_methods_supported": ["S256"],
+        }
+        with pytest.raises(OidcError) as excinfo:
+            parse_discovery_document(document, expected_issuer="https://idp.example.com")
+        assert excinfo.value.reason == "metadata_invalid"
+        assert "token_endpoint" in excinfo.value.message
+        assert "different origin" in excinfo.value.message
+
+    def test_discovery_accepts_the_configured_origin_with_an_explicit_default_port(self) -> None:
+        """`…:443` is the same origin, so a provider that spells it out is not refused."""
+        from app.identity.oidc import parse_discovery_document
+
+        document = {
+            "issuer": "https://idp.example.com",
+            "authorization_endpoint": "https://idp.example.com:443/authorize",
+            "token_endpoint": "https://idp.example.com:443/token",
+            "jwks_uri": "https://idp.example.com:443/jwks",
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+            "code_challenge_methods_supported": ["S256"],
+        }
+        metadata = parse_discovery_document(document, expected_issuer="https://idp.example.com")
+        assert metadata.token_endpoint == "https://idp.example.com:443/token"
+
+    def test_discovery_rejects_an_endpoint_on_a_different_scheme(self) -> None:
+        from app.identity.oidc import OidcError, parse_discovery_document
+
+        document = {
+            "issuer": "https://idp.example.com",
+            "authorization_endpoint": "https://idp.example.com/authorize",
+            "token_endpoint": "http://idp.example.com/token",
+            "jwks_uri": "https://idp.example.com/jwks",
+            "response_types_supported": ["code"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+            "code_challenge_methods_supported": ["S256"],
+        }
+        with pytest.raises(OidcError):
+            parse_discovery_document(document, expected_issuer="https://idp.example.com")
+
+    def test_the_transport_refuses_a_different_port_at_the_same_host(self) -> None:
+        """Even a document that somehow reached the transport cannot redirect it to another port."""
+        from app.identity.oidc import OidcError
+        from app.identity.transport import ProviderTransport
+
+        sent: list[tuple[str, str]] = []
+
+        def sender(method, url, data, headers, timeouts):  # noqa: ANN001, ARG001
+            sent.append((method, url))
+            return 200, b"{}"
+
+        transport = ProviderTransport(issuer="https://idp.example.com", sender=sender)
+        with pytest.raises(OidcError) as excinfo:
+            transport.get("https://idp.example.com:8443/jwks", max_bytes=1024)
+        assert "origin" in excinfo.value.message
+        # Nothing left the process.
+        assert sent == []
+
+    def test_the_transport_accepts_the_configured_origin(self) -> None:
+        from app.identity.transport import ProviderTransport
+
+        sent: list[tuple[str, str]] = []
+
+        def sender(method, url, data, headers, timeouts):  # noqa: ANN001, ARG001
+            sent.append((method, url))
+            return 200, b'{"keys": []}'
+
+        transport = ProviderTransport(issuer="https://idp.example.com", sender=sender)
+        # Both the bare and the explicit-default-port spellings of the configured origin are the same origin.
+        assert transport.get("https://idp.example.com/jwks", max_bytes=1024) == b'{"keys": []}'
+        assert transport.get("https://idp.example.com:443/jwks", max_bytes=1024) == b'{"keys": []}'
+        assert sent == [
+            ("GET", "https://idp.example.com/jwks"),
+            ("GET", "https://idp.example.com:443/jwks"),
+        ]
+
+    def test_the_transport_binds_to_its_issuers_port(self) -> None:
+        """A provider configured on a non-default port keeps that port and refuses the default one."""
+        from app.identity.oidc import OidcError
+        from app.identity.transport import ProviderTransport
+
+        transport = ProviderTransport(issuer="https://idp.example.com:8443", sender=lambda *a: (200, b"{}"))
+        with pytest.raises(OidcError):
+            transport.get("https://idp.example.com/jwks", max_bytes=1024)
+
+    def test_a_downgrade_to_http_is_refused_by_the_transport(self) -> None:
+        from app.identity.oidc import OidcError
+        from app.identity.transport import ProviderTransport
+
+        transport = ProviderTransport(issuer="https://idp.example.com", sender=lambda *a: (200, b"{}"))
+        with pytest.raises(OidcError):
+            transport.get("http://idp.example.com/jwks", max_bytes=1024)

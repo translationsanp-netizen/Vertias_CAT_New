@@ -106,6 +106,9 @@ DEFAULT_REQUIRED = (
     "test_pg16_one_issuer_per_tenant_and_one_active_provider_key",
     "test_pg16_external_ids_are_unique_per_tenant_and_per_user",
     "test_pg16_concurrent_callbacks_consume_an_authorization_state_exactly_once",
+    # Review round 1: the authorization state is bound to the browser that started it, and the binding is
+    # enforced by the consuming query — a wrong or missing binding is refused *without* consuming the state.
+    "test_pg16_a_authorization_state_is_bound_to_one_browser",
     "test_pg16_concurrent_scim_creates_are_idempotent_by_external_id",
     # A role mapping and the provider/token state machines are closed vocabularies, and both are wider than
     # SQLite would ever complain about — the 20-character token prefix only overflowed on PostgreSQL.

@@ -78,6 +78,8 @@ class SsoStartResult:
     expires_at: datetime
     provider_display_name: str
     organisation_slug: str
+    #: Set as a short-lived HttpOnly cookie on the initiating browser and **never** placed in a response body.
+    browser_binding: str = ""
 
 
 @dataclass(frozen=True)
@@ -227,6 +229,7 @@ def begin_sso(
         expires_at=start.expires_at,
         provider_display_name=start.provider_display_name,
         organisation_slug=organisation_slug,
+        browser_binding=start.browser_binding,
     )
 
 
@@ -266,6 +269,7 @@ def complete_sso(
     raw_code: str | None,
     raw_error: str | None,
     client_meta: ClientRequestMetadata | None,
+    browser_binding: str | None = None,
     transport: ProviderTransport | None = None,
     transport_factory: Callable[[str], ProviderTransport] | None = None,
     jwks_cache: JwksCache | None = None,
@@ -315,7 +319,14 @@ def complete_sso(
 
     # ── 2 & 3. Consume state, exactly once, for this provider ───────────────
     try:
-        state_row = consume_authorization_state(session, raw_state=raw_state or "", now=moment)
+        state_row = consume_authorization_state(
+            session,
+            raw_state=raw_state or "",
+            # The cookie the initiating browser was given. A callback without it — or with somebody else's — is
+            # refused before the state is consumed, so the legitimate browser can still complete its own flow.
+            browser_binding=browser_binding,
+            now=moment,
+        )
     except FederationRefused as exc:
         refuse(exc.reason, "This sign-in attempt is no longer valid. Please start again.")
         raise AssertionError("unreachable")  # `refuse` always raises; keeps type checkers honest

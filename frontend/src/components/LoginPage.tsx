@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowLeft,
@@ -19,6 +19,7 @@ import {
 } from "../auth/AuthContext";
 import { SessionLoadingScreen } from "../auth/RequireAuth";
 import { useRouter } from "../router";
+import type { SsoAvailabilityDto } from "../types/cat";
 import { ApiClientError } from "../types/cat";
 import type { MfaEnrollmentStartResponse } from "../types/cat";
 import {
@@ -42,7 +43,78 @@ export const LoginPage: React.FC = () => {
     cancelPendingMfaChallenge,
     refreshIdentity,
     signOut,
+    beginSsoSignIn,
+    redeemSsoHandoff,
+    ssoError,
+    clearSsoError,
   } = useAuth();
+  const { searchParams } = useRouter();
+
+  /* ── Federated sign-in (Phase 24) ─────────────────────────────────────────
+     Two halves, and the split matters:
+
+     `sso_handoff` in the query is what the callback redirect carries after a **successful** authorization. It is
+     redeemed once, here, for the ordinary login payload — which is why no session token is ever in a URL.
+
+     `sso_error` is what it carries after a refusal. The platform does not disclose the reason (it is on the
+     security ledger); this maps the code to words a person can act on. */
+  const ssoHandoff = searchParams.get("sso_handoff");
+  const ssoErrorCode = searchParams.get("sso_error");
+  const returnPathFromCallback = searchParams.get("return_path");
+
+  const [organisationSlug, setOrganisationSlug] = useState("");
+  const [ssoAvailability, setSsoAvailability] = useState<SsoAvailabilityDto | null>(null);
+  const [ssoBusy, setSsoBusy] = useState(false);
+  const [handoffBusy, setHandoffBusy] = useState(Boolean(ssoHandoff));
+  const redeemedRef = useRef<string | null>(null);
+
+  // The handoff is single-use, so a second attempt in the same mount must not burn it. React 18's strict mode
+  // double-invokes effects in development; the ref makes that harmless.
+  useEffect(() => {
+    if (!ssoHandoff) return;
+    if (redeemedRef.current === ssoHandoff) return;
+    redeemedRef.current = ssoHandoff;
+    setHandoffBusy(true);
+    void redeemSsoHandoff(ssoHandoff).finally(() => setHandoffBusy(false));
+  }, [ssoHandoff, redeemSsoHandoff]);
+
+  useEffect(() => {
+    if (!ssoErrorCode) return;
+    clearSsoError();
+  }, [ssoErrorCode, clearSsoError]);
+
+  const handleSsoStart = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const slug = organisationSlug.trim().toLowerCase();
+    if (!slug) {
+      setErrorMessage("Enter your organisation's workspace slug to use single sign-on.");
+      return;
+    }
+    setSsoBusy(true);
+    setErrorMessage(null);
+    try {
+      await beginSsoSignIn(slug, returnPathFromCallback);
+    } finally {
+      setSsoBusy(false);
+    }
+  };
+
+  // Availability is advisory and discloses almost nothing: whether SSO exists for a slug, and a display name.
+  useEffect(() => {
+    const slug = organisationSlug.trim().toLowerCase();
+    if (!slug) {
+      setSsoAvailability(null);
+      return;
+    }
+    const timer = window.setTimeout(async () => {
+      try {
+        setSsoAvailability(await api.getSsoAvailability(slug));
+      } catch {
+        setSsoAvailability(null);
+      }
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [organisationSlug]);
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -604,6 +676,89 @@ export const LoginPage: React.FC = () => {
                 >
                   <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
                   <span>{errorMessage}</span>
+                </div>
+              )}
+
+              {/* ── Federated sign-in ─────────────────────────────────────────────
+                  Shown above the password form because for an SSO-enforced tenant it is the *only* way in, and
+                  an administrator who has to scroll past a password box to find it will conclude it is missing.
+                  The password form stays visible: `admin` and `platform_admin` are break-glass by design, and a
+                  tenant must be repairable while its identity provider is down. */}
+              <form onSubmit={handleSsoStart} noValidate data-testid="sso-form">
+                <div className="login-field-group">
+                  <label className="field-label" htmlFor="login-organisation">
+                    Organisation workspace slug
+                  </label>
+                  <div className="password-field-wrapper">
+                    <input
+                      id="login-organisation"
+                      name="organisation"
+                      className="login-input"
+                      placeholder="your-organisation"
+                      autoComplete="organization"
+                      value={organisationSlug}
+                      onChange={(e) => {
+                        setOrganisationSlug(e.target.value);
+                        if (errorMessage) setErrorMessage(null);
+                      }}
+                      disabled={ssoBusy || handoffBusy}
+                      data-testid="sso-organisation-input"
+                    />
+                  </div>
+                  {ssoAvailability?.available && (
+                    <div className="kpi-meta" data-testid="sso-availability">
+                      {ssoAvailability.display_name
+                        ? `Continue with ${ssoAvailability.display_name}`
+                        : "This workspace uses single sign-on. Enter the workspace slug to continue."}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="submit"
+                  className="login-submit-btn"
+                  data-testid="sso-submit-btn"
+                  disabled={ssoBusy || handoffBusy || !organisationSlug.trim()}
+                  aria-busy={ssoBusy}
+                >
+                  {ssoBusy ? (
+                    <>
+                      <span className="auth-spinner light" aria-hidden="true" />
+                      <span>Redirecting…</span>
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck size={15} />
+                      <span>Sign in with your organisation</span>
+                    </>
+                  )}
+                </button>
+                <p className="kpi-meta" data-testid="sso-breakglass-note">
+                  Administrators can always still sign in with a password while single sign-on is unavailable.
+                </p>
+              </form>
+
+              <div className="login-divider" role="separator" aria-label="or">
+                <span>or sign in with a password</span>
+              </div>
+
+              {handoffBusy && (
+                <div className="banner banner-info" role="status" data-testid="sso-completing">
+                  <span className="auth-spinner" aria-hidden="true" />
+                  <span>Completing single sign-on…</span>
+                </div>
+              )}
+
+              {(ssoError || ssoErrorCode) && (
+                <div
+                  className="banner banner-error"
+                  role="alert"
+                  data-testid="sso-error-banner"
+                >
+                  <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>
+                    {ssoError ||
+                      "Single sign-on did not complete. Please try again, or sign in with your password."}
+                  </span>
                 </div>
               )}
 

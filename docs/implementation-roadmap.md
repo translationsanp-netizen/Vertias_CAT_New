@@ -1388,8 +1388,9 @@ table, endpoint or migration.
 ### Post-v1 Phase 23 — Scheduled Reporting, Subscription Governance & Automated Distribution (IMPLEMENTED, migration `0037_report_subscriptions`)
 
 **Status.** Implemented on branch `arena/16d4e8f4-vertias-cat-new`, branched from `main` @
-`58b220118fe4a2c0fa5a77d893101313f55da614` (Phase 22 merged, PR #62). Pull request open and **unmerged** for
-independent review. Full architecture decision record: `docs/phase23-scheduled-reporting.md`.
+`58b220118fe4a2c0fa5a77d893101313f55da614` (Phase 22 merged, PR #62). **Merged to `main`** as PR #63, merge commit
+`ebb8cb5fdd0081678f5fc6ca84f8e8943e9d06e4` — which is the base Phase 24 branches from. Full architecture
+decision record: `docs/phase23-scheduled-reporting.md`.
 
 **The central decision: a subscription is policy, not storage.** Phase 22 made a report an *issued* object — a
 frozen `report_snapshots` row whose hash is re-derived on read. Phase 23 adds the standing instruction that
@@ -1570,18 +1571,44 @@ server; and `ck_identity_provider_disabled_at` was an *implication*, permitting 
 carried a `disabled_at`. The first is now `VARCHAR(32)`, the second a biconditional between status and timestamp.
 These two are the argument for the PG16 suite existing rather than trusting SQLite.
 
-**Verification.** Phase 24 suites: `test_phase24_oidc_protocol.py` **88**, `test_phase24_account_linking.py`
-**53**, `test_phase24_scim.py` **85**, `tests/integration/test_phase24_sso_scim.py` **67**, and the new
-`tests/postgres/test_postgresql16_identity_federation.py` **12 passed** on live PostgreSQL 16 (additive
-migration and fail-closed downgrade; per-tenant uniqueness of subject, issuer, active key and external id;
+**Review round 1 — three findings, all closed.** An independent review of the first head raised three issues
+plus two documentation inconsistencies, and all five are fixed rather than argued with:
+
+1. **SSO was not connected to the sign-in experience.** The backend existed; the journey did not. The login page
+   now carries a workspace-slug field and an SSO button that navigates to the provider; `/login` redeems a
+   **one-shot handoff** (single-use, 60 seconds, hash-only, organisation-scoped) so the session token is
+   delivered in a response body and **never in a redirect URL**; an MFA challenge raised by a federated sign-in
+   is routed into the existing second-factor form; and `sso_error` is mapped to words. Ten frontend tests drive
+   the journey, including the "already used" and refusal-code paths.
+2. **The authorization state was not bound to the initiating browser.** A one-time `state` proves an
+   authorization was *issued*, not that *this* browser asked for it — so login CSRF and cross-browser session
+   confusion were both possible. `start` now mints a browser transaction secret, stores only its SHA-256 on the
+   state row (`browser_binding_hash`), and sets it as an `HttpOnly`, `Secure`, `SameSite=Lax` cookie scoped to
+   `/api/v1/auth/sso` for 300 seconds. The callback must present it, and the check runs **before** consumption so
+   an attacker's attempt cannot burn the legitimate browser's state. Tests prove a second browser is refused
+   while the first still completes, and that the reason is recorded distinctly (`browser_binding_missing` versus
+   `browser_binding_mismatch`).
+3. **The origin check ignored ports.** `https://idp.example.com` accepted `https://idp.example.com:8443` — the
+   same host and a different listener. `oidc.full_origin()` now compares scheme, hostname and effective port (443
+   made explicit for https), and both the discovery validator and the transport use it. Regressions cover a
+   different port, a different scheme, the explicit default port, and a transport bound to a non-default port.
+4. The migration docstring said "four tables" while the upgrade creates seven; corrected, and the three SCIM
+   tables it omitted are now described.
+5. The Phase 23 entry above said "unmerged"; PR #63 merged as `ebb8cb5`, this branch's base.
+
+**Verification.** Phase 24 suites: `test_phase24_oidc_protocol.py` **99**, `test_phase24_account_linking.py`
+**53**, `test_phase24_scim.py` **85**, `tests/integration/test_phase24_sso_scim.py` **78**, and the new
+`tests/postgres/test_postgresql16_identity_federation.py` **13 passed** on live PostgreSQL 16 (additive
+migration and fail-closed downgrade; per-tenant uniqueness of subject, issuer, active key and external id; the
+authorization state bound to one browser and refused — without being consumed — for a wrong or missing binding;
 **two concurrent callbacks consume one state exactly once** — one `consumed`, one `state_replayed`; four
 concurrent SCIM creates of one `externalId` yield one user and one external id; the closed role vocabulary
 refuses `platform_admin`, `client`, `''` and `ADMIN` but stores `admin`/`pm`/`reviewer`/`translator`/`NULL`;
 structural tenant scoping; unlink revoking sessions; AAD-bound secret; and a `token_hash` of 64 hex characters
 with the raw token in no column). `verify_migrations.sh` PASSED forward → rollback → re-upgrade at head
-`0038_identity_federation` (95 tables excluding `alembic_version`), and all twelve new tests are registered in
-`scripts/verify_pg16_migrations.py`. Frontend: `tsc` clean, **224 passed / 3 skipped** across 25 files including
-20 new federation-console tests, `vite build` ✓.
+`0038_identity_federation` (95 tables excluding `alembic_version`), and all thirteen new tests are registered in
+`scripts/verify_pg16_migrations.py`. Frontend: `tsc` clean, **234 passed / 3 skipped** across 26 files including
+20 federation-console tests and 10 SSO-journey tests, `vite build` ✓.
 
 **Non-goals honoured.** No deployment of any kind: no staging or production backend deploy, **no identity provider
 was contacted**, no tenant directory was connected, no Cloudflare/Neon/R2/Render configuration change, `render.yaml`

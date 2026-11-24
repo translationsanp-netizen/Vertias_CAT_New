@@ -4449,6 +4449,11 @@ class IdentityAuthState(Base):
     Rows are short-lived (`expires_at`, minutes) and pruned by the service; nothing here is evidence, so a
     delete is the correct lifecycle. It is a table rather than a signed cookie because a replay must be
     detectable server-side even when the attacker holds a copy of the cookie.
+
+    `browser_binding_hash` binds the row to the browser that started the authorization. `state` is returned
+    through the identity provider's redirect and therefore travels through a third party; the binding secret
+    never does — it stays in this browser as an HttpOnly cookie. A callback must present both, which is what
+    turns "this state was issued once" into "this state was issued to *this* browser".
     """
 
     __tablename__ = "identity_auth_states"
@@ -4465,6 +4470,11 @@ class IdentityAuthState(Base):
         String(36), ForeignKey("identity_providers.id", ondelete="CASCADE"), nullable=False
     )
     state_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    #: SHA-256 of the browser transaction secret. The raw value exists only in a short-lived HttpOnly cookie,
+    #: so a `state` captured from one browser cannot be completed in another: the callback must present a
+    #: cookie whose hash matches *this* row. One-time use alone proves the state was issued once; this proves
+    #: it was issued *to this browser*.
+    browser_binding_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     nonce: Mapped[str] = mapped_column(String(128), nullable=False)
     code_verifier: Mapped[str] = mapped_column(String(128), nullable=False)
     redirect_uri: Mapped[str] = mapped_column(String(512), nullable=False)

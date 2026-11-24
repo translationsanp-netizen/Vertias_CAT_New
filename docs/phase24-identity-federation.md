@@ -116,7 +116,34 @@ At rest the secret is AES-256-GCM with associated data binding it to
 absence of the plaintext from the stored bytes. The keyring is the existing MFA keyring
 (`resolve_mfa_encryption_keyring`), so key rotation is one already-tested operation rather than a second one.
 
-### 2.6 Decision 6 — single-use state is only single-use if consumption commits
+### 2.6 Decision 6 — the authorization is bound to the browser that started it
+
+A one-time `state` proves an authorization was **issued**. It does not prove the browser presenting it is the
+browser that asked for it, because `state` travels through the identity provider and can be captured. Two real
+attacks work against a state-only flow:
+
+* **login CSRF** — an attacker starts a flow with their own account and makes a victim's browser follow the
+  resulting callback. The victim is silently signed in as the attacker, and everything they then do lands in
+  the attacker's account.
+* **session confusion** — an attacker captures a victim's callback URL and completes it in their own browser,
+  obtaining the victim's session.
+
+Both are closed by a **browser transaction secret**: `start` mints 32 random bytes, stores only its SHA-256 on
+the `identity_auth_states` row (`browser_binding_hash`), and sets the raw value as an `HttpOnly`, `Secure`,
+`SameSite=Lax` cookie scoped to `/api/v1/auth/sso`, with a 300-second life — the authorization's own lifetime,
+because a longer cookie would outlive the only thing it can authorise. The secret is deliberately **not** the
+`state`: it never goes to the provider, so it never passes through a third party or a proxy.
+
+The callback must present it. A missing cookie is `browser_binding_missing`; a wrong one is
+`browser_binding_mismatch`; both are recorded on the security ledger (an operator can tell "a link was pasted
+into another browser" from "something is rewriting our cookies") and neither is disclosed to the browser. The
+check runs **before** the row is consumed, so an attacker's attempt does not burn a state the legitimate browser
+is still about to present, and the cookie is deleted on the way out.
+
+`HttpOnly` matters here for a second reason: no JavaScript, including this platform's own bundle, can read the
+value. Only the browser can replay it.
+
+### 2.7 Decision 7 — single-use state is only single-use if consumption commits
 
 `IdentityAuthState` is consumed with `UPDATE … WHERE consumed_at IS NULL` and `rowcount != 1` treated as a
 replay (`state_replayed`). That is correct at the SQL level and insufficient on its own: if the request later
@@ -135,7 +162,7 @@ again, which is one click.
 The PostgreSQL suite races two concurrent callbacks against one state and asserts exactly one `consumed` and
 one `state_replayed`.
 
-### 2.7 Decision 7 — SCIM is a bearer credential with a closed role vocabulary
+### 2.8 Decision 8 — SCIM is a bearer credential with a closed role vocabulary
 
 A provisioning token is `tmucat_scim_` plus 20 characters of entropy, stored **only** as a SHA-256 hash plus a
 display prefix. The raw value is returned exactly once, in the 201 that created it; there is no read-back and
@@ -152,7 +179,7 @@ Tenant scoping is structural: every SCIM query carries `organisation_id` from th
 `ScimExternalId` is unique per tenant and per user, so four concurrent creates of the same `externalId`
 produce one user, one external id and no errors — proven under concurrency on PostgreSQL.
 
-### 2.8 Decision 8 — a diagnosis, not a boolean
+### 2.9 Decision 9 — a diagnosis, not a boolean
 
 `GET /providers/{id}/check` answers one question — *which* precondition is not satisfied — in dependency
 order: client secret decryptable, discovery reachable and issuer-matching, code flow with PKCE S256 and an
@@ -162,7 +189,7 @@ Enabling is gated on a **live** check (`validate_metadata_for_enable`), so a sav
 since broken cannot be switched on. Disabling is never gated: an operator must always be able to turn a
 provider off, including during an incident.
 
-### 2.9 Decision 9 — the protocol is pure, the transport is injected
+### 2.10 Decision 10 — the protocol is pure, the transport is injected
 
 `app/identity/oidc.py` contains no network call, no settings read and no database access: it parses, verifies
 and validates. `app/identity/transport.py` is the seam, and a sender that raises a non-`OidcTransportError`
@@ -175,6 +202,56 @@ adding one for six optional claims was not justified. The verifier checks the al
 (never `alg: none`, never the token's own header as authority), the key against the cached JWKS, and the
 claims (`iss`, `aud`, `exp`, `nbf`, `iat`, `nonce`, `azp` where present) against what this platform asked for.
 
+### 2.11 Decision 11 — "same origin" means scheme, host **and effective port**
+
+Both the discovery validator and the transport refuse an endpoint outside the provider's origin, because the
+alternative is sending a client secret and an authorization code wherever a document points. The first
+implementation compared **hostnames**, which is not an origin comparison: an issuer of `https://idp.example.com`
+would authorise `https://idp.example.com:8443` — a different listener, usually a different certificate, and
+frequently a different application. It also silently treated `https://host` and `https://host:443` as different,
+so the check was both too permissive in one direction and too strict in the other.
+
+`oidc.full_origin()` normalises to `(scheme, hostname, effective_port)` with the scheme default made explicit
+(443 for https, 80 for http), and both call sites compare that tuple. The scheme is compared too, so a downgrade
+to `http` at the same host and port is refused. The transport validates the issuer at construction and re-checks
+every URL it is asked to fetch, so even a document that somehow reached it cannot redirect it.
+
+### 2.12 Decision 12 — the callback answers with a navigation, and a navigation carries no token
+
+The callback is reached by a **top-level browser navigation**, so answering it with JSON leaves the user
+looking at a JSON document. The obvious shortcut — redirect with the token in the URL — is rejected for three
+independent reasons: a bearer credential in a query string lands in browser history, in the `Referer` header of
+every subsequent request to a third party, and in any proxy or access log; it moves the token into the
+application layer, which must then be trusted to strip it before rendering; and it makes the redirect, rather
+than the API, the authority on who is signed in.
+
+So `redirect=1` is offered, and it carries **nothing of value**:
+
+* **success** redirects to `/login?sso_handoff=<one-shot>` plus the sanitised `return_path`. The handoff is a
+  32-byte value stored only as a hash in a bounded, process-local map, redeemable **once**, for **60 seconds**,
+  scoped to its organisation. The application redeems it with a same-origin `POST /api/v1/auth/sso/handoff/{t}`
+  and receives the ordinary login payload in a response body (`Cache-Control: no-store`).
+* **an MFA challenge** travels the same way: the handoff carries the challenge, and the application completes it
+  through the existing `POST /api/v1/auth/login/mfa`. A challenge token in a URL would be a second factor's
+  ticket in browser history.
+* **every refusal** redirects to `/login?sso_error=sso_failed` — a fixed code, never the internal reason (that
+  is on the ledger) and never provider-controlled text.
+
+A handoff is **not** an authorization. By the time one is minted the state has been consumed and browser-checked,
+the code exchanged, the `id_token` verified and the MFA gate evaluated — a handoff only *collects* a result that
+has already been decided.
+
+**Deployment note, stated plainly.** The handoff store is process-local: in a multi-worker deployment the
+redemption must reach the worker that minted the handoff, so `redirect=1` requires sticky routing or a single
+API process. The JSON mode (the default) has no such requirement. That is a deliberate trade — a 60-second
+artefact with no evidentiary value does not justify an eighth table — and it is the reason both modes exist.
+
+The frontend half is real, not implied: the sign-in page carries a workspace-slug field and an SSO button that
+navigates to the provider; `/login` redeems `sso_handoff` once (guarded by a ref, because React 18
+double-invokes effects) and routes the challenge into the ordinary second-factor form; and `sso_error` is mapped
+to words a person can act on. The password form stays visible on the same page, because `admin` and
+`platform_admin` are break-glass and the sentence saying so is part of the form.
+
 ---
 
 ## 3. The schema
@@ -185,7 +262,7 @@ Seven additive tables in `0038_identity_federation`:
 | --- | --- |
 | `identity_providers` | One OIDC provider per `(organisation, issuer)`; `uq_identity_provider_org_issuer` and `uq_identity_provider_org_key`; status/secret/PKCE columns are closed vocabularies or length-checked. |
 | `identity_links` | The `(organisation, issuer, subject) → user` binding, `uq_identity_link_org_issuer_subject`. Revocation is a timestamp plus a reason, never a delete. |
-| `identity_auth_states` | One row per sign-in attempt: state hash, nonce, PKCE verifier, `consumed_at`, expiry. |
+| `identity_auth_states` | One row per sign-in attempt: state hash, **browser-binding hash**, nonce, PKCE verifier, `consumed_at`, expiry. |
 | `scim_provisioning_tokens` | Token hash + display prefix, status, expiry, last use, revocation evidence. |
 | `scim_external_ids` | The directory's id for a user, unique per tenant and per user. |
 | `scim_groups` | A provisioned group and the one role it may grant. |
@@ -216,8 +293,9 @@ Both are worth stating because they are the argument for the PG16 suite existing
 | Route | Purpose |
 | --- | --- |
 | `GET /api/v1/auth/sso/availability?organisation=<slug>` | Whether SSO can be used, disclosing only a display name. |
-| `POST /api/v1/auth/sso/{provider_key}/start` | Begin the authorization; returns the URL and state. |
-| `GET /api/v1/auth/sso/{provider_key}/callback` | Exchange the code; issues a session **or** an MFA challenge, never both. |
+| `POST /api/v1/auth/sso/{provider_key}/start` | Begin the authorization; returns the URL and state, and **sets the browser-binding cookie**. |
+| `GET /api/v1/auth/sso/{provider_key}/callback` | Exchange the code; issues a session **or** an MFA challenge, never both. Requires the binding cookie. |
+| `POST /api/v1/auth/sso/handoff/{token}` | Redeem a one-shot handoff for the already-decided result. Single use, 60 seconds, `no-store`. |
 | `GET/POST /api/v1/identity/providers`, `GET/PUT /{id}` | Provider administration; `PUT` is conditional on `If-Match`. |
 | `POST /api/v1/identity/providers/{id}/status` | Enable (gated on a live check) or disable (never gated). |
 | `POST /api/v1/identity/providers/{id}/check` | The diagnosis. A read that is audited. |
@@ -240,9 +318,10 @@ tenant authenticates is not a project manager's decision.
 | `tests/unit/test_phase24_oidc_protocol.py` | **88 passed** |
 | `tests/unit/test_phase24_account_linking.py` | **53 passed** |
 | `tests/unit/test_phase24_scim.py` | **85 passed** |
-| `tests/integration/test_phase24_sso_scim.py` | **67 passed** |
+| `tests/integration/test_phase24_sso_scim.py` | **78 passed** |
 | `tests/postgres/test_postgresql16_identity_federation.py` | **12 passed** on live PostgreSQL 16 |
 | `frontend` `phase24_identity_federation_ui.test.tsx` | **20 passed** |
+| `frontend` `phase24_sso_login_ui.test.tsx` | **10 passed** |
 
 `scripts/verify_migrations.sh` PASSED forward → rollback → re-upgrade at head `0038_identity_federation` (95
 tables excluding `alembic_version`). `scripts/verify_pg16_migrations.py` has all twelve Phase 24 tests
@@ -261,6 +340,26 @@ These are listed because each is a class of bug, not an incident:
 4. **A network error was classified as an internal error.** The injected transport's generic exception was
    not an `OidcTransportError`, so `/check` reported "unreachable" as an unknown failure. Fixed by
    normalisation in the transport seam.
+
+### Review round 1 — three findings, all closed
+
+An independent review of the first head raised three issues and two documentation inconsistencies. Each is
+recorded here with what changed, because a review finding is evidence about where the design was thin:
+
+1. **SSO was not connected to the login experience.** The backend existed; the console did not. Closed by
+   Decision 12 — a sign-in-page SSO option, callback handling in `AuthContext`, the one-shot handoff, and an MFA
+   challenge routed into the existing second-factor form — plus ten frontend tests that drive the journey.
+2. **The authorization was not bound to the initiating browser.** Closed by Decision 6:
+   `browser_binding_hash` on the state row, an `HttpOnly`/`Secure`/`SameSite=Lax` cookie, the check ordered
+   *before* consumption, and tests proving a callback from a second browser is refused while the legitimate
+   browser can still complete the flow.
+3. **The origin check ignored ports.** Closed by Decision 11: `full_origin()` compares scheme, host and effective
+   port, in both the validator and the transport, with regressions for a different port, a different scheme, the
+   explicit default port, and a transport bound to a non-default port.
+4. **The migration docstring said "four tables"** while the upgrade creates seven. Corrected, and the three SCIM
+   tables it omitted are now described.
+5. **The Phase 23 roadmap entry still said "unmerged".** PR #63 merged as `ebb8cb5`, which is this branch's base;
+   the historical status now says so.
 
 ### What the PostgreSQL suite proves that SQLite cannot
 
@@ -293,6 +392,10 @@ These are listed because each is a class of bug, not an incident:
   state and nonce checks meaningful.
 * **No password migration or "link on first password login".** An existing local account is linked by policy
   (`existing_only` / `verified_email`) or not at all.
+* **No multi-process handoff store.** The `redirect=1` browser journey keeps its 60-second handoff in
+  process-local memory (see Decision 12), so it needs sticky routing or a single API process. The JSON mode does
+  not. Making the handoff shared is a deployment change, not a schema one, and it is deliberately not done
+  speculatively.
 
 ---
 

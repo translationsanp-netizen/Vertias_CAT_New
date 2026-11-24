@@ -44,7 +44,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
@@ -199,6 +199,44 @@ def normalize_issuer(raw: str) -> str:
     return candidate
 
 
+def effective_port(parts: SplitResult) -> int | None:
+    """The port a URL actually connects to, with the scheme default made explicit.
+
+    ``https://a.example.com`` and ``https://a.example.com:443`` are the *same* origin; ``…:8443`` is not. A
+    comparison that reads only ``.port`` therefore treats "no port" (``None``) as different from ``443`` and
+    — worse for a security check — lets ``hostname`` equality pass while the port differs entirely. Both
+    mistakes are made impossible by normalising here.
+    """
+    if parts.port is not None:
+        return parts.port
+    if parts.scheme == "https":
+        return 443
+    if parts.scheme == "http":
+        return 80
+    return None
+
+
+def full_origin(url: str) -> tuple[str, str, int | None]:
+    """The normalised ``(scheme, hostname, effective_port)`` of an absolute URL.
+
+    Tuple order is scheme/host/port deliberately: comparing tuples compares scheme first, so an ``http`` URL is
+    never accepted merely because its host matches.
+    """
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    scheme = (parts.scheme or "").lower()
+    return scheme, host, effective_port(parts)
+
+
+def same_origin(left: str, right: str) -> bool:
+    """Whether two absolute URLs share an origin — scheme **and** host **and** effective port."""
+    left_origin = full_origin(left)
+    right_origin = full_origin(right)
+    if not left_origin[1] or not right_origin[1]:
+        return False
+    return left_origin == right_origin
+
+
 def _require_https_url(value: Any, field_name: str, issuer: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise OidcError("metadata_invalid", f"Discovery field '{field_name}' is missing.")
@@ -210,14 +248,15 @@ def _require_https_url(value: Any, field_name: str, issuer: str) -> str:
         raise OidcError("metadata_invalid", f"Discovery field '{field_name}' contains whitespace.")
     if parts.username or parts.password or parts.fragment:
         raise OidcError("metadata_invalid", f"Discovery field '{field_name}' carries userinfo or a fragment.")
-    # Every endpoint must live under the issuer's own origin. A provider that advertises a token endpoint on
-    # an unrelated host is either misconfigured or being impersonated, and either way we will not send it a
-    # client secret and an authorization code.
-    issuer_parts = urlsplit(issuer)
-    if parts.hostname != issuer_parts.hostname:
+    # Every endpoint must live under the issuer's own **origin** — scheme, host and effective port. A provider
+    # that advertises a token endpoint on an unrelated host, or on the same host at a different port, is either
+    # misconfigured or being impersonated; either way we will not send it a client secret and an authorization
+    # code. Comparing only the hostname would accept `https://idp.example.com:8443` for an issuer of
+    # `https://idp.example.com`, which is a different origin and a different listener.
+    if not same_origin(candidate, issuer):
         raise OidcError(
             "metadata_invalid",
-            f"Discovery field '{field_name}' is on a different host than the issuer.",
+            f"Discovery field '{field_name}' is on a different origin than the issuer.",
         )
     return candidate
 

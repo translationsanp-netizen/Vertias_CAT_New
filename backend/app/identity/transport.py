@@ -27,7 +27,7 @@ import json
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from app.identity.oidc import MAX_DISCOVERY_BYTES, MAX_JWKS_BYTES, OidcError
+from app.identity.oidc import MAX_DISCOVERY_BYTES, MAX_JWKS_BYTES, OidcError, full_origin
 
 
 class OidcTransportError(Exception):
@@ -51,11 +51,11 @@ DEFAULT_READ_TIMEOUT_SECONDS = 10.0
 MAX_REDIRECTS = 2
 
 
-def _host_of(url: str) -> str:
+def _require_https(url: str) -> None:
+    """Refuse anything that is not an absolute ``https`` URL before its origin is even considered."""
     parts = urlsplit(url)
     if parts.scheme != "https" or not parts.hostname:
         raise OidcError("metadata_invalid", "Identity-provider URLs must be absolute https URLs.")
-    return parts.hostname.lower()
 
 
 @dataclass
@@ -74,14 +74,19 @@ class ProviderTransport:
     read_timeout: float = DEFAULT_READ_TIMEOUT_SECONDS
 
     def __post_init__(self) -> None:
-        self._origin_host = _host_of(self.issuer)
+        _require_https(self.issuer)
+        #: The provider's origin as ``(scheme, host, effective_port)``. Comparing a *host* is not enough: an
+        #: issuer of ``https://idp.example.com`` must not authorise a call to ``https://idp.example.com:8443``,
+        #: which is a different origin on a different listener.
+        self._origin = full_origin(self.issuer)
 
     def _assert_same_origin(self, url: str) -> None:
-        if _host_of(url) != self._origin_host:
+        _require_https(url)
+        if full_origin(url) != self._origin:
             # Not a protocol error the provider can fix: this means a document told us to talk somewhere else.
             raise OidcError(
                 "metadata_invalid",
-                "Refusing to contact a host other than the configured provider's origin.",
+                "Refusing to contact an origin other than the configured provider's origin.",
             )
 
     def _send(

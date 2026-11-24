@@ -743,13 +743,19 @@ def set_provider_status(
 
 @dataclass(frozen=True)
 class AuthorizationStart:
-    """Everything a caller needs to redirect a browser to the identity provider."""
+    """Everything a caller needs to redirect a browser to the identity provider.
+
+    ``browser_binding`` is the one field that must **not** reach the provider or any response body: it is set
+    as an HttpOnly cookie on the initiating browser and presented again at the callback, where its hash is
+    compared with the value stored on the state row.
+    """
 
     authorization_url: str
     state: str
     expires_at: datetime
     provider_display_name: str
     organisation_slug: str
+    browser_binding: str = ""
 
 
 def build_redirect_uri(settings: Settings, *, provider_key: str) -> str:
@@ -820,6 +826,11 @@ def start_authorization(
     state = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(32)
     verifier = generate_pkce_verifier()
+    # The browser transaction secret. It is deliberately *not* the `state`: `state` is handed to the identity
+    # provider and comes back through a redirect, so it is visible to the provider and to any proxy in between.
+    # This value never leaves the browser↔platform channel, which is what makes it able to prove *which*
+    # browser started the flow.
+    browser_binding = secrets.token_urlsafe(32)
     redirect_uri = build_redirect_uri(settings, provider_key=provider.provider_key)
     expires_at = moment + timedelta(seconds=AUTHORIZATION_TTL_SECONDS)
 
@@ -827,6 +838,7 @@ def start_authorization(
         organisation_id=provider.organisation_id,
         provider_id=provider.id,
         state_hash=hashlib.sha256(state.encode("utf-8")).hexdigest(),
+        browser_binding_hash=_binding_hash(browser_binding),
         nonce=nonce[:128],
         code_verifier=verifier,
         redirect_uri=redirect_uri[:512],
@@ -868,6 +880,7 @@ def start_authorization(
         expires_at=expires_at,
         provider_display_name=provider.display_name or provider.provider_key,
         organisation_slug=organisation_slug,
+        browser_binding=browser_binding,
     )
 
 
@@ -882,15 +895,34 @@ def _prune_expired_states(session: Session, *, now: datetime) -> None:
         session.delete(row)
 
 
-def consume_authorization_state(
-    session: Session, *, raw_state: str, now: datetime | None = None
-) -> IdentityAuthState:
-    """Look up and **atomically consume** an authorization state.
+def _binding_hash(raw: str) -> str:
+    """Hash a browser binding secret. Domain-separated from `state`, so one cannot be substituted for the other."""
+    return hashlib.sha256(b"tmu-cat-sso-browser-binding\x00" + raw.encode("utf-8")).hexdigest()
 
-    Replay protection is a conditional `UPDATE ... WHERE consumed_at IS NULL` whose rowcount is the fence: two
-    concurrent callbacks carrying the same state race, and exactly one wins. This is the same discipline the
-    platform's lease acquisition uses, and it is the only correct way to make "single use" true under
-    concurrency rather than merely intended.
+
+def consume_authorization_state(
+    session: Session,
+    *,
+    raw_state: str,
+    browser_binding: str | None = None,
+    now: datetime | None = None,
+) -> IdentityAuthState:
+    """Look up, **browser-check**, and **atomically consume** an authorization state.
+
+    Two independent properties are enforced, and neither substitutes for the other:
+
+    * **the state is bound to the browser that started the flow.** The row stores the hash of a secret that was
+      set as an HttpOnly cookie on that browser and never travelled through the identity provider. A callback
+      that presents a valid `state` without that cookie is refused with ``browser_mismatch``. This is what
+      defeats login CSRF: an attacker who obtains a callback URL (their own authorization, their own account)
+      cannot make a victim's browser complete it, and an attacker who captures a victim's callback cannot
+      complete it in their own browser.
+    * **the state is single-use.** Replay protection is a conditional `UPDATE ... WHERE consumed_at IS NULL`
+      whose rowcount is the fence: two concurrent callbacks carrying the same state race, and exactly one wins.
+      This is the same discipline the platform's lease acquisition uses.
+
+    The browser check happens **before** the row is consumed, so a mismatched callback does not burn a state the
+    legitimate browser may still be about to present.
     """
     moment = ensure_utc(now) or _now()
     if not isinstance(raw_state, str) or not raw_state.strip():
@@ -904,6 +936,22 @@ def consume_authorization_state(
         raise FederationRefused("state_unknown", "The authorization state is not recognised.")
     if ensure_utc(row.expires_at) is None or ensure_utc(row.expires_at) < moment:
         raise FederationRefused("state_expired", "The authorization state has expired.")
+
+    # ── The browser binding, checked before anything is consumed ─────────────
+    presented = (browser_binding or "").strip()
+    if not presented:
+        # A callback with no binding cookie at all is the cross-browser case: the state is real, but it was not
+        # issued to this browser. Recorded separately from a *wrong* cookie so an operator can tell "a link was
+        # pasted into another browser" from "something is rewriting our cookies".
+        raise FederationRefused(
+            "browser_binding_missing",
+            "This sign-in attempt was started in a different browser.",
+        )
+    if not secrets.compare_digest(_binding_hash(presented), row.browser_binding_hash or ""):
+        raise FederationRefused(
+            "browser_binding_mismatch",
+            "This sign-in attempt was started in a different browser.",
+        )
 
     from sqlalchemy import update as _update
 

@@ -9,7 +9,7 @@ Why these tables are genuinely required
 Phase 24 adds *federated identity* and *automated provisioning* to an authentication stack that already has
 users, sessions, MFA, organisation RBAC and two audit ledgers. It deliberately adds **no new notion of an
 identity**: a federated login still ends in an ordinary `user_sessions` row, still passes
-`resolve_actor`, still obeys `ORG_MANAGEMENT_ROLES` and still writes `auth_security_events`. Four things
+`resolve_actor`, still obeys `ORG_MANAGEMENT_ROLES` and still writes `auth_security_events`. Seven things
 genuinely had no home:
 
 1. **A provider configuration** — issuer, client id, client *secret* (encrypted), scopes, claim mappings and
@@ -24,6 +24,12 @@ genuinely had no home:
    detect a replayed callback.
 4. **A SCIM provisioning token** — a bearer credential for an external identity provider. It is stored as a
    **hash only**, exactly like a session token, with rotation and revocation.
+5. **A directory's id for a user** (`scim_external_ids`) — unique per tenant and per user, so a repeated
+   `POST /Users` from a retrying directory is idempotent rather than a duplicate account.
+6. **A provisioned group** (`scim_groups`) — the one role a directory group may grant, if an administrator
+   mapped one. A group grants nothing on its own.
+7. **Group membership** (`scim_group_members`) — unique per `(group, user)`, so a re-pushed membership does
+   not multiply rows or grants.
 
 Why the vocabularies are closed
 -------------------------------
@@ -34,7 +40,8 @@ for both.
 
 Upgrade behavior
 ----------------
-Purely additive. Four tables, no column retyped, no index or row modified, and **no backfill**: a tenant
+Purely additive. **Seven tables**, no existing column retyped or renamed, no existing index or row modified,
+and **no backfill**: a tenant
 nobody configured must not be given an invented provider, and an existing user must not be given an invented
 identity link — "no link" truthfully means "this person signs in locally".
 
@@ -258,6 +265,12 @@ def upgrade() -> None:
         sa.Column("code_verifier", sa.String(128), nullable=False),
         sa.Column("redirect_uri", sa.String(512), nullable=False),
         sa.Column("return_path", sa.String(512), nullable=False, server_default="/"),
+        # SHA-256 of the *browser transaction secret*, which lives only in a short-lived HttpOnly cookie set
+        # when the authorization started. A `state` on its own proves "this state was issued"; it cannot prove
+        # "the browser presenting it is the browser that asked for it". This column is what makes the
+        # authorization bound to one browser, so a callback captured in one browser cannot be completed in
+        # another (login CSRF / session confusion).
+        sa.Column("browser_binding_hash", sa.String(64), nullable=False),
         sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("consumed_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),

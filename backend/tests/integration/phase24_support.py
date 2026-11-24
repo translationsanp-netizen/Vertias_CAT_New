@@ -44,6 +44,8 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from fastapi.testclient import TestClient
+
+from app.api.identity_sso_routes import BROWSER_BINDING_COOKIE
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -414,6 +416,10 @@ def begin_flow(
     }
     assert params["response_type"] == "code"
     assert params["code_challenge_method"] == "S256"
+    # The browser binding is a cookie the `start` response set on this client; a TestClient keeps its cookie jar,
+    # so the ordinary flow carries it automatically — exactly as a real browser would. Tests that need a
+    # *different* browser construct a second client and copy only the callback URL.
+    assert BROWSER_BINDING_COOKIE in client.cookies, "start must set the browser binding cookie"
     code = provider.issue_code(
         state=params["state"],
         nonce=params["nonce"],
@@ -497,7 +503,10 @@ def phase24(tmp_path: Path) -> Iterator[Phase24Env]:
     provider = FakeIdentityProvider()
     # The transport is injected per request by the tests through `app.state`, which keeps the fake provider out
     # of production code entirely: nothing in `app.identity` knows a test double exists.
-    with TestClient(app) as client:
+    # `base_url` must be https for two reasons, both of which are properties worth having in a test rather than
+    # annoyances: the browser-binding cookie is `Secure` (an http origin would make a real browser refuse to
+    # store or send it), and the platform's SSO callback is derived from an https public base URL.
+    with TestClient(app, base_url="https://testserver") as client:
         assert app.state.db_manager is not None
         engine = app.state.db_manager.engine
         session_factory = app.state.db_manager.session_factory

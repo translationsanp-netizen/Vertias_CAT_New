@@ -48,7 +48,11 @@ from app.db.models import (
     UserSession,
     utcnow,
 )
-from app.identity.federation import consume_authorization_state, FederationRefused
+from app.identity.federation import (
+    _binding_hash,
+    consume_authorization_state,
+    FederationRefused,
+)
 from app.identity.secrets import decrypt_client_secret, encrypt_client_secret, generate_scim_token
 from app.security.auth import hash_password, revoke_user_sessions
 from sqlalchemy import create_engine, inspect, select, text
@@ -536,6 +540,8 @@ def test_pg16_concurrent_callbacks_consume_an_authorization_state_exactly_once(
                     organisation_id=ORG_ID,
                     provider_id=provider.id,
                     state_hash=hashlib.sha256(raw_state.encode()).hexdigest(),
+                    # The hash of the secret the initiating browser would present.
+                    browser_binding_hash=_binding_hash("race-binding"),
                     nonce="race-nonce",
                     code_verifier="v" * 43,
                     redirect_uri="https://cat.example.org/cb",
@@ -553,7 +559,11 @@ def test_pg16_concurrent_callbacks_consume_an_authorization_state_exactly_once(
             with Session(engine) as session:
                 barrier.wait(timeout=15)
                 try:
-                    consume_authorization_state(session, raw_state=raw_state)
+                    # Both racers present the correct binding, so the only thing that can separate them is the
+                    # single-use fence — which is exactly what this test is isolating.
+                    consume_authorization_state(
+                        session, raw_state=raw_state, browser_binding="race-binding"
+                    )
                     session.commit()
                     outcomes.append("consumed")
                 except FederationRefused as exc:
@@ -783,6 +793,7 @@ def test_pg16_provider_and_token_vocabularies_are_server_side(
                     organisation_id=ORG_ID,
                     provider_id=provider_id,
                     state_hash=hashlib.sha256(b"short-verifier").hexdigest(),
+                    browser_binding_hash=hashlib.sha256(b"short-binding").hexdigest(),
                     nonce="n",
                     code_verifier="too-short",
                     redirect_uri="https://cat.example.org/cb",
@@ -1045,5 +1056,112 @@ def test_pg16_scim_token_columns_never_hold_the_raw_value(
         assert raw not in joined
         assert token_hash in joined
         assert len(row[0]) == 64
+    finally:
+        engine.dispose()
+
+
+def test_pg16_a_authorization_state_is_bound_to_one_browser(
+    pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The browser binding is enforced by the consuming query, not by a caller remembering to check it.
+
+    Three properties, each of which has to hold against a real server:
+
+    1. a state with the **wrong** binding is refused, and is **not** consumed — the legitimate browser can still
+       complete the flow;
+    2. a state with **no** binding presented is refused, and likewise not consumed;
+    3. the binding hash lives in its own column, is a 64-character digest, and the raw secret appears nowhere.
+    """
+    url = _create_database(pg16_admin_url, "identity_binding")
+    cfg = _alembic_cfg(url, monkeypatch)
+    engine = create_engine(url, future=True)
+    try:
+        command.upgrade(cfg, "head")
+        raw_state = "binding-state-" + uuid.uuid4().hex
+        binding = "the-initiating-browser-secret"
+        with Session(engine) as session:
+            _seed_orgs(session)
+            provider = _provider(session)
+            session.add(
+                IdentityAuthState(
+                    organisation_id=ORG_ID,
+                    provider_id=provider.id,
+                    state_hash=hashlib.sha256(raw_state.encode()).hexdigest(),
+                    browser_binding_hash=_binding_hash(binding),
+                    nonce="binding-nonce",
+                    code_verifier="v" * 43,
+                    redirect_uri="https://cat.example.org/cb",
+                    return_path="/",
+                    expires_at=utcnow() + timedelta(minutes=5),
+                    created_at=utcnow(),
+                )
+            )
+            session.commit()
+
+        # ── 1. A different browser presents a real state and the wrong cookie ──
+        with Session(engine) as session:
+            with pytest.raises(FederationRefused) as excinfo:
+                consume_authorization_state(
+                    session, raw_state=raw_state, browser_binding="somebody-elses-browser"
+                )
+            assert excinfo.value.reason == "browser_binding_mismatch"
+            session.rollback()
+
+        # ── 2. No cookie at all ────────────────────────────────────────────────
+        with Session(engine) as session:
+            with pytest.raises(FederationRefused) as excinfo:
+                consume_authorization_state(session, raw_state=raw_state)
+            assert excinfo.value.reason == "browser_binding_missing"
+            session.rollback()
+
+        # Neither refusal consumed it: the initiating browser can still complete.
+        with Session(engine) as session:
+            row = consume_authorization_state(
+                session, raw_state=raw_state, browser_binding=binding
+            )
+            session.commit()
+            assert row.consumed_at is not None
+
+        # ... and only once.
+        with Session(engine) as session:
+            with pytest.raises(FederationRefused) as excinfo:
+                consume_authorization_state(
+                    session, raw_state=raw_state, browser_binding=binding
+                )
+            assert excinfo.value.reason == "state_replayed"
+
+        # ── 3. The stored value is a digest, and the secret is not in it ────────
+        with Session(engine) as session:
+            row = session.scalar(
+                select(IdentityAuthState).where(
+                    IdentityAuthState.state_hash == hashlib.sha256(raw_state.encode()).hexdigest()
+                )
+            )
+            assert row is not None
+            assert len(row.browser_binding_hash) == 64
+            assert all(ch in "0123456789abcdef" for ch in row.browser_binding_hash)
+            assert binding not in row.browser_binding_hash
+            # The binding is domain-separated from the state: one cannot be substituted for the other.
+            assert row.browser_binding_hash != row.state_hash
+
+        # ── 4. A NULL binding is impossible: the column is NOT NULL in the schema ──
+        with Session(engine) as session:
+            with pytest.raises(IntegrityError):
+                session.add(
+                    IdentityAuthState(
+                        organisation_id=ORG_ID,
+                        provider_id=session.scalar(select(IdentityAuthState.provider_id)),
+                        state_hash=hashlib.sha256(b"no-binding").hexdigest(),
+                        browser_binding_hash=None,  # type: ignore[arg-type]
+                        nonce="n",
+                        code_verifier="v" * 43,
+                        redirect_uri="https://cat.example.org/cb",
+                        return_path="/",
+                        expires_at=utcnow() + timedelta(minutes=5),
+                        created_at=utcnow(),
+                    )
+                )
+                session.commit()
+            session.rollback()
     finally:
         engine.dispose()
