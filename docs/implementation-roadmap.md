@@ -1473,6 +1473,23 @@ snapshot and raises, then proves the next tick produces exactly one snapshot wit
 `content_sha256` and payload, finalised onto the execution; two PG16 tests cover concurrent recovery and
 provenance visible on a fresh connection. All five fail against the pre-fix code.
 
+A third review round found one more P1, and it is the most consequential of the three rounds because the
+symptom was silence. (12) **Recovery could finish a window without distributing it.** `_recover_stale` adopted
+a snapshot and wrote `status='succeeded'`/`delivery_status='pending'`, then cleared the lease — but never
+called `distribute_report`. The normal path distributes in `_execute_one`; recovery did not. A worker killed
+after its snapshot commit therefore left a report that recovery adopted and declared finished while
+subscribers received nothing. Recovery now calls `resume_distribution_for_execution`, which invokes the *same*
+`distribute_report` the normal path uses, so live re-authorisation, refusal accounting and outbox deduplication
+are identical by construction; the execution is finalised from the Phase 19 ledger rather than from a constant.
+A paused or revoked subscription withholds rather than sends (applied on the execution path too, which is where
+a graceful failure retries — the two paths had disagreed). Two recoverers cannot both resume because the
+acquiring `UPDATE` takes a short live lease, so no new status value or migration was needed. The test helper now
+distinguishes a real crash (`BaseException`, leaving the row `running` with a live lease, as `kill -9` does)
+from a graceful failure (`RuntimeError`, retried through `_execute_one`) — an earlier version of the helper
+conflated them and quietly tested the wrong path. Five tests fail against the pre-fix code, including a PG16
+test proving one delivery per eligible recipient/channel on a real server and that a revoked recipient stays
+suppressed.
+
 CI had earlier surfaced three more, each invisible to a narrower local run. (7) A **second** workflow,
 `idml-format-verify.yml`, carries its own `EXPECTED_HEAD` and still named `0036_report_snapshots`; both workflows
 now name the new head. (8) Phase 22's "no second copy of report data" guard asserted on *table names* containing
@@ -1485,10 +1502,10 @@ suite passed or failed depending on the weekday CI ran. It now backdates two wee
 default clears the 1,440-minute offset for an entry at every hour across four consecutive weeks (and fails against
 the old default).
 
-**Verification.** Backend `tests/unit` + `tests/integration`: **1883 passed, 1 skipped** (the skip is the
+**Verification.** Backend `tests/unit` + `tests/integration`: **1888 passed, 1 skipped** (the skip is the
 pre-existing optional real-Argos engine); the whole backend tree as CI runs it (adding `security`, `e2e`,
-`postgres`, `performance`, `fidelity` and `concurrency`): **2709 passed, 1 skipped**. Phase 23 suites: unit 27
-(scheduling) + 73 (policy) + 55 (recipients and delivery state), integration 47, PostgreSQL 16 9. Whole `tests/postgres` directory on live PostgreSQL 16 via
+`postgres`, `performance`, `fidelity` and `concurrency`): **2715 passed, 1 skipped**. Phase 23 suites: unit 27
+(scheduling) + 73 (policy) + 55 (recipients and delivery state), integration 51, PostgreSQL 16 10. Whole `tests/postgres` directory on live PostgreSQL 16 via
 `pgserver`: **76 passed**, and `scripts/verify_pg16_migrations.py` reports `tests=76 failed=0 skipped=0` with every
 registered name present; `verify_migrations.sh` PASSED forward → rollback → re-upgrade at head
 `0037_report_subscriptions` (88 tables excluding `alembic_version`). Frontend: `tsc` clean, **204 passed / 3
