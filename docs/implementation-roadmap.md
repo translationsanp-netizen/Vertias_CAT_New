@@ -1596,9 +1596,40 @@ plus two documentation inconsistencies, and all five are fixed rather than argue
    tables it omitted are now described.
 5. The Phase 23 entry above said "unmerged"; PR #63 merged as `ebb8cb5`, this branch's base.
 
+**Review round 2 — two findings, both closed.** A second review of `a4fab09` raised two issues, and both were
+correct:
+
+1. **The handoff was a bearer credential in a URL.** Round 1 kept the session token out of the redirect but left
+   the one-shot *handoff* in the query string (`/login?sso_handoff=…`) — still written to browser history,
+   `Referer` headers and access logs, and still collectable by anything that can read a URL. The redirect now
+   carries only the marker `sso=complete` plus the sanitised `return_path`; the handoff is an `HttpOnly`,
+   `Secure`, `SameSite=Lax` cookie scoped to `/api/v1/auth/sso` with a 60-second life, redeemed by
+   `POST /api/v1/auth/sso/handoff` — a route with no path parameter, no query and no body (the OpenAPI document
+   for it has neither `parameters` nor `requestBody`, and a test asserts that). Redemption additionally requires
+   the `tmu_sso_binding` cookie from the start of the flow, compared before consumption, so the handoff is not
+   transferable: a copied value is refused in another browser *and the legitimate browser can still complete*.
+   Adversarial tests cover cross-browser redemption (missing and mismatched binding), eight concurrent
+   redemptions (exactly one `200`), replay after success, expiry, and organisation isolation; a refused
+   redemption is committed to the ledger as `identity.sso.handoff_refused` before the error is raised, which is
+   the same defect class round 1 found in the callback.
+2. **One setting cannot describe a two-origin deployment.** `TMU_CAT_PUBLIC_APP_BASE_URL` was being used as the
+   API origin (OIDC callback), the frontend origin (outcome redirect) and the base of email deep links. The
+   approved deployment serves Cloudflare Pages and Render as separate hosts, so those are three different
+   answers. `TMU_CAT_PUBLIC_BACKEND_ORIGIN` and `TMU_CAT_PUBLIC_FRONTEND_ORIGIN` are now separate settings with
+   independent validation — bare `scheme://host[:port]`, https in a hardened environment, and the frontend
+   origin present in `TMU_CAT_CORS_ORIGINS`. `build_redirect_uri` uses the API origin and never falls back to the
+   frontend; outcome redirects use the frontend and never the API. `TMU_CAT_PUBLIC_APP_BASE_URL` remains the
+   single-origin fallback, so existing deployments need no new variable. The split-origin suite runs against
+   `https://cat.pages.dev` and `https://cat-api.onrender.com` and asserts the callback URL, the success redirect,
+   the refusal redirect, the provider-error redirect, the unchanged JSON mode, the credentialed CORS the handoff
+   cookie requires, and six rejected configurations.
+
+Strict same-origin return-path validation is unchanged: `sanitize_return_path` is applied on the way in and again
+on the way out, and it is the only non-marker value a redirect ever carries.
+
 **Verification.** Phase 24 suites: `test_phase24_oidc_protocol.py` **99**, `test_phase24_account_linking.py`
-**53**, `test_phase24_scim.py` **85**, `tests/integration/test_phase24_sso_scim.py` **78**, and the new
-`tests/postgres/test_postgresql16_identity_federation.py` **13 passed** on live PostgreSQL 16 (additive
+**53**, `test_phase24_scim.py` **85**, `tests/integration/test_phase24_sso_scim.py` **104**, and the new
+`tests/postgres/test_postgresql16_identity_federation.py` **14 passed** on live PostgreSQL 16 (additive
 migration and fail-closed downgrade; per-tenant uniqueness of subject, issuer, active key and external id; the
 authorization state bound to one browser and refused — without being consumed — for a wrong or missing binding;
 **two concurrent callbacks consume one state exactly once** — one `consumed`, one `state_replayed`; four
@@ -1606,9 +1637,14 @@ concurrent SCIM creates of one `externalId` yield one user and one external id; 
 refuses `platform_admin`, `client`, `''` and `ADMIN` but stores `admin`/`pm`/`reviewer`/`translator`/`NULL`;
 structural tenant scoping; unlink revoking sessions; AAD-bound secret; and a `token_hash` of 64 hex characters
 with the raw token in no column). `verify_migrations.sh` PASSED forward → rollback → re-upgrade at head
-`0038_identity_federation` (95 tables excluding `alembic_version`), and all thirteen new tests are registered in
+`0038_identity_federation` (95 tables excluding `alembic_version`), and all fourteen new tests are registered in
 `scripts/verify_pg16_migrations.py`. Frontend: `tsc` clean, **234 passed / 3 skipped** across 26 files including
-20 federation-console tests and 10 SSO-journey tests, `vite build` ✓.
+20 federation-console tests and 11 SSO-journey tests, `vite build` ✓.
+
+**Configuration a split deployment must set (documented here, applied nowhere).** `TMU_CAT_PUBLIC_FRONTEND_ORIGIN`
+(the Pages origin), `TMU_CAT_PUBLIC_BACKEND_ORIGIN` (the Render origin), and that frontend origin listed in
+`TMU_CAT_CORS_ORIGINS`. A single-origin deployment keeps `TMU_CAT_PUBLIC_APP_BASE_URL` alone and behaves exactly as
+it did before Phase 24.
 
 **Non-goals honoured.** No deployment of any kind: no staging or production backend deploy, **no identity provider
 was contacted**, no tenant directory was connected, no Cloudflare/Neon/R2/Render configuration change, `render.yaml`

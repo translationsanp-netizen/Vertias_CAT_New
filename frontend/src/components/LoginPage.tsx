@@ -53,30 +53,34 @@ export const LoginPage: React.FC = () => {
   /* ── Federated sign-in (Phase 24) ─────────────────────────────────────────
      Two halves, and the split matters:
 
-     `sso_handoff` in the query is what the callback redirect carries after a **successful** authorization. It is
-     redeemed once, here, for the ordinary login payload — which is why no session token is ever in a URL.
+     `sso=complete` is what the callback redirect carries after a **successful** authorization. It is a marker,
+     not a credential: the one-shot handoff is an `HttpOnly` cookie scoped to the API's SSO routes, which this
+     page cannot read, cannot log and cannot put back into a URL. `POST /api/v1/auth/sso/handoff` redeems it once
+     and answers with the ordinary login payload — which is why neither the handoff nor the session token is ever
+     in a URL.
 
      `sso_error` is what it carries after a refusal. The platform does not disclose the reason (it is on the
      security ledger); this maps the code to words a person can act on. */
-  const ssoHandoff = searchParams.get("sso_handoff");
+  const ssoComplete = searchParams.get("sso") === "complete";
   const ssoErrorCode = searchParams.get("sso_error");
   const returnPathFromCallback = searchParams.get("return_path");
 
   const [organisationSlug, setOrganisationSlug] = useState("");
   const [ssoAvailability, setSsoAvailability] = useState<SsoAvailabilityDto | null>(null);
   const [ssoBusy, setSsoBusy] = useState(false);
-  const [handoffBusy, setHandoffBusy] = useState(Boolean(ssoHandoff));
-  const redeemedRef = useRef<string | null>(null);
-
+  const [handoffBusy, setHandoffBusy] = useState(ssoComplete);
   // The handoff is single-use, so a second attempt in the same mount must not burn it. React 18's strict mode
-  // double-invokes effects in development; the ref makes that harmless.
+  // double-invokes effects in development; the ref makes that harmless. A reload is a genuine second attempt and
+  // is refused by the API with 410, which is the honest answer: that sign-in is spent.
+  const redeemedRef = useRef(false);
+
   useEffect(() => {
-    if (!ssoHandoff) return;
-    if (redeemedRef.current === ssoHandoff) return;
-    redeemedRef.current = ssoHandoff;
+    if (!ssoComplete) return;
+    if (redeemedRef.current) return;
+    redeemedRef.current = true;
     setHandoffBusy(true);
-    void redeemSsoHandoff(ssoHandoff).finally(() => setHandoffBusy(false));
-  }, [ssoHandoff, redeemSsoHandoff]);
+    void redeemSsoHandoff().finally(() => setHandoffBusy(false));
+  }, [ssoComplete, redeemSsoHandoff]);
 
   useEffect(() => {
     if (!ssoErrorCode) return;

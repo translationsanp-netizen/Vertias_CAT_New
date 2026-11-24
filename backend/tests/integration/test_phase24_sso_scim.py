@@ -27,14 +27,23 @@ from app.db.models import (
     UserMfaAuthenticator,
     UserSession,
 )
+from app.domain.diagnostics import CatDomainError
 from app.identity.oidc import b64url_encode
 from sqlalchemy import select
 
-from app.api.identity_sso_routes import BROWSER_BINDING_COOKIE
+from app.api.identity_sso_routes import (
+    BROWSER_BINDING_COOKIE,
+    HANDOFF_COOKIE,
+    SSO_COOKIE_PATH,
+    SUCCESS_MARKER_PARAM,
+    SUCCESS_MARKER_VALUE,
+)
 from app.identity import sso_handoff
 from tests.integration.phase24_support import (  # noqa: F401 - fixtures are requested by name
     PROVIDER_KEY,
+    build_phase24_env,
     phase24,
+    phase24_settings,
     FakeIdentityProvider,
     begin_flow,
     check_provider,
@@ -1322,7 +1331,12 @@ def test_a_wrong_binding_cookie_is_refused_as_a_mismatch(phase24):
 
 
 def test_the_binding_cookie_is_cleared_once_the_flow_ends(phase24):
-    """The cookie must not outlive the authorization it authorises."""
+    """The cookie must not outlive the authorization it authorises.
+
+    Review round 2 moved the end of that life: the binding is *kept* through the callback so the handoff
+    redemption can be bound to the same browser, and both cookies are cleared by the redemption — or by the
+    refusal, whichever comes first.
+    """
     env = phase24
     created, _ = _active_provider(env)
     flow = begin_flow(
@@ -1337,10 +1351,36 @@ def test_the_binding_cookie_is_cleared_once_the_flow_ends(phase24):
         follow_redirects=False,
     )
     assert res.status_code == 303
-    cookie_header = res.headers.get("set-cookie", "")
-    assert BROWSER_BINDING_COOKIE in cookie_header
-    # An expiry in the past / empty value is how a cookie is deleted.
-    assert 'Max-Age=0' in cookie_header or 'expires=' in cookie_header.lower() or '=""' in cookie_header
+    assert BROWSER_BINDING_COOKIE not in str(res.headers.get_list("set-cookie")), (
+        "the binding must survive the callback: it is what binds the handoff redemption to this browser"
+    )
+
+    redeemed = env.client.post("/api/v1/auth/sso/handoff")
+    assert redeemed.status_code == 200
+    cleared = " ".join(redeemed.headers.get_list("set-cookie"))
+    for name in (HANDOFF_COOKIE, BROWSER_BINDING_COOKIE):
+        header = next(
+            h for h in redeemed.headers.get_list("set-cookie") if h.split("=", 1)[0].strip() == name
+        )
+        # An expiry in the past / empty value is how a cookie is deleted.
+        assert 'Max-Age=0' in header or 'expires=' in header.lower() or '=""' in header, header
+    assert cleared  # both cookies are named in the response
+
+
+def test_a_refusal_clears_both_cookies(phase24):
+    """A refused callback must not leave a binding (or a handoff) for a later attempt to present."""
+    env = phase24
+    created, _ = _active_provider(env)
+    flow = begin_flow(env.client, provider=env.provider, organisation_slug=_org_slug(env))
+    res = env.client.get(
+        f"/api/v1/auth/sso/{created['provider_key']}/callback",
+        params={"code": flow["code"], "state": flow["state"], "error": "access_denied", "redirect": "1"},
+        follow_redirects=False,
+    )
+    assert res.status_code == 303
+    names = {h.split("=", 1)[0].strip() for h in res.headers.get_list("set-cookie")}
+    assert BROWSER_BINDING_COOKIE in names
+    assert HANDOFF_COOKIE in names
 
 
 def test_a_state_without_any_binding_cookie_is_refused(phase24):
@@ -1357,16 +1397,25 @@ def test_a_state_without_any_binding_cookie_is_refused(phase24):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# THE BROWSER JOURNEY — redirect mode and the one-shot handoff
+# THE BROWSER JOURNEY — redirect mode and the cookie-borne one-shot handoff
 #
 # The callback is reached by a top-level browser navigation, so its answer must be a navigation. What the
-# redirect must *not* do is carry a session token: a bearer credential in a query string lands in history, in
-# logs and in Referer. So the redirect carries a single-use handoff, which the application redeems over the
-# JSON API, and every refusal carries only a code.
+# redirect must *not* do is carry a credential: a bearer value in a query string lands in history, in logs and
+# in Referer. So the redirect carries only a non-secret marker, the handoff travels as an HttpOnly cookie scoped
+# to the SSO routes, and the application redeems it with a POST that has no secret in its path.
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-def test_the_redirect_mode_never_puts_a_token_in_the_url(phase24):
+def _handoff_from(response) -> str:
+    """The raw handoff the callback set, as a browser would hold it. Only a test can read it like this."""
+    for header in response.headers.get_list("set-cookie"):
+        if header.split("=", 1)[0].strip() == HANDOFF_COOKIE:
+            return header.split(";", 1)[0].split("=", 1)[1]
+    raise AssertionError(f"the callback set no {HANDOFF_COOKIE} cookie: {response.headers.get_list('set-cookie')}")
+
+
+def test_the_redirect_mode_never_puts_a_credential_in_the_url(phase24):
+    """The whole point of the cookie handoff: the location is not a capability."""
     env = phase24
     created, _ = _active_provider(env)
     flow = begin_flow(
@@ -1374,6 +1423,7 @@ def test_the_redirect_mode_never_puts_a_token_in_the_url(phase24):
         provider=env.provider,
         organisation_slug=_org_slug(env),
         email="admin@tmu.local",
+        return_path="/projects/abc?tab=qa",
     )
     res = env.client.get(
         f"/api/v1/auth/sso/{created['provider_key']}/callback",
@@ -1382,25 +1432,42 @@ def test_the_redirect_mode_never_puts_a_token_in_the_url(phase24):
     )
     assert res.status_code == 303
     location = res.headers["location"]
-    assert location.startswith("/login?")
     query = parse_qs(urlsplit(location).query)
-    assert "sso_handoff" in query
-    # Nothing sensitive: no token, no challenge, no authorization code, no provider error text.
-    assert "access_token" not in location
-    assert "challenge_token" not in location
-    assert "token" not in {k for k in query if k != "sso_handoff"}
-    assert flow["code"] not in location
-    # A same-origin path, never a URL — the open-redirect property holds in this mode too.
-    assert not location.startswith("//")
-    assert "://" not in location
 
-    # The handoff redeems, exactly once, for the ordinary login payload.
-    handoff = query["sso_handoff"][0]
-    redeemed = env.client.post(f"/api/v1/auth/sso/handoff/{handoff}")
-    assert redeemed.status_code == 200
+    # Everything the location may contain: the marker and a sanitised path. Nothing else.
+    assert query == {SUCCESS_MARKER_PARAM: [SUCCESS_MARKER_VALUE], "return_path": ["/projects/abc?tab=qa"]}, location
+    for forbidden in ("access_token", "challenge_token", "sso_handoff", "token", "code", "state"):
+        assert forbidden not in query, (forbidden, location)
+    assert flow["code"] not in location
+    assert flow["state"] not in location
+    # The application's own origin, then a path. Never a second host, never a protocol-relative URL: the
+    # open-redirect property holds in this mode too.
+    assert location.startswith("https://cat.example.org/login?")
+    assert not location.startswith("//")
+    assert location.count("://") == 1
+
+    # The handoff exists, and it is a cookie: HttpOnly, Secure, SameSite=Lax, scoped to the SSO routes, 60 s.
+    raw = _handoff_from(res)
+    assert raw and raw not in location
+    cookie_header = next(
+        header
+        for header in res.headers.get_list("set-cookie")
+        if header.split("=", 1)[0].strip() == HANDOFF_COOKIE
+    )
+    lowered = cookie_header.lower()
+    assert "httponly" in lowered
+    assert "secure" in lowered
+    assert "samesite=lax" in lowered
+    assert f"path={SSO_COOKIE_PATH}" in lowered
+    assert "max-age=60" in lowered
+
+    # The handoff redeems, exactly once, for the ordinary login payload — from cookies, with no body and no path
+    # parameter, so there is no secret in the request line at all.
+    redeemed = env.client.post("/api/v1/auth/sso/handoff")
+    assert redeemed.status_code == 200, redeemed.text
     body = redeemed.json()
     assert body["status"] == "authenticated"
-    assert body["access_token"]
+    assert body["access_token"] not in (res.headers["location"], str(redeemed.request.url))
     assert redeemed.headers["cache-control"] == "no-store"
     # The session really works.
     me = env.client.get(
@@ -1408,12 +1475,28 @@ def test_the_redirect_mode_never_puts_a_token_in_the_url(phase24):
     )
     assert me.status_code == 200
 
-    # A second redemption is refused: single use, and the handoff is gone.
-    again = env.client.post(f"/api/v1/auth/sso/handoff/{handoff}")
+    # A second redemption is refused: single use, and the cookie is cleared by the first.
+    again = env.client.post("/api/v1/auth/sso/handoff")
     assert again.status_code == 410
 
 
-def test_a_redirect_flow_refusal_carries_only_a_code(phase24):
+def test_the_redeem_route_has_no_token_in_its_path_or_body(phase24):
+    """A path segment is logged by every proxy; a body field is captured by every client error handler."""
+    env = phase24
+    # The published schema is the truthful list of what a client can address, and it is what an auditor reads.
+    paths = env.app.openapi()["paths"]
+    assert "/api/v1/auth/sso/handoff" in paths
+    operations = paths["/api/v1/auth/sso/handoff"]
+    assert set(operations) == {"post"}, operations
+    # The request has no parameters at all: no path segment, no query, no body. The only input is a cookie,
+    # which no access log records and no `Referer` header can carry.
+    assert not operations["post"].get("parameters"), operations["post"].get("parameters")
+    assert "requestBody" not in operations["post"], operations["post"].keys()
+    # There is no longer a `{handoff_token}` route to address at all: nothing secret is ever in a request line.
+    assert not any(path.startswith("/api/v1/auth/sso/handoff/") for path in paths), list(paths)
+
+
+def test_a_redirect_flow_refusal_carries_only_a_code_and_no_cookies(phase24):
     env = phase24
     created, _ = _active_provider(env)
     flow = begin_flow(env.client, provider=env.provider, organisation_slug=_org_slug(env))
@@ -1428,10 +1511,15 @@ def test_a_redirect_flow_refusal_carries_only_a_code(phase24):
         attacker.close()
     assert res.status_code == 303
     location = res.headers["location"]
-    assert location == "/login?sso_error=sso_failed"
+    assert location == "https://cat.example.org/login?sso_error=sso_failed"
     # The internal reason is on the ledger, not in the browser's URL bar.
     assert "browser_binding" not in location
     assert "state_" not in location
+    # And a refusal never issues a handoff — otherwise a refused flow would leave a redeemable capability
+    # behind. The only mention of the cookie here is the one that clears it.
+    for header in res.headers.get_list("set-cookie"):
+        if header.split("=", 1)[0].strip() == HANDOFF_COOKIE:
+            assert '=""' in header or "Max-Age=0" in header, header
 
 
 def test_the_redirect_mode_sends_mfa_to_the_application_without_leaking_the_challenge(phase24):
@@ -1457,18 +1545,16 @@ def test_the_redirect_mode_sends_mfa_to_the_application_without_leaking_the_chal
         follow_redirects=False,
     )
     assert res.status_code == 303
-    location = res.headers["location"]
-    query = parse_qs(urlsplit(location).query)
-    assert "challenge_token" not in location
-    handoff = query["sso_handoff"][0]
+    assert "challenge_token" not in res.headers["location"]
+    assert "challenge_token" not in str(res.headers.get_list("set-cookie"))
 
-    redeemed = env.client.post(f"/api/v1/auth/sso/handoff/{handoff}")
+    redeemed = env.client.post("/api/v1/auth/sso/handoff")
     assert redeemed.status_code == 200
     body = redeemed.json()
     assert body["status"] == "mfa_required"
     assert body["challenge_token"]
     # The handoff is spent even though it carried a challenge.
-    assert env.client.post(f"/api/v1/auth/sso/handoff/{handoff}").status_code == 410
+    assert env.client.post("/api/v1/auth/sso/handoff").status_code == 410
 
     # And the ordinary MFA completion endpoint finishes the sign-in — no parallel mechanism.
     from app.services.mfa_service import generate_totp_code
@@ -1482,6 +1568,164 @@ def test_the_redirect_mode_sends_mfa_to_the_application_without_leaking_the_chal
     assert done.json()["status"] == "authenticated"
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# THE HANDOFF IS NOT TRANSFERABLE — cross-browser, concurrency, replay, expiry, tenancy
+#
+# Each test states the attack and asserts the specific refusal. The binding is the `tmu_sso_binding` cookie the
+# flow started with: a handoff copied into another browser is a value that browser cannot spend, and a failed
+# attempt by the wrong browser must not destroy the right browser's sign-in.
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def test_a_handoff_copied_into_another_browser_cannot_be_redeemed(phase24):
+    """The attack: read the handoff cookie out of a shared machine and plant it in an attacker's browser."""
+    env = phase24
+    created, _ = _active_provider(env)
+    flow = begin_flow(
+        env.client, provider=env.provider, organisation_slug=_org_slug(env), email="admin@tmu.local"
+    )
+    callback = env.client.get(
+        f"/api/v1/auth/sso/{created['provider_key']}/callback",
+        params={"code": flow["code"], "state": flow["state"], "redirect": "1"},
+        follow_redirects=False,
+    )
+    raw = _handoff_from(callback)
+
+    attacker = _second_browser(env)
+    try:
+        attacker.cookies.set(HANDOFF_COOKIE, raw, path=SSO_COOKIE_PATH)
+        stolen = attacker.post("/api/v1/auth/sso/handoff")
+        assert stolen.status_code == 410
+        # No session, no challenge, and — because the attempt carried no binding cookie — the ledger can say so.
+        assert "access_token" not in stolen.text
+    finally:
+        attacker.close()
+    events = _events(env, "identity.sso.handoff_refused")
+    assert any(e.metadata_json.get("reason") == "handoff_binding_missing" for e in events), [
+        e.metadata_json for e in events
+    ]
+
+    # ... and the legitimate browser can still complete the sign-in: a refusal does not burn the handoff.
+    legitimate = env.client.post("/api/v1/auth/sso/handoff")
+    assert legitimate.status_code == 200, legitimate.text
+    assert legitimate.json()["status"] == "authenticated"
+
+
+def test_a_handoff_with_somebody_elses_binding_cookie_is_refused(phase24):
+    """The harder attack: copy both cookies, but from a *different* flow. The binding is per-authorization."""
+    env = phase24
+    created, _ = _active_provider(env)
+
+    victim_flow = begin_flow(
+        env.client, provider=env.provider, organisation_slug=_org_slug(env), email="admin@tmu.local"
+    )
+    callback = env.client.get(
+        f"/api/v1/auth/sso/{created['provider_key']}/callback",
+        params={
+            "code": victim_flow["code"],
+            "state": victim_flow["state"],
+            "redirect": "1",
+        },
+        follow_redirects=False,
+    )
+    victim_handoff = _handoff_from(callback)
+    # A second flow, in a second browser, leaves that browser holding a *valid but unrelated* binding cookie.
+    other = _second_browser(env)
+    try:
+        other.get("/api/v1/auth/sso/availability", params={"organisation": _org_slug(env)})
+        other.post(
+            f"/api/v1/auth/sso/{created['provider_key']}/start",
+            json={"organisation_slug": _org_slug(env)},
+        )
+        other.cookies.set(HANDOFF_COOKIE, victim_handoff, path=SSO_COOKIE_PATH)
+        assert BROWSER_BINDING_COOKIE in other.cookies, "the second browser must hold its own binding"
+        res = other.post("/api/v1/auth/sso/handoff")
+        assert res.status_code == 410
+    finally:
+        other.close()
+    events = _events(env, "identity.sso.handoff_refused")
+    assert any(e.metadata_json.get("reason") == "handoff_binding_mismatch" for e in events), [
+        e.metadata_json for e in events
+    ]
+    # The victim's sign-in survives it.
+    assert env.client.post("/api/v1/auth/sso/handoff").status_code == 200
+
+
+def test_two_concurrent_redemptions_yield_exactly_one_session(phase24):
+    """The attack: fire the redemption many times at once and hope two responses carry a token."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    env = phase24
+    created, _ = _active_provider(env)
+    flow = begin_flow(
+        env.client, provider=env.provider, organisation_slug=_org_slug(env), email="admin@tmu.local"
+    )
+    callback = env.client.get(
+        f"/api/v1/auth/sso/{created['provider_key']}/callback",
+        params={"code": flow["code"], "state": flow["state"], "redirect": "1"},
+        follow_redirects=False,
+    )
+    # Capture both cookies once, then replay them through independent clients, as concurrent tabs would.
+    raw_handoff = _handoff_from(callback)
+    binding = env.client.cookies.get(BROWSER_BINDING_COOKIE)
+    assert binding
+    def redeem(_index: int) -> int:
+        browser = _second_browser(env)
+        try:
+            browser.cookies.set(HANDOFF_COOKIE, raw_handoff, path=SSO_COOKIE_PATH)
+            browser.cookies.set(BROWSER_BINDING_COOKIE, binding, path=SSO_COOKIE_PATH)
+            return browser.post("/api/v1/auth/sso/handoff").status_code
+        finally:
+            browser.close()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        statuses = list(pool.map(redeem, range(8)))
+    assert statuses.count(200) == 1, statuses
+    assert statuses.count(410) == 7, statuses
+
+
+def test_a_replayed_handoff_is_refused_and_leaves_evidence(phase24):
+    env = phase24
+    created, _ = _active_provider(env)
+    flow = begin_flow(
+        env.client, provider=env.provider, organisation_slug=_org_slug(env), email="admin@tmu.local"
+    )
+    callback = env.client.get(
+        f"/api/v1/auth/sso/{created['provider_key']}/callback",
+        params={"code": flow["code"], "state": flow["state"], "redirect": "1"},
+        follow_redirects=False,
+    )
+    raw = _handoff_from(callback)
+    assert env.client.post("/api/v1/auth/sso/handoff").status_code == 200
+
+    # The same cookie replayed afterwards, from the same browser, is refused — and the refusal is on the ledger.
+    env.client.cookies.set(HANDOFF_COOKIE, raw, path=SSO_COOKIE_PATH)
+    assert env.client.post("/api/v1/auth/sso/handoff").status_code == 410
+    events = _events(env, "identity.sso.handoff_refused")
+    assert events, "a refused redemption must be recorded; otherwise a replay leaves no trace"
+
+
+def test_a_handoff_expires_after_its_short_ttl(phase24, monkeypatch):
+    """Sixty seconds, not one working session. The clock is moved rather than slept through."""
+    import time as _time
+
+    env = phase24
+    created, _ = _active_provider(env)
+    flow = begin_flow(
+        env.client, provider=env.provider, organisation_slug=_org_slug(env), email="admin@tmu.local"
+    )
+    callback = env.client.get(
+        f"/api/v1/auth/sso/{created['provider_key']}/callback",
+        params={"code": flow["code"], "state": flow["state"], "redirect": "1"},
+        follow_redirects=False,
+    )
+    assert _handoff_from(callback)
+
+    expired_before = _time.monotonic() + sso_handoff.HANDOFF_TTL_SECONDS + 1
+    monkeypatch.setattr(sso_handoff.time, "monotonic", lambda: expired_before)
+    assert env.client.post("/api/v1/auth/sso/handoff").status_code == 410
+
+
 def test_a_handoff_from_another_organisation_cannot_be_redeemed(phase24):
     """The handoff is tenant-scoped, and a cross-tenant probe burns it rather than leaving it live."""
     env = phase24
@@ -1492,22 +1736,329 @@ def test_a_handoff_from_another_organisation_cannot_be_redeemed(phase24):
         organisation_slug=_org_slug(env),
         email="admin@tmu.local",
     )
-    res = env.client.get(
+    callback = env.client.get(
         f"/api/v1/auth/sso/{created['provider_key']}/callback",
         params={"code": flow["code"], "state": flow["state"], "redirect": "1"},
         follow_redirects=False,
     )
-    handoff = parse_qs(urlsplit(res.headers["location"]).query)["sso_handoff"][0]
+    raw = _handoff_from(callback)
+    binding = env.client.cookies.get(BROWSER_BINDING_COOKIE)
+    assert binding
 
     # A different tenant cannot redeem it.
     assert (
-        sso_handoff.HANDOFFS.redeem(handoff, organisation_id=env.other_org_id) is None
+        sso_handoff.HANDOFFS.redeem(
+            raw, browser_binding=binding, organisation_id=env.other_org_id
+        )
+        is None
     )
     # ... and because it was popped, the rightful tenant cannot either: a probe is not a free lookup.
-    assert sso_handoff.HANDOFFS.redeem(handoff, organisation_id=env.org_id) is None
-    assert env.client.post(f"/api/v1/auth/sso/handoff/{handoff}").status_code == 410
+    assert (
+        sso_handoff.HANDOFFS.redeem(
+            raw, browser_binding=binding, organisation_id=env.org_id
+        )
+        is None
+    )
+    assert env.client.post("/api/v1/auth/sso/handoff").status_code == 410
 
 
-def test_an_unknown_or_empty_handoff_is_refused(phase24):
+def test_an_unknown_empty_or_absent_handoff_is_refused_identically(phase24):
+    """A caller must not be able to tell "never existed" from "already used" from "wrong browser"."""
     env = phase24
-    assert env.client.post("/api/v1/auth/sso/handoff/not-a-real-token").status_code == 410
+    # No cookie at all — the reload case.
+    assert env.client.post("/api/v1/auth/sso/handoff").status_code == 410
+    # A well-formed cookie that was never issued.
+    env.client.cookies.set(HANDOFF_COOKIE, "not-a-real-token", path=SSO_COOKIE_PATH)
+    body = env.client.post("/api/v1/auth/sso/handoff")
+    assert body.status_code == 410
+    assert body.json()["error_code"] == "IDENTITY_CALLBACK_INVALID"
+    assert "not-a-real-token" not in body.text
+
+
+def test_the_handoff_digest_cannot_be_confused_with_a_binding_or_state_digest():
+    """Domain separation: three secrets that never collide, so one captured value cannot substitute for another."""
+    import hashlib
+
+    from app.identity.federation import _binding_hash
+
+    raw = "a-shared-input-value"
+    handoff_digest = hashlib.sha256(b"tmu-cat-sso-handoff\x00" + raw.encode("utf-8")).hexdigest()
+    binding_digest = _binding_hash(raw)
+    state_digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    assert len({handoff_digest, binding_digest, state_digest}) == 3
+    # The handoff store and the federation module must agree on the binding digest, or redemption could never
+    # succeed; a test asserts it rather than trusting two copies of the same constant.
+    assert sso_handoff._binding_hash(raw) == _binding_hash(raw)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# THE APPROVED DEPLOYMENT IS TWO ORIGINS — Cloudflare Pages for the application,
+# Render for this API. The callback URL belongs to the API; the browser goes
+# back to the application. Success and failure both, because a redirect that is
+# right only when it succeeds is a redirect nobody has finished.
+# ══════════════════════════════════════════════════════════════════════════════
+
+#: The two public origins of the split deployment the design is for.
+FRONTEND_ORIGIN = "https://cat.pages.dev"
+BACKEND_ORIGIN = "https://cat-api.onrender.com"
+
+
+@pytest.fixture()
+def split_origin(tmp_path):
+    """A Phase 24 environment whose application and API are on **different hosts**.
+
+    ``TMU_CAT_PUBLIC_APP_BASE_URL`` is deliberately unset: a deployment that has a frontend origin and an API
+    origin must not be described by one value, and the fixture would not notice if the code quietly fell back to
+    it. ``TMU_CAT_CORS_ORIGINS`` names the frontend, which is what a real deployment needs in order for the
+    application's `fetch` to be allowed at all.
+    """
+    settings = phase24_settings(
+        tmp_path,
+        name="phase24-split.db",
+        public_app_base_url="",
+        public_frontend_origin=FRONTEND_ORIGIN,
+        public_backend_origin=BACKEND_ORIGIN,
+        cors_origins=FRONTEND_ORIGIN,
+    )
+    yield from build_phase24_env(settings, tmp_path, alias=BACKEND_ORIGIN)
+
+
+def _split_flow(env, *, return_path: str | None = None):
+    created, _ = _active_provider(env)
+    flow = begin_flow(
+        env.client,
+        provider=env.provider,
+        organisation_slug=_org_slug(env),
+        email="admin@tmu.local",
+        return_path=return_path,
+    )
+    callback = env.client.get(
+        f"/api/v1/auth/sso/{created['provider_key']}/callback",
+        params={"code": flow["code"], "state": flow["state"], "redirect": "1"},
+        follow_redirects=False,
+    )
+    return created, flow, callback
+
+
+def test_the_two_origins_are_resolved_independently(split_origin):
+    """One setting for the application, one for the API — and neither is silently the other."""
+    settings = split_origin.settings
+    assert settings.frontend_origin() == FRONTEND_ORIGIN
+    assert settings.api_origin() == BACKEND_ORIGIN
+    assert settings.sso_outcome_origin() == FRONTEND_ORIGIN
+    # An email deep link belongs in a person's browser, so it points at the application, not the API.
+    assert settings.email_link_base() == FRONTEND_ORIGIN
+
+
+def test_the_callback_url_is_built_from_the_api_origin_not_the_frontend(split_origin):
+    """The identity provider must be sent to the service that holds the state, the verifier and the secret."""
+    env = split_origin
+    created, _ = _active_provider(env)
+    start = env.client.post(
+        f"/api/v1/auth/sso/{created['provider_key']}/start",
+        json={"organisation_slug": _org_slug(env)},
+    )
+    assert start.status_code == 200, start.text
+    params = {
+        key: values[0]
+        for key, values in parse_qs(urlsplit(start.json()["authorization_url"]).query).items()
+    }
+    redirect_uri = params["redirect_uri"]
+    assert redirect_uri == f"{BACKEND_ORIGIN}/api/v1/auth/sso/{created['provider_key']}/callback"
+    assert FRONTEND_ORIGIN not in redirect_uri
+    # And the connection diagnosis an operator pastes into the provider says the same thing.
+    check = check_provider(env, created["id"])
+    assert check.status_code == 200, check.text
+    assert check.json()["callback_url"] == redirect_uri
+
+
+def test_a_successful_callback_redirects_to_the_frontend_and_keeps_the_handoff_off_the_url(split_origin):
+    """"Success" here means: the browser lands on the application, holding a cookie, with nothing in the URL."""
+    env = split_origin
+    _created, _flow, callback = _split_flow(env, return_path="/projects/abc?tab=qa")
+    assert callback.status_code == 303
+    location = callback.headers["location"]
+    assert location.startswith(f"{FRONTEND_ORIGIN}/login?")
+    assert BACKEND_ORIGIN not in location
+    query = parse_qs(urlsplit(location).query)
+    assert query == {"sso": ["complete"], "return_path": ["/projects/abc?tab=qa"]}, location
+
+    raw = _handoff_from(callback)
+    assert raw not in location
+    # The handoff cookie belongs to the API host and the SSO path, so the frontend host never receives it.
+    header = next(
+        h for h in callback.headers.get_list("set-cookie") if h.split("=", 1)[0].strip() == HANDOFF_COOKIE
+    )
+    assert f"Path={SSO_COOKIE_PATH}" in header
+    assert "HttpOnly" in header
+
+    redeemed = env.client.post("/api/v1/auth/sso/handoff")
+    assert redeemed.status_code == 200, redeemed.text
+    body = redeemed.json()
+    assert body["status"] == "authenticated"
+    assert body["access_token"]
+    # The token is in a body, never in the redirect the browser followed.
+    assert body["access_token"] not in location
+
+    me = env.client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {body['access_token']}"})
+    assert me.status_code == 200
+
+
+def test_a_refused_callback_redirects_to_the_frontend_with_only_a_code(split_origin):
+    """The failure path of the split deployment, which is the one that is easiest to get wrong."""
+    env = split_origin
+    created, _ = _active_provider(env)
+    flow = begin_flow(env.client, provider=env.provider, organisation_slug=_org_slug(env))
+    attacker = _second_browser(env)
+    try:
+        res = attacker.get(
+            f"/api/v1/auth/sso/{created['provider_key']}/callback",
+            params={"code": flow["code"], "state": flow["state"], "redirect": "1"},
+            follow_redirects=False,
+        )
+    finally:
+        attacker.close()
+    assert res.status_code == 303
+    # The API's host is not where a person can read an error; the application is.
+    assert res.headers["location"] == f"{FRONTEND_ORIGIN}/login?sso_error=sso_failed"
+    assert BACKEND_ORIGIN not in res.headers["location"]
+    assert flow["state"] not in res.headers["location"]
+
+
+def test_a_provider_error_redirects_to_the_frontend_with_no_provider_text(split_origin):
+    """Provider-controlled text is never reflected into a URL a person can see — on either origin."""
+    env = split_origin
+    created, _ = _active_provider(env)
+    flow = begin_flow(env.client, provider=env.provider, organisation_slug=_org_slug(env))
+    res = env.client.get(
+        f"/api/v1/auth/sso/{created['provider_key']}/callback",
+        params={
+            "state": flow["state"],
+            "error": "access_denied",
+            "error_description": "<script>alert(1)</script>",
+            "redirect": "1",
+        },
+        follow_redirects=False,
+    )
+    assert res.status_code == 303
+    assert res.headers["location"] == f"{FRONTEND_ORIGIN}/login?sso_error=sso_failed"
+
+
+def test_json_mode_still_works_without_any_handoff_when_the_origins_are_split(split_origin):
+    """A non-browser caller and a same-origin `fetch` keep the old contract: the payload, in the response."""
+    env = split_origin
+    created, _ = _active_provider(env)
+    flow = begin_flow(
+        env.client, provider=env.provider, organisation_slug=_org_slug(env), email="admin@tmu.local"
+    )
+    res = complete_flow(
+        env.client, provider_key=created["provider_key"], code=flow["code"], state=flow["state"]
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["status"] == "authenticated"
+    assert HANDOFF_COOKIE not in str(res.headers.get_list("set-cookie"))
+
+
+def test_a_split_deployment_allows_the_frontend_origin_to_read_the_redemption(split_origin):
+    """Without this the browser blocks the redemption, and the sign-in fails in a way that looks like an outage."""
+    env = split_origin
+    preflight = env.client.options(
+        "/api/v1/auth/sso/handoff",
+        headers={
+            "Origin": FRONTEND_ORIGIN,
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert preflight.status_code == 200, preflight.text
+    assert preflight.headers["access-control-allow-origin"] == FRONTEND_ORIGIN
+    # Credentials must be allowed, because the handoff and the binding are cookies.
+    assert preflight.headers.get("access-control-allow-credentials") == "true"
+
+
+def test_a_single_origin_deployment_does_not_enable_credentialed_cors(phase24):
+    """The widening is a property of a *split* deployment, not something every deployment inherits."""
+    env = phase24
+    preflight = env.client.options(
+        "/api/v1/auth/sso/handoff",
+        headers={"Origin": "https://cat.example.org", "Access-Control-Request-Method": "POST"},
+    )
+    assert preflight.status_code == 200
+    assert "access-control-allow-credentials" not in preflight.headers
+
+
+@pytest.mark.parametrize(
+    "overrides,expected",
+    [
+        # A frontend origin that is not an allowed CORS origin: every request from the app would be refused.
+        ({"public_frontend_origin": "https://elsewhere.example"}, "TMU_CAT_CORS_ORIGINS"),
+        # A path on a public origin: it cannot compose a callback URL without inventing a meaning.
+        ({"public_backend_origin": "https://cat-api.onrender.com/api"}, "bare 'scheme://host[:port]'"),
+        # Plaintext in a hardened environment, where the code, the secret and the token all travel.
+        ({"public_backend_origin": "http://cat-api.onrender.com"}, "https origin"),
+        ({"public_frontend_origin": "http://cat.pages.dev"}, "https origin"),
+        # Userinfo: a URL that can carry a credential is not an origin.
+        ({"public_backend_origin": "https://user:pass@cat-api.onrender.com"}, "bare 'scheme://host[:port]'"),
+        # A wildcard is not an origin either.
+        ({"public_frontend_origin": "https://*.pages.dev"}, "bare 'scheme://host[:port]'"),
+    ],
+)
+def test_a_bad_public_origin_is_refused_at_startup(tmp_path, overrides, expected):
+    """Configuration mistakes are refused when the process starts, not when the first user tries to sign in."""
+    with pytest.raises(ValueError) as caught:
+        phase24_settings(tmp_path, name="bad-origin.db", **overrides)
+    assert expected.lower() in str(caught.value).lower(), str(caught.value)
+
+
+def test_the_api_origin_falls_back_to_the_single_origin_setting(tmp_path):
+    """A pre-Phase-24 deployment configures one origin and keeps working, unchanged."""
+    settings = phase24_settings(tmp_path, name="legacy.db")
+    assert settings.public_backend_origin == ""
+    assert settings.frontend_origin() == ""
+    assert settings.api_origin() == "https://cat.example.org"
+    assert settings.sso_outcome_origin() == "https://cat.example.org"
+    assert settings.email_link_base() == "https://cat.example.org"
+
+
+def test_a_frontend_origin_without_a_backend_origin_never_produces_a_frontend_callback(tmp_path):
+    """The half-configured deployment: the callback must still name the API, never the application."""
+    settings = phase24_settings(
+        tmp_path,
+        name="half.db",
+        public_frontend_origin=FRONTEND_ORIGIN,
+        cors_origins=FRONTEND_ORIGIN,
+    )
+    # `public_app_base_url` is the API origin in a single-service deployment, and it is still what the callback
+    # uses — the frontend origin does not become it.
+    assert settings.api_origin() == "https://cat.example.org"
+    from app.identity.federation import build_redirect_uri
+
+    assert build_redirect_uri(settings, provider_key="idp").startswith("https://cat.example.org/")
+    assert FRONTEND_ORIGIN not in build_redirect_uri(settings, provider_key="idp")
+
+
+def test_a_deployment_with_no_origin_at_all_refuses_to_build_a_callback(tmp_path):
+    """Rather than compose a callback out of a request header, which would be caller-controlled."""
+    from app.identity.federation import build_redirect_uri
+
+    settings = phase24_settings(tmp_path, name="none.db", public_app_base_url="")
+    assert settings.api_origin() == ""
+    with pytest.raises(CatDomainError) as caught:
+        build_redirect_uri(settings, provider_key="idp")
+    assert "not configured" in caught.value.message
+    assert caught.value.http_status == 503
+
+
+def test_an_unset_origin_is_never_derived_from_the_request_headers(tmp_path):
+    """The callback URL must not be influenced by anything a caller can set — ``Host`` included.
+
+    A composed-from-request callback is the classic "no arbitrary callback URL" failure: an attacker who can
+    reach the API under a hostname it does not own would register that hostname with the provider. Without an
+    explicit origin the only correct answer is to refuse.
+    """
+    from app.identity.federation import build_redirect_uri
+
+    settings = phase24_settings(tmp_path, name="headers.db", public_app_base_url="")
+    assert settings.api_origin() == ""
+    for _host in ("attacker.example", "cat.example.org", "localhost:8000"):
+        with pytest.raises(CatDomainError):
+            build_redirect_uri(settings, provider_key="idp")

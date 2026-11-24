@@ -765,15 +765,24 @@ def build_redirect_uri(settings: Settings, *, provider_key: str) -> str:
     is therefore a structural property: there is no code path that accepts a redirect URI from a caller, and
     the identity provider is given the value from this function. A provider that has been registered with a
     different callback fails at the provider, not silently here.
+
+    It is built from the **API** origin (``settings.api_origin()``), never from the frontend's. In the
+    approved deployment the two are different hosts — Cloudflare Pages serves the application and Render
+    serves this API — and the identity provider must redirect to the service that holds the authorization
+    state, the PKCE verifier and the client secret. Using the application's origin here would send the user,
+    the code and the state to a static host.
     """
-    base = settings.email_link_base()
+    base = settings.api_origin()
     if not base:
         raise CatDomainError(
             DiagnosticErrorCode.IDENTITY_PROVIDER_INVALID,
-            "Single sign-on cannot start: the platform's public base URL is not configured.",
+            "Single sign-on cannot start: this API's public origin is not configured.",
             stage=ProcessingStage.UPLOAD_STREAM,
             http_status=503,
-            recovery_hint="Set TMU_CAT_PUBLIC_APP_BASE_URL to this deployment's public origin.",
+            recovery_hint=(
+                "Set TMU_CAT_PUBLIC_BACKEND_ORIGIN to the API's public origin (Render), or "
+                "TMU_CAT_PUBLIC_APP_BASE_URL for a single-origin deployment."
+            ),
         )
     # The provider key is validated to `[a-z0-9_-]`, so it is safe in a path segment, and keeping it in the
     # path means the callback handler can find the provider without trusting a query parameter.

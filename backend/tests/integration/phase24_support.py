@@ -496,9 +496,19 @@ class Phase24Env:
         return target
 
 
-@pytest.fixture()
-def phase24(tmp_path: Path) -> Iterator[Phase24Env]:
-    settings = phase24_settings(tmp_path)
+def build_phase24_env(
+    settings: Settings,
+    tmp_path: Path,
+    *,
+    alias: str = "https://testserver",
+) -> Iterator[Phase24Env]:
+    """Assemble a Phase 24 environment against one real app instance and one real database.
+
+    ``alias`` is the origin the *API* is reached at. It only affects cookies a `TestClient` collects (the
+    browser-binding and handoff cookies are `Secure`, so they are only stored for an https origin) and the
+    ``Origin``/``Referer`` headers a test chooses to send; the callback URL and every redirect are computed from
+    settings, exactly as in a deployment.
+    """
     app = create_app(settings)
     provider = FakeIdentityProvider()
     # The transport is injected per request by the tests through `app.state`, which keeps the fake provider out
@@ -506,7 +516,7 @@ def phase24(tmp_path: Path) -> Iterator[Phase24Env]:
     # `base_url` must be https for two reasons, both of which are properties worth having in a test rather than
     # annoyances: the browser-binding cookie is `Secure` (an http origin would make a real browser refuse to
     # store or send it), and the platform's SSO callback is derived from an https public base URL.
-    with TestClient(app, base_url="https://testserver") as client:
+    with TestClient(app, base_url=alias) as client:
         assert app.state.db_manager is not None
         engine = app.state.db_manager.engine
         session_factory = app.state.db_manager.session_factory
@@ -555,6 +565,12 @@ def phase24(tmp_path: Path) -> Iterator[Phase24Env]:
         env.use_provider()
         yield env
         app.dependency_overrides.clear()
+
+
+@pytest.fixture()
+def phase24(tmp_path: Path) -> Iterator[Phase24Env]:
+    """The single-origin environment: the application and the API share one origin."""
+    yield from build_phase24_env(phase24_settings(tmp_path), tmp_path)
 
 
 def create_provider(

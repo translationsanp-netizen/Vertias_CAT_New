@@ -12,6 +12,9 @@ SQLite cannot stand in for the properties these tests exist to prove:
   race under genuine concurrency; a single-process test cannot show this;
 * ``SELECT ... FOR UPDATE`` behaviour used by the session-revocation path on deactivation is database-specific;
 * tenancy is structural: another organisation's rows are unreachable in SQL, with no Python filter to forget;
+* (review round 2, and the one exception to "a server test" in this file) the two public origins of a split
+  deployment are independently resolved, and a configuration that would send the OIDC callback to the static
+  frontend host — or block every request from it — is refused at startup rather than at first sign-in;
 * the closed vocabulary CHECKs are enforced by the server, so a future code path cannot persist a provider
   status or group role the application will never look at — including a **reserved role** on a group mapping.
 
@@ -1165,3 +1168,57 @@ def test_pg16_a_authorization_state_is_bound_to_one_browser(
             session.rollback()
     finally:
         engine.dispose()
+
+
+def test_pg16_the_public_origins_are_validated_by_the_server_deployment_settings() -> None:
+    """Review round 2, Finding 5: the two origins a split deployment needs, validated at startup.
+
+    This is not a database test and is deliberately cheap; it lives here because the round-2 evidence is reported
+    as one block. What it pins is that no single value can stand in for both origins, and that a deployment
+    that would send the OIDC callback to a static host cannot start at all.
+    """
+    from app.identity.federation import build_redirect_uri
+
+    common = dict(
+        environment="staging",
+        database_url="sqlite://",
+        session_secret="11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
+        require_authenticated_session=True,
+        default_demo_password=PASSWORD,
+        email_backend="memory_test",
+        email_smtp_from_address="no-reply@cat.example.org",
+        mfa_encryption_keys=f"v1:{MFA_KEY_HEX}",
+        mfa_encryption_active_key_version="v1",
+    )
+    split = Settings(
+        **common,
+        cors_origins="https://cat.pages.dev",
+        public_frontend_origin="https://cat.pages.dev",
+        public_backend_origin="https://cat-api.onrender.com",
+    )
+    # Two answers, from two settings, with no inference between them.
+    assert split.frontend_origin() == "https://cat.pages.dev"
+    assert split.api_origin() == "https://cat-api.onrender.com"
+    assert build_redirect_uri(split, provider_key="idp") == (
+        "https://cat-api.onrender.com/api/v1/auth/sso/idp/callback"
+    )
+
+    # A frontend origin alone must never become the callback origin.
+    frontend_only = Settings(
+        **common,
+        cors_origins="https://cat.pages.dev",
+        public_frontend_origin="https://cat.pages.dev",
+        public_app_base_url="https://cat-api.onrender.com",
+    )
+    assert frontend_only.api_origin() == "https://cat-api.onrender.com"
+    assert "cat.pages.dev" not in build_redirect_uri(frontend_only, provider_key="idp")
+
+    # And a configuration that would silently block every request from the application is refused.
+    with pytest.raises(ValueError) as caught:
+        Settings(
+            **common,
+            cors_origins="https://somewhere-else.example",
+            public_frontend_origin="https://cat.pages.dev",
+            public_backend_origin="https://cat-api.onrender.com",
+        )
+    assert "TMU_CAT_CORS_ORIGINS" in str(caught.value)

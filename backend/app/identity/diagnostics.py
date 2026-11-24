@@ -175,7 +175,11 @@ def diagnose_provider(
             DiagnosticCheck(
                 name="callback_url",
                 status="ok",
-                detail="The callback URL is derivable from the platform's public base URL.",
+                detail=(
+                    "The callback URL is derivable from this API's configured public origin "
+                    f"({settings.api_origin()}); the identity provider must be registered with exactly this "
+                    "value."
+                ),
             )
         )
     except Exception:  # noqa: BLE001 - a domain error here is a configuration failure
@@ -184,8 +188,9 @@ def diagnose_provider(
                 name="callback_url",
                 status="failed",
                 detail=(
-                    "The platform's public base URL (TMU_CAT_PUBLIC_APP_BASE_URL) is not configured, so no "
-                    "callback URL can be presented to the identity provider."
+                    "This API's public origin is not configured, so no callback URL can be presented to the "
+                    "identity provider. Set TMU_CAT_PUBLIC_BACKEND_ORIGIN (or, for a single-origin "
+                    "deployment, TMU_CAT_PUBLIC_APP_BASE_URL)."
                 ),
             )
         )

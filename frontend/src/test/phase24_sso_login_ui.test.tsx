@@ -208,7 +208,7 @@ describe("Phase 24 — completing the callback", () => {
     vi.spyOn(apiClient.api, "getAuthMe").mockRejectedValue(
       new ApiClientError(401, {}, "no session")
     );
-    setUrl("/login?sso_handoff=one-shot-value");
+    setUrl("/login?sso=complete");
     const redeemSpy = vi
       .spyOn(apiClient.api, "redeemSsoHandoff")
       .mockResolvedValue(authenticated);
@@ -225,7 +225,8 @@ describe("Phase 24 — completing the callback", () => {
     renderLogin();
 
     await waitFor(() => expect(redeemSpy).toHaveBeenCalledTimes(1));
-    expect(redeemSpy).toHaveBeenCalledWith("one-shot-value");
+    // No argument: the handoff is an HttpOnly cookie this module cannot read, and nothing about it is in the URL.
+    expect(redeemSpy).toHaveBeenCalledWith();
     // The session token is stored from the response body — it was never in the URL.
     await waitFor(() =>
       expect(window.localStorage.getItem(apiClient.SESSION_STORAGE_KEY)).toBe(
@@ -234,11 +235,24 @@ describe("Phase 24 — completing the callback", () => {
     );
   });
 
+  it("redeems only for the complete marker, and never when the URL carries a handoff value", async () => {
+    vi.spyOn(apiClient.api, "getAuthMe").mockRejectedValue(
+      new ApiClientError(401, {}, "no session")
+    );
+    const redeemSpy = vi.spyOn(apiClient.api, "redeemSsoHandoff");
+    // A legacy-shaped URL — the value the review rejected — must not even be treated as a completion: the app
+    // has no mechanism to redeem one, and silently ignoring it is safer than honouring it.
+    setUrl("/login?sso_handoff=one-shot-value");
+    renderLogin();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(redeemSpy).not.toHaveBeenCalled();
+  });
+
   it("does not redeem the same handoff twice on a re-render", async () => {
     vi.spyOn(apiClient.api, "getAuthMe").mockRejectedValue(
       new ApiClientError(401, {}, "no session")
     );
-    setUrl("/login?sso_handoff=one-shot-value");
+    setUrl("/login?sso=complete");
     const redeemSpy = vi
       .spyOn(apiClient.api, "redeemSsoHandoff")
       .mockRejectedValue(new ApiClientError(410, { message: "used" }, "gone"));
@@ -260,7 +274,7 @@ describe("Phase 24 — completing the callback", () => {
     vi.spyOn(apiClient.api, "getAuthMe").mockRejectedValue(
       new ApiClientError(401, {}, "no session")
     );
-    setUrl("/login?sso_handoff=stale-value");
+    setUrl("/login?sso=complete");
     vi.spyOn(apiClient.api, "redeemSsoHandoff").mockRejectedValue(
       new ApiClientError(410, { message: "gone" }, "gone")
     );
@@ -288,7 +302,7 @@ describe("Phase 24 — completing the callback", () => {
     vi.spyOn(apiClient.api, "getAuthMe").mockRejectedValue(
       new ApiClientError(401, {}, "no session")
     );
-    setUrl("/login?sso_handoff=mfa-handoff");
+    setUrl("/login?sso=complete");
     vi.spyOn(apiClient.api, "redeemSsoHandoff").mockResolvedValue({
       status: "mfa_required",
       mfa_required: true,

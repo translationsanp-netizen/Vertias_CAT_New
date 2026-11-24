@@ -54,6 +54,10 @@ DEFAULT_DEV_MFA_AES256_KEY_HEX = (
 MFA_LOGIN_CHALLENGE_TTL_SECONDS = 300  # Fixed 5-minute security policy for login MFA challenges
 _MFA_KEY_VERSION_RE = re.compile(r"^[A-Za-z0-9_\-]{1,32}$")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+#: A configured public origin must be a bare ``scheme://host[:port]``: no path, no query, no fragment, no
+#: credentials and no wildcard. Anything else cannot be used to compose a redirect or a callback URL without
+#: inventing a meaning for the extra parts.
+_PUBLIC_ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$")
 # Phase 16: delivery attestation signing key identifiers and policy values.
 _ATTESTATION_KEY_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 _ATTESTATION_POLICIES = frozenset({"optional", "required"})
@@ -298,6 +302,16 @@ class Settings(BaseSettings):
     # be unusable outside the browser session, so an email with no base URL is refused rather than sent
     # with a dead link.
     public_app_base_url: str = ""
+    # ── Phase 24 — the two public origins of a split deployment ─────────────
+    #: The origin the **browser application** is served from (Cloudflare Pages in the approved deployment).
+    #: It is where an SSO callback sends the browser afterwards, and the origin a frontend `fetch` to the
+    #: API comes from — so it must also be an allowed CORS origin. Empty means "same origin as the API",
+    #: which is what a single-service deployment (Vercel rewrites) really is.
+    public_frontend_origin: str = ""
+    #: The origin the **API** is served from (Render in the approved deployment). The OIDC callback URL the
+    #: identity provider is registered with is built from *this* origin and never from the frontend's: the
+    #: provider redirects to the service that holds the state, the PKCE verifier and the client secret.
+    public_backend_origin: str = ""
     notification_delivery_batch_size: int = 100
     notification_delivery_max_attempts: int = 5
     notification_delivery_lease_seconds: int = 120
@@ -745,8 +759,97 @@ class Settings(BaseSettings):
         return max(int(self.notification_delivery_lease_seconds), transport_bound, 30)
 
     def email_link_base(self) -> str:
-        """Trimmed public origin used to build authenticated links (``""`` when unset)."""
-        return self.public_app_base_url.strip().rstrip("/")
+        """Trimmed public origin used to build authenticated links (``""`` when unset).
+
+        Phase 24: an email lands in a *person's* browser, so a deep link must point at the frontend origin of a
+        split deployment. ``TMU_CAT_PUBLIC_APP_BASE_URL`` stays the single-origin setting and the fallback, so
+        every pre-Phase-24 deployment keeps working unchanged.
+        """
+        return self.frontend_origin() or self.public_app_base_url.strip().rstrip("/")
+
+    # ── Phase 24 — the two public origins of a split deployment ──────────────
+    def _normalized_origin(self, raw: str) -> str:
+        """A configured origin with trailing slashes removed; rejected unless it is a bare origin."""
+        value = (raw or "").strip().rstrip("/")
+        if not value:
+            return ""
+        if not _PUBLIC_ORIGIN_RE.match(value):
+            raise ValueError(
+                "A public origin must be a bare 'scheme://host[:port]' with no path, query, fragment or "
+                f"credentials; got {value!r}."
+            )
+        host_port = value.split("://", 1)[1]
+        if ":" in host_port:
+            port = int(host_port.rsplit(":", 1)[1])
+            if not 1 <= port <= 65_535:
+                raise ValueError(f"A public origin must carry a valid TCP port; got {value!r}.")
+        return value
+
+    def frontend_origin(self) -> str:
+        """The browser application's public origin, or ``""`` when it is not configured separately."""
+        return self._normalized_origin(self.public_frontend_origin)
+
+    def api_origin(self) -> str:
+        """The API's public origin — what an OIDC callback URL is built from.
+
+        Resolution order is deliberate:
+
+        1. ``TMU_CAT_PUBLIC_BACKEND_ORIGIN`` — a split deployment, stated explicitly;
+        2. ``TMU_CAT_PUBLIC_APP_BASE_URL`` — a single-origin deployment, unchanged from before Phase 24.
+
+        There is deliberately no fallback to the frontend origin. A callback URL composed from the frontend
+        host would name a service that holds no state row, no PKCE verifier and no client secret: the user
+        would authenticate successfully and then land on a 404, with nothing in the ledger to explain why.
+        """
+        return self._normalized_origin(self.public_backend_origin) or self.public_app_base_url.strip().rstrip(
+            "/"
+        )
+
+    def sso_outcome_origin(self) -> str:
+        """Where a callback sends the browser afterwards: the frontend, or same-origin when not split."""
+        return self.frontend_origin() or self.api_origin()
+
+    def validate_public_origin_configuration(self) -> None:
+        """Parse and cross-check the public origins at startup, in every environment.
+
+        Three properties are enforced here rather than discovered at first use:
+
+        * each origin is a bare ``scheme://host[:port]`` — a value with a path cannot compose a callback URL
+          without inventing a meaning for the extra segments;
+        * in a hardened environment every configured origin is **https**: an authorization code, a client
+          secret and a session token all travel across these origins;
+        * a configured frontend origin is also an allowed CORS origin, because the approved deployment serves
+          the application from a different site. Without that entry every `fetch` from the application is
+          blocked by the browser, and the symptom looks like an outage rather than a configuration mistake.
+        """
+        frontend = self.frontend_origin()
+        configured_backend = self._normalized_origin(self.public_backend_origin)
+        legacy = self.public_app_base_url.strip().rstrip("/")
+        if legacy and not _PUBLIC_ORIGIN_RE.match(legacy):
+            raise ValueError(
+                "TMU_CAT_PUBLIC_APP_BASE_URL must be an absolute http(s) origin, for example "
+                "https://cat.example.org."
+            )
+        if self.is_hardened_environment():
+            for env_name, origin in (
+                ("TMU_CAT_PUBLIC_BACKEND_ORIGIN", configured_backend),
+                ("TMU_CAT_PUBLIC_APP_BASE_URL", legacy),
+                ("TMU_CAT_PUBLIC_FRONTEND_ORIGIN", frontend),
+            ):
+                if origin and not origin.lower().startswith("https://"):
+                    raise ValueError(
+                        f"{env_name} must be an https origin in '{self.environment}': an SSO callback, the "
+                        "authorization code it carries and the session it produces must never travel over "
+                        "plaintext."
+                    )
+        if frontend:
+            allowed = {origin.rstrip("/").lower() for origin in self.parsed_cors_origins()}
+            if "*" not in allowed and frontend.lower() not in allowed:
+                raise ValueError(
+                    "TMU_CAT_PUBLIC_FRONTEND_ORIGIN is not listed in TMU_CAT_CORS_ORIGINS. A frontend served "
+                    "from a different origin must be allowed to call this API, or every request from the "
+                    "application is refused by the browser."
+                )
 
     def validate_notification_delivery_configuration(self) -> None:
         """Reject unsafe, inverted or nonsensical Phase 19 delivery settings at startup."""
@@ -802,12 +905,9 @@ class Settings(BaseSettings):
                 "TMU_CAT_EMAIL_SMTP_USE_TLS (implicit TLS) and TMU_CAT_EMAIL_SMTP_USE_STARTTLS "
                 "(explicit STARTTLS) are mutually exclusive; choose one."
             )
-        base = self.email_link_base()
-        if base and not (base.startswith("https://") or base.startswith("http://")):
-            raise ValueError(
-                "TMU_CAT_PUBLIC_APP_BASE_URL must be an absolute http(s) origin, for example "
-                "https://cat.example.org."
-            )
+        # The origins themselves are validated (and cross-checked against CORS) by
+        # `validate_public_origin_configuration`, which runs eagerly for every environment.
+        self.validate_public_origin_configuration()
 
     def validate_password_reset_configuration(self) -> None:
         """Eagerly reject unsafe, negative, inverted, or weak WP-3 password-reset settings."""
@@ -1184,6 +1284,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_eager_invariants(self) -> Settings:
+        self.validate_public_origin_configuration()
         self.validate_login_abuse_configuration()
         self.validate_password_reset_configuration()
         self.validate_mfa_configuration()
@@ -1206,6 +1307,7 @@ class Settings(BaseSettings):
         if self.session_activity_touch_interval_seconds < 1:
             raise ValueError("TMU_CAT_SESSION_ACTIVITY_TOUCH_INTERVAL_SECONDS must be positive.")
 
+        self.validate_public_origin_configuration()
         self.validate_login_abuse_configuration()
         self.validate_password_reset_configuration()
         self.validate_mfa_configuration()

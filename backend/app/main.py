@@ -231,7 +231,14 @@ def create_app(
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.parsed_cors_origins(),
-        allow_credentials=False,
+        # Phase 24 — the SSO handoff is delivered as a cookie. In the approved deployment the application is
+        # served from a different origin (Cloudflare Pages) than this API (Render), so redeeming it is a
+        # cross-origin request that must be allowed to carry credentials. That is only ever enabled when the
+        # frontend origin is configured *and* it is an explicit entry in TMU_CAT_CORS_ORIGINS — never beside a
+        # wildcard, which is the combination browsers reject and which `validate_public_origin_configuration`
+        # already refuses in a hardened environment. Same-origin deployments keep `allow_credentials=False`.
+        allow_credentials=bool(settings.frontend_origin())
+        and "*" not in settings.parsed_cors_origins(),
         allow_methods=["*"],
         allow_headers=["*"],
         expose_headers=["Content-Disposition"],

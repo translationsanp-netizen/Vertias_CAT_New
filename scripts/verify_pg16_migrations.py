@@ -120,6 +120,9 @@ DEFAULT_REQUIRED = (
     "test_pg16_deactivation_revokes_sessions_and_unlink_does_too",
     "test_pg16_provider_secret_ciphertext_is_bound_to_its_row",
     "test_pg16_scim_token_columns_never_hold_the_raw_value",
+    # Review round 2: the approved deployment serves the application and the API from two different origins, so
+    # the callback URL must come from the API's origin and no single setting may stand in for both.
+    "test_pg16_the_public_origins_are_validated_by_the_server_deployment_settings",
 )
 
 

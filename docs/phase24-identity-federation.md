@@ -216,26 +216,53 @@ so the check was both too permissive in one direction and too strict in the othe
 to `http` at the same host and port is refused. The transport validates the issuer at construction and re-checks
 every URL it is asked to fetch, so even a document that somehow reached it cannot redirect it.
 
-### 2.12 Decision 12 — the callback answers with a navigation, and a navigation carries no token
+### 2.12 Decision 12 — the callback answers with a navigation, and a navigation carries no credential
 
 The callback is reached by a **top-level browser navigation**, so answering it with JSON leaves the user
-looking at a JSON document. The obvious shortcut — redirect with the token in the URL — is rejected for three
-independent reasons: a bearer credential in a query string lands in browser history, in the `Referer` header of
-every subsequent request to a third party, and in any proxy or access log; it moves the token into the
+looking at a JSON document. The obvious shortcut — redirect with the session token in the URL — is rejected for
+three independent reasons: a bearer credential in a query string lands in browser history, in the `Referer`
+header of every subsequent request to a third party, and in any proxy or access log; it moves the token into the
 application layer, which must then be trusted to strip it before rendering; and it makes the redirect, rather
 than the API, the authority on who is signed in.
 
-So `redirect=1` is offered, and it carries **nothing of value**:
+**The near-miss, and why it was still wrong.** The first implementation minted a one-shot *handoff* and put
+**that** in the redirect query string: `Location: /login?sso_handoff=…`. It was better — the value was
+single-use, 60 seconds, hash-only and tenant-scoped — but it was the same class of mistake. A handoff is a
+bearer capability: whoever holds it collects the session. Written into a `Location`, it is written into browser
+history, into the `Referer` of any third-party request the login page makes, and into every access log between
+the API and the browser. Single-use bounds the window; it does not stop the exposure. **No credential of any
+kind appears in a redirect from this phase.**
 
-* **success** redirects to `/login?sso_handoff=<one-shot>` plus the sanitised `return_path`. The handoff is a
-  32-byte value stored only as a hash in a bounded, process-local map, redeemable **once**, for **60 seconds**,
-  scoped to its organisation. The application redeems it with a same-origin `POST /api/v1/auth/sso/handoff/{t}`
-  and receives the ordinary login payload in a response body (`Cache-Control: no-store`).
+So `redirect=1` carries a *marker* and nothing else:
+
+* **success** → `https://<frontend>/login?sso=complete` (plus the sanitised `return_path`), and a
+  `Set-Cookie: tmu_sso_handoff=…` on the same response. The handoff is `HttpOnly` (no script — ours included —
+  can read it), `Secure`, `SameSite=Lax` (it must survive the provider's top-level GET redirect back to us),
+  `Path=/api/v1/auth/sso` (a browser never sends it to `/login`, so the application page cannot echo it), and
+  `Max-Age=60`.
+* **redemption** → `POST /api/v1/auth/sso/handoff` with **no path parameter, no query and no body**. The route
+  reads two cookies: the handoff and the `tmu_sso_binding` secret set when the flow *started*. The published
+  OpenAPI schema has no `parameters` and no `requestBody` for it, and a test asserts exactly that — a secret in
+  a request line is the thing every proxy logs.
 * **an MFA challenge** travels the same way: the handoff carries the challenge, and the application completes it
   through the existing `POST /api/v1/auth/login/mfa`. A challenge token in a URL would be a second factor's
   ticket in browser history.
-* **every refusal** redirects to `/login?sso_error=sso_failed` — a fixed code, never the internal reason (that
-  is on the ledger) and never provider-controlled text.
+* **every refusal** → `https://<frontend>/login?sso_error=sso_failed` — a fixed code, never the internal reason
+  (that is on the ledger) and never provider-controlled text — and both cookies are cleared on the way out.
+
+**What makes the handoff non-transferable.** A cookie is a capability, so a cookie alone would be a stolen
+sign-in waiting to be planted. Redemption requires the binding cookie as well, compared with
+`hmac.compare_digest` against the digest stored beside the handoff **before** anything is consumed:
+
+| Attack | Result |
+| --- | --- |
+| Handoff cookie copied into another browser | Refused (410); recorded as `handoff_binding_missing`. The legitimate browser can still redeem — a refusal does not burn it. |
+| Handoff copied *with* another flow's binding cookie | Refused; recorded as `handoff_binding_mismatch`. The victim's sign-in survives. |
+| Eight concurrent redemptions of one handoff | Exactly one `200` and seven `410`: the entry is removed inside the same critical section that validates it. |
+| Replay after a successful redemption | Refused (410) and recorded as `identity.sso.handoff_refused`. |
+| Redemption after 60 seconds | Refused; the clock is advanced in the test rather than slept through. |
+| Probe from a different organisation | Refused, and the entry is *dropped*: a cross-tenant probe is not a free lookup. |
+| Absent / unknown / expired / already used | One identical answer, so a caller cannot tell which. |
 
 A handoff is **not** an authorization. By the time one is minted the state has been consumed and browser-checked,
 the code exchanged, the `id_token` verified and the MFA gate evaluated — a handoff only *collects* a result that
@@ -247,10 +274,51 @@ API process. The JSON mode (the default) has no such requirement. That is a deli
 artefact with no evidentiary value does not justify an eighth table — and it is the reason both modes exist.
 
 The frontend half is real, not implied: the sign-in page carries a workspace-slug field and an SSO button that
-navigates to the provider; `/login` redeems `sso_handoff` once (guarded by a ref, because React 18
-double-invokes effects) and routes the challenge into the ordinary second-factor form; and `sso_error` is mapped
-to words a person can act on. The password form stays visible on the same page, because `admin` and
-`platform_admin` are break-glass and the sentence saying so is part of the form.
+navigates to the provider; `/login` redeems once on mount (guarded by a ref, because React 18 double-invokes
+effects), sends `credentials: "include"` so the two cookies are presented across origins, and routes the
+challenge into the ordinary second-factor form; `sso_error` is mapped to words a person can act on. The password
+form stays visible on the same page, because `admin` and `platform_admin` are break-glass and the sentence
+saying so is part of the form.
+
+### 2.13 Decision 13 — the application and the API are two origins, and neither is derived from the other
+
+The approved deployment serves the application from **Cloudflare Pages** and this API from **Render**. They are
+different hosts, and they have different jobs: the application renders, the API holds the authorization state,
+the PKCE verifier, the client secret and the session. One setting cannot describe both, and the earlier code
+tried to: `TMU_CAT_PUBLIC_APP_BASE_URL` was used to build the OIDC callback URL *and* to compose email deep
+links *and* to decide where a callback redirected. In a split deployment that single value produces a
+sign-in that authenticates successfully and then fails, with the user's code and state delivered to a static
+host.
+
+Two settings now exist, each independently validated:
+
+| Setting | Means | Used for |
+| --- | --- | --- |
+| `TMU_CAT_PUBLIC_FRONTEND_ORIGIN` | where the browser application is served (Pages) | callback **outcome** redirects, email deep links, and the CORS origin that must be allowed |
+| `TMU_CAT_PUBLIC_BACKEND_ORIGIN` | where this API is served (Render) | the **OIDC callback URL** given to the provider, and the origin the provider redirects to |
+| `TMU_CAT_PUBLIC_APP_BASE_URL` | a single-origin deployment (unchanged) | fallback for both, so every pre-Phase-24 deployment keeps working without a new variable |
+
+Three properties are enforced at startup, in `validate_public_origin_configuration`, rather than discovered by a
+user at the moment they try to sign in:
+
+1. each origin is a bare `scheme://host[:port]` — no path, query, fragment, credentials or wildcard, because none
+   of those can compose a callback URL without inventing a meaning for the extra parts;
+2. in a hardened environment every configured origin is **https** — the authorization code, the client secret
+   and the session token all cross it;
+3. a configured frontend origin is also listed in `TMU_CAT_CORS_ORIGINS`. Without that, every `fetch` from the
+   application is refused by the browser, and the symptom — a blank page and a network error — looks like an
+   outage rather than a mistake in one environment variable.
+
+`api_origin()` **never** falls back to the frontend origin. A callback URL composed from the frontend host names
+a service with no state row, no verifier and no secret: the user would authenticate and land on a 404, with
+nothing in the ledger to explain it. If neither setting is present, `build_redirect_uri` refuses with a 503 and
+names the variable — it never derives the callback from the request's `Host` header, which is the classic way to
+get an arbitrary callback URL without ever accepting one as a parameter.
+
+The SSO handoff cookie makes one more thing necessary: because it is a cross-site cookie in a split deployment,
+redeeming it is a credentialed cross-origin request, so `allow_credentials` is enabled **only** when a frontend
+origin is configured and it is an explicit (non-wildcard) CORS entry. A same-origin deployment keeps
+`allow_credentials=False`, and a test asserts both halves of that.
 
 ---
 
@@ -295,7 +363,7 @@ Both are worth stating because they are the argument for the PG16 suite existing
 | `GET /api/v1/auth/sso/availability?organisation=<slug>` | Whether SSO can be used, disclosing only a display name. |
 | `POST /api/v1/auth/sso/{provider_key}/start` | Begin the authorization; returns the URL and state, and **sets the browser-binding cookie**. |
 | `GET /api/v1/auth/sso/{provider_key}/callback` | Exchange the code; issues a session **or** an MFA challenge, never both. Requires the binding cookie. |
-| `POST /api/v1/auth/sso/handoff/{token}` | Redeem a one-shot handoff for the already-decided result. Single use, 60 seconds, `no-store`. |
+| `POST /api/v1/auth/sso/handoff` | Redeem the one-shot handoff **cookie** for the already-decided result. No path parameter, no query, no body; requires the browser-binding cookie; single use, 60 seconds, `no-store`. |
 | `GET/POST /api/v1/identity/providers`, `GET/PUT /{id}` | Provider administration; `PUT` is conditional on `If-Match`. |
 | `POST /api/v1/identity/providers/{id}/status` | Enable (gated on a live check) or disable (never gated). |
 | `POST /api/v1/identity/providers/{id}/check` | The diagnosis. A read that is audited. |
@@ -315,16 +383,20 @@ tenant authenticates is not a project manager's decision.
 
 | Suite | Result |
 | --- | --- |
-| `tests/unit/test_phase24_oidc_protocol.py` | **88 passed** |
+| `tests/unit/test_phase24_oidc_protocol.py` | **99 passed** |
 | `tests/unit/test_phase24_account_linking.py` | **53 passed** |
 | `tests/unit/test_phase24_scim.py` | **85 passed** |
-| `tests/integration/test_phase24_sso_scim.py` | **78 passed** |
-| `tests/postgres/test_postgresql16_identity_federation.py` | **12 passed** on live PostgreSQL 16 |
+| `tests/integration/test_phase24_sso_scim.py` | **104 passed** |
+| `tests/postgres/test_postgresql16_identity_federation.py` | **14 passed** on live PostgreSQL 16 |
 | `frontend` `phase24_identity_federation_ui.test.tsx` | **20 passed** |
-| `frontend` `phase24_sso_login_ui.test.tsx` | **10 passed** |
+| `frontend` `phase24_sso_login_ui.test.tsx` | **11 passed** |
+
+Whole-suite results at this head: backend `tests/unit` + `tests/integration` **2229 passed, 1 skipped** (837 s);
+`tests/postgres` **93 passed** on live PostgreSQL 16; frontend `tsc --noEmit` clean, `vitest run` **235 passed /
+3 skipped** across 26 files, `vite build` ✓.
 
 `scripts/verify_migrations.sh` PASSED forward → rollback → re-upgrade at head `0038_identity_federation` (95
-tables excluding `alembic_version`). `scripts/verify_pg16_migrations.py` has all twelve Phase 24 tests
+tables excluding `alembic_version`). `scripts/verify_pg16_migrations.py` has all fourteen Phase 24 tests
 registered alongside the Phase 20–23 names.
 
 ### Four defects the tests found, and what each one was
@@ -361,6 +433,51 @@ recorded here with what changed, because a review finding is evidence about wher
 5. **The Phase 23 roadmap entry still said "unmerged".** PR #63 merged as `ebb8cb5`, which is this branch's base;
    the historical status now says so.
 
+### Review round 2 — two findings, both closed
+
+A second review of `a4fab09` raised two issues, and both were right. Each is recorded here with the attack it
+represented and the property that now prevents it, because a finding that is only "fixed" is a finding that will
+be made again.
+
+**Finding 4 — the handoff was a bearer credential in a URL.** Round 1 removed the *session token* from the
+redirect but left the *handoff* in the query string (`/login?sso_handoff=…`). That is the same class of
+exposure: the value was single-use and 60 seconds old, but it still appeared in browser history, in `Referer`
+headers and in every access log, and anything that can read a URL could collect a session with it. Closed by
+Decision 12:
+
+* the redirect now carries only the marker `sso=complete` and the sanitised `return_path`;
+* the handoff is delivered as a `Set-Cookie` (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/api/v1/auth/sso`,
+  `Max-Age=60`) and read by `POST /api/v1/auth/sso/handoff`, which has **no path parameter, no query and no
+  body** — the published OpenAPI document for that operation has neither `parameters` nor `requestBody`, and a
+  test asserts it;
+* redemption requires the `tmu_sso_binding` cookie from the start of the flow, compared before consumption, so a
+  copied handoff is not transferable — and a wrong-browser attempt does not burn the right browser's sign-in;
+* adversarial tests cover cross-browser redemption (missing and mismatched binding), eight concurrent
+  redemptions (exactly one wins), replay after success, expiry, and organisation isolation;
+* a refused redemption is recorded as `identity.sso.handoff_refused` with a reason, and the route commits that
+  evidence before raising — the same defect class round 1 found in the callback, applied one layer out;
+* the frontend no longer parses any handoff value: it reacts to the marker, redeems with
+  `credentials: "include"`, and a legacy `?sso_handoff=` URL is deliberately inert.
+
+**Finding 5 — one setting cannot describe a two-origin deployment.** `TMU_CAT_PUBLIC_APP_BASE_URL` was the API
+origin for the OIDC callback, the frontend origin for an outcome redirect, and the base of email deep links. In
+the approved deployment — Cloudflare Pages for the application, Render for the API — those are three different
+answers. Closed by Decision 13:
+
+* `TMU_CAT_PUBLIC_BACKEND_ORIGIN` and `TMU_CAT_PUBLIC_FRONTEND_ORIGIN` are separate settings, independently
+  validated (bare origin, https in a hardened environment, present in `TMU_CAT_CORS_ORIGINS`);
+* `build_redirect_uri` uses `api_origin()` and **never** falls back to the frontend origin; outcome redirects
+  use `sso_outcome_origin()` and never the API origin;
+* `TMU_CAT_PUBLIC_APP_BASE_URL` remains as the single-origin fallback, so no existing deployment needs a new
+  variable;
+* run against `https://cat.pages.dev` (frontend) and `https://cat-api.onrender.com` (API), the split-origin
+  suite asserts the callback URL, the success redirect, the refusal redirect, the provider-error redirect, the
+  unchanged JSON mode, and the credentialed CORS the handoff cookie needs — plus six rejected configurations.
+
+Strict same-origin return-path validation is unchanged by either finding: `sanitize_return_path` is applied on
+the way in and again on the way out, and the only value a redirect carries besides the marker is that sanitised
+path.
+
 ### What the PostgreSQL suite proves that SQLite cannot
 
 * the migration is additive (88 → 95 tables, `users` untouched) and the downgrade is fail-closed;
@@ -395,7 +512,11 @@ recorded here with what changed, because a review finding is evidence about wher
 * **No multi-process handoff store.** The `redirect=1` browser journey keeps its 60-second handoff in
   process-local memory (see Decision 12), so it needs sticky routing or a single API process. The JSON mode does
   not. Making the handoff shared is a deployment change, not a schema one, and it is deliberately not done
-  speculatively.
+  speculatively. The handoff is now a cookie rather than a URL value, which does not change this property: the
+  cookie is issued by, and redeemed at, the same API.
+* **No new infrastructure for the split deployment.** `render.yaml` and `vercel.json` are untouched; the two new
+  settings are documented here and validated in code, but no host, bucket, database or secret was created,
+  renamed or reconfigured.
 
 ---
 
@@ -405,6 +526,11 @@ Nothing was deployed. No staging or production backend deploy, no identity provi
 directory was connected, no Cloudflare/Neon/R2/Render configuration change, `render.yaml` and `vercel.json`
 untouched. No customer credential, secret, token or real address exists in this repository or in any test —
 the integration suite's `FakeIdentityProvider` mints its own keys and enforces PKCE locally.
+
+**Configuration a split deployment must set (documented, not applied).** `TMU_CAT_PUBLIC_FRONTEND_ORIGIN` (the
+Pages origin), `TMU_CAT_PUBLIC_BACKEND_ORIGIN` (the Render origin) and that frontend origin in
+`TMU_CAT_CORS_ORIGINS`. A single-origin deployment keeps `TMU_CAT_PUBLIC_APP_BASE_URL` alone and behaves exactly
+as it did before Phase 24.
 
 `0038` is additive and performs no backfill; there is no existing endpoint whose behaviour changes, and no
 existing route guard widens. The frontend adds one route and one navigation entry, both narrower than the

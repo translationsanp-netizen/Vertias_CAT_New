@@ -3504,12 +3504,24 @@ export const api = {
       }
     ),
 
-  /** Redeem the one-shot handoff a `redirect=1` callback returned. The token arrives in a body, not a URL. */
-  redeemSsoHandoff: (handoff: string) =>
-    requestJson<SsoCallbackResponse>(
-      `/api/v1/auth/sso/handoff/${encodeURIComponent(handoff)}`,
-      { method: "POST", skipAuthExpiredEvent: true }
-    ),
+  /**
+   * Redeem the one-shot handoff a `redirect=1` callback left as a cookie.
+   *
+   * The handoff is **not** passed here, and deliberately so: it is an `HttpOnly` cookie scoped to the SSO routes,
+   * so this module cannot read it even if it wanted to, and it never appears in a path, a query string or a body
+   * where browser history, `Referer` headers and access logs would capture it. The request only has to say
+   * "redeem what this browser is holding".
+   *
+   * `credentials: "include"` is required for the approved split deployment: the application is served from
+   * Cloudflare Pages and this API from Render, so the two cookies this request needs are cross-site cookies. A
+   * same-origin deployment is unaffected by the option.
+   */
+  redeemSsoHandoff: () =>
+    requestJson<SsoCallbackResponse>("/api/v1/auth/sso/handoff", {
+      method: "POST",
+      skipAuthExpiredEvent: true,
+      credentials: "include",
+    }),
 
   completeSso: (params: { providerKey: string; code?: string; state?: string; error?: string }) => {
     const qs = new URLSearchParams();

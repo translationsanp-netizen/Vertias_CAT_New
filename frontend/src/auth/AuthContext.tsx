@@ -44,7 +44,7 @@ export interface AuthContextValue {
   clearSessionNotice: () => void;
   signIn: (email: string, password: string) => Promise<AuthMeResponse | null>;
   beginSsoSignIn: (organisationSlug: string, returnPath?: string | null) => Promise<boolean>;
-  redeemSsoHandoff: (handoff: string) => Promise<AuthMeResponse | null>;
+  redeemSsoHandoff: () => Promise<AuthMeResponse | null>;
   ssoError: string | null;
   clearSsoError: () => void;
   completeMfaSignIn: (code: string) => Promise<AuthMeResponse>;
@@ -440,18 +440,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   );
 
   /**
-   * Redeem the one-shot handoff the callback redirect carried.
+   * Redeem the one-shot handoff the callback left as a cookie.
    *
-   * This is the reason no session token ever appears in a URL: the callback redirects with an opaque handoff,
-   * and this exchange turns it into the ordinary login payload in a response body. It is called once, on mount,
-   * by the page the callback redirected to.
+   * This is the reason no session token ever appears in a URL: the callback redirects with a non-secret marker,
+   * the handoff itself is an `HttpOnly` cookie scoped to the API's SSO routes, and this exchange turns it into
+   * the ordinary login payload in a response body. Nothing is passed in — there is no value for this code to
+   * mishandle, and none for a log to capture. It is called once, on mount, by the page the callback redirected to.
    */
   const redeemSsoHandoff = useCallback(
-    async (handoff: string): Promise<AuthMeResponse | null> => {
+    async (): Promise<AuthMeResponse | null> => {
       setSsoError(null);
       setStatus("checking");
       try {
-        const result = await api.redeemSsoHandoff(handoff);
+        const result = await api.redeemSsoHandoff();
         if (result.status === "authenticated" && result.access_token) {
           setStoredSessionToken(result.access_token, result.expires_at ?? null);
           setPendingMfaChallenge(null);
