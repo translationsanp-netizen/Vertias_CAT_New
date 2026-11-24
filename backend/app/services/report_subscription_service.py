@@ -110,6 +110,10 @@ TICK_LOCK_PREFIX: Final[str] = "reporting-tick"
 #: Bounded batch defaults. One tick can never become an unbounded run.
 DEFAULT_MAX_WINDOWS_PER_TICK: Final[int] = 25
 MAX_WINDOWS_PER_TICK: Final[int] = 200
+#: The lease a recovery pass takes while it resumes distribution. Short on purpose: recovery work is a
+#: handful of inserts, and a longer lease would delay the next pass from cleaning up a recoverer that itself
+#: died mid-resume (which the ``delivering`` guard above then handles).
+RECOVERY_LEASE_SECONDS: Final[int] = 120
 DEFAULT_LEASE_SECONDS: Final[int] = 900
 MIN_LEASE_SECONDS: Final[int] = 60
 MAX_LEASE_SECONDS: Final[int] = 7200
@@ -1673,7 +1677,7 @@ def distribute_report(
     row: ReportSubscription,
     execution: ReportSubscriptionExecution,
     snapshot: ReportSnapshot,
-    settings: Settings,
+    settings: Settings | None = None,
     now: datetime,
 ) -> dict[str, Any]:
     """Queue in-app notifications and email deliveries for an authorised audience.
@@ -1685,7 +1689,22 @@ def distribute_report(
     The function writes Phase 19 rows only (``notifications``, ``notification_deliveries`` and the in-app
     attempt row). It does not send: sending is the Phase 19 worker's job, so a disabled transport defers
     honestly instead of failing here.
+
+    It is **idempotent per execution**, which is what lets stale recovery resume it for a window whose
+    generation already happened. Three layers, in order:
+
+    1. the per-recipient guard below — if the in-app delivery row for this execution and user already
+       exists, that user is skipped entirely, so no second ``Notification`` is created for them;
+    2. ``notification_deliveries`` carries ``UNIQUE (organisation_id, idempotency_key)``, and the outbox
+       inserts with ``ON CONFLICT DO NOTHING``, so even a row that slipped past the guard cannot double-write;
+    3. ``notifications`` itself has **no** uniqueness constraint — the guard, not the schema, is what
+       prevents a duplicate notification. That asymmetry is stated here because it is the load-bearing part
+       and it is not obvious from the model.
+
+    ``settings`` is accepted for symmetry with the worker and is unused: distribution takes no deployment
+    decision that is not already in the database.
     """
+    del settings
     definition = definition_for_row(row)
     verdicts = recipient_policy.resolve_recipients(
         session,
@@ -1737,11 +1756,13 @@ def distribute_report(
             )
         )
         if existing is not None:
-            # Already delivered for this window: a retried execution must not notify twice.
-            for channel in channels:
-                channel_outcomes.setdefault(channel, {})[STATUS_DELIVERED] = (
-                    channel_outcomes.setdefault(channel, {}).get(STATUS_DELIVERED, 0) + 1
-                )
+            # Already handled for this window: a retried or resumed execution must not notify twice. Nothing
+            # is asserted about the outcome here. The previous version counted every configured channel as
+            # ``delivered`` at this point, which was wrong twice over: ``_refresh_delivery_outcomes`` below
+            # overwrites these counts from the ledger whenever any row exists (so the values only ever
+            # showed for an in-app-suppressed recipient), and an email-only recipient whose delivery was
+            # already queued would have been reported as delivered before the transport had run. The ledger
+            # is the authority on outcomes.
             continue
         notification = Notification(
             id=str(uuid.uuid4()),
@@ -1872,6 +1893,47 @@ def _suppress_unauthorised(
     """
     del row, now
     return sum(1 for verdict in verdicts if not verdict.authorized)
+
+
+def resume_distribution_for_execution(
+    session: Session,
+    *,
+    row: ReportSubscription,
+    execution: ReportSubscriptionExecution,
+    snapshot: ReportSnapshot,
+    now: datetime,
+) -> dict[str, Any]:
+    """Finish a recovered window: deliver the report that generation already produced.
+
+    Stale recovery adopts a snapshot and finalises the execution. Without this, it would also declare the
+    window finished — ``status='succeeded'``, ``delivery_status='pending'`` — while nothing had queued a
+    single delivery, so a worker killed after its snapshot commit could leave subscribers waiting for a report
+    that had been sitting in ``report_snapshots`` the whole time. Recovery finalises generation; this
+    finishes the window.
+
+    It is the *same* function the normal execution path calls, not a second implementation, so the two cannot
+    drift: recipients are re-authorised here from live data (a subscription revoked, a project reassigned or a
+    membership revoked since generation all take effect now), refusals are counted, and the outbox deduplicates
+    through ``UNIQUE (organisation_id, idempotency_key)``. Calling it twice for one execution changes nothing.
+
+    A revoked subscription is not resumed at all — the operator's instruction is newer than the report, so the
+    report is retained and the delivery is recorded as ``withheld`` rather than sent.
+    """
+    if row.status in (policy.STATUS_PAUSED, policy.STATUS_REVOKED):
+        # Conservative on purpose: the report was produced under an instruction that has since been withdrawn
+        # or suspended, so a queued delivery is withheld rather than sent. Revoking is terminal and this is the
+        # narrow window after a report already exists; pausing is reversible, so the stricter reading keeps
+        # "paused" from becoming a channel through which a suspended subscription still delivers.
+        return {
+            "delivery_status": "withheld",
+            "withheld_reason": (
+                "subscription_revoked" if row.status == policy.STATUS_REVOKED else "subscription_paused"
+            ),
+            "channel_outcomes": {},
+            "summary": {"requested": 0, "authorized": 0, "denied": 0, "verdict_counts": {}},
+            "notifications": [],
+        }
+    return distribute_report(session, row=row, execution=execution, snapshot=snapshot, now=now)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -2097,6 +2159,80 @@ def _snapshot_for_execution(
     ).first()
 
 
+def _resume_recovered_delivery(
+    session: Session,
+    *,
+    row: ReportSubscriptionExecution,
+    subscription: ReportSubscription | None,
+    snapshot: ReportSnapshot,
+    now: datetime,
+) -> dict[str, Any]:
+    """Resume distribution for a recovered window and write the execution's final state.
+
+    The recovery pass has already settled generation (``delivery_status='delivering'``) and is holding a short
+    lease. This decides delivery — through the same function the normal path uses — and then finalises the
+    execution the way ``_finalise`` would: ``succeeded`` (or ``withheld``), the ledger-derived delivery status,
+    the recipient summary, and the lease released.
+
+    A failure here does **not** lose the report. The snapshot stays adopted, the execution becomes
+    ``failed``/retryable with the error class recorded, and the next tick's claim retries the window through
+    the normal path — where ``_execute_one`` finds the existing snapshot and proceeds straight to
+    distribution. So a distribution failure degrades to a retry, never to a silently finished window.
+    """
+    if subscription is None:  # pragma: no cover - FK integrity
+        session.rollback()
+        return {"delivery_status": "", "delivery_resumed": False, "authorized": 0, "denied": 0}
+    try:
+        distribution = resume_distribution_for_execution(
+            session, row=subscription, execution=row, snapshot=snapshot, now=now
+        )
+    except Exception as exc:  # noqa: BLE001 - classified and recorded, never swallowed
+        row.status = scheduling.STATUS_FAILED
+        row.generation_status = "succeeded"
+        row.delivery_status = "pending"
+        row.error_class = sanitize_error_class(exc)
+        row.lease_owner = ""
+        row.lease_expires_at = None
+        row.finished_at = now
+        row.updated_at = now
+        row.next_attempt_at = now
+        session.flush()
+        return {
+            "delivery_status": "pending",
+            "delivery_resumed": False,
+            "authorized": 0,
+            "denied": 0,
+        }
+
+    delivery_status = str(distribution.get("delivery_status") or "")
+    summary = dict(distribution.get("summary") or {})
+    summary["channel_outcomes"] = distribution.get("channel_outcomes") or {}
+    if delivery_status == "withheld":
+        summary["withheld_reason"] = distribution.get("withheld_reason", "")
+    row.status = (
+        scheduling.STATUS_WITHHELD
+        if delivery_status == "withheld"
+        else scheduling.STATUS_SUCCEEDED
+    )
+    row.generation_status = "succeeded"
+    row.delivery_status = delivery_status
+    row.recipient_summary_json = summary
+    row.error_class = ""
+    row.lease_owner = ""
+    row.lease_expires_at = None
+    row.finished_at = now
+    row.heartbeat_at = now
+    row.updated_at = now
+    row.next_attempt_at = None
+    session.flush()
+    return {
+        "delivery_status": delivery_status,
+        "delivery_resumed": True,
+        "authorized": int(summary.get("authorized", 0) or 0),
+        "denied": int(summary.get("denied", 0) or 0),
+    }
+
+
 def _recover_stale(
     session: Session, *, organisation_id: str, now: datetime
 ) -> list[dict[str, Any]]:
@@ -2150,17 +2286,30 @@ def _recover_stale(
                         (scheduling.STATUS_CLAIMED, scheduling.STATUS_RUNNING)
                     ),
                     ReportSubscriptionExecution.lease_expires_at < now,
-                    ReportSubscriptionExecution.snapshot_id.is_(None),
+                    # Not already finalised for delivery. ``pending`` and ``""`` are the two states a window
+                    # can be in before distribution has decided anything, so they are the two this may resume;
+                    # a window that already reached ``delivered``/``deferred``/``suppressed``/``withheld`` is
+                    # left alone. A recoverer that itself died mid-resume therefore leaves a row the next
+                    # pass can pick up again, which is what makes recovery of recovery work.
+                    ReportSubscriptionExecution.delivery_status.in_(("", "pending")),
                 )
                 .values(
-                    status=scheduling.STATUS_SUCCEEDED,
+                    # Generation is settled here; delivery is settled by ``resume_distribution_for_execution``
+                    # below. The row stays ``pending`` because that is the truth — nothing has been queued
+                    # yet — and two recoverers are kept apart by the lease below rather than by a new status
+                    # value (adding one would need a migration for a state no reader ever observes).
+                    status=scheduling.STATUS_RUNNING,
                     generation_status="succeeded",
                     delivery_status="pending",
                     snapshot_id=existing_snapshot.id,
                     error_class="",
-                    lease_owner="",
-                    lease_expires_at=None,
-                    finished_at=now,
+                    lease_owner=previous_owner,
+                    # Taking a live lease is the concurrency fence, and it needs no new column or vocabulary:
+                    # a second recoverer's ``lease_expires_at < now`` predicate fails against this value, so
+                    # exactly one recoverer resumes a given window. If the winner dies mid-resume the lease
+                    # lapses and the next pass legitimately takes over.
+                    lease_expires_at=now + timedelta(seconds=RECOVERY_LEASE_SECONDS),
+                    heartbeat_at=now,
                     updated_at=now,
                     next_attempt_at=None,
                 )
@@ -2170,6 +2319,13 @@ def _recover_stale(
                 continue
             session.refresh(row)
             subscription = session.get(ReportSubscription, row.subscription_id)
+            resume = _resume_recovered_delivery(
+                session,
+                row=row,
+                subscription=subscription,
+                snapshot=existing_snapshot,
+                now=now,
+            )
             if subscription is not None:
                 _record_event(
                     session,
@@ -2178,7 +2334,7 @@ def _recover_stale(
                     summary=(
                         f"Execution for window {row.report_window_key} was reconciled: its report had "
                         "already been generated and frozen, so the existing snapshot was adopted instead "
-                        "of generating a second one."
+                        f"of generating a second one, and delivery was resumed ({resume['delivery_status']})."
                     ),
                     actor_id=None,
                     execution_id=row.id,
@@ -2187,6 +2343,10 @@ def _recover_stale(
                         "snapshot_id": existing_snapshot.id,
                         "content_sha256": existing_snapshot.content_sha256,
                         "reconciled_from": "snapshot_present_execution_unfinalised",
+                        "delivery_resumed": resume["delivery_resumed"],
+                        "delivery_status": resume["delivery_status"],
+                        "authorized": resume["authorized"],
+                        "denied": resume["denied"],
                     },
                 )
             recovered.append(
@@ -2196,6 +2356,8 @@ def _recover_stale(
                     "window_key": row.report_window_key,
                     "reconciled": True,
                     "snapshot_id": existing_snapshot.id,
+                    "delivery_status": resume["delivery_status"],
+                    "delivery_resumed": resume["delivery_resumed"],
                 }
             )
             continue
@@ -2687,6 +2849,34 @@ def _execute_one(
             adopted = _snapshot_for_execution(session, execution=execution)
             if adopted is not None:
                 generation = _generation_from_snapshot(row=subscription, snapshot=adopted)
+                # A retry that finds a report already produced must honour the same withdrawal rule as the
+                # recovery sweep. Until this existed, the two paths disagreed: recovery withheld, the retry
+                # delivered, and which one ran depended on whether the previous tick's row happened to be
+                # ``failed`` (a retry) or still lease-bound (recovery).
+                if subscription.status in (policy.STATUS_PAUSED, policy.STATUS_REVOKED):
+                    distribution = resume_distribution_for_execution(
+                        session, row=subscription, execution=execution, snapshot=adopted, now=now
+                    )
+                    session.commit()
+                    finished = ensure_utc(now_fn()) or utcnow()
+                    with session_factory() as final_session:
+                        outcome = _finalise(
+                            final_session,
+                            claimed=claimed,
+                            owner=owner,
+                            generation=generation,
+                            distribution=distribution,
+                            error=None,
+                            now=finished,
+                        )
+                    if outcome is None:
+                        return {"skipped": True, "reason": "lease_lost"}
+                    return {
+                        "skipped": False,
+                        "generation": generation,
+                        "distribution": distribution,
+                        **outcome,
+                    }
             else:
                 generation = generate_report_for_execution(
                     session, row=subscription, execution=execution, settings=settings
