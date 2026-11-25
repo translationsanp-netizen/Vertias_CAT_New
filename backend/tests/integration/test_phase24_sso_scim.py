@@ -1798,9 +1798,16 @@ def test_the_handoff_digest_cannot_be_confused_with_a_binding_or_state_digest():
 # right only when it succeeds is a redirect nobody has finished.
 # ══════════════════════════════════════════════════════════════════════════════
 
-#: The two public origins of the split deployment the design is for.
-FRONTEND_ORIGIN = "https://cat.pages.dev"
-BACKEND_ORIGIN = "https://cat-api.onrender.com"
+#: The two public origins of a split deployment: two origins, **one site**. `cat.pages.dev` +
+#: `cat-api.onrender.com` used to be the pair here, and review round 3 showed why it cannot be: those are two
+#: different *sites* (public suffixes), so the SSO cookies are third-party and the browser journey fails before
+#: the user ever reaches the API. The deployment these tests describe is the one the ADR now requires — custom
+#: domains under one registrable domain — and the rejected pair has its own tests below.
+FRONTEND_ORIGIN = "https://app.cat.example.org"
+BACKEND_ORIGIN = "https://api.cat.example.org"
+#: The default hosting pair, kept as a name so the refusal tests read as the deployment they are about.
+PAGES_FRONTEND_ORIGIN = "https://cat.pages.dev"
+PAGES_BACKEND_ORIGIN = "https://cat-api.onrender.com"
 
 
 @pytest.fixture()
@@ -1975,6 +1982,108 @@ def test_a_split_deployment_allows_the_frontend_origin_to_read_the_redemption(sp
     assert preflight.headers.get("access-control-allow-credentials") == "true"
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# COOKIES ARE A PROPERTY OF THE *SITE*, NOT OF THE ORIGIN. Two origins on one
+# registrable domain are first-party; two hosting suffixes are not, and no
+# SameSite value makes them safe to depend on.
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def test_the_two_split_origins_are_one_site_and_so_need_no_third_party_cookies(split_origin):
+    """The property the whole deployment rests on, asserted where a reviewer can see it."""
+    from app.config import _registrable_site
+
+    settings = split_origin.settings
+    assert not settings.sso_is_single_origin()  # two origins ...
+    assert not settings.sso_cross_site_cookies_required()  # ... one site
+    assert settings.sso_cookie_samesite() == "lax"
+    # The registrable domain is `example.org`; `cat` is a subdomain like `app` and `api`.
+    assert _registrable_site(FRONTEND_ORIGIN) == _registrable_site(BACKEND_ORIGIN) == "example.org"
+
+
+def test_the_cookies_use_the_derived_samesite_value_on_a_split_deployment(split_origin):
+    """Not hard-coded: the attribute on both cookies is whatever the validated deployment relationship says."""
+    env = split_origin
+    _created, _flow, callback = _split_flow(env)
+    handoff_headers = [h for h in callback.headers.get_list("set-cookie") if HANDOFF_COOKIE in h]
+    assert handoff_headers, callback.headers.get_list("set-cookie")
+    for header in handoff_headers:
+        assert "samesite=lax" in header.lower(), header
+        assert "Secure" in header
+        assert "HttpOnly" in header
+        assert "Path=/api/v1/auth/sso" in header
+
+
+def test_the_default_hosting_pair_is_refused_at_startup_because_it_is_two_sites(tmp_path):
+    """The finding, as a configuration error: `*.pages.dev` + `*.onrender.com` cannot carry these cookies."""
+    with pytest.raises(ValueError) as refused:
+        phase24_settings(
+            tmp_path,
+            name="cross-site.db",
+            public_app_base_url="",
+            public_frontend_origin=PAGES_FRONTEND_ORIGIN,
+            public_backend_origin=PAGES_BACKEND_ORIGIN,
+            cors_origins=PAGES_FRONTEND_ORIGIN,
+        )
+    message = str(refused.value)
+    assert "different *sites*" in message
+    # The message names the remedy, not just the problem: a reviewer can act on it without reading the code.
+    assert "app.example.com" in message and "api.example.com" in message
+    assert "TMU_CAT_ALLOW_CROSS_SITE_SSO_COOKIES" in message
+
+
+def test_the_cross_site_pair_can_only_be_accepted_explicitly_and_then_uses_samesite_none(tmp_path):
+    """`None` is available, never automatic, and the settings say so in the value they hand the cookie writer."""
+    settings = phase24_settings(
+        tmp_path,
+        name="cross-site-opt-in.db",
+        public_app_base_url="",
+        public_frontend_origin=PAGES_FRONTEND_ORIGIN,
+        public_backend_origin=PAGES_BACKEND_ORIGIN,
+        cors_origins=PAGES_FRONTEND_ORIGIN,
+        allow_cross_site_sso_cookies=True,
+    )
+    assert settings.sso_cross_site_cookies_required() is True
+    assert settings.sso_cookie_samesite() == "none"
+
+
+def test_a_single_origin_deployment_is_same_site_by_construction(phase24):
+    """A pre-Phase-24 deployment configures one origin; there is no site question to answer."""
+    settings = phase24.settings
+    assert settings.sso_is_single_origin() is True
+    assert settings.sso_cross_site_cookies_required() is False
+    assert settings.sso_cookie_samesite() == "lax"
+
+
+@pytest.mark.parametrize(
+    "frontend,backend,same_site",
+    [
+        # Same registrable domain, different subdomains and ports: one site.
+        ("https://app.cat.example.org", "https://api.cat.example.org", True),
+        ("https://app.cat.example.org", "https://api.cat.example.org:8443", True),
+        ("https://cat.example.org", "https://api.cat.example.org", True),
+        # Different registrable domains: two sites, whatever the subdomains look like.
+        ("https://app.cat.example.org", "https://api.cat.example.net", False),
+        # Shared hosting suffixes are suffixes: every customer's app is a different site.
+        ("https://a.pages.dev", "https://api.cat.pages.dev", False),
+        ("https://x.onrender.com", "https://y.onrender.com", False),
+        ("https://x.vercel.app", "https://y.vercel.app", False),
+        # An IP literal has no registrable domain; the host is the site (the port is not).
+        ("https://127.0.0.1:5173", "https://127.0.0.1:8000", True),
+        ("https://127.0.0.1:5173", "https://127.0.0.2:8000", False),
+    ],
+)
+def test_the_site_relationship_follows_the_browser_rule(frontend, backend, same_site):
+    """The same question a browser answers, answered the same way — the table is the specification.
+
+    Ports never matter (a site is a registrable domain), public suffixes never join hosts, and an IP is its own
+    site. Anything else would attribute a cookie to a site the browser would not.
+    """
+    from app.config import _registrable_site
+
+    assert (_registrable_site(frontend) == _registrable_site(backend)) is same_site
+
+
 def test_a_single_origin_deployment_does_not_enable_credentialed_cors(phase24):
     """The widening is a property of a *split* deployment, not something every deployment inherits."""
     env = phase24
@@ -1992,12 +2101,12 @@ def test_a_single_origin_deployment_does_not_enable_credentialed_cors(phase24):
         # A frontend origin that is not an allowed CORS origin: every request from the app would be refused.
         ({"public_frontend_origin": "https://elsewhere.example"}, "TMU_CAT_CORS_ORIGINS"),
         # A path on a public origin: it cannot compose a callback URL without inventing a meaning.
-        ({"public_backend_origin": "https://cat-api.onrender.com/api"}, "bare 'scheme://host[:port]'"),
+        ({"public_backend_origin": "https://api.cat.example.org/api"}, "bare 'scheme://host[:port]'"),
         # Plaintext in a hardened environment, where the code, the secret and the token all travel.
-        ({"public_backend_origin": "http://cat-api.onrender.com"}, "https origin"),
-        ({"public_frontend_origin": "http://cat.pages.dev"}, "https origin"),
+        ({"public_backend_origin": "http://api.cat.example.org"}, "https origin"),
+        ({"public_frontend_origin": "http://app.cat.example.org"}, "https origin"),
         # Userinfo: a URL that can carry a credential is not an origin.
-        ({"public_backend_origin": "https://user:pass@cat-api.onrender.com"}, "bare 'scheme://host[:port]'"),
+        ({"public_backend_origin": "https://user:pass@api.cat.example.org"}, "bare 'scheme://host[:port]'"),
         # A wildcard is not an origin either.
         ({"public_frontend_origin": "https://*.pages.dev"}, "bare 'scheme://host[:port]'"),
     ],
@@ -2024,15 +2133,16 @@ def test_a_frontend_origin_without_a_backend_origin_never_produces_a_frontend_ca
     settings = phase24_settings(
         tmp_path,
         name="half.db",
+        public_app_base_url=BACKEND_ORIGIN,
         public_frontend_origin=FRONTEND_ORIGIN,
         cors_origins=FRONTEND_ORIGIN,
     )
     # `public_app_base_url` is the API origin in a single-service deployment, and it is still what the callback
     # uses — the frontend origin does not become it.
-    assert settings.api_origin() == "https://cat.example.org"
+    assert settings.api_origin() == BACKEND_ORIGIN
     from app.identity.federation import build_redirect_uri
 
-    assert build_redirect_uri(settings, provider_key="idp").startswith("https://cat.example.org/")
+    assert build_redirect_uri(settings, provider_key="idp").startswith(BACKEND_ORIGIN + "/")
     assert FRONTEND_ORIGIN not in build_redirect_uri(settings, provider_key="idp")
 
 

@@ -58,9 +58,64 @@ _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 #: credentials and no wildcard. Anything else cannot be used to compose a redirect or a callback URL without
 #: inventing a meaning for the extra parts.
 _PUBLIC_ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$")
+#: Public suffixes that must never be treated as a registrable domain: two hosts under the same public suffix are
+#: *different sites*, and a cookie they share would be shared with every unrelated customer of that platform.
+#: This is the "same site" rule of the cookie specification, restricted to the suffixes this platform can actually
+#: be deployed under; anything else falls back to the last two labels, which is conservative (it calls two hosts
+#: same-site only when a browser would too, for ordinary `example.com`-style domains).
+_PUBLIC_SUFFIXES = frozenset(
+    {
+        "com", "org", "net", "edu", "gov", "mil", "int", "io", "co", "dev", "app", "ai", "sh", "xyz", "info",
+        "biz", "me", "us", "uk", "de", "fr", "nl", "se", "no", "fi", "dk", "ie", "ca", "au", "nz", "jp", "in",
+        "af", "pk", "ir", "tr", "ru", "cn", "br", "za", "es", "it", "pl", "ch", "at", "be", "pt", "gr", "cz",
+        # Hosting suffixes the platform is actually deployed on, plus the two-suffix forms that make them
+        # *shared* infrastructure: every customer gets `something.pages.dev`, so `a.pages.dev` and
+        # `b.pages.dev` are different sites and must never be treated as one.
+        "pages.dev", "workers.dev", "onrender.com", "vercel.app", "netlify.app", "fly.dev", "herokuapp.com",
+        "github.io", "cloudfront.net", "azurewebsites.net", "run.app", "railway.app", "ngrok.io", "localtest.me",
+        "test", "localhost",
+    }
+)
 # Phase 16: delivery attestation signing key identifiers and policy values.
 _ATTESTATION_KEY_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 _ATTESTATION_POLICIES = frozenset({"optional", "required"})
+
+
+def _host_of(origin: str) -> str:
+    """The hostname of a `scheme://host[:port]` value, lowercased (port dropped: it is not part of a site)."""
+    if "://" not in origin:
+        return ""
+    host = origin.split("://", 1)[1]
+    if host.startswith("["):  # IPv6 literal
+        return host.split("]", 1)[0].lstrip("[").lower()
+    return host.split(":", 1)[0].lower()
+
+
+def _registrable_site(origin: str) -> str:
+    """The *site* a browser would attribute a cookie to: scheme-independently, the registrable domain.
+
+    Used only to decide cookie attributes, never for an authorisation decision. Two hosts are the same site when
+    they share a registrable domain (`cat.example.org` and `api.cat.example.org`), which is exactly the
+    condition under which a `SameSite=Lax` cookie is first-party on a cross-origin `fetch`.
+
+    Public suffixes and shared hosting domains are treated as suffixes, so `a.pages.dev` and `b.pages.dev` are
+    two different sites — the property that makes the *default* Cloudflare Pages + Render layout unusable
+    without a custom domain, rather than silently pretending it works.
+    """
+    host = _host_of(origin)
+    if not host or host.replace(".", "").isdigit() or ":" in host:
+        # An IP literal has no shared registrable domain: two different IPs are two different sites, and the same
+        # IP on two ports is the same site (the host is the site; the port is not).
+        return host
+    labels = host.split(".")
+    if len(labels) <= 1:
+        return host
+    # The longest configured suffix that matches decides how many labels the registrable domain has.
+    for take in range(min(len(labels) - 1, 3), 0, -1):
+        candidate = ".".join(labels[-take:])
+        if candidate in _PUBLIC_SUFFIXES:
+            return ".".join(labels[-(take + 1):])
+    return ".".join(labels[-2:])
 
 
 @dataclass(frozen=True)
@@ -312,6 +367,11 @@ class Settings(BaseSettings):
     #: identity provider is registered with is built from *this* origin and never from the frontend's: the
     #: provider redirects to the service that holds the state, the PKCE verifier and the client secret.
     public_backend_origin: str = ""
+    #: Set only when a same-site custom domain is genuinely impossible and third-party cookies are an accepted,
+    #: documented trade. Without it, a frontend/API pair on *different sites* (e.g. `*.pages.dev` +
+    #: `*.onrender.com`) is refused at startup, because the transaction cookies cannot work there: Chromium does
+    #: not even store a `SameSite=Lax` cookie set by a cross-site `fetch`. See ADR-24 §2.13 / §2.14.
+    allow_cross_site_sso_cookies: bool = False
     notification_delivery_batch_size: int = 100
     notification_delivery_max_attempts: int = 5
     notification_delivery_lease_seconds: int = 120
@@ -809,6 +869,37 @@ class Settings(BaseSettings):
         """Where a callback sends the browser afterwards: the frontend, or same-origin when not split."""
         return self.frontend_origin() or self.api_origin()
 
+    # ── Phase 24, review round 3 — is this deployment actually two sites? ────
+    def sso_is_single_origin(self) -> bool:
+        """Whether the application and the API are the same origin, so the flow needs no cross-site cookie."""
+        frontend = self.frontend_origin()
+        return not frontend or frontend == self.api_origin()
+
+    def sso_cross_site_cookies_required(self) -> bool:
+        """Whether the browser must send a *third-party* cookie for a split-origin sign-in to work.
+
+        This is a different question from "different origin", and conflating the two is the defect review round
+        3 found: `cat.pages.dev` and `cat-api.onrender.com` are different origins **and different sites**, so a
+        `SameSite=Lax` cookie is never sent on the redemption `fetch`, and Chromium does not even *store* the
+        binding cookie set by the cross-site `start` response.
+        """
+        frontend = self.frontend_origin()
+        if not frontend:
+            return False
+        return _registrable_site(frontend) != _registrable_site(self.api_origin())
+
+    def sso_cookie_samesite(self) -> str:
+        """The `SameSite` value the transaction cookies must carry, derived from the site relationship.
+
+        * same origin or same site → ``"lax"``: first-party cookies, no third-party-cookie dependency at all,
+          and a cross-site `POST` still cannot carry them.
+        * different site → ``"none"``: the only value a browser will send on the cross-site redemption
+          `fetch`. It is a real dependency on third-party cookies, which is why the deployment is *required*
+          to be same-site (see `validate_public_origin_configuration`) and why this branch exists only for a
+          deployment that has taken that conscious trade — it is refused by default.
+        """
+        return "none" if self.sso_cross_site_cookies_required() else "lax"
+
     def validate_public_origin_configuration(self) -> None:
         """Parse and cross-check the public origins at startup, in every environment.
 
@@ -850,6 +941,19 @@ class Settings(BaseSettings):
                     "from a different origin must be allowed to call this API, or every request from the "
                     "application is refused by the browser."
                 )
+        # ── The site relationship, which decides whether the cookies can work at all ──
+        if self.sso_cross_site_cookies_required() and not self.allow_cross_site_sso_cookies:
+            raise ValueError(
+                "TMU_CAT_PUBLIC_FRONTEND_ORIGIN and TMU_CAT_PUBLIC_BACKEND_ORIGIN are on different *sites* "
+                f"({_registrable_site(frontend)} vs {_registrable_site(self.api_origin())}). The single sign-on "
+                "transaction cookies would be third-party cookies on the redemption request: browsers do not "
+                "send them (and Chromium does not even store the binding cookie set by a cross-site "
+                "'start'), so the browser journey would fail after the user had already authenticated. Deploy "
+                "the two hosts under one registrable domain — for example app.example.com (Cloudflare Pages) "
+                "and api.example.com (Render) — which needs no third-party cookies at all. If a same-site "
+                "custom domain is genuinely impossible, set TMU_CAT_ALLOW_CROSS_SITE_SSO_COOKIES=true to accept "
+                "the third-party-cookie dependency explicitly."
+            )
 
     def validate_notification_delivery_configuration(self) -> None:
         """Reject unsafe, inverted or nonsensical Phase 19 delivery settings at startup."""

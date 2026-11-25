@@ -58,3 +58,9 @@ include = ["app*"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-ra -q"
+markers = [
+    # A test that drives a real Chromium through `playwright-core`. It is skipped, with a message naming what is
+    # missing, when no browser is installed: `scripts/verify_sso_browser_flow.sh` provisions one, and
+    # `docs/phase24-identity-federation.md` §5.1 records the evidence from the run that did.
+    "browser: requires a real browser (Playwright + Chromium); skipped when neither is available",
+]

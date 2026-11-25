@@ -129,9 +129,10 @@ attacks work against a state-only flow:
   obtaining the victim's session.
 
 Both are closed by a **browser transaction secret**: `start` mints 32 random bytes, stores only its SHA-256 on
-the `identity_auth_states` row (`browser_binding_hash`), and sets the raw value as an `HttpOnly`, `Secure`,
-`SameSite=Lax` cookie scoped to `/api/v1/auth/sso`, with a 300-second life — the authorization's own lifetime,
-because a longer cookie would outlive the only thing it can authorise. The secret is deliberately **not** the
+the `identity_auth_states` row (`browser_binding_hash`), and sets the raw value as an `HttpOnly`, `Secure`
+cookie scoped to `/api/v1/auth/sso`, with a 300-second life — the authorization's own lifetime, because a longer
+cookie would outlive the only thing it can authorise. Its `SameSite` value is derived from the deployment, not
+assumed: see Decision 14. The secret is deliberately **not** the
 `state`: it never goes to the provider, so it never passes through a third party or a proxy.
 
 The callback must present it. A missing cookie is `browser_binding_missing`; a wrong one is
@@ -237,9 +238,9 @@ So `redirect=1` carries a *marker* and nothing else:
 
 * **success** → `https://<frontend>/login?sso=complete` (plus the sanitised `return_path`), and a
   `Set-Cookie: tmu_sso_handoff=…` on the same response. The handoff is `HttpOnly` (no script — ours included —
-  can read it), `Secure`, `SameSite=Lax` (it must survive the provider's top-level GET redirect back to us),
-  `Path=/api/v1/auth/sso` (a browser never sends it to `/login`, so the application page cannot echo it), and
-  `Max-Age=60`.
+  can read it), `Secure`, `Path=/api/v1/auth/sso` (a browser never sends it to `/login`, so the application page
+  cannot echo it), `Max-Age=60`, and `SameSite` as Decision 14 derives — on the required same-site deployment
+  that is `Lax`, which is enough because the redemption is same-site even though it is cross-origin.
 * **redemption** → `POST /api/v1/auth/sso/handoff` with **no path parameter, no query and no body**. The route
   reads two cookies: the handoff and the `tmu_sso_binding` secret set when the flow *started*. The published
   OpenAPI schema has no `parameters` and no `requestBody` for it, and a test asserts exactly that — a secret in
@@ -298,7 +299,7 @@ Two settings now exist, each independently validated:
 | `TMU_CAT_PUBLIC_BACKEND_ORIGIN` | where this API is served (Render) | the **OIDC callback URL** given to the provider, and the origin the provider redirects to |
 | `TMU_CAT_PUBLIC_APP_BASE_URL` | a single-origin deployment (unchanged) | fallback for both, so every pre-Phase-24 deployment keeps working without a new variable |
 
-Three properties are enforced at startup, in `validate_public_origin_configuration`, rather than discovered by a
+Four properties are enforced at startup, in `validate_public_origin_configuration`, rather than discovered by a
 user at the moment they try to sign in:
 
 1. each origin is a bare `scheme://host[:port]` — no path, query, fragment, credentials or wildcard, because none
@@ -307,7 +308,9 @@ user at the moment they try to sign in:
    and the session token all cross it;
 3. a configured frontend origin is also listed in `TMU_CAT_CORS_ORIGINS`. Without that, every `fetch` from the
    application is refused by the browser, and the symptom — a blank page and a network error — looks like an
-   outage rather than a mistake in one environment variable.
+   outage rather than a mistake in one environment variable;
+4. the two origins are on the same **site**, or the cross-site cookie dependency is explicitly accepted —
+   Decision 14. Two different origins were never the whole requirement; the cookies decide on sites.
 
 `api_origin()` **never** falls back to the frontend origin. A callback URL composed from the frontend host names
 a service with no state row, no verifier and no secret: the user would authenticate and land on a 404, with
@@ -315,10 +318,61 @@ nothing in the ledger to explain it. If neither setting is present, `build_redir
 names the variable — it never derives the callback from the request's `Host` header, which is the classic way to
 get an arbitrary callback URL without ever accepting one as a parameter.
 
-The SSO handoff cookie makes one more thing necessary: because it is a cross-site cookie in a split deployment,
-redeeming it is a credentialed cross-origin request, so `allow_credentials` is enabled **only** when a frontend
-origin is configured and it is an explicit (non-wildcard) CORS entry. A same-origin deployment keeps
-`allow_credentials=False`, and a test asserts both halves of that.
+The SSO handoff cookie makes one more thing necessary: redeeming it is a credentialed cross-origin request, so
+`allow_credentials` is enabled **only** when a frontend origin is configured and it is an explicit
+(non-wildcard) CORS entry. A same-origin deployment keeps `allow_credentials=False`, and a test asserts both
+halves of that. Whether that "cross-origin" is also *cross-site* — the question that decides whether the cookies
+can work at all — is Decision 14.
+
+### 2.14 Decision 14 — the application and the API must share a *site*, not merely be trusted origins
+
+Review round 3 found that the two decisions above were correct about *origins* and silent about *sites*, and the
+difference is what actually decides whether the deployed sign-in works. `cat.pages.dev` and
+`cat-api.onrender.com` are two origins — which Decision 13 handles — but they are also two **sites**:
+`pages.dev` and `onrender.com` are public suffixes, so nothing is shared between them but the browser. Every
+cookie this flow depends on is therefore third-party, and that has three consequences a server-side test cannot
+see:
+
+1. **`SameSite=Lax` is not a weaker version of the protection; it is a refusal to store the cookie.** Chromium
+   drops a `Lax` `Set-Cookie` sent by a cross-site response *before it reaches the cookie jar*. The
+   `/start` call therefore established no binding, the callback had nothing to match, and the flow failed at
+   the first hop — `startSso()` had also omitted `credentials: "include"`, which hid the same failure behind a
+   second one.
+2. **`SameSite=None; Secure` works only in a browser that still permits third-party cookies**, which Safari
+   does not, Firefox partitions, and Chrome is phasing out. Choosing it makes the product's availability
+   depend on a setting the product does not control.
+3. Third-party-cookie *partitioning* would break the binding silently rather than loudly: the cookie would be
+   stored under the top-level site that set it, so the callback navigation and the redemption `fetch` would be
+   in different partitions and the comparison would fail for reasons no log would explain.
+
+**The decision: the frontend and the API are two origins on one registrable domain** — `app.<domain>` on
+Cloudflare Pages and `api.<domain>` on Render, with custom domains, not `*.pages.dev` and `*.onrender.com`.
+Cookies are then first-party: `SameSite=Lax` is sufficient, `credentials: "include"` is all the frontend needs,
+and there is no third-party-cookie dependency to reason about, to test, or to watch a browser vendor deprecate.
+This is a hosting configuration, not a code change, and it is documented in §7 — nothing was deployed.
+
+Three things are now enforced in code, so the rejected layout cannot be entered by accident:
+
+* **`Settings.sso_is_single_origin()`, `sso_cross_site_cookies_required()` and `sso_cookie_samesite()`** compute
+  the relationship from `TMU_CAT_PUBLIC_FRONTEND_ORIGIN` and `TMU_CAT_PUBLIC_BACKEND_ORIGIN` using the same
+  public-suffix rule a browser uses (`app.example.com` + `api.example.com` → same site; `a.pages.dev` +
+  `b.onrender.com` → different sites; two IP literals → the host *is* the site, ports do not matter).
+* **`validate_public_origin_configuration` refuses to start** when the two are different sites and the opt-in is
+  absent, naming the remedy rather than the symptom: the message says the two values are on different *sites*
+  and points at `app.example.com` / `api.example.com`. A configuration whose cookies cannot work is not a
+  configuration that starts up and fails later for the user.
+* **`TMU_CAT_ALLOW_CROSS_SITE_SSO_COOKIES`** (default `false`) is the only way to accept the rejected layout, and
+  it is deliberately louder than a boolean: setting it makes `sso_cookie_samesite()` return `"none"`, which is
+  what both cookie writes use, and it is documented as accepting a dependency on third-party cookies. There is no
+  path in which the application silently picks `None` for itself.
+
+`SameSite=None` is therefore never the default and never a fix on its own: a cross-site deployment still has to
+survive browsers that block third-party cookies, and the opt-in is a statement that it will not.
+
+Nothing about the security properties changed: the handoff is still a cookie rather than a value in a URL, still
+bound to the browser that started the flow, still single-use, still expiring, still one 410 for every failure,
+and the CORS policy is still an explicit origin with credentials rather than a wildcard. Only the cookie's
+`SameSite` attribute is now *derived* from a validated deployment relationship instead of being hard-coded.
 
 ---
 
@@ -386,14 +440,15 @@ tenant authenticates is not a project manager's decision.
 | `tests/unit/test_phase24_oidc_protocol.py` | **99 passed** |
 | `tests/unit/test_phase24_account_linking.py` | **53 passed** |
 | `tests/unit/test_phase24_scim.py` | **85 passed** |
-| `tests/integration/test_phase24_sso_scim.py` | **104 passed** |
+| `tests/integration/test_phase24_sso_scim.py` | **118 passed** |
 | `tests/postgres/test_postgresql16_identity_federation.py` | **14 passed** on live PostgreSQL 16 |
 | `frontend` `phase24_identity_federation_ui.test.tsx` | **20 passed** |
 | `frontend` `phase24_sso_login_ui.test.tsx` | **11 passed** |
+| `tests/browser/test_phase24_sso_browser_flow.py` | **17 passed** in real Chromium 158 (§5.1) |
 
-Whole-suite results at this head: backend `tests/unit` + `tests/integration` **2229 passed, 1 skipped** (837 s);
-`tests/postgres` **93 passed** on live PostgreSQL 16; frontend `tsc --noEmit` clean, `vitest run` **235 passed /
-3 skipped** across 26 files, `vite build` ✓.
+Whole-suite results at this head: backend `tests/unit` + `tests/integration` **2243 passed, 1 skipped** (815 s);
+`tests/browser` **17 passed** in real Chromium 158; `tests/postgres` **93 passed** on live PostgreSQL 16;
+frontend `tsc --noEmit` clean, `vitest run` **235 passed / 3 skipped** across 26 files, `vite build` ✓.
 
 `scripts/verify_migrations.sh` PASSED forward → rollback → re-upgrade at head `0038_identity_federation` (95
 tables excluding `alembic_version`). `scripts/verify_pg16_migrations.py` has all fourteen Phase 24 tests
@@ -446,9 +501,9 @@ headers and in every access log, and anything that can read a URL could collect 
 Decision 12:
 
 * the redirect now carries only the marker `sso=complete` and the sanitised `return_path`;
-* the handoff is delivered as a `Set-Cookie` (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/api/v1/auth/sso`,
-  `Max-Age=60`) and read by `POST /api/v1/auth/sso/handoff`, which has **no path parameter, no query and no
-  body** — the published OpenAPI document for that operation has neither `parameters` nor `requestBody`, and a
+* the handoff is delivered as a `Set-Cookie` (`HttpOnly`, `Secure`, `Path=/api/v1/auth/sso`, `Max-Age=60`, with
+  the `SameSite` value Decision 14 derives) and read by `POST /api/v1/auth/sso/handoff`, which has **no path
+  parameter, no query and no body** — the published OpenAPI document for that operation has neither `parameters` nor `requestBody`, and a
   test asserts it;
 * redemption requires the `tmu_sso_binding` cookie from the start of the flow, compared before consumption, so a
   copied handoff is not transferable — and a wrong-browser attempt does not burn the right browser's sign-in;
@@ -477,6 +532,89 @@ answers. Closed by Decision 13:
 Strict same-origin return-path validation is unchanged by either finding: `sanitize_return_path` is applied on
 the way in and again on the way out, and the only value a redirect carries besides the marker is that sanitised
 path.
+
+### Review round 3 — one finding, closed by a change of architecture rather than of code
+
+Round 3 reported two symptoms of one cause and was right about both: `startSso()` called `requestJson()` without
+`credentials: "include"`, and both SSO cookies were `SameSite=Lax` while redemption is a cross-site `fetch` POST
+from `*.pages.dev` to `*.onrender.com`. The first is a one-word fix; the second is not, because no value of
+`SameSite` makes a cross-site cookie safe to depend on. Both are closed:
+
+* `startSso()` and `redeemSsoHandoff()` send `credentials: "include"` through a named constant
+  (`SSO_CREDENTIALS`), and **a real-browser test proves the difference**: with it the browser stores the binding,
+  without it nothing is stored — so removing it again fails a test rather than shipping.
+* the cookies' `SameSite` is now derived from the deployment's *site* relationship (§2.14) instead of being
+  hard-coded, the rejected pair is refused at startup, and the cross-site case requires a named opt-in.
+
+The evidence for the second half is not an argument about browser behaviour; it is the behaviour, observed in a
+real Chromium against two real HTTPS origins. §5.1 records what was measured and how to reproduce it.
+
+### 5.1 The real-browser evidence, and how it was obtained
+
+`TestClient` has a cookie jar and no browser in it, so it cannot answer any question this finding asks: it stores
+whatever it is given, sends cookies by URL match alone, and has no notion of a site, a partition or a blocked
+third-party cookie. A passing `TestClient` test therefore said nothing about the deployment. The suite in
+`backend/tests/browser/` drives a real Chromium through Playwright instead, over real TLS, against two
+temporary HTTPS servers that implement the *product's* cookie contract (names, `HttpOnly`, `Secure`, `Path`,
+`Max-Age`, single use, binding check) — and a test asserts those constants against
+`app/api/identity_sso_routes.py` so the harness cannot drift from the product.
+
+**What was measured** (Chromium 158, headless, `--host-resolver-rules` mapping the test hostnames to loopback):
+
+| Layout | `SameSite` | Binding stored? | Received on the cross-origin redemption `fetch`? | Journey |
+| --- | --- | --- | --- | --- |
+| same-site `cat.example.test` ↔ `api.cat.example.test` | `Lax` | **yes** | **yes** | start → callback → redeem **200** |
+| same-site | `Strict` | yes | yes | works |
+| same-site | `None` | yes | yes | works |
+| cross-site `cat.example.test` ↔ `cat-api.example.net` | `Lax` | **no** — the browser drops the `Set-Cookie` | no | fails at the first hop |
+| cross-site | `None; Secure` | yes | yes | works *only* where third-party cookies are permitted |
+
+The seventeen browser tests assert, in the browser's own terms:
+
+1. `start` establishes the binding, with `HttpOnly`, `Secure`, `SameSite=Lax` and `Path=/api/v1/auth/sso` — and
+   the secret is absent from the response body;
+2. the same call **without** `credentials: "include"` stores nothing (the round-3 defect, as a regression test);
+3. the top-level callback navigation to the API carries the binding the browser stored, and the provider's query
+   string reaches the API;
+4. the callback answers with a navigation to the application carrying only `sso=complete` and a sanitised
+   `return_path` — no handoff, no token, no code, no state — and sets the handoff cookie with `Max-Age=60`;
+5. the redemption `fetch` from the application origin receives **both** cookies and returns 200 with the session
+   token in the body; both cookies are then gone from the browser;
+6. a second browser context, holding neither cookie, is refused with 410 and no token;
+7. a replayed redemption has no cookie left to send, and the server's store holds nothing;
+8. six independent contexts redeeming one handoff concurrently yield exactly **one** 200 and five 410s;
+9. a same-site deployment needs no third-party cookie tolerance at all, because the binding is first-party;
+10. a cross-site deployment with `Lax` cannot even store the binding, which is the finding, reproduced;
+11. a cross-site deployment with `None` does work — and is still refused by the product without an opt-in
+    (tested against `Settings` directly, including the message that names the remedy);
+12. an expired/unknown handoff is refused with 410 by the browser journey;
+13. a callback with no binding cookie lands the browser on the application's own login page with the fixed
+    `sso_error=sso_failed`, and no handoff cookie;
+14. no URL the browser navigates to, and no `Referer` the API receives, contains a handoff, token, code or state;
+15. the harness's cookie contract still matches the product's constants, and the browser it ran is really there.
+
+**Reproducing it.** The suite is skipped — with a message naming the missing piece — on a machine with no
+browser, so the normal backend run is unaffected. Any Chromium works:
+
+```bash
+backend/.venv/bin/pip install -e "backend[dev]"            # pytest, etc.
+cd backend && TMU_CAT_TEST_CHROMIUM=/usr/bin/chromium \
+             TMU_CAT_TEST_PLAYWRIGHT_CORE=$(npm root -g) \
+             python -m pytest tests/browser -v -o addopts=""
+```
+
+On a machine with neither (as in the sandbox this round was verified in), `scripts/verify_sso_browser_flow.sh
+provision` fetches `playwright-core` and a headless Chromium from npm — no browser CDN — and
+`scripts/build_chromium_nss.sh` builds NSS/NSPR from source, which that Chromium needs for HTTPS: without
+`libsoftokn3.so` it starts, navigates to plain HTTP happily, and fails every HTTPS navigation with
+`nss_error=-5925`, which looks like a Playwright crash rather than a missing library. The harness probes the
+browser (`--version`) before running, so a broken environment is a **skip with the loader's own message**, never
+fourteen assertion failures that read like product defects.
+
+**Honest limit.** The third-party-cookie-blocked case is not claimed as observed: this Chromium ignores the
+`--block-third-party-cookies` / `--test-third-party-cookie-phaseout` flags, so a "blocked" run would have measured
+nothing. That is precisely why Decision 14 does not depend on third-party cookies at all — the same-site layout is
+asserted structurally (one registrable domain for both origins) rather than by trusting a browser flag.
 
 ### What the PostgreSQL suite proves that SQLite cannot
 
@@ -526,6 +664,29 @@ Nothing was deployed. No staging or production backend deploy, no identity provi
 directory was connected, no Cloudflare/Neon/R2/Render configuration change, `render.yaml` and `vercel.json`
 untouched. No customer credential, secret, token or real address exists in this repository or in any test —
 the integration suite's `FakeIdentityProvider` mints its own keys and enforces PKCE locally.
+
+### 7.1 The hosting and DNS a split deployment requires (documented, not applied)
+
+Decision 14 makes the site relationship a deployment requirement, so the required configuration is spelled out
+here rather than left to be discovered. **None of it was applied**: no DNS record was created, no custom domain
+was added, no environment variable was set on any host.
+
+| Piece | Required | Why |
+| --- | --- | --- |
+| Registrable domain | one domain the organisation controls, e.g. `cat.example.org` | cookies are shared within a *site*, and a site is a registrable domain |
+| Application host | `app.cat.example.org` → Cloudflare Pages, as a **custom domain** | first-party cookie context for the redemption `fetch` |
+| API host | `api.cat.example.org` → Render, as a **custom domain** | first-party cookie context for `/start`, the callback and the handoff |
+| DNS | `app` → Pages (`CNAME`), `api` → Render (`CNAME`), both proxied per each host's instructions | the two hostnames must resolve to the two services |
+| TLS | a certificate on each host that covers its name | every cookie is `Secure`; an insecure origin stores nothing |
+| `TMU_CAT_PUBLIC_FRONTEND_ORIGIN` | `https://app.cat.example.org` | outcome redirects, email deep links, and the allowed CORS origin |
+| `TMU_CAT_PUBLIC_BACKEND_ORIGIN` | `https://api.cat.example.org` | the OIDC callback URL registered with the identity provider |
+| `TMU_CAT_CORS_ORIGINS` | must contain `https://app.cat.example.org` | otherwise the browser refuses every credentialed `fetch` |
+| `TMU_CAT_ALLOW_CROSS_SITE_SSO_COOKIES` | **leave unset** | setting it accepts the third-party-cookie dependency Decision 14 rejects |
+| Sticky routing | one instance, or session affinity, on Render | the handoff store is process-local; a redemption on another instance finds nothing |
+
+The two values that must **not** be used as the deployed pair are `*.pages.dev` and `*.onrender.com`: they are
+different sites, so the application refuses to start with that pair and a test asserts it. If a deployment is
+already reachable at those hostnames, that is a preview URL, not the approved deployment.
 
 **Configuration a split deployment must set (documented, not applied).** `TMU_CAT_PUBLIC_FRONTEND_ORIGIN` (the
 Pages origin), `TMU_CAT_PUBLIC_BACKEND_ORIGIN` (the Render origin) and that frontend origin in

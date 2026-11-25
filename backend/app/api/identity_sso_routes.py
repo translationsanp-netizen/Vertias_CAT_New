@@ -38,6 +38,11 @@ value appears in no URL, in no browser history entry, in no ``Referer`` header a
 additionally requires the ``tmu_sso_binding`` cookie set when the flow *started*, which is what makes the
 handoff non-transferable to another browser. See :mod:`app.identity.sso_handoff`.
 
+**Cookies are a property of the site, not the origin.** `Lax` is used whenever the application and the API share
+a registrable domain, which is the deployment the project requires; a cross-site pair is refused at startup
+unless third-party cookies are explicitly accepted, because a browser will not send a `Lax` cookie on a
+cross-site `fetch` and Chromium will not even store one. See ``Settings.sso_cookie_samesite`` and ADR-24 §2.14.
+
 **Two origins, not one.** The approved deployment serves the application from Cloudflare Pages and this API
 from Render. The callback URL given to the identity provider is built from the **API** origin
 (``settings.api_origin()``) because that is the service holding the state; the browser is then sent to the
@@ -217,15 +222,19 @@ def build_identity_sso_router(
             }
         )
         # The browser transaction secret: HttpOnly so no script (including our own) can read it, Secure so it is
-        # never sent over plaintext, SameSite=Lax so a cross-site POST cannot carry it — while still surviving
-        # the provider's top-level GET redirect back to us, which is exactly the navigation it must survive.
+        # never sent over plaintext, and `SameSite` derived from the deployment's *site* layout rather than
+        # assumed. `Lax` is right whenever the application and the API share a registrable domain: the cookie is
+        # then first-party on the redemption `fetch`, and a cross-site POST still cannot carry it. `None` is
+        # required only for a cross-site deployment that has explicitly accepted third-party cookies — and it is
+        # `None; Secure`, never bare `None`, because `SameSite=None` without `Secure` is rejected outright by
+        # every current browser.
         response.set_cookie(
             BROWSER_BINDING_COOKIE,
             result.browser_binding,
             max_age=BROWSER_BINDING_MAX_AGE_SECONDS,
             httponly=True,
             secure=True,
-            samesite="lax",
+            samesite=settings.sso_cookie_samesite(),
             path=SSO_COOKIE_PATH,
         )
         return response
@@ -475,9 +484,11 @@ def _redirect_to_app(
     therefore appears in no address bar, no history entry, no ``Referer`` header and no access log, and no
     script (including our own) can read it.
 
-    ``SameSite=Lax`` rather than ``Strict``: the redirect is a top-level navigation that may be arriving from a
-    different site (the identity provider, and in the approved deployment a different host for the API), and
-    ``Strict`` would drop the cookie on exactly the navigation it exists for.
+    ``SameSite`` is derived from the deployment (see :attr:`Settings.sso_cookie_samesite`), not hard-coded:
+    ``Lax`` for a same-site deployment — where it is first-party on the redemption and still refused on a
+    cross-site ``POST`` — and ``None`` only for a cross-site one that has explicitly accepted third-party
+    cookies. ``Strict`` is wrong in both cases: the redirect is a top-level navigation arriving from the
+    identity provider's site, and ``Strict`` would drop the cookie on exactly the navigation it exists for.
 
     The cookie's ``Path`` is what keeps it away from the frontend host: a browser never sends a
     ``/api/v1/auth/sso`` cookie to ``/login``, so the application page that follows cannot echo it either.
@@ -494,7 +505,7 @@ def _redirect_to_app(
         max_age=sso_handoff.HANDOFF_TTL_SECONDS,
         httponly=True,
         secure=True,
-        samesite="lax",
+        samesite=settings.sso_cookie_samesite(),
         path=SSO_COOKIE_PATH,
     )
     # The binding cookie stays for the handoff redemption — it is the proof that the same browser is

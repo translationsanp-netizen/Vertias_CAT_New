@@ -1603,7 +1603,8 @@ correct:
    the one-shot *handoff* in the query string (`/login?sso_handoff=…`) — still written to browser history,
    `Referer` headers and access logs, and still collectable by anything that can read a URL. The redirect now
    carries only the marker `sso=complete` plus the sanitised `return_path`; the handoff is an `HttpOnly`,
-   `Secure`, `SameSite=Lax` cookie scoped to `/api/v1/auth/sso` with a 60-second life, redeemed by
+   `Secure` cookie scoped to `/api/v1/auth/sso` with a 60-second life (`SameSite` from the Deployment decision
+   below), redeemed by
    `POST /api/v1/auth/sso/handoff` — a route with no path parameter, no query and no body (the OpenAPI document
    for it has neither `parameters` nor `requestBody`, and a test asserts that). Redemption additionally requires
    the `tmu_sso_binding` cookie from the start of the flow, compared before consumption, so the handoff is not
@@ -1624,11 +1625,36 @@ correct:
    the refusal redirect, the provider-error redirect, the unchanged JSON mode, the credentialed CORS the handoff
    cookie requires, and six rejected configurations.
 
+**Round 3 — one finding, answered by a change of architecture.** `startSso()` called `requestJson()` without
+`credentials: "include"`, and both SSO cookies were `SameSite=Lax` while the approved deployment puts the
+application on `*.pages.dev` and the API on `*.onrender.com` — two different **sites**, not merely two origins.
+A real Chromium confirms the consequence: a `Lax` `Set-Cookie` from a cross-site response is dropped *before it
+reaches the cookie jar*, so the binding was never established and the flow could not complete. The fix is not a
+different `SameSite` value:
+
+* `startSso()` and `redeemSsoHandoff()` send `credentials: "include"` via a named constant, with a real-browser
+  regression test that fails if it is removed (the same call without it stores nothing);
+* **the application and the API must share a registrable domain** — `app.<domain>` on Pages and `api.<domain>`
+  on Render, as custom domains. Cookies are then first-party, `Lax` suffices, and there is no third-party-cookie
+  dependency at all; `Settings` computes the relationship with the browser's own public-suffix rule and
+  `validate_public_origin_configuration` **refuses to start** on a different-site pair;
+* `SameSite=None` exists only behind an explicit `TMU_CAT_ALLOW_CROSS_SITE_SSO_COOKIES` opt-in that documents the
+  dependency it accepts, and is never selected automatically;
+* the required DNS, hosts, TLS, environment variables and sticky routing are written down in
+  `docs/phase24-identity-federation.md` §7.1 — documented only, **nothing was applied**.
+
+Evidence is a real Chromium 158 driven by Playwright across two HTTPS origins (`backend/tests/browser/`, **17
+passed**): binding establishment with and without credentials, the top-level callback presenting the binding,
+the handoff cookie and marker-only redirect, redemption receiving both cookies, a second browser refused,
+replay and six-way concurrency staying single-use, expiry and refusal, nothing credential-bearing in any URL, and
+the cross-site pair failing with `Lax` while working with `None`. The third-party-cookie-blocked case is *not*
+claimed: this browser ignores the blocking flags, which is exactly why the design does not depend on them.
+
 Strict same-origin return-path validation is unchanged: `sanitize_return_path` is applied on the way in and again
 on the way out, and it is the only non-marker value a redirect ever carries.
 
 **Verification.** Phase 24 suites: `test_phase24_oidc_protocol.py` **99**, `test_phase24_account_linking.py`
-**53**, `test_phase24_scim.py` **85**, `tests/integration/test_phase24_sso_scim.py` **104**, and the new
+**53**, `test_phase24_scim.py` **85**, `tests/integration/test_phase24_sso_scim.py` **118**, and the new
 `tests/postgres/test_postgresql16_identity_federation.py` **14 passed** on live PostgreSQL 16 (additive
 migration and fail-closed downgrade; per-tenant uniqueness of subject, issuer, active key and external id; the
 authorization state bound to one browser and refused — without being consumed — for a wrong or missing binding;
@@ -1641,10 +1667,13 @@ with the raw token in no column). `verify_migrations.sh` PASSED forward → roll
 `scripts/verify_pg16_migrations.py`. Frontend: `tsc` clean, **234 passed / 3 skipped** across 26 files including
 20 federation-console tests and 11 SSO-journey tests, `vite build` ✓.
 
-**Configuration a split deployment must set (documented here, applied nowhere).** `TMU_CAT_PUBLIC_FRONTEND_ORIGIN`
-(the Pages origin), `TMU_CAT_PUBLIC_BACKEND_ORIGIN` (the Render origin), and that frontend origin listed in
-`TMU_CAT_CORS_ORIGINS`. A single-origin deployment keeps `TMU_CAT_PUBLIC_APP_BASE_URL` alone and behaves exactly as
-it did before Phase 24.
+**Configuration a split deployment must set (documented here, applied nowhere).** One registrable domain with
+`app.<domain>` on Cloudflare Pages and `api.<domain>` on Render as **custom domains** — not `*.pages.dev` and
+`*.onrender.com`, which are different sites and are refused at startup — plus `TMU_CAT_PUBLIC_FRONTEND_ORIGIN`
+(the `app` origin), `TMU_CAT_PUBLIC_BACKEND_ORIGIN` (the `api` origin), that frontend origin in
+`TMU_CAT_CORS_ORIGINS`, `TMU_CAT_ALLOW_CROSS_SITE_SSO_COOKIES` left unset, and one instance or session affinity
+(the handoff store is process-local). A single-origin deployment keeps `TMU_CAT_PUBLIC_APP_BASE_URL` alone and
+behaves exactly as it did before Phase 24. Full table: `docs/phase24-identity-federation.md` §7.1.
 
 **Non-goals honoured.** No deployment of any kind: no staging or production backend deploy, **no identity provider
 was contacted**, no tenant directory was connected, no Cloudflare/Neon/R2/Render configuration change, `render.yaml`

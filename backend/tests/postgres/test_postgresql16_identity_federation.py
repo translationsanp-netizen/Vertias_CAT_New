@@ -1190,35 +1190,63 @@ def test_pg16_the_public_origins_are_validated_by_the_server_deployment_settings
         mfa_encryption_keys=f"v1:{MFA_KEY_HEX}",
         mfa_encryption_active_key_version="v1",
     )
+    # Round 3 added a third requirement: the two origins must be one *site*, because the SSO cookies have to be
+    # first-party. The pair used here is therefore the deployment the ADR requires — custom domains under one
+    # registrable domain — not the `*.pages.dev` / `*.onrender.com` pair the finding was about.
     split = Settings(
         **common,
-        cors_origins="https://cat.pages.dev",
-        public_frontend_origin="https://cat.pages.dev",
-        public_backend_origin="https://cat-api.onrender.com",
+        cors_origins="https://app.cat.example.org",
+        public_frontend_origin="https://app.cat.example.org",
+        public_backend_origin="https://api.cat.example.org",
     )
     # Two answers, from two settings, with no inference between them.
-    assert split.frontend_origin() == "https://cat.pages.dev"
-    assert split.api_origin() == "https://cat-api.onrender.com"
+    assert split.frontend_origin() == "https://app.cat.example.org"
+    assert split.api_origin() == "https://api.cat.example.org"
     assert build_redirect_uri(split, provider_key="idp") == (
-        "https://cat-api.onrender.com/api/v1/auth/sso/idp/callback"
+        "https://api.cat.example.org/api/v1/auth/sso/idp/callback"
     )
+    # Same site: `Lax` is sufficient and no third-party cookie is involved.
+    assert split.sso_is_single_origin() is False
+    assert split.sso_cross_site_cookies_required() is False
+    assert split.sso_cookie_samesite() == "lax"
 
     # A frontend origin alone must never become the callback origin.
     frontend_only = Settings(
         **common,
-        cors_origins="https://cat.pages.dev",
-        public_frontend_origin="https://cat.pages.dev",
-        public_app_base_url="https://cat-api.onrender.com",
+        cors_origins="https://app.cat.example.org",
+        public_frontend_origin="https://app.cat.example.org",
+        public_app_base_url="https://api.cat.example.org",
     )
-    assert frontend_only.api_origin() == "https://cat-api.onrender.com"
-    assert "cat.pages.dev" not in build_redirect_uri(frontend_only, provider_key="idp")
+    assert frontend_only.api_origin() == "https://api.cat.example.org"
+    assert "app.cat.example.org" not in build_redirect_uri(frontend_only, provider_key="idp")
 
     # And a configuration that would silently block every request from the application is refused.
     with pytest.raises(ValueError) as caught:
         Settings(
             **common,
             cors_origins="https://somewhere-else.example",
+            public_frontend_origin="https://app.cat.example.org",
+            public_backend_origin="https://api.cat.example.org",
+        )
+    assert "TMU_CAT_CORS_ORIGINS" in str(caught.value)
+
+    # The default hosting pair is two sites and is refused, naming both the remedy and the opt-in.
+    with pytest.raises(ValueError) as cross_site:
+        Settings(
+            **common,
+            cors_origins="https://cat.pages.dev",
             public_frontend_origin="https://cat.pages.dev",
             public_backend_origin="https://cat-api.onrender.com",
         )
-    assert "TMU_CAT_CORS_ORIGINS" in str(caught.value)
+    assert "different *sites*" in str(cross_site.value)
+    assert "TMU_CAT_ALLOW_CROSS_SITE_SSO_COOKIES" in str(cross_site.value)
+
+    # Accepted only explicitly, and then — and only then — `SameSite=None`.
+    accepted = Settings(
+        **common,
+        cors_origins="https://cat.pages.dev",
+        public_frontend_origin="https://cat.pages.dev",
+        public_backend_origin="https://cat-api.onrender.com",
+        allow_cross_site_sso_cookies=True,
+    )
+    assert accepted.sso_cookie_samesite() == "none"

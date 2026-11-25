@@ -174,6 +174,16 @@ const SESSION_TOKEN_KEY = "tmu_cat_session_token";
 const SESSION_EXPIRES_AT_KEY = "tmu_cat_session_expires_at";
 const DEV_ACTOR_KEY = "tmu_cat_dev_actor_id";
 
+/**
+ * Credentials mode for the two single-sign-on calls that carry a cookie.
+ *
+ * The binding and handoff cookies are the mechanism, so both calls must be allowed to send *and receive* them
+ * across origins: `same-origin` (the default) silently drops them whenever `VITE_API_BASE_URL` points at a
+ * different host, which is exactly the deployment this platform targets. Every other call is token-authenticated
+ * and deliberately keeps the default, so an `Authorization` header is never accompanied by ambient cookies.
+ */
+const SSO_CREDENTIALS: RequestCredentials = "include";
+
 export function resolveApiUrl(path: string): string {
   if (!path.startsWith("/")) return path;
   return CONFIGURED_API_BASE ? `${CONFIGURED_API_BASE}${path}` : path;
@@ -3501,6 +3511,10 @@ export const api = {
           return_path: payload.return_path ?? null,
         }),
         skipAuthExpiredEvent: true,
+        // This response is the *only* place the browser is given the SSO transaction cookie. `same-origin` (the
+        // default) would not store it when the API is a different origin, so the browser journey would fail at
+        // the callback with `browser_binding_missing`.
+        credentials: SSO_CREDENTIALS,
       }
     ),
 
@@ -3520,7 +3534,7 @@ export const api = {
     requestJson<SsoCallbackResponse>("/api/v1/auth/sso/handoff", {
       method: "POST",
       skipAuthExpiredEvent: true,
-      credentials: "include",
+      credentials: SSO_CREDENTIALS,
     }),
 
   completeSso: (params: { providerKey: string; code?: string; state?: string; error?: string }) => {
