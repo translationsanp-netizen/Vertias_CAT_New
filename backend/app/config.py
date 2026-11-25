@@ -15,6 +15,7 @@ from pathlib import Path
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app import site_scope
 from app.domain.delivery_attestation import (
     ATTESTATION_ALGORITHM,
     b64encode,
@@ -58,64 +59,17 @@ _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 #: credentials and no wildcard. Anything else cannot be used to compose a redirect or a callback URL without
 #: inventing a meaning for the extra parts.
 _PUBLIC_ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$")
-#: Public suffixes that must never be treated as a registrable domain: two hosts under the same public suffix are
-#: *different sites*, and a cookie they share would be shared with every unrelated customer of that platform.
-#: This is the "same site" rule of the cookie specification, restricted to the suffixes this platform can actually
-#: be deployed under; anything else falls back to the last two labels, which is conservative (it calls two hosts
-#: same-site only when a browser would too, for ordinary `example.com`-style domains).
-_PUBLIC_SUFFIXES = frozenset(
-    {
-        "com", "org", "net", "edu", "gov", "mil", "int", "io", "co", "dev", "app", "ai", "sh", "xyz", "info",
-        "biz", "me", "us", "uk", "de", "fr", "nl", "se", "no", "fi", "dk", "ie", "ca", "au", "nz", "jp", "in",
-        "af", "pk", "ir", "tr", "ru", "cn", "br", "za", "es", "it", "pl", "ch", "at", "be", "pt", "gr", "cz",
-        # Hosting suffixes the platform is actually deployed on, plus the two-suffix forms that make them
-        # *shared* infrastructure: every customer gets `something.pages.dev`, so `a.pages.dev` and
-        # `b.pages.dev` are different sites and must never be treated as one.
-        "pages.dev", "workers.dev", "onrender.com", "vercel.app", "netlify.app", "fly.dev", "herokuapp.com",
-        "github.io", "cloudfront.net", "azurewebsites.net", "run.app", "railway.app", "ngrok.io", "localtest.me",
-        "test", "localhost",
-    }
-)
+#: The same-site rule used by `sso_is_single_origin()` / `sso_cookie_samesite()` lives in `app.site_scope`: it
+#: reads the real Public Suffix List rather than a hand-maintained subset. Review round 4 found the subset wrong
+#: (`uk` listed, `co.uk` not, so `app.alpha.co.uk` and `api.beta.co.uk` were attributed to one site), and a
+#: curated list cannot be "browser-equivalent" by construction. `_host_of` / `_registrable_site` remain here as
+#: thin aliases so existing imports keep working and so there is exactly one implementation, not two.
+_host_of = site_scope.host_of
+_registrable_site = site_scope.registrable_site
+
 # Phase 16: delivery attestation signing key identifiers and policy values.
 _ATTESTATION_KEY_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 _ATTESTATION_POLICIES = frozenset({"optional", "required"})
-
-
-def _host_of(origin: str) -> str:
-    """The hostname of a `scheme://host[:port]` value, lowercased (port dropped: it is not part of a site)."""
-    if "://" not in origin:
-        return ""
-    host = origin.split("://", 1)[1]
-    if host.startswith("["):  # IPv6 literal
-        return host.split("]", 1)[0].lstrip("[").lower()
-    return host.split(":", 1)[0].lower()
-
-
-def _registrable_site(origin: str) -> str:
-    """The *site* a browser would attribute a cookie to: scheme-independently, the registrable domain.
-
-    Used only to decide cookie attributes, never for an authorisation decision. Two hosts are the same site when
-    they share a registrable domain (`cat.example.org` and `api.cat.example.org`), which is exactly the
-    condition under which a `SameSite=Lax` cookie is first-party on a cross-origin `fetch`.
-
-    Public suffixes and shared hosting domains are treated as suffixes, so `a.pages.dev` and `b.pages.dev` are
-    two different sites — the property that makes the *default* Cloudflare Pages + Render layout unusable
-    without a custom domain, rather than silently pretending it works.
-    """
-    host = _host_of(origin)
-    if not host or host.replace(".", "").isdigit() or ":" in host:
-        # An IP literal has no shared registrable domain: two different IPs are two different sites, and the same
-        # IP on two ports is the same site (the host is the site; the port is not).
-        return host
-    labels = host.split(".")
-    if len(labels) <= 1:
-        return host
-    # The longest configured suffix that matches decides how many labels the registrable domain has.
-    for take in range(min(len(labels) - 1, 3), 0, -1):
-        candidate = ".".join(labels[-take:])
-        if candidate in _PUBLIC_SUFFIXES:
-            return ".".join(labels[-(take + 1):])
-    return ".".join(labels[-2:])
 
 
 @dataclass(frozen=True)
@@ -943,16 +897,26 @@ class Settings(BaseSettings):
                 )
         # ── The site relationship, which decides whether the cookies can work at all ──
         if self.sso_cross_site_cookies_required() and not self.allow_cross_site_sso_cookies:
+            frontend_site = site_scope.describe_site(frontend)
+            backend_site = site_scope.describe_site(self.api_origin())
             raise ValueError(
                 "TMU_CAT_PUBLIC_FRONTEND_ORIGIN and TMU_CAT_PUBLIC_BACKEND_ORIGIN are on different *sites* "
-                f"({_registrable_site(frontend)} vs {_registrable_site(self.api_origin())}). The single sign-on "
-                "transaction cookies would be third-party cookies on the redemption request: browsers do not "
-                "send them (and Chromium does not even store the binding cookie set by a cross-site "
-                "'start'), so the browser journey would fail after the user had already authenticated. Deploy "
-                "the two hosts under one registrable domain — for example app.example.com (Cloudflare Pages) "
-                "and api.example.com (Render) — which needs no third-party cookies at all. If a same-site "
-                "custom domain is genuinely impossible, set TMU_CAT_ALLOW_CROSS_SITE_SSO_COOKIES=true to accept "
-                "the third-party-cookie dependency explicitly."
+                f"('{frontend_site['site']}' vs '{backend_site['site']}'). The single sign-on transaction cookies "
+                "would be third-party cookies on the redemption request: browsers do not send them (and "
+                "Chromium does not even store the binding cookie set by a cross-site 'start'), so the browser "
+                "journey would fail after the user had already authenticated. Deploy the two hosts under one "
+                f"registrable domain — for example app.example.com (Cloudflare Pages) and api.example.com "
+                f"(Render) — which needs no third-party cookies at all. This decision uses the Public Suffix "
+                f"List (data revision {site_scope.public_suffix_list_version()}): "
+                + " and ".join(
+                    f"{entry['host']} is under the {entry['section']} suffix '{entry['suffix']}', so its site "
+                    f"is '{entry['site']}'"
+                    for entry in (frontend_site, backend_site)
+                    if entry["host"]
+                )
+                + ". If a same-site custom domain is genuinely impossible, set "
+                "TMU_CAT_ALLOW_CROSS_SITE_SSO_COOKIES=true to accept the third-party-cookie dependency "
+                "explicitly."
             )
 
     def validate_notification_delivery_configuration(self) -> None:

@@ -192,11 +192,21 @@ def build_identity_sso_router(
         transport_factory: Callable[[str], ProviderTransport] = Depends(get_transport_factory),
     ) -> dict[str, Any]:
         settings = get_settings()
+        # ``default`` is not a provider key, it is the login page saying "resolve the tenant's provider for me".
+        # The shipped sign-in page never names a provider — it posts to `.../sso/default/start` and the API is
+        # responsible for resolving the tenant's single active provider from the organisation slug. Passing the
+        # literal ``"default"`` down as a key made that path unresolvable, so every unqualified SSO sign-in
+        # failed with `IDENTITY_PROVIDER_NOT_FOUND` even though `/availability` had just reported it available.
+        # (Found by the real-stack browser test in `tests/browser/`, which drives the real login page; the
+        # integration suite always named a key, which is why it never saw this.)
+        requested_key = payload.provider_key or provider_key
+        if requested_key == "default":
+            requested_key = None
         result = sso_service.begin_sso(
             session,
             settings,
             organisation_slug=payload.organisation_slug,
-            provider_key=payload.provider_key or provider_key,
+            provider_key=requested_key,
             return_path=payload.return_path,
             transport_factory=transport_factory,
         )

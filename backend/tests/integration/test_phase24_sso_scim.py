@@ -352,7 +352,13 @@ def test_the_authorize_url_uses_pkce_s256_and_a_server_derived_redirect_uri(phas
     params = flow["params"]
     assert params["code_challenge_method"] == "S256"
     assert len(params["code_challenge"]) >= 43
-    assert params["redirect_uri"] == f"https://cat.example.org/api/v1/auth/sso/{PROVIDER_KEY}/callback"
+    # The registered callback is the **browser** form: `?redirect=1` is what makes the callback answer with a
+    # navigation to the application instead of a JSON body containing a session token. Review round 4 found the
+    # JSON form registered, which meant the shipped browser journey could never complete.
+    assert (
+        params["redirect_uri"]
+        == f"https://cat.example.org/api/v1/auth/sso/{PROVIDER_KEY}/callback?redirect=1"
+    )
     # No secret, no verifier, no client authentication material in the browser-facing URL.
     assert "client_secret" not in params
     assert "code_verifier" not in params
@@ -1871,7 +1877,10 @@ def test_the_callback_url_is_built_from_the_api_origin_not_the_frontend(split_or
         for key, values in parse_qs(urlsplit(start.json()["authorization_url"]).query).items()
     }
     redirect_uri = params["redirect_uri"]
-    assert redirect_uri == f"{BACKEND_ORIGIN}/api/v1/auth/sso/{created['provider_key']}/callback"
+    # Built from the API origin, and in the browser (redirect) form — see the note in `build_redirect_uri`.
+    assert redirect_uri == (
+        f"{BACKEND_ORIGIN}/api/v1/auth/sso/{created['provider_key']}/callback?redirect=1"
+    )
     assert FRONTEND_ORIGIN not in redirect_uri
     # And the connection diagnosis an operator pastes into the provider says the same thing.
     check = check_provider(env, created["id"])
@@ -2071,6 +2080,15 @@ def test_a_single_origin_deployment_is_same_site_by_construction(phase24):
         # An IP literal has no registrable domain; the host is the site (the port is not).
         ("https://127.0.0.1:5173", "https://127.0.0.1:8000", True),
         ("https://127.0.0.1:5173", "https://127.0.0.2:8000", False),
+        # Two-label suffixes, which a curated list gets wrong: `co.uk` is a suffix, so these are two sites.
+        # Review round 4 found the previous implementation answering `co.uk` for both.
+        ("https://app.alpha.co.uk", "https://api.beta.co.uk", False),
+        ("https://app.alpha.co.uk", "https://api.alpha.co.uk", True),
+        ("https://app.alpha.com.au", "https://api.beta.com.au", False),
+        ("https://app.alpha.co.nz", "https://api.beta.co.nz", False),
+        # A private-section hosting suffix is a suffix for a deeper name too.
+        ("https://app.foo.blogspot.com", "https://other.foo.blogspot.com", True),
+        ("https://app.foo.blogspot.com", "https://app.bar.blogspot.com", False),
     ],
 )
 def test_the_site_relationship_follows_the_browser_rule(frontend, backend, same_site):
@@ -2082,6 +2100,107 @@ def test_the_site_relationship_follows_the_browser_rule(frontend, backend, same_
     from app.config import _registrable_site
 
     assert (_registrable_site(frontend) == _registrable_site(backend)) is same_site
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TWO DEFECTS THE REAL-BROWSER RIG FOUND IN THE SHIPPED JOURNEY
+# Neither was reachable from a test that drove the API directly: the first needs
+# the *unqualified* route the login page uses, the second needs the callback URL
+# the product actually registers with a provider.
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def test_the_unqualified_start_route_resolves_the_tenants_only_active_provider(phase24):
+    """The shipped sign-in page posts to `.../sso/default/start`; `default` is a placeholder, not a key.
+
+    Regression: the literal `default` was passed down as a provider key, so the route the login page actually
+    calls failed with `IDENTITY_PROVIDER_NOT_FOUND` while `/availability` had just said SSO was available — the
+    page offered a button that could never work. Round 4's real-browser test found it; every integration test
+    named a provider key, so none of them could.
+    """
+    env = phase24
+    _active_provider(env)
+    availability = env.client.get(
+        "/api/v1/auth/sso/availability", params={"organisation": _org_slug(env)}
+    )
+    assert availability.status_code == 200
+    assert availability.json()["available"] is True
+    assert availability.json()["requires_provider_key"] is False
+
+    resolved = env.client.post(
+        "/api/v1/auth/sso/default/start",
+        json={"organisation_slug": _org_slug(env)},
+    )
+    assert resolved.status_code == 200, resolved.text
+    assert resolved.json()["authorization_url"]
+    # ... and an explicitly named key keeps working, because the placeholder is the only special case.
+    named = env.client.post(
+        f"/api/v1/auth/sso/{PROVIDER_KEY}/start",
+        json={"organisation_slug": _org_slug(env)},
+    )
+    assert named.status_code == 200, named.text
+
+
+def test_the_unqualified_route_still_refuses_when_no_provider_is_configured(phase24):
+    """The placeholder must not become a way to bypass "SSO is not configured for this tenant"."""
+    env = phase24
+    refused = env.client.post(
+        "/api/v1/auth/sso/default/start",
+        json={"organisation_slug": _org_slug(env)},
+    )
+    assert refused.status_code == 404
+    assert refused.json()["error_code"] == "IDENTITY_PROVIDER_NOT_FOUND"
+
+
+def test_the_callback_url_registered_with_a_provider_is_the_browser_form(phase24):
+    """The callback URL must be the redirect-mode form, or the shipped browser journey cannot complete.
+
+    Regression: the JSON form was registered, so a real sign-in ended with the browser rendering an API response
+    that contained a session token — the token in the address bar's page, and the frontend's redemption code never
+    running at all. The two forms are one route; `redirect=1` is what selects the navigation.
+    """
+    from app.identity.federation import build_redirect_uri
+
+    env = phase24
+    created, _ = _active_provider(env)
+    start = env.client.post(
+        f"/api/v1/auth/sso/{created['provider_key']}/start",
+        json={"organisation_slug": _org_slug(env)},
+    )
+    params = {
+        key: values[0] for key, values in parse_qs(urlsplit(start.json()["authorization_url"]).query).items()
+    }
+    assert params["redirect_uri"].endswith("/callback?redirect=1")
+    # The diagnosis an operator copies into the provider says the same thing, because it is one function.
+    check = check_provider(env, created["id"])
+    assert check.status_code == 200, check.text
+    assert check.json()["callback_url"] == params["redirect_uri"]
+    assert build_redirect_uri(env.settings, provider_key=created["provider_key"]) == params["redirect_uri"]
+
+
+def test_the_registered_callback_actually_redirects_the_browser(phase24):
+    """Behavioural proof of the same property: follow the registered URL and get a navigation, not JSON."""
+    env = phase24
+    created, _ = _active_provider(env)
+    # An account that already exists in the tenant, so the linking policy is exercised rather than evaded.
+    flow = begin_flow(
+        env.client,
+        provider=env.provider,
+        organisation_slug=_org_slug(env),
+        email="admin@tmu.local",
+        subject="admin-subject",
+    )
+    registered = f"https://cat.example.org/api/v1/auth/sso/{created['provider_key']}/callback?redirect=1"
+    assert flow["params"]["redirect_uri"] == registered
+    response = env.client.get(
+        f"/api/v1/auth/sso/{created['provider_key']}/callback",
+        params={"code": flow["code"], "state": flow["state"], "redirect": "1"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303, response.text
+    assert response.headers["location"].startswith("https://cat.example.org/login?sso=complete")
+    # The session token is in a cookie-delivered handoff, never in the navigation itself.
+    assert "access_token" not in response.headers["location"]
 
 
 def test_a_single_origin_deployment_does_not_enable_credentialed_cors(phase24):

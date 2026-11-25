@@ -374,6 +374,68 @@ bound to the browser that started the flow, still single-use, still expiring, st
 and the CORS policy is still an explicit origin with credentials rather than a wildcard. Only the cookie's
 `SameSite` attribute is now *derived* from a validated deployment relationship instead of being hard-coded.
 
+### 2.15 Decision 15 — the same-site rule is the Public Suffix List, and the browser tests drive the product
+
+Two findings in review round 4, and both were about evidence rather than intent: the rule was *meant* to match a
+browser and did not, and the browser tests proved the arrangement rather than the implementation.
+
+**The suffix rule is now the real list.** Decision 14 decides cookie scope from the registrable domain, and the
+first implementation approximated it with a hand-maintained set of suffixes. It listed `uk` but not `co.uk`, so
+`app.alpha.co.uk` and `api.beta.co.uk` — whose registrable domains are `alpha.co.uk` and `beta.co.uk` — were
+attributed to one site `co.uk` and accepted. Two hosts that a browser would never share a cookie between would
+have been given `SameSite=Lax` and failed in production.
+
+`app/site_scope.py` now reads the **Public Suffix List** through `publicsuffixlist`, which republishes the upstream
+Mozilla data with a calendar-stamped release per revision and ships the `.dat` inside the wheel — so there is no
+runtime network access and no second table in this repository. Both sections are used, which is what makes the
+approved hosting behave correctly: `pages.dev`, `onrender.com` and `vercel.app` are *private* entries, so
+`a.pages.dev` and `b.pages.dev` are different sites only because the private section says so.
+
+*The update strategy is a dependency bump.* The list is pinned in `backend/pyproject.toml`; updating it is an
+ordinary reviewed dependency change, the regression cases in `tests/unit/test_phase24_public_suffix.py` are re-run
+against the new data, and the revision in use is logged at startup
+(`identity.site_scope: public_suffix_list=… same_site=… samesite=…`) so an incident can be traced to the data it
+was decided with. There is no fallback heuristic: if the package is missing the application refuses to import
+rather than silently reverting to the approximation. An unknown TLD is the one tolerance — treated as a suffix,
+which can only make two hosts *different* sites, never accidentally same-site.
+
+The refusal message now names the evidence: for each host, the suffix found, whether it came from the ICANN or the
+private section, and the resulting site. `alpha.co.uk vs beta.co.uk` plus *"app.alpha.co.uk is under the icann
+suffix 'co.uk', so its site is 'alpha.co.uk'"* tells an operator exactly why their deployment was refused.
+
+**The browser tests now drive the shipped application.** Round 3's Chromium suite put a real browser in front of
+two servers written for the test. That proved the cookie arrangement works in a browser; it could not prove the
+product implements it, and the review was right to say so. `tests/browser/test_phase24_real_product_browser.py`
+runs the real stack: `create_app()` with the phase's settings, the real migrations, a synthetic database seeded by
+the phase's helper, the phase's protocol-level `FakeIdentityProvider` injected through the production transport
+seam, and **the production frontend bundle built with `VITE_API_BASE_URL` pointing at the real API**. The browser
+clicks the real sign-in button and the assertions are made on the API's own record of what arrived.
+
+Two properties of that rig are what make it evidence rather than decoration:
+
+* the API socket **discards the test client's cookie jar for every request**, so the only cookie store is
+  Chromium's. A cookie the browser refused to keep cannot be replayed from Python and quietly pass.
+* a **mutation test** serves the same bundle with `credentials: "include"` rewritten to the browser default, and
+  asserts the journey *fails* — the binding cookie never reaches the callback — failing loudly if the mutation did
+  not reach the browser. That is finding 6(a) as an executable statement about the shipped artefact.
+
+**The rig found two more real defects on its first runs**, neither reachable from a test that drove the API
+directly:
+
+1. **The sign-in page's own route could never work.** The shipped page does not name a provider; it posts to
+   `/api/v1/auth/sso/default/start` and relies on the API resolving the tenant's sole active provider from the
+   slug. The route passed the literal `default` down as a provider key, so every unqualified sign-in failed with
+   `IDENTITY_PROVIDER_NOT_FOUND` — immediately after `/availability` had told the page that SSO was available.
+   The placeholder is now the documented "resolve it for me" value, and `default` is not a legal provider key.
+2. **The callback URL registered with every provider was the JSON form.** `build_redirect_uri` produced no
+   `redirect=1`, so a real sign-in ended with the browser rendering a JSON body that contained a session token,
+   and the frontend's redemption code — the entire round-2 design — could never run. The registered callback is
+   now the browser form, `…/callback?redirect=1`, which is what the redirect-mode service was always emitting.
+
+Both now have integration regressions (`test_the_unqualified_start_route_…`, `test_the_callback_url_registered_…`)
+*and* browser regressions, because the pattern that let them through was "the tests always drove the API the way
+the API's own authors expected".
+
 ---
 
 ## 3. The schema
@@ -440,11 +502,13 @@ tenant authenticates is not a project manager's decision.
 | `tests/unit/test_phase24_oidc_protocol.py` | **99 passed** |
 | `tests/unit/test_phase24_account_linking.py` | **53 passed** |
 | `tests/unit/test_phase24_scim.py` | **85 passed** |
-| `tests/integration/test_phase24_sso_scim.py` | **118 passed** |
+| `tests/integration/test_phase24_sso_scim.py` | **128 passed** |
 | `tests/postgres/test_postgresql16_identity_federation.py` | **14 passed** on live PostgreSQL 16 |
 | `frontend` `phase24_identity_federation_ui.test.tsx` | **20 passed** |
 | `frontend` `phase24_sso_login_ui.test.tsx` | **11 passed** |
 | `tests/browser/test_phase24_sso_browser_flow.py` | **17 passed** in real Chromium 158 (§5.1) |
+| `tests/browser/test_phase24_real_product_browser.py` | **7 passed** — shipped frontend + real API (§5.2) |
+| `tests/unit/test_phase24_public_suffix.py` | **30 passed** — the site rule against the real Public Suffix List |
 
 Whole-suite results at this head: backend `tests/unit` + `tests/integration` **2243 passed, 1 skipped** (815 s);
 `tests/browser` **17 passed** in real Chromium 158; `tests/postgres` **93 passed** on live PostgreSQL 16;
@@ -615,6 +679,25 @@ fourteen assertion failures that read like product defects.
 `--block-third-party-cookies` / `--test-third-party-cookie-phaseout` flags, so a "blocked" run would have measured
 nothing. That is precisely why Decision 14 does not depend on third-party cookies at all — the same-site layout is
 asserted structurally (one registrable domain for both origins) rather than by trusting a browser flag.
+
+### Review round 4 — two evidence failures, both closed
+
+Round 4 did not dispute the architecture; it disputed whether the code and the tests said what the prose said.
+
+1. **The public-suffix calculation was incomplete.** The hand-maintained set listed `uk` but not `co.uk`, so
+   `app.alpha.co.uk` and `api.beta.co.uk` were accepted as one site when a browser sees two. Closed by Decision 15:
+   the real Public Suffix List through a pinned dependency, both sections used, no fallback heuristic, the data
+   revision logged at startup, and 30 regression cases covering `co.uk`, `com.au`, `co.nz`, private hosting
+   suffixes, IP literals (IPv4 and IPv6) and ordinary `.com` domains.
+2. **The browser tests proved mechanics, not the product.** They drove servers written for the test, and selected
+   `credentials: 'include'` themselves. Closed by §5.2: the real FastAPI app, a synthetic database, the phase's
+   fake provider through the production transport seam, and the production bundle in Chromium — with a mutation
+   test that removes `credentials: "include"` from the built artefact and requires the journey to break.
+
+The second closed more than a gap in evidence. Driving the shipped path found **two product defects** that no
+existing test could reach (§2.15): the `default` start route the sign-in page uses always failed, and the callback
+URL registered with every provider was the JSON form, so the browser journey could never complete outside a test
+that added `redirect=1` itself. Both are fixed and both now have integration and browser regressions.
 
 ### What the PostgreSQL suite proves that SQLite cannot
 

@@ -786,7 +786,13 @@ def build_redirect_uri(settings: Settings, *, provider_key: str) -> str:
         )
     # The provider key is validated to `[a-z0-9_-]`, so it is safe in a path segment, and keeping it in the
     # path means the callback handler can find the provider without trusting a query parameter.
-    return f"{base}/api/v1/auth/sso/{provider_key}/callback"
+    #
+    # The public callback is the *browser* form of the callback — the form the redirect-mode service actually
+    # produces (`redirect=1`). Review round 4 found this the other way round: the URL registered with every
+    # identity provider was the JSON form, so a real sign-in ended with the browser rendering an API response
+    # containing a session token, and the frontend's redemption code could never run at all. The two forms are
+    # the same route; the query parameter is what selects the navigation the browser journey needs.
+    return f"{base}/api/v1/auth/sso/{provider_key}/callback?redirect=1"
 
 
 def sanitize_return_path(raw: str | None) -> str:

@@ -1202,8 +1202,9 @@ def test_pg16_the_public_origins_are_validated_by_the_server_deployment_settings
     # Two answers, from two settings, with no inference between them.
     assert split.frontend_origin() == "https://app.cat.example.org"
     assert split.api_origin() == "https://api.cat.example.org"
+    # The browser (redirect-mode) form — the URL an operator registers with a provider. See review round 4.
     assert build_redirect_uri(split, provider_key="idp") == (
-        "https://api.cat.example.org/api/v1/auth/sso/idp/callback"
+        "https://api.cat.example.org/api/v1/auth/sso/idp/callback?redirect=1"
     )
     # Same site: `Lax` is sufficient and no third-party cookie is involved.
     assert split.sso_is_single_origin() is False

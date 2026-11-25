@@ -1650,11 +1650,41 @@ replay and six-way concurrency staying single-use, expiry and refusal, nothing c
 the cross-site pair failing with `Lax` while working with `None`. The third-party-cookie-blocked case is *not*
 claimed: this browser ignores the blocking flags, which is exactly why the design does not depend on them.
 
+**Round 4 — two evidence failures, and two product defects the new evidence found.** Review round 4 accepted the
+architecture and challenged the proof.
+
+1. **The public-suffix calculation was incomplete** (blocking). The hand-maintained set knew `uk` but not `co.uk`,
+   so `app.alpha.co.uk` and `api.beta.co.uk` — two registrable domains — were accepted as one site, and the
+   application would have chosen `SameSite=Lax` for a cookie flow a browser would refuse. The rule is now the real
+   **Public Suffix List** (`app/site_scope.py`, dependency `publicsuffixlist`, both ICANN and private sections, no
+   fallback heuristic, revision logged at startup, updated as a reviewed dependency bump). 30 regression cases:
+   `co.uk`, `com.au`, `co.nz`, private hosting suffixes, IPv4/IPv6 literals, ordinary `.com`, and agreement with
+   the installed list rather than with a second table.
+2. **The browser tests proved cookie mechanics, not the product.** They drove servers written for the test and
+   chose `credentials: 'include'` themselves. `tests/browser/test_phase24_real_product_browser.py` now runs the
+   real FastAPI app, a synthetic database, the phase's fake provider through the production transport seam, and
+   **the production bundle** in Chromium: the browser clicks the real sign-in button, and a mutation test rewrites
+   `credentials: "include"` out of the built artefact and requires the journey to break.
+
+Driving the shipped path found **two defects that no existing test could reach**, which is the argument for this
+kind of evidence:
+
+* `/api/v1/auth/sso/default/start` — the route the shipped login page actually calls — passed the literal
+  `default` down as a provider key, so every unqualified sign-in failed with `IDENTITY_PROVIDER_NOT_FOUND` right
+  after `/availability` had reported SSO available. `default` is now the documented "resolve the tenant's provider"
+  value, and it is not a legal provider key.
+* `build_redirect_uri` produced the **JSON** callback, so the URL registered with every provider ended the journey
+  by rendering a body containing a session token, and the round-2 redemption design could never run. The registered
+  callback is now `…/callback?redirect=1`, the browser form the redirect-mode service was always emitting.
+
+Both are fixed, with integration *and* browser regressions.
+
 Strict same-origin return-path validation is unchanged: `sanitize_return_path` is applied on the way in and again
 on the way out, and it is the only non-marker value a redirect ever carries.
 
 **Verification.** Phase 24 suites: `test_phase24_oidc_protocol.py` **99**, `test_phase24_account_linking.py`
-**53**, `test_phase24_scim.py` **85**, `tests/integration/test_phase24_sso_scim.py` **118**, and the new
+**53**, `test_phase24_scim.py` **85**, `test_phase24_public_suffix.py` **30**,
+`tests/integration/test_phase24_sso_scim.py` **128**, and the new
 `tests/postgres/test_postgresql16_identity_federation.py` **14 passed** on live PostgreSQL 16 (additive
 migration and fail-closed downgrade; per-tenant uniqueness of subject, issuer, active key and external id; the
 authorization state bound to one browser and refused — without being consumed — for a wrong or missing binding;

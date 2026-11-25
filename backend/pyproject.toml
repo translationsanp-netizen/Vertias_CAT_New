@@ -29,6 +29,12 @@ dependencies = [
   "pdfplumber>=0.11.4,<1.0.0",
   "python-docx>=1.1.2,<2.0.0",
   "ruamel.yaml>=0.18.0,<0.19",
+  # Phase 24 — the *site* relationship that decides whether the SSO cookies can work is the Public Suffix List
+  # rule, which must come from the real list rather than a hand-maintained subset (review round 4). The package
+  # ships the upstream `.dat` inside the wheel, so there is no runtime network access; it is updated as an
+  # ordinary dependency bump and the data revision is logged at startup. Both the ICANN and private sections are
+  # used — the private one is what makes `a.pages.dev` and `b.pages.dev` different sites.
+  "publicsuffixlist>=1.0.2,<2.0.0",
 ]
 
 [project.optional-dependencies]

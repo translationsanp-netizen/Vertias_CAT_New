@@ -52,6 +52,13 @@ if [[ -z "${TMU_CAT_TEST_CHROMIUM:-}" && "$PROVISION" == "provision" ]]; then
   export TMU_CAT_TEST_CHROMIUM_LDPATH="$WORK/nss/lib:$WORK/nspr/lib"
 fi
 
+# The real-product suite serves the *built* frontend, so the bundle has to exist and has to be built for the
+# rig's API origin. It builds its own into a temporary directory; this only makes sure `vite` is installed.
+if [[ ! -d "$ROOT/frontend/node_modules/vite" ]]; then
+  echo "── frontend dependencies (needed by the real-product suite) ───────────────"
+  ( cd "$ROOT/frontend" && npm ci --no-audit --no-fund )
+fi
+
 echo "── Phase 24 browser flow ──────────────────────────────────────────────────"
 cd "$ROOT/backend"
 exec python -m pytest tests/browser -v -o addopts="" -p no:cacheprovider

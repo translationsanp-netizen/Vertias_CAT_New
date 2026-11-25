@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 import hmac
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 from starlette.background import BackgroundTask
 
+from app import site_scope
 from app.api.enterprise_routes import build_enterprise_router, parse_iso_datetime
 from app.api.identity_admin_routes import build_identity_admin_router
 from app.api.identity_sso_routes import build_identity_sso_router
@@ -45,6 +47,8 @@ from app.api.schemas import (
     SaveSegmentTargetRequest,
 )
 from app.config import REPO_ROOT, Settings, get_settings, is_serverless_environment
+
+logger = logging.getLogger(__name__)
 from app.db.models import (
     Artifact,
     AuditEvent,
@@ -195,6 +199,17 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+        # Phase 24 — record which Public Suffix List revision decided the SSO cookie scope for this process.
+        # The same-site decision is a security property, so "which data was it made with?" has to be answerable
+        # from an incident, not inferred from a container's dependency versions.
+        logger.info(
+            "identity.site_scope: public_suffix_list=%s frontend_site=%s api_site=%s same_site=%s samesite=%s",
+            site_scope.public_suffix_list_version(),
+            site_scope.describe_site(settings.frontend_origin()).get("site", ""),
+            site_scope.describe_site(settings.api_origin()).get("site", ""),
+            not settings.sso_cross_site_cookies_required(),
+            settings.sso_cookie_samesite(),
+        )
         db_manager.initialize_for_runtime(create_tables_if_missing=True)
         reset_outbox_worker.start()
         active_sidecar_client = getattr(_app.state, "render_sidecar_client", None)
