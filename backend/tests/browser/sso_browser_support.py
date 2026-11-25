@@ -207,6 +207,8 @@ class SsoBrowserServer:
     _api: ThreadingHTTPServer | None = None
     _frontend: ThreadingHTTPServer | None = None
     _threads: list[threading.Thread] = field(default_factory=list)
+    #: Set by `start_plaintext`: no TLS, so the browser must be the thing that refuses the `Secure` cookie.
+    _plain: bool = False
 
     # ── helpers ───────────────────────────────────────────────────────────────
     @property
@@ -241,6 +243,12 @@ class SsoBrowserServer:
                     "Vary": "Origin",
                 }
 
+            def _record_set_cookie(self, value: str) -> None:
+                """Remember the `Set-Cookie` this response sent, so a test can distinguish "not sent" from
+                "sent and refused by the browser" — the distinction the schemeful rule exists for."""
+                if server.received:
+                    server.received[-1]["set_cookie"] += value
+
             def _json(self, status: int, payload: dict[str, Any], extra: dict[str, str] | None = None) -> None:
                 body = json.dumps(payload).encode()
                 headers = {"Content-Type": "application/json", "Content-Length": str(len(body))}
@@ -257,6 +265,7 @@ class SsoBrowserServer:
                     self.send_header("Set-Cookie", cookie)
                 single = (extra or {}).get("Set-Cookie")
                 if isinstance(single, str):
+                    self._record_set_cookie(single)
                     self.send_header("Set-Cookie", single)
                 self.end_headers()
                 self.wfile.write(body)
@@ -293,6 +302,7 @@ class SsoBrowserServer:
                         "cookie": self.headers.get("Cookie", ""),
                         "origin": self.headers.get("Origin", ""),
                         "referer": self.headers.get("Referer", ""),
+                        "set_cookie": "",
                     }
                 )
                 if parsed.path == "/api/v1/auth/sso/browser-idp/start" and method == "POST":
@@ -348,6 +358,7 @@ class SsoBrowserServer:
                 for key, value in self._cors().items():
                     self.send_header(key, value)
                 self.send_header("Location", location)
+                self._record_set_cookie(f"tmu_sso_handoff={raw}")
                 self.send_header("Set-Cookie", f"tmu_sso_handoff={raw}; {server._attributes()}; Max-Age=60")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -397,24 +408,40 @@ class SsoBrowserServer:
 
         return Handler
 
+    # ── a plaintext variant, for the schemeful rule ───────────────────────────
+    def start_plaintext(self, tmp_path: Path) -> None:
+        """Serve the same contract over **http**, to observe what a browser does with a `Secure` cookie there.
+
+        The two hosts here share a registrable domain, so a domain-only same-site rule would call this pair
+        same-site and choose `SameSite=Lax`. Only a browser can say that the `Secure` cookie is refused outright,
+        which is why the rule considers the scheme as well as the site.
+        """
+        self._plain = True
+        self.start(tmp_path)
+
     # ── lifecycle ─────────────────────────────────────────────────────────────
     def start(self, tmp_path: Path) -> None:
         hosts = sorted({urlsplit(self.api_origin).hostname or "", urlsplit(self.frontend_origin).hostname or ""})
-        cert, key = _certificate(tmp_path, tuple(h for h in hosts if h))
-        import ssl
+        context = None
+        if not self._plain:
+            cert, key = _certificate(tmp_path, tuple(h for h in hosts if h))
+            import ssl
 
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(cert, key)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(cert, key)
         self._api = ThreadingHTTPServer(("0.0.0.0", _free_port()), self._api_handler())
-        self._api.socket = context.wrap_socket(self._api.socket, server_side=True)
+        if context is not None:
+            self._api.socket = context.wrap_socket(self._api.socket, server_side=True)
         self._frontend = ThreadingHTTPServer(("0.0.0.0", _free_port()), self._frontend_handler())
-        self._frontend.socket = context.wrap_socket(self._frontend.socket, server_side=True)
+        if context is not None:
+            self._frontend.socket = context.wrap_socket(self._frontend.socket, server_side=True)
         for server in (self._api, self._frontend):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             self._threads.append(thread)
-        self.api_origin = f"https://{urlsplit(self.api_origin).hostname}:{self._api.server_address[1]}"
-        self.frontend_origin = f"https://{urlsplit(self.frontend_origin).hostname}:{self._frontend.server_address[1]}"
+        scheme = "http" if self._plain else "https"
+        self.api_origin = f"{scheme}://{urlsplit(self.api_origin).hostname}:{self._api.server_address[1]}"
+        self.frontend_origin = f"{scheme}://{urlsplit(self.frontend_origin).hostname}:{self._frontend.server_address[1]}"
 
     def stop(self) -> None:
         for server in (self._api, self._frontend):

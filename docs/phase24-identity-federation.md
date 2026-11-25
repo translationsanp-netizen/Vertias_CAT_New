@@ -356,7 +356,9 @@ Three things are now enforced in code, so the rejected layout cannot be entered 
 * **`Settings.sso_is_single_origin()`, `sso_cross_site_cookies_required()` and `sso_cookie_samesite()`** compute
   the relationship from `TMU_CAT_PUBLIC_FRONTEND_ORIGIN` and `TMU_CAT_PUBLIC_BACKEND_ORIGIN` using the same
   public-suffix rule a browser uses (`app.example.com` + `api.example.com` → same site; `a.pages.dev` +
-  `b.onrender.com` → different sites; two IP literals → the host *is* the site, ports do not matter).
+  `b.onrender.com` → different sites; two IP literals → the host *is* the site, ports do not matter), **and it is
+  schemeful**: both origins must be `https`, because every cookie in this flow is `Secure` and a browser will
+  neither store nor send one on a plaintext origin. Decision 16.
 * **`validate_public_origin_configuration` refuses to start** when the two are different sites and the opt-in is
   absent, naming the remedy rather than the symptom: the message says the two values are on different *sites*
   and points at `app.example.com` / `api.example.com`. A configuration whose cookies cannot work is not a
@@ -391,11 +393,17 @@ runtime network access and no second table in this repository. Both sections are
 approved hosting behave correctly: `pages.dev`, `onrender.com` and `vercel.app` are *private* entries, so
 `a.pages.dev` and `b.pages.dev` are different sites only because the private section says so.
 
-*The update strategy is a dependency bump.* The list is pinned in `backend/pyproject.toml`; updating it is an
-ordinary reviewed dependency change, the regression cases in `tests/unit/test_phase24_public_suffix.py` are re-run
-against the new data, and the revision in use is logged at startup
-(`identity.site_scope: public_suffix_list=… same_site=… samesite=…`) so an incident can be traced to the data it
-was decided with. There is no fallback heuristic: if the package is missing the application refuses to import
+*The update strategy is an exact pin plus a reviewed bump.* `backend/pyproject.toml` declares
+`publicsuffixlist==1.1.2.20261124` — **an exact pin, not a range**, because a range would let two installs of this
+same commit make different cookie-scope decisions, and that decision gates a security property. The release and the
+SHA-256 of the data file it ships are asserted by `tests/unit/test_phase24_public_suffix.py`
+(`PINNED_PSL_VERSION`, `PINNED_PSL_SHA256`, `PINNED_PSL_RULES` = 10 472 rules, both sections present), and the
+declaration itself is parsed out of `pyproject.toml` so a re-widened range fails a test rather than shipping. The
+revision in use is logged at startup (`identity.site_scope: public_suffix_list=… same_site=… samesite=…`), so an
+incident can be traced to the data it was decided with.
+
+Updating it is one reviewed change: bump the pin, re-run that suite, update the digest/rule-count constants and the
+revision recorded here. There is no fallback heuristic: if the package is missing the application refuses to import
 rather than silently reverting to the approximation. An unknown TLD is the one tolerance — treated as a suffix,
 which can only make two hosts *different* sites, never accidentally same-site.
 
@@ -435,6 +443,41 @@ directly:
 Both now have integration regressions (`test_the_unqualified_start_route_…`, `test_the_callback_url_registered_…`)
 *and* browser regressions, because the pattern that let them through was "the tests always drove the API the way
 the API's own authors expected".
+
+### 2.16 Decision 16 — same-site is *schemeful*, in every environment
+
+Review round 5 pointed out that `registrable_site()` drops the scheme, so a split deployment configured with
+`http://app.example.com` and `https://api.example.com` was judged same-site: the hostnames matched, the pair was
+granted `SameSite=Lax`, and startup accepted it. It could never have worked — every cookie in the transaction is
+`Secure`, and a browser refuses to store a `Secure` cookie from a plaintext origin at all, and will not send one to
+one. Hardened environments already refused `http` by configuration, but only *those* environments: a staging-like or
+development configuration with mixed schemes was accepted, and the failure surfaced for the first person who tried
+to sign in.
+
+The rule now answers the browser's *schemeful* question, from the rule rather than from the environment's name — a
+browser does not know what an environment is called:
+
+* `site_scope.is_same_site(frontend, backend)` is true only when both origins are `https` (or `wss`) **and** they
+  share a registrable domain. An empty or unparseable origin is never same-site: "we cannot tell" must not read as
+  "it is fine".
+* `Settings.sso_cross_site_cookies_required()` uses it, so a mixed-scheme pair is *not* granted `Lax`.
+* `Settings.sso_secure_transport_required_but_missing()` names the second failure separately, and
+  `validate_public_origin_configuration` refuses it with **its own message and its own remedy** — a certificate and
+  an `https` origin, not a custom domain. The two refusals are ordered and worded so that neither can claim the
+  wrong cause: the site refusal now asserts the sites really differ before it says "different *sites*".
+* In a hardened environment the pre-existing https check still fires first, because "production requires https" is
+  the narrower diagnosis there. The schemeful rule is the backstop everywhere else.
+
+Nothing about the cookie policy changed: a same-registrable-domain `https` pair still gets `SameSite=Lax` and no
+third-party-cookie dependency, the cross-site opt-in still exists for a deployment that has consciously accepted
+that dependency, and `TMU_CAT_ALLOW_CROSS_SITE_SSO_COOKIES` still cannot rescue a plaintext origin — no `SameSite`
+value can.
+
+Regressions: `tests/unit/test_phase24_public_suffix.py` covers the schemeful matrix (mixed schemes, ports, empty
+origins, loopback, `.co.uk` pairs), both refusal messages and the hardened-environment precedence; the integration
+suite covers the refusal in a **non-hardened** environment and asserts a same-site `https` pair is still accepted
+and still uses `Lax`; and the browser suite observes *why* the rule is needed — a real Chromium is served the same
+cookie contract over plaintext and refuses to store the `Secure` binding, though the API did send it.
 
 ---
 
@@ -502,13 +545,13 @@ tenant authenticates is not a project manager's decision.
 | `tests/unit/test_phase24_oidc_protocol.py` | **99 passed** |
 | `tests/unit/test_phase24_account_linking.py` | **53 passed** |
 | `tests/unit/test_phase24_scim.py` | **85 passed** |
-| `tests/integration/test_phase24_sso_scim.py` | **128 passed** |
+| `tests/integration/test_phase24_sso_scim.py` | **132 passed** |
 | `tests/postgres/test_postgresql16_identity_federation.py` | **14 passed** on live PostgreSQL 16 |
 | `frontend` `phase24_identity_federation_ui.test.tsx` | **20 passed** |
 | `frontend` `phase24_sso_login_ui.test.tsx` | **11 passed** |
-| `tests/browser/test_phase24_sso_browser_flow.py` | **17 passed** in real Chromium 158 (§5.1) |
+| `tests/browser/test_phase24_sso_browser_flow.py` | **19 passed** in real Chromium 158 (§5.1) |
 | `tests/browser/test_phase24_real_product_browser.py` | **7 passed** — shipped frontend + real API (§5.2) |
-| `tests/unit/test_phase24_public_suffix.py` | **30 passed** — the site rule against the real Public Suffix List |
+| `tests/unit/test_phase24_public_suffix.py` | **55 passed** — the site rule, the pin, and schemeful same-site |
 
 Whole-suite results at this head: backend `tests/unit` + `tests/integration` **2243 passed, 1 skipped** (815 s);
 `tests/browser` **17 passed** in real Chromium 158; `tests/postgres` **93 passed** on live PostgreSQL 16;
@@ -698,6 +741,20 @@ The second closed more than a gap in evidence. Driving the shipped path found **
 existing test could reach (§2.15): the `default` start route the sign-in page uses always failed, and the callback
 URL registered with every provider was the JSON form, so the browser journey could never complete outside a test
 that added `redirect=1` itself. Both are fixed and both now have integration and browser regressions.
+
+### Review round 5 — one pin, one scheme, three corrections
+
+Round 5 accepted the round-4 direction and asked for three focused corrections, all applied without expanding scope:
+
+1. **The dependency was not reproducibly pinned.** `publicsuffixlist>=1.0.2,<2.0.0` became
+   `publicsuffixlist==1.1.2.20261124`, the release the evidence was produced with, and the data file is now
+   asserted by SHA-256 and rule count so a silently different list fails a test. The declared requirement is parsed
+   out of `pyproject.toml` and checked for exactness, so a re-widened range cannot ship. The documented strategy
+   (exact pin + reviewed bump + recorded digest and revision) is what the code and tests now do.
+2. **Same-site was not schemeful.** Decision 16.
+3. **Regressions for both**, and none weakened: the PSL, private-suffix, browser and mutation tests are unchanged
+   and still pass; the schemeful matrix, both refusal messages, the non-hardened-environment refusal and the
+   plaintext browser observation are additions.
 
 ### What the PostgreSQL suite proves that SQLite cannot
 

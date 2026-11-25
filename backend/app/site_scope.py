@@ -128,6 +128,41 @@ def registrable_site(host_or_origin: str) -> str:
     return site
 
 
+def scheme_of(origin: str) -> str:
+    """The scheme of a `scheme://host[:port]` value, lowercased, or `""` when there is none."""
+    return origin.strip().split("://", 1)[0].lower() if "://" in origin else ""
+
+
+#: Schemes under which a browser treats a host as trustworthy for `Secure` cookies. `http` is not one of them:
+#: a browser refuses to store a `Secure` cookie from a plaintext origin at all, so no amount of `SameSite` debate
+#: makes a mixed-scheme pair work.
+_SECURE_SCHEMES = frozenset({"https", "wss"})
+
+
+def is_secure_origin(origin: str) -> bool:
+    """Whether the origin is one a browser will accept a `Secure` cookie from (or send one to)."""
+    return scheme_of(origin) in _SECURE_SCHEMES
+
+
+def is_same_site(frontend: str, backend: str) -> bool:
+    """The browser's *schemeful* same-site question, for two configured origins.
+
+    The registrable domain decides the site, **and** both origins must be secure. The second half is not a
+    preference: every cookie in this flow is `Secure`, so a pair that mixes `https` with `http` cannot complete the
+    journey in any browser, and calling such a pair "same site" would let a deployment configure `SameSite=Lax`,
+    pass startup, and fail for the first person who tried to sign in. Hardened environments already require https
+    by configuration; this makes the same answer hold in every environment, from the rule rather than from the
+    environment's name.
+
+    An empty or unparseable origin is never same-site: "we cannot tell" must not read as "it is fine".
+    """
+    if not frontend.strip() or not backend.strip():
+        return False
+    if scheme_of(frontend) not in _SECURE_SCHEMES or scheme_of(backend) not in _SECURE_SCHEMES:
+        return False
+    return registrable_site(frontend) == registrable_site(backend)
+
+
 def host_of(origin: str) -> str:
     """The hostname of a `scheme://host[:port]` value, lowercased; the port is dropped (it is not part of a site)."""
     value = origin.strip()

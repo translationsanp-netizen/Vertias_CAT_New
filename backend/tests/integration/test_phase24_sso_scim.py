@@ -2023,6 +2023,88 @@ def test_the_cookies_use_the_derived_samesite_value_on_a_split_deployment(split_
         assert "Path=/api/v1/auth/sso" in header
 
 
+@pytest.mark.parametrize(
+    "frontend,backend,offender",
+    [
+        # Review round 5: same registrable domain, mixed scheme. Before this rule the pair was accepted as
+        # same-site and given `SameSite=Lax`, and the sign-in then failed in the browser because a `Secure`
+        # cookie cannot live on a plaintext origin.
+        ("http://app.cat.example.org", "https://api.cat.example.org", "TMU_CAT_PUBLIC_FRONTEND_ORIGIN"),
+        ("https://app.cat.example.org", "http://api.cat.example.org", "TMU_CAT_PUBLIC_BACKEND_ORIGIN"),
+        # A non-hardened environment is the case that matters: staging/production already had the https rule.
+    ],
+)
+def test_a_mixed_scheme_split_deployment_is_refused_in_every_environment(tmp_path, frontend, backend, offender):
+    with pytest.raises(ValueError) as refused:
+        phase24_settings(
+            tmp_path,
+            name="mixed-scheme.db",
+            environment="development",
+            public_app_base_url="",
+            public_frontend_origin=frontend,
+            public_backend_origin=backend,
+            cors_origins=f"{frontend},{backend}",
+        )
+    message = str(refused.value)
+    assert "requires https on both origins" in message
+    assert offender in message
+    # Not a site problem, so the message must not send the operator looking for a custom domain.
+    assert "different *sites*" not in message
+
+
+def test_a_same_site_https_pair_is_still_accepted_and_still_uses_lax(split_origin):
+    """The new rule must not become a ban on split-origin deployments — only on ones that cannot work."""
+    settings = split_origin.settings
+    assert settings.sso_secure_transport_required_but_missing() is False
+    assert settings.sso_cross_site_cookies_required() is False
+    assert settings.sso_cookie_samesite() == "lax"
+
+
+def test_the_startup_log_names_the_public_suffix_revision_in_use():
+    """Observability, asserted: which data revision decided the cookie scope is answerable from a deployment."""
+    import logging
+
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    records: list[logging.LogRecord] = []
+
+    class Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    logger = logging.getLogger("app.main")
+    handler = Capture()
+    logger.addHandler(handler)
+    level = logger.level
+    logger.setLevel(logging.INFO)
+    try:
+        settings = phase24_settings(
+            __import__("pathlib").Path("/tmp"),
+            name="log-probe.db",
+            public_app_base_url="",
+            public_frontend_origin="https://app.cat.example.org",
+            public_backend_origin="https://api.cat.example.org",
+            cors_origins="https://app.cat.example.org",
+        )
+        app = create_app(settings)
+        # The lifespan is what logs it, which is exactly when a deployment starts.
+        with TestClient(app):
+            pass
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(level)
+
+    messages = [record.getMessage() for record in records if "site_scope" in record.getMessage()]
+    assert messages, [record.getMessage() for record in records]
+    from app.site_scope import public_suffix_list_version
+
+    assert public_suffix_list_version() in messages[0]
+    assert "same_site=True" in messages[0]
+    assert "samesite=lax" in messages[0]
+
+
 def test_the_default_hosting_pair_is_refused_at_startup_because_it_is_two_sites(tmp_path):
     """The finding, as a configuration error: `*.pages.dev` + `*.onrender.com` cannot carry these cookies."""
     with pytest.raises(ValueError) as refused:

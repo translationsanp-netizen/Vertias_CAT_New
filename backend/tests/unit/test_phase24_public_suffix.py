@@ -17,15 +17,20 @@ The fix is to stop approximating. These tests therefore do two different jobs:
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from app.site_scope import (
     describe_site,
     host_of,
     is_private_suffix,
+    is_same_site,
+    is_secure_origin,
     public_suffix,
     public_suffix_list_version,
     registrable_site,
+    scheme_of,
 )
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -96,6 +101,168 @@ def test_the_co_uk_pair_is_accepted_when_the_registrable_domain_is_shared():
         public_backend_origin="https://api.alpha.co.uk",
     )
     assert settings.sso_cross_site_cookies_required() is False
+    assert settings.sso_cookie_samesite() == "lax"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Schemeful same-site (review round 5)
+# The registrable domain is necessary and not sufficient: every cookie here is
+# `Secure`, so a plaintext end of a split deployment cannot store or send one.
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+@pytest.mark.parametrize(
+    "frontend,backend,same_site",
+    [
+        # The required deployment: same registrable domain, both secure.
+        ("https://app.cat.example.org", "https://api.cat.example.org", True),
+        # Same site by hostname, but one end is plaintext: the browser will not keep the cookie, so this pair
+        # must not be reported as same-site in any environment — that is the whole of the round-5 finding.
+        ("http://app.cat.example.org", "https://api.cat.example.org", False),
+        ("https://app.cat.example.org", "http://api.cat.example.org", False),
+        ("http://app.cat.example.org", "http://api.cat.example.org", False),
+        # Ports are not part of a site, but they do not rescue the scheme either.
+        ("http://app.cat.example.org:8080", "https://api.cat.example.org:8443", False),
+        # Different registrable domains stay different, whatever the scheme.
+        ("https://app.alpha.co.uk", "https://api.beta.co.uk", False),
+        # Nothing configured is never "same site".
+        ("", "https://api.cat.example.org", False),
+        ("https://app.cat.example.org", "", False),
+        # Loopback development: one site on two ports, and same-site only when both are secure.
+        ("http://localhost:5173", "http://localhost:8000", False),
+        ("https://localhost:5173", "https://localhost:8000", True),
+    ],
+)
+def test_same_site_is_schemeful(frontend, backend, same_site):
+    assert is_same_site(frontend, backend) is same_site
+
+
+@pytest.mark.parametrize(
+    "origin,secure",
+    [
+        ("https://app.cat.example.org", True),
+        ("HTTPS://app.cat.example.org", True),
+        ("wss://app.cat.example.org", True),
+        ("http://app.cat.example.org", False),
+        ("ws://app.cat.example.org", False),
+        ("app.cat.example.org", False),
+        ("", False),
+    ],
+)
+def test_a_secure_origin_is_one_a_secure_cookie_can_live_on(origin, secure):
+    assert is_secure_origin(origin) is secure
+    assert (scheme_of(origin) in {"https", "wss"}) is secure
+
+
+def test_the_settings_answer_and_the_module_agree_for_every_combination():
+    """The settings methods are a thin layer over the rule; they must not re-implement it."""
+    from app.config import Settings
+
+    common = dict(
+        environment="development",  # deliberately NOT hardened: the rule must hold without the environment
+        database_url="sqlite://",
+        session_secret="11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
+        require_authenticated_session=True,
+        default_demo_password="Schemeful!2026",
+        email_backend="memory_test",
+        email_smtp_from_address="no-reply@cat.example.org",
+    )
+    accepted = Settings(
+        **common,
+        cors_origins="https://app.cat.example.org,https://api.cat.example.org",
+        public_frontend_origin="https://app.cat.example.org",
+        public_backend_origin="https://api.cat.example.org",
+    )
+    assert accepted.sso_cross_site_cookies_required() is False
+    assert accepted.sso_cookie_samesite() == "lax"
+    assert accepted.sso_secure_transport_required_but_missing() is False
+
+
+@pytest.mark.parametrize(
+    "frontend,backend,insecure_name",
+    [
+        ("http://app.cat.example.org", "https://api.cat.example.org", "TMU_CAT_PUBLIC_FRONTEND_ORIGIN"),
+        ("https://app.cat.example.org", "http://api.cat.example.org", "TMU_CAT_PUBLIC_BACKEND_ORIGIN"),
+    ],
+)
+def test_a_mixed_scheme_split_deployment_is_refused_even_outside_a_hardened_environment(
+    frontend, backend, insecure_name
+):
+    """The defect review round 5 named, at the configuration layer.
+
+    The registrable domains match, so before this round the pair was granted `SameSite=Lax` — but the plaintext
+    end can neither store nor send a `Secure` cookie, so the sign-in would fail for the first person who tried.
+    The refusal names the offending variable and the actual scheme, and does *not* claim "different sites" when
+    the sites are in fact the same.
+    """
+    from app.config import Settings
+
+    with pytest.raises(ValueError) as refused:
+        Settings(
+            environment="development",
+            database_url="sqlite://",
+            session_secret="11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
+            require_authenticated_session=True,
+            default_demo_password="Schemeful!2026",
+            email_backend="memory_test",
+            email_smtp_from_address="no-reply@cat.example.org",
+            cors_origins=f"{frontend},{backend}",
+            public_frontend_origin=frontend,
+            public_backend_origin=backend,
+        )
+    message = str(refused.value)
+    assert "requires https on both origins" in message
+    assert insecure_name in message
+    # The remedy is a certificate, not a custom domain — so the message must not say "different *sites*".
+    assert "different *sites*" not in message
+    assert "http" in message
+
+
+def test_a_hardened_environment_still_refuses_plaintext_for_the_older_reason():
+    """The pre-existing https rule is unchanged, and it answers first.
+
+    Precedence is deliberate: in a hardened environment the operator gets the message that names the environment,
+    because that is the narrower diagnosis. The schemeful rule is the backstop for every *other* environment,
+    where no such check existed and a mixed-scheme pair used to be accepted as same-site.
+    """
+    from app.config import Settings
+
+    with pytest.raises(ValueError) as refused:
+        Settings(
+            environment="production",
+            database_url="sqlite://",
+            session_secret="11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
+            require_authenticated_session=True,
+            default_demo_password="Schemeful!2026",
+            email_backend="memory_test",
+            email_smtp_from_address="no-reply@cat.example.org",
+            cors_origins="http://app.cat.example.org",
+            public_frontend_origin="http://app.cat.example.org",
+            public_backend_origin="http://api.cat.example.org",
+        )
+    assert "must be an https origin" in str(refused.value)
+    assert "production" in str(refused.value)
+
+
+def test_a_single_origin_deployment_has_no_scheme_question_to_answer():
+    """One https origin: nothing to compare, so nothing new to refuse."""
+    from app.config import Settings
+
+    settings = Settings(
+        environment="development",
+        database_url="sqlite://",
+        session_secret="11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
+        require_authenticated_session=True,
+        default_demo_password="Schemeful!2026",
+        email_backend="memory_test",
+        email_smtp_from_address="no-reply@cat.example.org",
+        cors_origins="https://cat.example.org",
+        public_app_base_url="https://cat.example.org",
+        public_frontend_origin="",
+        public_backend_origin="",
+    )
+    assert settings.frontend_origin() == ""
+    assert settings.sso_secure_transport_required_but_missing() is False
     assert settings.sso_cookie_samesite() == "lax"
 
 
@@ -220,6 +387,73 @@ def test_the_list_is_a_dependency_with_an_observable_revision():
     # The list really is the full one, not a stub: the ICANN section alone is thousands of rules.
     assert data.stat().st_size > 100_000
     assert data.read_text(encoding="utf-8").count("\n") > 5_000
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Reproducibility: review round 5 required an exact pin, not a range
+# ══════════════════════════════════════════════════════════════════════════════
+
+#: The Public Suffix List release this phase was reviewed against, and the digest of the data it ships.
+#: Bumping either is a reviewed change: bump the pin in `backend/pyproject.toml`, re-run this suite, then update
+#: both constants and the revision recorded in `docs/phase24-identity-federation.md` §2.15.
+PINNED_PSL_VERSION = "1.1.2.20261124"
+PINNED_PSL_SHA256 = "3d71ba457d101a085ba14a6c8778ee9e2c3f8f055d1f6f73e3fa4191a627c57a"
+PINNED_PSL_RULES = 10_472
+
+
+def test_the_declared_dependency_is_an_exact_pin_not_a_range():
+    """A range would let two installs of this commit make different cookie-scope decisions.
+
+    Parsed out of `pyproject.toml` itself rather than inferred, because the property under test *is* the
+    declaration: a `>=`/`~=`/`^`/`*` requirement, or an upper bound with a floating lower one, fails here.
+    """
+    import tomllib
+
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    declared = [
+        requirement
+        for requirement in tomllib.loads(pyproject.read_text())["project"]["dependencies"]
+        if requirement.split("==")[0].split(">")[0].split("<")[0].split("~")[0].strip() == "publicsuffixlist"
+    ]
+    assert len(declared) == 1, declared
+    requirement = declared[0]
+
+    assert requirement.startswith("publicsuffixlist=="), (
+        "the Public Suffix List must be pinned exactly: a range makes the cookie-scope decision depend on when "
+        f"the environment was built, and that decision gates a security property — got {requirement!r}"
+    )
+    for floating in (">=", "<=", "~=", "!=", "*", ">", "<"):
+        assert floating not in requirement, requirement
+    assert requirement == f"publicsuffixlist=={PINNED_PSL_VERSION}", requirement
+
+
+def test_the_installed_data_is_the_revision_and_content_the_pin_names():
+    """The running data is the one the pin names — not merely a version string that happens to match."""
+    import hashlib
+
+    import publicsuffixlist
+
+    assert publicsuffixlist.__version__ == PINNED_PSL_VERSION
+    data = Path(publicsuffixlist.__file__).parent / "public_suffix_list.dat"
+    raw = data.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == PINNED_PSL_SHA256, (
+        "the Public Suffix List data changed without the pin or this digest changing: update the pin, the "
+        "digest, the rule count and the ADR revision together, and re-run the regression cases"
+    )
+    rules = sum(1 for line in raw.decode("utf-8").splitlines() if line.strip() and not line.startswith("//"))
+    assert rules == PINNED_PSL_RULES, rules
+
+
+def test_the_pinned_data_still_contains_the_rules_this_phase_depends_on():
+    """A pin that is exact but stale is still a risk; these are the entries the product's decision relies on."""
+    import publicsuffixlist
+
+    data = (Path(publicsuffixlist.__file__).parent / "public_suffix_list.dat").read_text(encoding="utf-8")
+    for rule in ("co.uk", "com.au", "co.nz", "pages.dev", "onrender.com", "vercel.app", "github.io"):
+        assert f"\n{rule}\n" in data or f"\n{rule}\r\n" in data, f"the pinned list no longer contains {rule}"
+    # Both sections still present: the private one is what separates two hosting deployments.
+    assert "// ===BEGIN ICANN DOMAINS===" in data
+    assert "// ===BEGIN PRIVATE DOMAINS===" in data
 
 
 def test_the_repository_does_not_carry_its_own_suffix_table():

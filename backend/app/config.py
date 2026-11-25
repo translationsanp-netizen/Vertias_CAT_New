@@ -836,11 +836,32 @@ class Settings(BaseSettings):
         3 found: `cat.pages.dev` and `cat-api.onrender.com` are different origins **and different sites**, so a
         `SameSite=Lax` cookie is never sent on the redemption `fetch`, and Chromium does not even *store* the
         binding cookie set by the cross-site `start` response.
+
+        Review round 5 added the scheme to the question. The registrable domain is necessary and not sufficient:
+        every cookie in this flow is `Secure`, so a pair that mixes `https` with `http` cannot complete the
+        journey in any browser. Such a pair is *not* same-site (see `site_scope.is_same_site`), which makes it
+        fall through to this method's refusal path instead of being quietly granted `SameSite=Lax` because the
+        hostnames happened to match.
         """
         frontend = self.frontend_origin()
         if not frontend:
             return False
-        return _registrable_site(frontend) != _registrable_site(self.api_origin())
+        return not site_scope.is_same_site(frontend, self.api_origin())
+
+    def sso_secure_transport_required_but_missing(self) -> bool:
+        """True when a split deployment mixes schemes, so no cookie policy can rescue it.
+
+        Reported separately from the site question because the remedy is different: the fix is a certificate and
+        an `https` origin, not a custom domain. `https` in a hardened environment already refuses `http`; this
+        makes the same answer true everywhere, and keeps the two refusals legible to an operator.
+        """
+        frontend = self.frontend_origin()
+        if not frontend:
+            return False
+        backend = self.api_origin()
+        if not backend:
+            return False
+        return not (site_scope.is_secure_origin(frontend) and site_scope.is_secure_origin(backend))
 
     def sso_cookie_samesite(self) -> str:
         """The `SameSite` value the transaction cookies must carry, derived from the site relationship.
@@ -896,9 +917,35 @@ class Settings(BaseSettings):
                     "application is refused by the browser."
                 )
         # ── The site relationship, which decides whether the cookies can work at all ──
+        # The scheme is checked first, because it has a different remedy: a certificate and an https origin, not
+        # a custom domain. Every cookie in this flow is `Secure`, so a plaintext end of a split deployment cannot
+        # store or send them, and no `SameSite` value changes that. Hardened environments already refuse http;
+        # this makes the answer the same in every environment, from the rule rather than from the environment's
+        # name — a browser does not know what an environment is called.
+        if self.sso_secure_transport_required_but_missing():
+            insecure = [
+                entry
+                for entry in (
+                    ("TMU_CAT_PUBLIC_FRONTEND_ORIGIN", frontend),
+                    ("TMU_CAT_PUBLIC_BACKEND_ORIGIN", self.api_origin()),
+                )
+                if entry[1] and not site_scope.is_secure_origin(entry[1])
+            ]
+            raise ValueError(
+                "A split single-sign-on deployment requires https on both origins: "
+                + ", ".join(f"{name}={origin!r} is {site_scope.scheme_of(origin) or 'scheme-less'}" for name, origin in insecure)
+                + ". Every cookie in the sign-in transaction is `Secure`, so a browser will neither store nor "
+                "send it from a plaintext origin, and no SameSite value changes that. Serve both hosts over "
+                "https (the custom domains in docs/phase24-identity-federation.md §7.1 have certificates), or "
+                "use a single https origin via TMU_CAT_PUBLIC_APP_BASE_URL."
+            )
         if self.sso_cross_site_cookies_required() and not self.allow_cross_site_sso_cookies:
             frontend_site = site_scope.describe_site(frontend)
             backend_site = site_scope.describe_site(self.api_origin())
+            # By the time this runs, both origins are secure (the scheme is checked first), so "not same-site"
+            # here always means "different registrable domains" — the message must not say "different sites"
+            # when the sites are in fact equal, which is exactly the confusion review round 5 found.
+            assert frontend_site["site"] != backend_site["site"], (frontend_site, backend_site)
             raise ValueError(
                 "TMU_CAT_PUBLIC_FRONTEND_ORIGIN and TMU_CAT_PUBLIC_BACKEND_ORIGIN are on different *sites* "
                 f"('{frontend_site['site']}' vs '{backend_site['site']}'). The single sign-on transaction cookies "

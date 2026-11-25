@@ -30,11 +30,15 @@ dependencies = [
   "python-docx>=1.1.2,<2.0.0",
   "ruamel.yaml>=0.18.0,<0.19",
   # Phase 24 — the *site* relationship that decides whether the SSO cookies can work is the Public Suffix List
-  # rule, which must come from the real list rather than a hand-maintained subset (review round 4). The package
-  # ships the upstream `.dat` inside the wheel, so there is no runtime network access; it is updated as an
-  # ordinary dependency bump and the data revision is logged at startup. Both the ICANN and private sections are
-  # used — the private one is what makes `a.pages.dev` and `b.pages.dev` different sites.
-  "publicsuffixlist>=1.0.2,<2.0.0",
+  # rule, which must come from the real list rather than a hand-maintained subset (review round 4).
+  #
+  # **Exact pin, deliberately** (review round 5). The package republishes the upstream Mozilla data for every
+  # revision, so a range would let two installs of this same commit make different cookie-scope decisions — and
+  # the decision gates a security property. The pinned release is the one the ADR's evidence was produced with
+  # and the one `tests/unit/test_phase24_public_suffix.py` asserts the data of (`DATA_SHA256`, 10 472 rules).
+  # Updating it is a reviewed change: bump the pin, re-run that suite, update the digest and the ADR's recorded
+  # revision. `public_suffix_list_version()` reports the revision at startup so a deployment can be traced to it.
+  "publicsuffixlist==1.1.2.20261124",
 ]
 
 [project.optional-dependencies]

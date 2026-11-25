@@ -1679,12 +1679,24 @@ kind of evidence:
 
 Both are fixed, with integration *and* browser regressions.
 
+**Round 5 — one pin, one scheme.** Three focused corrections, scope otherwise unchanged.
+
+1. **The Public Suffix List is exactly pinned.** `publicsuffixlist==1.1.2.20261124` replaces the range, because a
+   range would let two installs of this commit make different cookie-scope decisions. The data file's SHA-256 and
+   rule count are asserted, the declaration is parsed out of `pyproject.toml` and checked for exactness, and the
+   startup log still reports the revision.
+2. **Same-site is now schemeful.** `site_scope.is_same_site()` requires both origins to be `https` as well as
+   sharing a registrable domain, so a mixed-scheme pair is no longer granted `SameSite=Lax`; startup refuses it in
+   **every** environment with a message whose remedy is a certificate, not a custom domain, and the site refusal can
+   no longer say "different *sites*" when the sites are equal.
+3. **Regressions** for both, with the existing PSL, private-suffix, browser and mutation tests unchanged.
+
 Strict same-origin return-path validation is unchanged: `sanitize_return_path` is applied on the way in and again
 on the way out, and it is the only non-marker value a redirect ever carries.
 
 **Verification.** Phase 24 suites: `test_phase24_oidc_protocol.py` **99**, `test_phase24_account_linking.py`
-**53**, `test_phase24_scim.py` **85**, `test_phase24_public_suffix.py` **30**,
-`tests/integration/test_phase24_sso_scim.py` **128**, and the new
+**53**, `test_phase24_scim.py` **85**, `test_phase24_public_suffix.py` **55**,
+`tests/integration/test_phase24_sso_scim.py` **132**, and the new
 `tests/postgres/test_postgresql16_identity_federation.py` **14 passed** on live PostgreSQL 16 (additive
 migration and fail-closed downgrade; per-tenant uniqueness of subject, issuer, active key and external id; the
 authorization state bound to one browser and refused — without being consumed — for a wrong or missing binding;

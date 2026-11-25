@@ -431,6 +431,60 @@ def test_no_credential_ever_appears_in_a_url_the_browser_navigates_to(same_site)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# Schemeful same-site — observed, not only computed (review round 5)
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def test_a_secure_cookie_is_not_stored_from_a_plaintext_origin(tmp_path):
+    """Why the rule must consider the scheme: Chromium drops the `Set-Cookie` outright over plaintext.
+
+    The registrable domains here are identical, so a domain-only rule would call this pair same-site and choose
+    `SameSite=Lax`. The browser's answer is the one that matters: no cookie is stored, so the callback that
+    follows could never present a binding.
+    """
+    if not BROWSER_AVAILABLE:
+        pytest.skip(BROWSER_MISSING_REASON)
+
+    server = SsoBrowserServer(
+        site="same-site",
+        samesite="lax",
+        frontend_origin=SAME_SITE_FRONTEND,
+        api_origin=SAME_SITE_API,
+    )
+    server.start_plaintext(tmp_path)
+    try:
+        result = drive(
+            {
+                "frontend": server.frontend_origin,
+                "api": server.api_origin,
+                "mode": "start-sso",
+                "includeCredentials": True,
+            }
+        )
+        assert result["errors"] == [], result["errors"]
+        # The API did send it — `Set-Cookie` is on the wire — and the browser refused it.
+        assert any("tmu_sso_binding=" in entry["set_cookie"] for entry in server.received), server.received
+        assert "tmu_sso_binding" not in result["cookies"]["afterStart"], result["cookies"]["afterStart"]
+        # Which is exactly why `site_scope.is_same_site` refuses to call a mixed-scheme pair same-site.
+        from app.site_scope import is_same_site
+
+        assert is_same_site(server.frontend_origin, server.api_origin) is False
+    finally:
+        server.stop()
+
+
+def test_the_schemeful_rule_and_the_browser_agree_on_a_same_site_https_pair(same_site):
+    """The pair the product requires: the rule says same-site, and the browser stores and sends the cookie."""
+    from app.site_scope import is_same_site
+
+    result = drive(_spec(same_site, "full", includeCredentials=True))
+    assert result["errors"] == [], result["errors"]
+    assert is_same_site(same_site.frontend_origin, same_site.api_origin) is True
+    steps = {step["step"]: step for step in result["steps"]}
+    assert steps["redeem"]["status"] == 200, steps
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # The harness must not drift from the product
 # ══════════════════════════════════════════════════════════════════════════════
 
