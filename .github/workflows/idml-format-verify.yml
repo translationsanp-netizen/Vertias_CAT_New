@@ -44,7 +44,7 @@ jobs:
           cd backend && ./.venv/bin/pytest -q \
             tests/integration/test_phase3_visual_rendering_sidecar.py
 
-      - name: Verify reversible migration chain (0037_report_subscriptions head)
-        env:
-          EXPECTED_HEAD: "0037_report_subscriptions"
+      # Likewise unpinned: the script defaults to the current head, and a hardcoded revision here becomes a
+      # guaranteed failure for the next phase that adds a migration (see phase5-mt-gateway-ci.yml).
+      - name: Verify reversible migration chain (current head)
         run: ./scripts/verify_migrations.sh
