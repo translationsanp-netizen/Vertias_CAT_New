@@ -47,38 +47,40 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Install Chromium and its shared libraries
-        run: |
-          sudo apt-get update -qq
-          # `chromium` pulls libnss3, libnspr4, libatk*, libgbm, fonts and the rest of the runtime Chromium needs
-          # for a headless run. Installing the distribution browser keeps the runtime libraries at the versions
-          # the distribution tested together, instead of hand-assembling NSS and hoping the ABI matches.
-          sudo apt-get install -y --no-install-recommends \
-            chromium-browser || sudo apt-get install -y --no-install-recommends chromium
-          # Ubuntu's `chromium` is a snap shim that cannot run headless on a runner; prefer a real binary if the
-          # distribution provided one, and report exactly what was found either way.
-          for candidate in /usr/bin/chromium /usr/bin/chromium-browser /usr/bin/google-chrome; do
-            if [ -x "$candidate" ] && "$candidate" --version >/dev/null 2>&1; then
-              echo "CHROMIUM=$candidate"
-              echo "TMU_CAT_TEST_CHROMIUM=$candidate" >> "$GITHUB_ENV"
-              "$candidate" --version
-              break
-            fi
-          done
-          if [ -z "${TMU_CAT_TEST_CHROMIUM:-}" ]; then
-            echo "::error::No usable Chromium found after installation; the browser suite cannot run."
-            exit 1
-          fi
-
       - name: Install Playwright core (the driver the suite uses)
         run: |
           # The suite drives Chromium through `playwright-core`, resolved by an explicit path. Installed outside the
           # application's package.json on purpose: the running application does not need a browser, only this test.
+          # Pinned, so the driver version is reproducible rather than "whatever npm resolved that day".
           mkdir -p /tmp/tmu-browser
           cd /tmp/tmu-browser
           npm install --no-audit --no-fund --no-save playwright-core@1.65
           echo "TMU_CAT_TEST_PLAYWRIGHT_CORE=/tmp/tmu-browser/node_modules" >> "$GITHUB_ENV"
           node -e "console.log('playwright-core', require('/tmp/tmu-browser/node_modules/playwright-core/package.json').version)"
+
+      - name: Install Chromium and its shared libraries
+        run: |
+          # A distribution `chromium` package is NOT usable here: on ubuntu-latest it is a snap transitional
+          # package that cannot start on a runner, which is exactly how the first attempt at this job failed
+          # ("No usable Chromium found after installation"). Playwright's own installer is the supported path --
+          # it fetches a Chromium built for CI and installs the precise system libraries that build needs, with
+          # `install-deps` resolving them through apt under the hood. That keeps the browser and driver versions
+          # matched, which a hand-assembled browser and a separately-installed NSS cannot guarantee.
+          cd /tmp/tmu-browser
+          # `INSTALL_DIR` is not consulted by the browser-policy code path; the suite is told where the browser is
+          # through `TMU_CAT_TEST_CHROMIUM` below, which is the harness's documented and only supported way in.
+          node node_modules/playwright-core/cli.js install --with-deps chromium
+          # Record what was actually installed, so the evidence names a version rather than "latest".
+          CHROME_BIN="$(node -e "
+            const { chromium } = require('/tmp/tmu-browser/node_modules/playwright-core');
+            console.log(chromium.executablePath());
+          ")"
+          if [ ! -x "$CHROME_BIN" ]; then
+            echo "::error::Playwright reported $CHROME_BIN but it is not executable; the browser suite cannot run."
+            exit 1
+          fi
+          echo "TMU_CAT_TEST_CHROMIUM=$CHROME_BIN" >> "$GITHUB_ENV"
+          "$CHROME_BIN" --version
 
       - name: Create backend/.venv and install packages
         run: |
