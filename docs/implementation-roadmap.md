@@ -1717,6 +1717,17 @@ with the raw token in no column). `verify_migrations.sh` PASSED forward → roll
 (the handoff store is process-local). A single-origin deployment keeps `TMU_CAT_PUBLIC_APP_BASE_URL` alone and
 behaves exactly as it did before Phase 24. Full table: `docs/phase24-identity-federation.md` §7.1.
 
+**CI is finally real, and it caught a defect local runs could not.** On
+`eb184629fce24fa2e9afd0e92398fc0e0b49fb55` all seven checks executed and passed — Phase 5 backend (including the
+live PostgreSQL 16 migration chain and the reversible chain), Phase 5 frontend, Phase 3 and Phase 4 Docker, IDML,
+Vercel and Cloudflare Pages (runs `46577377737`, `46577377782`, `46577377878`, `46577377703`). The earlier
+`steps=0` failures were an account billing restriction, not a configuration fault. Review round 6 found that two
+workflows still pinned `EXPECTED_HEAD: "0037_report_subscriptions"` after `0038_identity_federation` became the
+head — a guaranteed failure on the first runner that executed it, reproduced locally as exit 1 and now passing in
+CI in both workflows that run it. The pin was removed rather than updated, so the script's own default (the
+current head) is the single source of truth and cannot drift again. The 26 browser tests remain **skipped** on the
+runner for want of a provisioned Chromium: a limitation, not a pass.
+
 **Non-goals honoured.** No deployment of any kind: no staging or production backend deploy, **no identity provider
 was contacted**, no tenant directory was connected, no Cloudflare/Neon/R2/Render configuration change, `render.yaml`
 and `vercel.json` untouched, and no customer credential, secret, token or real address exists in this repository

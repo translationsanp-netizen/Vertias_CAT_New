@@ -555,11 +555,52 @@ tenant authenticates is not a project manager's decision.
 
 Whole-suite results at this head: backend `tests/unit` + `tests/integration` **2243 passed, 1 skipped** (815 s);
 `tests/browser` **17 passed** in real Chromium 158; `tests/postgres` **93 passed** on live PostgreSQL 16;
-frontend `tsc --noEmit` clean, `vitest run` **235 passed / 3 skipped** across 26 files, `vite build` ✓.
+frontend `tsc --noEmit` clean, `vitest run` **236 passed / 3 skipped** across 26 files, `vite build` ✓.
 
 `scripts/verify_migrations.sh` PASSED forward → rollback → re-upgrade at head `0038_identity_federation` (95
 tables excluding `alembic_version`). `scripts/verify_pg16_migrations.py` has all fourteen Phase 24 tests
 registered alongside the Phase 20–23 names.
+
+### 5.0a A regression test for the deferred-email fix
+
+The head carried a one-line frontend fix (inherited from the Phase 23 surface) making the subscriptions screen
+report `deferred` whenever `email_configured` is false, instead of echoing whatever `email_channel_state` said. A
+revert check showed the existing suite passed **with and without** that line, so the fix had no regression test.
+
+`phase23_subscriptions_ui.test.tsx` now covers it: the health fixture is given the *contradictory* pair
+(`email_configured: false`, `email_channel_state: "pending"`) that the backend's own invariant
+(`pending if email_configured else deferred`) says cannot occur, and the screen must still say "Deferred".
+Verified in both directions — the test **fails** against the pre-fix component ("Email channel: Queued — no
+transport is configured") and **passes** with it. Frontend totals move to **236 passed / 3 skipped**.
+
+### 5.0 GitHub Actions evidence — the first genuine CI run on a Phase 24 head
+
+Every Phase 24 head before `eb18462` was blocked pre-execution by an account billing restriction, so the table
+above was local evidence only. That block has lifted, and on **`eb184629fce24fa2e9afd0e92398fc0e0b49fb55`** all
+seven checks executed and **passed**:
+
+| Workflow / check | Run | Result | Evidence |
+| --- | --- | --- | --- |
+| Phase 5 — Backend MT Gateway Suites & Full Suite (incl. PostgreSQL 16.2) | `46577377737` | **success** | 11 steps; "Full backend suite" success; "PostgreSQL 16 migration chain (0001 -> current head)" success; "Verify reversible migration chain (current head)" success |
+| Phase 5 — Frontend Typecheck, Tests & Production Build | `46577377737` | **success** | 11 steps, 04:40:11 → 04:42:06 |
+| Phase 3 — Docker & LibreOffice Sidecar | `46577377782` | **success** | 7 steps |
+| Phase 4 — Docker & Tesseract 5 OCR | `46577377878` | **success** | 8 steps |
+| IDML Format Verification | `46577377703` | **success** | 10 steps incl. "Verify reversible migration chain (current head)" |
+| Vercel | — | **success** | "Deployment has completed" |
+| Cloudflare Pages | — | **success** | build only |
+
+The runs execute real steps (`steps=11`, not the `steps=0` signature of a billing-blocked job), and the only
+annotation on the backend job is a Node.js 20 deprecation **warning**, not a failure.
+
+**The stale migration-head pin was a real CI failure, and the fix is proven by CI.** Before round 6, the
+reversible-migration step pinned `EXPECTED_HEAD: "0037_report_subscriptions"` while the head is
+`0038_identity_federation`; `verify_migrations.sh` asserts the revision after every stage, so that step would have
+failed on the first runner to execute it. It now reads "current head" and **passed in both** workflows that run it.
+
+**What CI still does not cover, stated plainly.** The browser suite is **26 skipped** on the runner — GitHub's
+`ubuntu-latest` has no provisioned Chromium/NSS, so the 26 browser tests did not execute there and CI neither
+passes nor fails them. Local evidence for those exists (§5.1) but is not CI evidence. The same applies to this
+sandbox: without a browser they skip, and that is a skip, never a pass.
 
 ### Four defects the tests found, and what each one was
 
