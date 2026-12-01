@@ -18,9 +18,18 @@ JOBS="${TMU_CAT_NSS_JOBS:-8}"
 echo "── NSPR ───────────────────────────────────────────────────────────────────"
 if [[ ! -f "$PREFIX/lib/libnspr4.so" ]]; then
   curl -fsSL https://codeload.github.com/mozilla/nspr/tar.gz/refs/tags/NSPR_4_36_RTM -o "$BUILD/nspr.tgz"
-  rm -rf "$BUILD/nspr-4.36"
+  rm -rf "$BUILD"/nspr-* "$BUILD"/nspr.tgz.extracted
   tar -xzf "$BUILD/nspr.tgz" -C "$BUILD"
-  ( cd "$BUILD/nspr-4.36/nspr" \
+  # The extracted directory is named after the *tag*, not after the version: GitHub's
+  # `/tar.gz/refs/tags/NSPR_4_36_RTM` extracts to `nspr-NSPR_4_36_RTM`. This was hardcoded as `nspr-4.36`, so the
+  # NSPR step could never have succeeded — it failed with "No such file or directory" for anyone who ran it.
+  # Resolve whatever the tarball actually produced, so a tag rename cannot break it again.
+  NSPR_SRC="$(dirname "$(find "$BUILD" -maxdepth 2 -name configure -not -path '*/nss-NSS_*' | head -1)")"
+  if [[ -z "$NSPR_SRC" || "$NSPR_SRC" == "." || ! -x "$NSPR_SRC/configure" ]]; then
+    echo "ERROR: could not find a configured NSPR tree under $BUILD" >&2
+    exit 1
+  fi
+  ( cd "$NSPR_SRC" \
       && ./configure --enable-64bit --disable-debug --prefix="$PREFIX" >/dev/null \
       && make -j"$JOBS" >/dev/null \
       && make install >/dev/null )
@@ -59,10 +68,21 @@ export PATH="$BUILD/bin:$PATH"
 
 echo "── NSS ────────────────────────────────────────────────────────────────────"
 if [[ ! -f "$PREFIX/lib/libnss3.so" ]]; then
-  curl -fsSL https://codeload.github.com/nss-dev/nss/tar.gz/refs/tags/NSS_3_101_RTM -o "$BUILD/nss.tgz"
-  rm -rf "$BUILD/nss-3.101"
+  # NSS lives at `mozilla/nss`. This pointed at `nss-dev/nss`, which 404s for every tag, so the NSS build could
+  # never have succeeded either — the same "never actually run" class of defect as the NSPR path above.
+  curl -fsSL https://codeload.github.com/mozilla/nss/tar.gz/refs/tags/NSS_3_101_RTM -o "$BUILD/nss.tgz"
+  rm -rf "$BUILD"/nss-NSS_* "$BUILD"/nss-3*
   tar -xzf "$BUILD/nss.tgz" -C "$BUILD"
-  ( cd "$BUILD/nss-3.101/nss" \
+  # Same defect as NSPR: the extracted directory is named from the tag (`nss-NSS_3_101_RTM`) and the sources sit at
+  # its root, so the hardcoded `nss-3.101/nss` never existed. Resolve what the tarball actually produced.
+  # Match on the build script itself rather than a name pattern: the tree is `nss-NSS_3_101_RTM`, and any
+  # version-shaped glob would break again on the next tag.
+  NSS_SRC="$(dirname "$(find "$BUILD" -maxdepth 2 -name build.sh -not -path '*/nspr-NSPR_*' | head -1)")"
+  if [[ -z "$NSS_SRC" || "$NSS_SRC" == "." || ! -x "$NSS_SRC/build.sh" ]]; then
+    echo "ERROR: could not find an NSS source tree under $BUILD (looked for any build.sh at depth 2)" >&2
+    exit 1
+  fi
+  ( cd "$NSS_SRC" \
       && PATH="$BUILD/bin:$PATH" \
          CFLAGS="-I$BUILD/zlibinc" CXXFLAGS="-I$BUILD/zlibinc" \
          ./build.sh --opt --disable-tests -t x64 \
@@ -70,9 +90,14 @@ if [[ ! -f "$PREFIX/lib/libnss3.so" ]]; then
   # `build.sh` reports a non-zero status from its signing/`shlibsign` steps after the libraries are built;
   # the presence of the libraries is the real signal.
   mkdir -p "$PREFIX/lib"
-  cp "$BUILD/nss-3.101/dist/Release/lib/"*.so "$PREFIX/lib/"
+  cp "$NSS_SRC/dist/Release/lib/"*.so "$PREFIX/lib/"
 fi
 
 test -f "$PREFIX/lib/libnss3.so" || { echo "NSS build did not produce libnss3.so" >&2; exit 1; }
-test -f "$PREFIX/lib/libnspr4.so" || cp "$BUILD/nspr-4.36/dist/Release/lib/"*.so "$PREFIX/lib/" 2>/dev/null || true
+test -f "$PREFIX/lib/libnspr4.so" || {
+  # NSPR was configured with this prefix, so `make install` should have placed these already; this is a
+  # belt-and-braces copy for the case where it went to dist/ instead. Resolve the tree rather than guess its name.
+  NSPR_DIST="$(find "$BUILD" -maxdepth 1 -type d -name 'nspr-*' | head -1)"
+  [[ -n "$NSPR_DIST" ]] && cp "$NSPR_DIST/dist/Release/lib/"*.so "$PREFIX/lib/" 2>/dev/null || true
+}
 echo "NSS ready in $PREFIX/lib"
