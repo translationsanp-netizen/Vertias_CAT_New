@@ -603,16 +603,20 @@ CI used to report **26 skipped** for the browser suite: `ubuntu-latest` provisio
 central security claims were verified only on a developer machine. That gap is now closed by
 `.github/workflows/phase24-browser-verify.yml`:
 
-**The authoritative evidence is the final head.** `46615969646` ran on
-`b1b5407cd2d13060632ca6381f6cb930a63990d0`, which is the head every other check in §5.0 was verified against, with
-the driver pinned exactly as described below. The earlier runs named below are recorded only so the sequence is
-auditable — they are **not** final-head evidence and must not be cited as such.
+**The evidence head is named, not "the latest".** These counts were produced by run `46615969646` on
+`b1b5407cd2d13060632ca6381f6cb930a63990d0` — the head on which the exact driver pin below was itself exercised, and
+the head against which every other check in §5.0 was verified. Naming a head rather than saying "final" is
+deliberate: a commit that edits only this document still moves the branch, and a document that claims to cite
+"the final head" is therefore stale the moment it is committed. The browser workflow re-runs on every push, so the
+authoritative result for whatever head the reader is looking at is the `Phase 24 Real Chromium` check run attached
+to it — whose counts are readable from its notice. The runs listed below are earlier still, and are recorded only
+so the sequence is auditable.
 
 | Item | Value |
 | --- | --- |
-| **Final head** | **`b1b5407cd2d13060632ca6381f6cb930a63990d0`** |
-| **Final run** | **`46615969646`** — `Phase 24 Real-Browser Verification` |
-| **Final result** | **passed=26, skipped=0, failed=0** |
+| **Evidence head** | **`b1b5407cd2d13060632ca6381f6cb930a63990d0`** |
+| **Evidence run** | **`46615969646`** — `Phase 24 Real-Browser Verification` |
+| **Result** | **passed=26, skipped=0, failed=0** |
 | Job | `Phase 24 Real Chromium — SSO, cookies, same-site & real product` |
 | Test command | `./.venv/bin/python -m pytest tests/browser -v -o addopts="" -p no:cacheprovider -rs` |
 | Browser | Playwright's CI Chromium, installed with `playwright-core@1.65.1 install --with-deps chromium` |
@@ -626,7 +630,7 @@ exist), but npm would have picked up `1.65.2` the moment it was published, so tw
 tested different browsers. `1.65.1` is what the 26/26 evidence was produced with, and the job now asserts the
 installed version equals it exactly.
 
-**Earlier intermediate runs (superseded — not final-head evidence):**
+**Earlier runs (recorded for audit; each is superseded by the evidence head above):**
 
 | Head | Run | What it established |
 | --- | --- | --- |
@@ -634,6 +638,7 @@ installed version equals it exactly.
 | `584e0db` | `46600074977` | First suite to execute and pass 26/26, using Playwright's Chromium. Counts were log-only. |
 | `8a015ee` | `46600754321` | Added the API-readable notice. Superseded by `25f0a5a` (docs), then by `b1b5407`. |
 | `25f0a5a` | `46602023096` | 26/26 with a `playwright-core@1.65` **range**. Superseded by `b1b5407`, which pins `1.65.1` exactly. |
+| `b8ae32d` | `46620331285` | 26/26 on the documentation-only commit that first cited `b1b5407`, confirming a docs change does not alter the result. |
 
 Two guards make the final result evidence rather than a claim:
 
