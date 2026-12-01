@@ -1729,10 +1729,15 @@ current head) is the single source of truth and cannot drift again.
 
 **The browser gap is now closed.** A dedicated workflow, `Phase 24 Real-Browser Verification`, provisions
 Playwright's CI Chromium plus the system libraries it needs and runs the 26 tests that every other workflow
-skipped: **passed=26, skipped=0, failed=0** on head `8a015ee` (run `46600754321`). Two guards make that evidence
-rather than assertion — the job fails if the browser is unusable before the suite, and fails unless exactly 26 pass
-with zero skips after it. `scripts/build_chromium_nss.sh` was found to be unrunnable (wrong NSPR/NSS extraction
-paths and a 404 NSS repository) and is repaired, though CI no longer needs it.
+skipped: **passed=26, skipped=0, failed=0** on final head **`25f0a5aa09bdd9a75d4cb3823e04d280f3505b5e`**, run
+**`46602023096`**. That is the head every other Phase 24 check was verified against; the intermediate runs
+(`8ddf774` failed on a snap-shim Chromium, `584e0db` and `8a015ee` passed with log-only and then API-readable
+counts) are superseded and are not final-head evidence. The driver is pinned exactly to `playwright-core@1.65.1` —
+the version that produced the evidence — because a range would let npm pick a newer patch and change the browser
+under test. Two guards make the result evidence rather than assertion: the job fails if the browser is unusable
+before the suite, and fails unless exactly 26 pass with zero skips after it. `scripts/build_chromium_nss.sh` was
+found to be unrunnable (wrong NSPR/NSS extraction paths and a 404 NSS repository) and is repaired, though CI no
+longer needs it.
 
 **Non-goals honoured.** No deployment of any kind: no staging or production backend deploy, **no identity provider
 was contacted**, no tenant directory was connected, no Cloudflare/Neon/R2/Render configuration change, `render.yaml`

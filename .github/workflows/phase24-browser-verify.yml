@@ -51,12 +51,24 @@ jobs:
         run: |
           # The suite drives Chromium through `playwright-core`, resolved by an explicit path. Installed outside the
           # application's package.json on purpose: the running application does not need a browser, only this test.
-          # Pinned, so the driver version is reproducible rather than "whatever npm resolved that day".
+          #
+          # **Exact pin, no range.** `playwright-core` drives the browser and decides which Chromium build
+          # `install` fetches, so a patch bump changes what is under test. `@1.65` was a caret-style range: it
+          # happens to resolve to 1.65.1 today, but npm would silently pick up 1.65.2 the moment it is published,
+          # which would make two runs of the same commit test different browsers. 1.65.1 is the version the 26/26
+          # evidence was produced with, so it is pinned exactly, and the assertion below fails the job if npm
+          # somehow installs anything else.
+          PLAYWRIGHT_CORE_VERSION="1.65.1"
           mkdir -p /tmp/tmu-browser
           cd /tmp/tmu-browser
-          npm install --no-audit --no-fund --no-save playwright-core@1.65
+          npm install --no-audit --no-fund --no-save "playwright-core@${PLAYWRIGHT_CORE_VERSION}"
           echo "TMU_CAT_TEST_PLAYWRIGHT_CORE=/tmp/tmu-browser/node_modules" >> "$GITHUB_ENV"
-          node -e "console.log('playwright-core', require('/tmp/tmu-browser/node_modules/playwright-core/package.json').version)"
+          INSTALLED="$(node -e "console.log(require('/tmp/tmu-browser/node_modules/playwright-core/package.json').version)")"
+          echo "playwright-core requested=${PLAYWRIGHT_CORE_VERSION} installed=${INSTALLED}"
+          if [ "$INSTALLED" != "$PLAYWRIGHT_CORE_VERSION" ]; then
+            echo "::error::playwright-core resolved to ${INSTALLED}, expected exactly ${PLAYWRIGHT_CORE_VERSION}."
+            exit 1
+          fi
 
       - name: Install Chromium and its shared libraries
         run: |
@@ -69,7 +81,7 @@ jobs:
           cd /tmp/tmu-browser
           # `INSTALL_DIR` is not consulted by the browser-policy code path; the suite is told where the browser is
           # through `TMU_CAT_TEST_CHROMIUM` below, which is the harness's documented and only supported way in.
-          node node_modules/playwright-core/cli.js install --with-deps chromium
+          node "node_modules/playwright-core/cli.js" install --with-deps chromium
           # Record what was actually installed, so the evidence names a version rather than "latest".
           CHROME_BIN="$(node -e "
             const { chromium } = require('/tmp/tmu-browser/node_modules/playwright-core');

@@ -603,17 +603,38 @@ CI used to report **26 skipped** for the browser suite: `ubuntu-latest` provisio
 central security claims were verified only on a developer machine. That gap is now closed by
 `.github/workflows/phase24-browser-verify.yml`:
 
+**The authoritative evidence is the final head.** `46602023096` ran on
+`25f0a5aa09bdd9a75d4cb3823e04d280f3505b5e`, which is the head every other check in §5.0 was verified against. The
+earlier runs named below are recorded only so the sequence is auditable — they are **not** final-head evidence and
+must not be cited as such.
+
 | Item | Value |
 | --- | --- |
-| Workflow / job | `Phase 24 Real-Browser Verification` / `Phase 24 Real Chromium — SSO, cookies, same-site & real product` |
-| Run | `46600754321` (on head `8a015eea778cc8a58665ee9d03a3a30268e5f4b6`) |
+| **Final head** | **`25f0a5aa09bdd9a75d4cb3823e04d280f3505b5e`** |
+| **Final run** | **`46602023096`** — `Phase 24 Real-Browser Verification` |
+| **Final result** | **passed=26, skipped=0, failed=0** |
+| Job | `Phase 24 Real Chromium — SSO, cookies, same-site & real product` |
 | Test command | `./.venv/bin/python -m pytest tests/browser -v -o addopts="" -p no:cacheprovider -rs` |
-| Browser | Playwright's CI Chromium, installed with `playwright-core@1.65 install --with-deps chromium` |
-| Driver | `playwright-core@1.65` (pinned), resolved by the suite through `TMU_CAT_TEST_CHROMIUM` / `TMU_CAT_TEST_PLAYWRIGHT_CORE` |
+| Browser | Playwright's CI Chromium, installed with `playwright-core@1.65.1 install --with-deps chromium` |
+| Driver | `playwright-core@1.65.1` — **exactly pinned**, resolved by the suite through `TMU_CAT_TEST_CHROMIUM` / `TMU_CAT_TEST_PLAYWRIGHT_CORE` |
 | System libraries | resolved by `install --with-deps` (libnss3, libnspr4, libatk*, libgbm, fonts, …) |
-| **Result** | **passed=26, skipped=0, failed=0** — emitted as a check-run notice, so the counts are API-auditable |
+| Counts provenance | emitted as a check-run notice, so the counts are API-auditable, not only visible in a log |
 
-Two guards make this evidence rather than a claim:
+The driver is pinned to an exact version rather than a range because `playwright-core` decides which Chromium build
+`install` fetches: a patch bump changes what is under test. `@1.65` resolved to `1.65.1` (only `1.65.0` and `1.65.1`
+exist), but npm would have picked up `1.65.2` the moment it was published, so two runs of the same commit could have
+tested different browsers. `1.65.1` is what the 26/26 evidence was produced with, and the job now asserts the
+installed version equals it exactly.
+
+**Earlier intermediate runs (superseded — not final-head evidence):**
+
+| Head | Run | What it established |
+| --- | --- | --- |
+| `8ddf774` | `46599515762` | **Failed** — "No usable Chromium found after installation": the distribution `chromium` package is a snap shim that cannot start on a runner. The guard reported this instead of letting 26 tests skip. |
+| `584e0db` | `46600074977` | First suite to execute and pass 26/26, using Playwright's Chromium. Counts were log-only. |
+| `8a015ee` | `46600754321` | Added the API-readable notice. Superseded by `25f0a5a` when the documentation was updated. |
+
+Two guards make the final result evidence rather than a claim:
 
 1. **Before** the suite, a step imports the harness's own `BROWSER_AVAILABLE` and fails the job if the browser is
    unusable. A missing browser cannot be reported as a passing suite.
