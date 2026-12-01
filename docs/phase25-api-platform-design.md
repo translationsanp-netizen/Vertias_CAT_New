@@ -1,10 +1,14 @@
-# Phase 25 — Enterprise API Platform and Webhooks (design proposal, not implemented)
+# Phase 25 — Enterprise API Platform and Webhooks (design)
 
-**Status: PROPOSAL. Nothing in this document is implemented, migrated or deployed.**
+**Status: IMPLEMENTED in `docs/phase25-api-platform-implementation.md`, which is the record of what was built.**
+This document remains the design authority (scope, exclusions, acceptance criteria); the implementation document
+records the decisions the design left open, the measurements that forced them, and the test evidence for each
+criterion below. Nothing is deployed, no staging or production migration has been applied, and no external
+webhook has been activated.
 
-Prepared while Phase 24 (PR #64) awaits owner approval, per the standing rule that no dependent implementation
-branch is created from an unmerged base. This document exists so the design does not have to be invented later;
-it deliberately contains **no code, no migration and no branch**.
+Originally prepared while Phase 24 (PR #64) awaited owner approval, per the standing rule that no dependent
+implementation branch is created from an unmerged base. Phase 24 has since merged (`main` @ `6f0cf58`) and the
+implementation was branched from that commit.
 
 Roadmap note: the repository roadmap currently ends at Phase 24. Phases 25–29 are *proposals* from the master
 directive, not existing roadmap entries, and this document does not modify the roadmap sequence.

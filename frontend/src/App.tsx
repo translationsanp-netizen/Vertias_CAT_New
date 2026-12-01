@@ -18,6 +18,7 @@ import {
 import { ReportingWorkspaceView } from "./components/ReportingWorkspaceView";
 import { ReportSubscriptionsView } from "./components/ReportSubscriptionsView";
 import { IdentityFederationView } from "./components/IdentityFederationView";
+import { ApiPlatformView } from "./components/ApiPlatformView";
 import {
   TermbaseManagementView,
   TmManagementView,
@@ -352,6 +353,19 @@ const ProtectedWorkspaceShell: React.FC = () => {
     content = (
       <RequireAuth allowedRoles={["admin"]}>
         <IdentityFederationView currentRole={currentRole} />
+      </RequireAuth>
+    );
+  } else if (pathname === "/admin/api-platform") {
+    // Phase 25 — API credentials and webhook subscriptions. `admin` only: issuing a machine credential that can
+    // reach the tenant's data is at least as sensitive as changing a role, and the API enforces the same set
+    // (`ORG_ADMIN_ROLES`), so hiding the navigation entry is belt-and-braces rather than the control itself.
+    breadcrumbs = [
+      { label: "Governance", to: "/admin" },
+      { label: "API platform" },
+    ];
+    content = (
+      <RequireAuth allowedRoles={["admin"]}>
+        <ApiPlatformView currentRole={currentRole} />
       </RequireAuth>
     );
   } else if (pathname === "/admin/operations-scheduling") {

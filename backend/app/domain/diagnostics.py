@@ -380,6 +380,20 @@ class DiagnosticErrorCode(StrEnum):
     MT_CIRCUIT_OPEN = "MT_CIRCUIT_OPEN"
     MT_OVERWRITE_PROTECTED = "MT_OVERWRITE_PROTECTED"
     MT_BATCH_DEADLINE_EXCEEDED = "MT_BATCH_DEADLINE_EXCEEDED"
+    # Phase 25 — enterprise API platform and webhooks.
+    # Stable codes: clients branch on these, so they are added and never repurposed. Authentication failures
+    # deliberately share one code (`API_CREDENTIAL_INVALID`) whether the credential is malformed, unknown or
+    # revoked — a distinct "revoked" code would confirm to a holder of a stolen token that it was once real.
+    API_CREDENTIAL_INVALID = "API_CREDENTIAL_INVALID"
+    API_CREDENTIAL_EXPIRED = "API_CREDENTIAL_EXPIRED"
+    API_SCOPE_DENIED = "API_SCOPE_DENIED"
+    API_RATE_LIMITED = "API_RATE_LIMITED"
+    API_IDEMPOTENCY_CONFLICT = "API_IDEMPOTENCY_CONFLICT"
+    API_IDEMPOTENCY_KEY_INVALID = "API_IDEMPOTENCY_KEY_INVALID"
+    WEBHOOK_ENDPOINT_INVALID = "WEBHOOK_ENDPOINT_INVALID"
+    WEBHOOK_ENDPOINT_NOT_FOUND = "WEBHOOK_ENDPOINT_NOT_FOUND"
+    WEBHOOK_EVENT_UNKNOWN = "WEBHOOK_EVENT_UNKNOWN"
+    WEBHOOK_SECRET_INTEGRITY_FAILED = "WEBHOOK_SECRET_INTEGRITY_FAILED"
 
 
 class CatDomainError(Exception):

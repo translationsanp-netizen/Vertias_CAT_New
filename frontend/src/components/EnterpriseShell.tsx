@@ -24,6 +24,7 @@ import {
   UserCheck,
   X,
   ClipboardCheck,
+  Webhook,
 } from "lucide-react";
 import { api } from "../api/client";
 import { useRouter } from "../router";
@@ -207,6 +208,11 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
                           label: "Identity Federation",
                           path: "/admin/identity",
                           icon: KeyRound,
+                        },
+                        {
+                          label: "API Platform",
+                          path: "/admin/api-platform",
+                          icon: Webhook,
                         },
                       ]
                     : []),

@@ -271,6 +271,27 @@ class Settings(BaseSettings):
     login_blocked_audit_interval_seconds: int = 60
     login_in_flight_ttl_seconds: int = 30
 
+    # Phase 25 — enterprise API platform
+    # These are deliberately *not* optional-with-a-fallback. An operator who configures an API platform gets an
+    # explicit limit; if the value is unusable (<= 0, or out of range) startup fails rather than running with no
+    # protection while the UI claims otherwise.
+    #: The public API surface and its administration are registered only when this is on. Off by default: a
+    #: deployment that has not decided to run an API platform should not expose one, and a tenant administrator
+    #: should not find an "API credentials" page for a feature the operator has not enabled.
+    api_platform_enabled: bool = False
+    api_rate_limit_enabled: bool = False  # Off until an operator turns the platform on
+    api_rate_limit_per_credential: int = 600  # requests per window, per credential
+    api_rate_limit_per_organisation: int = 3000  # requests per window, summed across the tenant's credentials
+    api_rate_limit_window_seconds: int = 60
+    api_rate_limit_retention_seconds: int = 3600
+    api_idempotency_retention_seconds: int = 86400  # how long a replay key stays replayable (documented)
+    api_credential_max_lifetime_days: int = 365  # 0 disables the cap
+    webhook_delivery_max_attempts: int = 6
+    webhook_delivery_timeout_seconds: int = 10
+    webhook_retry_base_seconds: int = 30
+    webhook_retry_max_seconds: int = 3600
+    webhook_delivery_retention_days: int = 30
+
     # Enterprise password policy & secure password reset (P0-B WP-3)
     password_reset_hmac_secret: str = ""  # Optional dedicated >=32-char secret; otherwise domain-derived from session_secret
     password_reset_token_ttl_seconds: int = 1800  # 30-minute default single-use reset token TTL
@@ -687,6 +708,42 @@ class Settings(BaseSettings):
                 3_600,
             ),
             ("TMU_CAT_LOGIN_IN_FLIGHT_TTL_SECONDS", self.login_in_flight_ttl_seconds, 5, 300),
+            (
+                "TMU_CAT_API_RATE_LIMIT_PER_CREDENTIAL",
+                self.api_rate_limit_per_credential,
+                1,
+                1_000_000,
+            ),
+            (
+                "TMU_CAT_API_RATE_LIMIT_PER_ORGANISATION",
+                self.api_rate_limit_per_organisation,
+                1,
+                10_000_000,
+            ),
+            ("TMU_CAT_API_RATE_LIMIT_WINDOW_SECONDS", self.api_rate_limit_window_seconds, 1, 86_400),
+            (
+                "TMU_CAT_API_RATE_LIMIT_RETENTION_SECONDS",
+                self.api_rate_limit_retention_seconds,
+                60,
+                2_592_000,
+            ),
+            (
+                "TMU_CAT_API_IDEMPOTENCY_RETENTION_SECONDS",
+                self.api_idempotency_retention_seconds,
+                60,
+                2_592_000,
+            ),
+            (
+                "TMU_CAT_API_CREDENTIAL_MAX_LIFETIME_DAYS",
+                self.api_credential_max_lifetime_days,
+                0,
+                3_650,
+            ),
+            ("TMU_CAT_WEBHOOK_DELIVERY_MAX_ATTEMPTS", self.webhook_delivery_max_attempts, 1, 20),
+            ("TMU_CAT_WEBHOOK_DELIVERY_TIMEOUT_SECONDS", self.webhook_delivery_timeout_seconds, 1, 120),
+            ("TMU_CAT_WEBHOOK_RETRY_BASE_SECONDS", self.webhook_retry_base_seconds, 1, 86_400),
+            ("TMU_CAT_WEBHOOK_RETRY_MAX_SECONDS", self.webhook_retry_max_seconds, 1, 604_800),
+            ("TMU_CAT_WEBHOOK_DELIVERY_RETENTION_DAYS", self.webhook_delivery_retention_days, 1, 3_650),
         )
         for env_name, val, min_val, max_val in positive_bounds:
             if isinstance(val, bool) or val < min_val or val > max_val:
@@ -694,6 +751,39 @@ class Settings(BaseSettings):
                     f"Invalid {env_name}={val!r}: expected integer in [{min_val}, {max_val}]."
                 )
 
+        # Phase 25 — the platform must not run in a self-contradictory state. Each of these is a configuration
+        # that would otherwise be discovered by a customer rather than by the operator.
+        if self.api_rate_limit_per_credential > self.api_rate_limit_per_organisation:
+            raise ValueError(
+                "TMU_CAT_API_RATE_LIMIT_PER_CREDENTIAL cannot exceed "
+                "TMU_CAT_API_RATE_LIMIT_PER_ORGANISATION: a single credential would be unable to reach its own "
+                "documented limit."
+            )
+        if self.api_rate_limit_retention_seconds < self.api_rate_limit_window_seconds:
+            raise ValueError(
+                "TMU_CAT_API_RATE_LIMIT_RETENTION_SECONDS cannot be shorter than "
+                "TMU_CAT_API_RATE_LIMIT_WINDOW_SECONDS: a bucket would expire before its window closed, "
+                "resetting a client's counter mid-window."
+            )
+        if self.webhook_retry_base_seconds > self.webhook_retry_max_seconds:
+            raise ValueError(
+                "TMU_CAT_WEBHOOK_RETRY_BASE_SECONDS cannot exceed TMU_CAT_WEBHOOK_RETRY_MAX_SECONDS."
+            )
+        if self.api_platform_enabled and not self.api_rate_limit_enabled:
+            raise ValueError(
+                "TMU_CAT_API_PLATFORM_ENABLED requires TMU_CAT_API_RATE_LIMIT_ENABLED: exposing the public API "
+                "without per-credential and per-organisation rate limits is a denial-of-service surface that "
+                "would otherwise look protected. Enable both, or neither."
+            )
+        if self.api_rate_limit_enabled and self.is_hardened_environment():
+            # Fail closed: enabling the platform in a hardened deployment without a dedicated bucket key would
+            # derive bucket keys from the session secret. That is acceptable, but silently so is not; we require
+            # the operator to have set the rate-limit key so bucket rotation is independent of session rotation.
+            if not self.login_rate_limit_hmac_secret:
+                raise ValueError(
+                    "TMU_CAT_API_RATE_LIMIT_ENABLED requires TMU_CAT_LOGIN_RATE_LIMIT_HMAC_SECRET in a hardened "
+                    "environment: API rate-limit bucket keys must not be derived from the session secret alone."
+                )
         if self.login_account_ip_elevated_max_attempts > self.login_account_ip_max_attempts:
             raise ValueError(
                 "TMU_CAT_LOGIN_ACCOUNT_IP_ELEVATED_MAX_ATTEMPTS cannot exceed "

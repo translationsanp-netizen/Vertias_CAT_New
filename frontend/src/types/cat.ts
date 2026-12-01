@@ -4101,3 +4101,131 @@ export interface SsoCallbackResponse {
   linked_existing: boolean;
   user?: AuthMeResponse;
 }
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   PHASE 25 — Enterprise API platform (`/admin/api-platform`)
+
+   Mirrors the server's Pydantic models exactly (`ApiCredentialView`, `EndpointView`, and the two reveal
+   responses). Two invariants are encoded in the types rather than left to discipline:
+
+   1. `ApiCredentialDto` has **no** field for the token or its hash, and `WebhookEndpointDto` has none for the
+      signing secret. A list response cannot leak one, because there is no field to hold it.
+   2. The raw values exist only on `ApiCredentialIssuedDto.token`, `WebhookSecretIssuedDto.secret` and
+      `WebhookEndpointUpdatedDto.secret` — the three one-time reveal responses.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+export type ApiCredentialStatus = "active" | "revoked";
+
+export interface ApiCredentialDto {
+  id: string;
+  label: string;
+  token_prefix: string;
+  scopes: string[];
+  status: ApiCredentialStatus | string;
+  expires_at: string | null;
+  last_used_at: string | null;
+  created_at: string | null;
+  revoked_at: string | null;
+  revoked_reason: string;
+}
+
+/** The one response that carries a usable credential. There is no read-back for it. */
+export interface ApiCredentialIssuedDto {
+  credential: ApiCredentialDto;
+  token: string;
+  token_notice: string;
+}
+
+export interface ApiCredentialListDto {
+  credentials: ApiCredentialDto[];
+  available_scopes: string[];
+}
+
+export type WebhookEndpointStatus = "active" | "disabled";
+
+/** What an integrator must build against. Stated by the server so the UI cannot drift from the contract. */
+export interface WebhookDeliverySemanticsDto {
+  delivery: string;
+  ordering: string;
+  signature: string;
+  timestamp_header: string;
+  dedupe_on: string;
+}
+
+export interface WebhookEndpointDto {
+  id: string;
+  url: string;
+  description: string;
+  event_types: string[];
+  status: WebhookEndpointStatus | string;
+  /** The non-secret discriminator. The secret itself is never in this shape. */
+  secret_prefix: string;
+  created_at: string | null;
+  disabled_at: string | null;
+  delivery_semantics: WebhookDeliverySemanticsDto;
+  delivery_counts?: Record<string, number> | null;
+}
+
+export interface WebhookEndpointListDto {
+  endpoints: WebhookEndpointDto[];
+  available_event_types: string[];
+}
+
+/** The one-time disclosure of a signing secret, at creation and at rotation. */
+export interface WebhookSecretIssuedDto {
+  endpoint: WebhookEndpointDto;
+  secret: string;
+  secret_notice: string;
+}
+
+export type WebhookDeliveryStatus =
+  | "pending"
+  | "delivering"
+  | "delivered"
+  | "retryable_failed"
+  | "dead_letter";
+
+export interface WebhookDeliveryDto {
+  id: string;
+  endpoint_id: string;
+  event_id: string;
+  event_type: string;
+  status: WebhookDeliveryStatus | string;
+  attempt_count: number;
+  next_attempt_at: string | null;
+  last_error: string;
+  created_at: string | null;
+  delivered_at: string | null;
+  is_terminal: boolean;
+}
+
+export interface WebhookDeliveryListDto {
+  deliveries: WebhookDeliveryDto[];
+  statuses: string[];
+}
+
+export interface WebhookDeliveryAttemptDto {
+  attempt_number: number;
+  outcome: "delivered" | "retryable_failure" | "terminal_failure" | string;
+  response_status: number | null;
+  error: string;
+  attempted_at: string | null;
+}
+
+export interface WebhookDeliveryAttemptsDto {
+  delivery_id: string;
+  status: string;
+  attempts: WebhookDeliveryAttemptDto[];
+}
+
+export interface ApiCredentialCreatePayload {
+  label: string;
+  scopes: string[];
+  expires_in_days?: number | null;
+}
+
+export interface WebhookEndpointCreatePayload {
+  url: string;
+  description: string;
+  event_types: string[];
+}

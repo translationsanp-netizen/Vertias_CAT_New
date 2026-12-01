@@ -21,6 +21,8 @@ from starlette.background import BackgroundTask
 
 from app import site_scope
 from app.api.enterprise_routes import build_enterprise_router, parse_iso_datetime
+from app.api.api_platform_admin_routes import build_api_platform_admin_router
+from app.api.api_platform_routes import build_api_platform_router
 from app.api.identity_admin_routes import build_identity_admin_router
 from app.api.identity_sso_routes import build_identity_sso_router
 from app.api.mt_routes import build_mt_router
@@ -1856,6 +1858,24 @@ def create_app(
             get_settings=lambda: settings,
         )
     )
+
+    # Phase 25 — enterprise API platform. Two routers, deliberately separate: the admin surface authenticates
+    # with a *session* (`get_actor`), the public surface authenticates with an *API credential*. Registering them
+    # together would be a standing invitation to wire the wrong dependency into a handler.
+    if settings.api_platform_enabled:
+        app.include_router(
+            build_api_platform_admin_router(
+                get_db=get_db,
+                get_actor=get_actor,
+                get_settings=lambda: settings,
+            )
+        )
+        app.include_router(
+            build_api_platform_router(
+                get_db=get_db,
+                get_settings=lambda: settings,
+            )
+        )
 
     # Optionally serve built frontend static bundle with SPA deep-link fallback in single-port production mode
     # (On Vercel Multi-Services, `frontend` is served by its own Vite static service.)

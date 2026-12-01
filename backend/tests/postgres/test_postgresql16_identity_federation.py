@@ -58,18 +58,21 @@ from app.identity.federation import (
 )
 from app.identity.secrets import decrypt_client_secret, encrypt_client_secret, generate_scim_token
 from app.security.auth import hash_password, revoke_user_sessions
+from _migration_head import assert_schema_matches_metadata, resolved_head
 from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
-HEAD = "0038_identity_federation"
+HEAD = resolved_head()
+#: The revision this module's phase introduced. "Head" moves with every later phase, so the exact-delta
+#: assertion below is made at this revision; a later phase adding its own tables must not break this one.
+PHASE_REVISION = "0038_identity_federation"
 BASE_OF_PHASE = "0037_report_subscriptions"
 ORG_ID = "00000000-0000-4000-8000-000000000001"
 OTHER_ORG_ID = "00000000-0000-4000-8000-000000000002"
 PASSWORD = "Pg16Federation!2026"
-TABLES_AT_HEAD = 95
 TABLES_AT_BASE = 88
 PHASE24_TABLES = {
     "identity_providers",
@@ -232,12 +235,23 @@ def test_pg16_identity_federation_migration_is_additive_and_fails_closed(
                 column["name"] for column in inspect(conn).get_columns("users")
             }
 
+        # The exact-delta claim is made at *this phase's* revision: going 0037 -> 0038 must add precisely the
+        # seven Phase 24 tables. (Asserting it against head would make the next phase's correct migration fail
+        # here — which is exactly what happened when Phase 25 added six tables.)
+        command.upgrade(cfg, PHASE_REVISION)
+        with engine.connect() as conn:
+            at_phase = set(inspect(conn).get_table_names()) - {"alembic_version"}
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == PHASE_REVISION
+            assert at_phase - base_tables == PHASE24_TABLES, "0038 must only add its seven tables"
+            assert base_tables.issubset(at_phase), "0038 must not drop anything 0037 created"
+
+        # Now the rest of the chain: later phases are additive on top, and the schema still matches the ORM.
         command.upgrade(cfg, HEAD)
         with engine.connect() as conn:
             head_tables = set(inspect(conn).get_table_names()) - {"alembic_version"}
             assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
-            assert head_tables - base_tables == PHASE24_TABLES, "0038 must only add its seven tables"
-            assert len(head_tables) == TABLES_AT_HEAD
+            assert at_phase.issubset(head_tables), "a later phase dropped a Phase 24 table"
+            assert_schema_matches_metadata(conn)
             # Nothing existing was touched: `users` gained no column, which is why the external id lives in its
             # own table rather than being bolted onto the shared one.
             assert {column["name"] for column in inspect(conn).get_columns("users")} == users_columns_before

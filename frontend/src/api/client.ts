@@ -48,6 +48,16 @@ import {
   ScimTokenDto,
   ScimTokenIssuedDto,
   ScimTokenListResponse,
+  ApiCredentialCreatePayload,
+  ApiCredentialDto,
+  ApiCredentialIssuedDto,
+  ApiCredentialListDto,
+  WebhookDeliveryAttemptsDto,
+  WebhookDeliveryListDto,
+  WebhookEndpointCreatePayload,
+  WebhookEndpointDto,
+  WebhookEndpointListDto,
+  WebhookSecretIssuedDto,
   SsoAvailabilityDto,
   SsoCallbackResponse,
   SsoStartResponse,
@@ -3536,6 +3546,60 @@ export const api = {
       skipAuthExpiredEvent: true,
       credentials: SSO_CREDENTIALS,
     }),
+
+  /* ── Phase 25 — enterprise API platform ─────────────────────────────────── */
+
+  listApiCredentials: () => requestJson<ApiCredentialListDto>("/api/v1/api-platform/credentials"),
+
+  createApiCredential: (payload: ApiCredentialCreatePayload) =>
+    requestJson<ApiCredentialIssuedDto>("/api/v1/api-platform/credentials", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  revokeApiCredential: (credentialId: string, reason: string) =>
+    requestJson<{ credential: ApiCredentialDto }>(
+      `/api/v1/api-platform/credentials/${encodeURIComponent(credentialId)}/revoke`,
+      { method: "POST", body: JSON.stringify({ reason }) }
+    ),
+
+  listWebhookEndpoints: () =>
+    requestJson<WebhookEndpointListDto>("/api/v1/api-platform/webhook-endpoints"),
+
+  createWebhookEndpoint: (payload: WebhookEndpointCreatePayload) =>
+    requestJson<WebhookSecretIssuedDto>("/api/v1/api-platform/webhook-endpoints", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateWebhookEndpoint: (
+    endpointId: string,
+    payload: { description?: string; event_types?: string[]; enabled?: boolean }
+  ) =>
+    requestJson<{ endpoint: WebhookEndpointDto }>(
+      `/api/v1/api-platform/webhook-endpoints/${encodeURIComponent(endpointId)}`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  rotateWebhookSecret: (endpointId: string) =>
+    requestJson<WebhookSecretIssuedDto>(
+      `/api/v1/api-platform/webhook-endpoints/${encodeURIComponent(endpointId)}/rotate-secret`,
+      { method: "POST" }
+    ),
+
+  listWebhookDeliveries: (params?: { endpoint_id?: string; status?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.endpoint_id) qs.set("endpoint_id", params.endpoint_id);
+    if (params?.status) qs.set("status", params.status);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<WebhookDeliveryListDto>(`/api/v1/api-platform/webhook-deliveries${suffix}`);
+  },
+
+  listWebhookDeliveryAttempts: (deliveryId: string) =>
+    requestJson<WebhookDeliveryAttemptsDto>(
+      `/api/v1/api-platform/webhook-deliveries/${encodeURIComponent(deliveryId)}/attempts`
+    ),
 
   completeSso: (params: { providerKey: string; code?: string; state?: string; error?: string }) => {
     const qs = new URLSearchParams();

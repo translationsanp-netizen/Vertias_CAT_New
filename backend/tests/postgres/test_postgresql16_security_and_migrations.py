@@ -37,6 +37,8 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.config import Settings
+from _migration_head import assert_schema_matches_metadata, resolved_head
+
 from app.db.models import (
     AuditEvent,
     Organisation,
@@ -180,13 +182,12 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0038_identity_federation"
-
-            tables = set(inspect(conn).get_table_names())
-            # 65 tables at 0031, plus the five Phase 19 delivery tables, the four Phase 20 scheduling
-            # tables, the ten Phase 21 quality tables, the Phase 22 snapshot table, the three Phase 23
-            # subscription tables and the seven Phase 24 federation tables.
-            assert len(tables - {"alembic_version"}) == 95
+            assert rev == resolved_head()
+            # The set of tables is compared against the ORM metadata rather than a literal count. A count has to
+            # be edited by every later phase — and a *correct* additive migration then fails five unrelated
+            # suites, which is what happened when Phase 25 added six tables. Agreement with the metadata is the
+            # invariant that was actually intended, and it also catches a model with no migration.
+            tables = assert_schema_matches_metadata(conn)
             assert {
                 "report_subscriptions",
                 "report_subscription_executions",
@@ -299,8 +300,8 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0038_identity_federation"
-            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 95
+            assert rev2 == resolved_head()
+            assert_schema_matches_metadata(conn)
     finally:
         engine3.dispose()
 
@@ -5909,7 +5910,7 @@ def test_pg16_migration_0030_workflow_orchestration_constraints_and_downgrade_gu
         with engine.connect() as conn:
             assert (
                 conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0038_identity_federation"
+                == resolved_head()
             )
             assert workflow_tables.issubset(set(inspect(conn).get_table_names()))
     finally:
