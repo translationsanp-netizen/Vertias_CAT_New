@@ -610,6 +610,64 @@ def _enforce_org_mfa_policy_if_required(
         )
 
 
+def enforce_sso_only_login(
+    session: Session,
+    settings: Settings,
+    *,
+    user: User,
+    client_meta: Any = None,
+) -> None:
+    """Refuse a local password login when the tenant has made SSO mandatory for this user.
+
+    Called by the password path **after** credentials have been verified and **before** any session or MFA
+    challenge exists. Ordering matters: refusing earlier would disclose that the account exists (the uniform
+    401 would become a distinguishable SSO refusal for a wrong password), and refusing later would leave a
+    usable session behind a refusal.
+
+    The decision itself lives in :func:`app.identity.federation.sso_required_for_user`, which is conservative in
+    two ways that exist to prevent lockout:
+
+    * it never applies to ``platform_admin`` — the recovery administrator is the person who fixes a broken
+      provider, and a tenant must not be able to lock the platform out of its own recovery path;
+    * it never applies when the tenant has zero or more than one active provider, because there is no
+      unambiguous provider to insist on.
+
+    A refused attempt is recorded as a *denied* authentication event naming the provider, so an operator can
+    see password attempts against an SSO-only tenant — which is either a stale client or somebody probing.
+    """
+    from app.identity.federation import sso_required_for_user
+    from app.services.security_audit_service import record_auth_security_event
+
+    provider = sso_required_for_user(session, user=user)
+    if provider is None:
+        return
+    record_auth_security_event(
+        session,
+        settings,
+        event_type="auth.login.sso_required",
+        outcome="denied",
+        organisation_id=user.organisation_id,
+        user_id=user.id,
+        email_for_hmac=user.email,
+        client_meta=client_meta,
+        metadata={"provider_key": provider.provider_key, "reason": "sso_required"},
+    )
+    raise CatDomainError(
+        DiagnosticErrorCode.IDENTITY_LOCAL_LOGIN_DISALLOWED,
+        "This organisation requires single sign-on. Your password was not used.",
+        stage=ProcessingStage.UPLOAD_STREAM,
+        http_status=403,
+        recovery_hint=(
+            "Continue with single sign-on, or ask an administrator to permit local sign-in for this "
+            "organisation."
+        ),
+        diagnostics={
+            "sso_required": True,
+            "organisation_slug_required": True,
+        },
+    )
+
+
 def resolve_actor(
     session: Session,
     settings: Settings,

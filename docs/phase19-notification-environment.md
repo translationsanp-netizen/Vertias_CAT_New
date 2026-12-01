@@ -43,7 +43,7 @@ Certificates are always validated against the platform trust store — there is 
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `TMU_CAT_PUBLIC_APP_BASE_URL` | `""` | Absolute public origin (e.g. `https://cat.example.org`) used to build the authenticated deep link and the preferences link inside an email |
+| `TMU_CAT_PUBLIC_APP_BASE_URL` | `""` | Absolute public origin (e.g. `https://cat.example.org`) used to build the authenticated deep link and the preferences link inside an email. Phase 24: when a split deployment sets `TMU_CAT_PUBLIC_FRONTEND_ORIGIN`, that value is used instead, because a link in an email is opened in a browser and must point at the application |
 
 Must be an absolute `http`/`https` URL. When unset, **email delivery is treated as not configured**: a
 message with a dead or relative link is not sent, and the row stays queued. This is why enabling SMTP

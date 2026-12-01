@@ -1,6 +1,6 @@
 """Live PostgreSQL 16 Security, Authorization, Transaction, and Migration Suite (P0-A §6).
 
-Executes real SQL queries, Alembic migrations (`0001..0037`, head `0037_report_subscriptions`),
+Executes real SQL queries, Alembic migrations (`0001..0038`, head `0038_identity_federation`),
 PostgreSQL CHECK / FK constraints, `SELECT ... FOR UPDATE` row-locking / rollback semantics,
 RBAC enforcement, correlated `EXISTS` assignment-isolation subqueries, cross-tenant FK /
 notification scoping, and `review-action` watermark invalidation + delivery immutability
@@ -164,12 +164,12 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     pg16_admin_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify Alembic 0001..0037 (head `0037_report_subscriptions`) upgrade -> downgrade
+    """Verify Alembic 0001..0038 (head `0038_identity_federation`) upgrade -> downgrade
     base -> upgrade head and native PG16 constraints."""
     pg_url = _create_isolated_pg_database(pg16_admin_url, "p0a_mig")
     cfg = _alembic_cfg(pg_url, monkeypatch)
 
-    # 1. Forward upgrade base -> head (0037_report_subscriptions)
+    # 1. Forward upgrade base -> head (0038_identity_federation)
     command.upgrade(cfg, "head")
 
     engine = create_engine(pg_url, future=True)
@@ -180,13 +180,13 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
             assert "PostgreSQL 16" in version_str, version_str
 
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0037_report_subscriptions"
+            assert rev == "0038_identity_federation"
 
             tables = set(inspect(conn).get_table_names())
             # 65 tables at 0031, plus the five Phase 19 delivery tables, the four Phase 20 scheduling
-            # tables, the ten Phase 21 quality tables, the Phase 22 snapshot table and the three Phase 23
-            # subscription tables.
-            assert len(tables - {"alembic_version"}) == 88
+            # tables, the ten Phase 21 quality tables, the Phase 22 snapshot table, the three Phase 23
+            # subscription tables and the seven Phase 24 federation tables.
+            assert len(tables - {"alembic_version"}) == 95
             assert {
                 "report_subscriptions",
                 "report_subscription_executions",
@@ -299,8 +299,8 @@ def test_pg16_alembic_reversible_migrations_constraints_and_dialect(
     try:
         with engine3.connect() as conn:
             rev2 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev2 == "0037_report_subscriptions"
-            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 88
+            assert rev2 == "0038_identity_federation"
+            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == 95
     finally:
         engine3.dispose()
 
@@ -5909,7 +5909,7 @@ def test_pg16_migration_0030_workflow_orchestration_constraints_and_downgrade_gu
         with engine.connect() as conn:
             assert (
                 conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0037_report_subscriptions"
+                == "0038_identity_federation"
             )
             assert workflow_tables.issubset(set(inspect(conn).get_table_names()))
     finally:

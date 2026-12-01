@@ -12,6 +12,7 @@ import {
   Database,
   FolderKanban,
   GitBranch,
+  KeyRound,
   LayoutDashboard,
   LogOut,
   PackageCheck,
@@ -198,6 +199,17 @@ export const EnterpriseShell: React.FC<EnterpriseShellProps> = ({
                     path: "/admin/operations-scheduling",
                     icon: CalendarClock,
                   },
+                  // Phase 24 — only an org admin (or a platform admin acting as one) sees this entry; a PM can
+                  // reach `/admin` but not the federation console, and the API refuses it regardless.
+                  ...(role === "admin"
+                    ? [
+                        {
+                          label: "Identity Federation",
+                          path: "/admin/identity",
+                          icon: KeyRound,
+                        },
+                      ]
+                    : []),
                 ]
               : []),
           ],

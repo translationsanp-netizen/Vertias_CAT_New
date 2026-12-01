@@ -49,11 +49,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
-HEAD = "0037_report_subscriptions"
+#: The revision this phase introduced; later phases add tables on top, so the additive test
+#: upgrades to this revision rather than to the moving global ``head``.
+HEAD = "0038_identity_federation"
+PHASE_REVISION = "0037_report_subscriptions"
 BASE_OF_PHASE = "0036_report_snapshots"
 ORG_ID = "00000000-0000-4000-8000-000000000001"
 OTHER_ORG_ID = "00000000-0000-4000-8000-000000000002"
-TABLES_AT_HEAD = 88
+TABLES_AT_HEAD = 95
 TABLES_AT_BASE = 85
 PASSWORD = "Pg16Subscriptions!2026"
 SUBSCRIPTION_TABLES = {
@@ -291,11 +294,13 @@ def test_pg16_report_subscription_migration_is_additive_and_fails_closed(
                 constraint["name"] for constraint in inspect(conn).get_check_constraints("report_snapshots")
             }
 
-        command.upgrade(cfg, HEAD)
+        command.upgrade(cfg, PHASE_REVISION)
         with engine.connect() as conn:
             head_tables = set(inspect(conn).get_table_names()) - {"alembic_version"}
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
-            assert len(head_tables) == TABLES_AT_HEAD
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == PHASE_REVISION
+            )
             assert head_tables - base_tables == SUBSCRIPTION_TABLES, "0037 must only add its three tables"
             # Provenance is additive: three columns, no retype, no rename.
             snapshot_columns_after = {
@@ -351,7 +356,7 @@ def test_pg16_report_subscription_migration_is_additive_and_fails_closed(
             } == snapshot_columns_before
 
         # Re-upgrade, then prove the guard: one subscription and the downgrade must refuse.
-        command.upgrade(cfg, HEAD)
+        command.upgrade(cfg, PHASE_REVISION)
         with Session(engine) as session:
             user = _seed_member(session, "pg16-subs@example.local", "admin")
             _subscription(session, user=user)
@@ -359,7 +364,10 @@ def test_pg16_report_subscription_migration_is_additive_and_fails_closed(
         with pytest.raises(RuntimeError, match="Refusing to downgrade 0037_report_subscriptions"):
             command.downgrade(cfg, BASE_OF_PHASE)
         with engine.connect() as conn:
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == PHASE_REVISION
+            )
             assert conn.execute(text("SELECT COUNT(*) FROM report_subscriptions")).scalar_one() == 1
             assert SUBSCRIPTION_TABLES <= set(inspect(conn).get_table_names())
     finally:

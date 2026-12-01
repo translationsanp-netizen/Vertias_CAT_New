@@ -38,6 +38,19 @@ import {
   NotificationDeliveryOperationRow,
   NotificationDeliveryOperationsResponse,
   NotificationDeliveryTopologyResponse,
+  IdentityLinkDto,
+  IdentityLinkListResponse,
+  IdentityProviderDiagnosisDto,
+  IdentityProviderDto,
+  IdentityProviderListResponse,
+  IdentityProviderPayload,
+  ScimGroupListResponse,
+  ScimTokenDto,
+  ScimTokenIssuedDto,
+  ScimTokenListResponse,
+  SsoAvailabilityDto,
+  SsoCallbackResponse,
+  SsoStartResponse,
   ReportDrillDownResponse,
   ReportPayload,
   ReportQueryParams,
@@ -160,6 +173,16 @@ const CONFIGURED_API_BASE = normalizeApiBaseUrl(
 const SESSION_TOKEN_KEY = "tmu_cat_session_token";
 const SESSION_EXPIRES_AT_KEY = "tmu_cat_session_expires_at";
 const DEV_ACTOR_KEY = "tmu_cat_dev_actor_id";
+
+/**
+ * Credentials mode for the two single-sign-on calls that carry a cookie.
+ *
+ * The binding and handoff cookies are the mechanism, so both calls must be allowed to send *and receive* them
+ * across origins: `same-origin` (the default) silently drops them whenever `VITE_API_BASE_URL` points at a
+ * different host, which is exactly the deployment this platform targets. Every other call is token-authenticated
+ * and deliberately keeps the default, so an `Authorization` header is never accompanied by ambient cookies.
+ */
+const SSO_CREDENTIALS: RequestCredentials = "include";
 
 export function resolveApiUrl(path: string): string {
   if (!path.startsWith("/")) return path;
@@ -3375,6 +3398,153 @@ export const api = {
     qs.set("page_size", String(params?.page_size ?? 20));
     return requestJson<{ items: SlaWorkerRunDto[]; pagination: unknown }>(
       `/api/v1/sla/worker/runs?${qs.toString()}`
+    );
+  },
+
+  /* ── Phase 24 — identity federation administration ─────────────────────────
+     Provider updates carry the provider's `version` in `If-Match`: a conditional update is not a courtesy,
+     it is how two administrators editing one provider are prevented from silently overwriting each other. */
+
+  listIdentityProviders: () =>
+    requestJson<IdentityProviderListResponse>("/api/v1/identity/providers"),
+
+  getIdentityProvider: (providerId: string) =>
+    requestJson<IdentityProviderDto>(
+      `/api/v1/identity/providers/${encodeURIComponent(providerId)}`
+    ),
+
+  createIdentityProvider: (payload: IdentityProviderPayload) =>
+    requestJson<IdentityProviderDto>("/api/v1/identity/providers", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateIdentityProvider: (
+    providerId: string,
+    payload: IdentityProviderPayload,
+    expectedVersion: number
+  ) =>
+    requestJson<IdentityProviderDto>(
+      `/api/v1/identity/providers/${encodeURIComponent(providerId)}`,
+      {
+        method: "PUT",
+        headers: { "If-Match": `"${expectedVersion}"` },
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  setIdentityProviderStatus: (
+    providerId: string,
+    payload: { enabled: boolean; expected_version?: number }
+  ) =>
+    requestJson<IdentityProviderDto>(
+      `/api/v1/identity/providers/${encodeURIComponent(providerId)}/status`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  /** A read: it reports what is wrong and never enables anything by itself. */
+  checkIdentityProvider: (providerId: string) =>
+    requestJson<IdentityProviderDiagnosisDto>(
+      `/api/v1/identity/providers/${encodeURIComponent(providerId)}/check`,
+      { method: "POST", body: JSON.stringify({}) }
+    ),
+
+  listIdentityLinks: () => requestJson<IdentityLinkListResponse>("/api/v1/identity/links"),
+
+  unlinkIdentity: (
+    linkId: string,
+    payload: { reason: string; revoke_sessions?: boolean }
+  ) =>
+    requestJson<IdentityLinkDto>(
+      `/api/v1/identity/links/${encodeURIComponent(linkId)}/unlink`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  listScimTokens: () => requestJson<ScimTokenListResponse>("/api/v1/identity/scim/tokens"),
+
+  createScimToken: (payload: { label?: string; expires_in_days?: number | null }) =>
+    requestJson<ScimTokenIssuedDto>("/api/v1/identity/scim/tokens", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  revokeScimToken: (tokenId: string, reason: string) =>
+    requestJson<ScimTokenDto>(
+      `/api/v1/identity/scim/tokens/${encodeURIComponent(tokenId)}/revoke`,
+      { method: "POST", body: JSON.stringify({ reason }) }
+    ),
+
+  listScimGroups: () =>
+    requestJson<ScimGroupListResponse>("/api/v1/identity/scim/groups"),
+
+  setScimGroupRoleMapping: (groupId: string, roleMapping: string | null) =>
+    requestJson<Record<string, unknown>>(
+      `/api/v1/identity/scim/groups/${encodeURIComponent(groupId)}/role-mapping`,
+      { method: "POST", body: JSON.stringify({ role_mapping: roleMapping }) }
+    ),
+
+  /* ── Phase 24 — the sign-in side (unauthenticated by design) ─────────────── */
+
+  getSsoAvailability: (organisationSlug: string) =>
+    requestJson<SsoAvailabilityDto>(
+      `/api/v1/auth/sso/availability?organisation=${encodeURIComponent(organisationSlug)}`,
+      { skipAuthExpiredEvent: true }
+    ),
+
+  /** `providerKey` is in the path because the route is `/auth/sso/{provider_key}/start`; when it is omitted the
+   *  body's `provider_key` is used, and a tenant with exactly one usable provider may omit both. */
+  startSso: (payload: {
+    providerKey?: string;
+    organisation_slug: string;
+    provider_key?: string | null;
+    return_path?: string | null;
+  }) =>
+    requestJson<SsoStartResponse>(
+      payload.providerKey
+        ? `/api/v1/auth/sso/${encodeURIComponent(payload.providerKey)}/start`
+        : "/api/v1/auth/sso/default/start",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          organisation_slug: payload.organisation_slug,
+          provider_key: payload.provider_key ?? payload.providerKey ?? null,
+          return_path: payload.return_path ?? null,
+        }),
+        skipAuthExpiredEvent: true,
+        // This response is the *only* place the browser is given the SSO transaction cookie. `same-origin` (the
+        // default) would not store it when the API is a different origin, so the browser journey would fail at
+        // the callback with `browser_binding_missing`.
+        credentials: SSO_CREDENTIALS,
+      }
+    ),
+
+  /**
+   * Redeem the one-shot handoff a `redirect=1` callback left as a cookie.
+   *
+   * The handoff is **not** passed here, and deliberately so: it is an `HttpOnly` cookie scoped to the SSO routes,
+   * so this module cannot read it even if it wanted to, and it never appears in a path, a query string or a body
+   * where browser history, `Referer` headers and access logs would capture it. The request only has to say
+   * "redeem what this browser is holding".
+   *
+   * `credentials: "include"` is required for the approved split deployment: the application is served from
+   * Cloudflare Pages and this API from Render, so the two cookies this request needs are cross-site cookies. A
+   * same-origin deployment is unaffected by the option.
+   */
+  redeemSsoHandoff: () =>
+    requestJson<SsoCallbackResponse>("/api/v1/auth/sso/handoff", {
+      method: "POST",
+      skipAuthExpiredEvent: true,
+      credentials: SSO_CREDENTIALS,
+    }),
+
+  completeSso: (params: { providerKey: string; code?: string; state?: string; error?: string }) => {
+    const qs = new URLSearchParams();
+    if (params.code) qs.set("code", params.code);
+    if (params.state) qs.set("state", params.state);
+    if (params.error) qs.set("error", params.error);
+    return requestJson<SsoCallbackResponse>(
+      `/api/v1/auth/sso/${encodeURIComponent(params.providerKey)}/callback?${qs.toString()}`,
+      { skipAuthExpiredEvent: true }
     );
   },
 };

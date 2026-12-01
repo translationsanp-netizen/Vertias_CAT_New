@@ -140,7 +140,8 @@ Do **not** invent credentials and do not put them in the repository, a database 
    ```
 
    `email.backend == "smtp"`, `email.configured == true`, `email.available == true`.
-   If `TMU_CAT_PUBLIC_APP_BASE_URL` is unset the transport reports *not configured*, deliberately: an
+   If neither `TMU_CAT_PUBLIC_APP_BASE_URL` nor (for a split deployment) `TMU_CAT_PUBLIC_FRONTEND_ORIGIN` is set
+   the transport reports *not configured*, deliberately: an
    email without a working authenticated link must not be sent.
 4. Invoke the delivery worker and confirm a real message is accepted by the provider — a run summary
    with `delivered >= 1` and `transport_backend=smtp`, plus a delivery row that moved to `delivered`

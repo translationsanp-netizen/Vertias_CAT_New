@@ -623,7 +623,7 @@ export function ReportSubscriptionsView({
             <code>{health?.invocation ?? "python -m app.workers.reporting --once"}</code>.
           </div>
           <p className="kpi-meta" data-testid="subscriptions-email-state">
-            Email channel: <strong>{deliveryStateLabel(health?.email_channel_state)}</strong>
+            Email channel: <strong>{deliveryStateLabel(health && !health.email_configured ? "deferred" : health?.email_channel_state)}</strong>
             {health && !health.email_configured && (
               <>
                 {" "}

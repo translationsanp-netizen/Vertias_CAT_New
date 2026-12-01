@@ -42,10 +42,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
-HEAD = "0037_report_subscriptions"
+#: The revision this phase introduced. Later phases add tables on top of it, so a test asserting what
+#: *this* migration adds must upgrade to this revision, not to the moving global ``head``.
+HEAD = "0038_identity_federation"
+PHASE_REVISION = "0036_report_snapshots"
 BASE_OF_PHASE = "0035_quality_adjudication_pair"
 ORG_ID = "00000000-0000-4000-8000-000000000001"
-TABLES_AT_HEAD = 88
+TABLES_AT_HEAD = 95
 TABLES_AT_BASE = 84
 SNAPSHOT_INDEXES = {
     "ix_report_snapshot_org_created",
@@ -173,6 +176,51 @@ def _snapshot(
     return row
 
 
+
+def _legacy_snapshot(session, *, user) -> None:
+    """Insert a snapshot with **only the columns 0036 introduced**.
+
+    The ORM model grows as later phases add columns (Phase 23 added the provenance trio), so it cannot be used
+    to populate a schema that predates them. This insert is deliberately raw SQL over the 0036 column set: the
+    thing under test is the database's downgrade guard, not the ORM's current shape.
+    """
+    now = utcnow()
+    session.execute(
+        text(
+            """
+            INSERT INTO report_snapshots (
+                id, organisation_id, project_id, report_kind, title, note,
+                window_preset, window_timezone, window_start, window_end,
+                sections_json, payload_json, content_sha256, status,
+                generated_by_id, generated_by_role, revoked_reason, created_at, updated_at
+            ) VALUES (
+                :id, :organisation_id, NULL, :report_kind, :title, '',
+                :window_preset, :window_timezone, :window_start, :window_end,
+                :sections_json, :payload_json, :content_sha256, 'final',
+                :generated_by_id, :generated_by_role, '', :created_at, :updated_at
+            )
+            """
+        ),
+        {
+            "id": uuid.uuid4().hex,
+            "organisation_id": ORG_ID,
+            "report_kind": "executive",
+            "title": "PG16 snapshot at 0036",
+            "window_preset": "last_30_days",
+            "window_timezone": "UTC",
+            "window_start": now,
+            "window_end": now.replace(year=now.year + 1),
+            "sections_json": '["portfolio_health"]',
+            "payload_json": '{"report_kind": "executive"}',
+            "content_sha256": "a" * 64,
+            "generated_by_id": user.id,
+            "generated_by_role": user.role,
+            "created_at": now,
+            "updated_at": now,
+        },
+    )
+    session.flush()
+
 # ── 1. Migration: additive, exact, and fail-closed ──────────────────────────
 def test_pg16_report_snapshot_migration_is_additive_and_fails_closed(
     pg16_admin_url: str, monkeypatch: pytest.MonkeyPatch
@@ -189,17 +237,16 @@ def test_pg16_report_snapshot_migration_is_additive_and_fails_closed(
             assert len(base_tables) == TABLES_AT_BASE
             assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == BASE_OF_PHASE
 
-        command.upgrade(cfg, HEAD)
+        command.upgrade(cfg, PHASE_REVISION)
         with engine.connect() as conn:
             head_tables = set(inspect(conn).get_table_names()) - {"alembic_version"}
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
-            assert len(head_tables) == TABLES_AT_HEAD
-            assert head_tables - base_tables == {
-                "report_snapshots",
-                "report_subscriptions",
-                "report_subscription_executions",
-                "report_subscription_events",
-            }, "0036/0037 must only ever add tables"
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == PHASE_REVISION
+            )
+            # 0036 adds exactly one table. Phase 23's three subscription tables arrive in 0037 and are
+            # asserted in their own file; pinning this test to 0036 is what keeps that distinction honest.
+            assert head_tables - base_tables == {"report_snapshots"}, "0036 must only add report_snapshots"
             columns = {column["name"] for column in inspect(conn).get_columns("report_snapshots")}
             assert {
                 "organisation_id",
@@ -245,16 +292,19 @@ def test_pg16_report_snapshot_migration_is_additive_and_fails_closed(
             assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == BASE_OF_PHASE
 
         # Re-upgrade, then prove the guard: one snapshot and the downgrade must refuse.
-        command.upgrade(cfg, HEAD)
+        command.upgrade(cfg, PHASE_REVISION)
         with Session(engine) as session:
             user = _seed_member(session, "pg16-reporting@example.local", "pm")
-            _snapshot(session, user=user)
+            _legacy_snapshot(session, user=user)
             session.commit()
         with pytest.raises(RuntimeError, match="Refusing to downgrade migration 0036_report_snapshots"):
             command.downgrade(cfg, BASE_OF_PHASE)
         # Nothing was dropped by the refused downgrade.
         with engine.connect() as conn:
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == PHASE_REVISION
+            )
             assert conn.execute(text("SELECT COUNT(*) FROM report_snapshots")).scalar_one() == 1
     finally:
         engine.dispose()

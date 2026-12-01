@@ -1388,8 +1388,9 @@ table, endpoint or migration.
 ### Post-v1 Phase 23 — Scheduled Reporting, Subscription Governance & Automated Distribution (IMPLEMENTED, migration `0037_report_subscriptions`)
 
 **Status.** Implemented on branch `arena/16d4e8f4-vertias-cat-new`, branched from `main` @
-`58b220118fe4a2c0fa5a77d893101313f55da614` (Phase 22 merged, PR #62). Pull request open and **unmerged** for
-independent review. Full architecture decision record: `docs/phase23-scheduled-reporting.md`.
+`58b220118fe4a2c0fa5a77d893101313f55da614` (Phase 22 merged, PR #62). **Merged to `main`** as PR #63, merge commit
+`ebb8cb5fdd0081678f5fc6ca84f8e8943e9d06e4` — which is the base Phase 24 branches from. Full architecture
+decision record: `docs/phase23-scheduled-reporting.md`.
 
 **The central decision: a subscription is policy, not storage.** Phase 22 made a report an *issued* object — a
 frozen `report_snapshots` row whose hash is re-derived on read. Phase 23 adds the standing instruction that
@@ -1520,3 +1521,232 @@ created, and no real customer address appears in any test). No change to an exis
 behaviour: `0037` is additive and performs no backfill, and the existing `/reports` route guard is unchanged.
 Pushing the branch produces automated frontend **preview** builds; those are previews of a static bundle, not a
 backend deployment.
+
+### Post-v1 Phase 24 — Identity Federation: SSO, Account Linking & Directory Provisioning (IMPLEMENTED, migration `0038_identity_federation`)
+
+**Status.** Implemented on branch `arena/e7eca60b-vertias-cat-new`, branched from `main` @
+`ebb8cb5fdd0081678f5fc6ca84f8e8943e9d06e4`. Pull request open and **unmerged** for independent review. Full
+architecture decision record: `docs/phase24-identity-federation.md`.
+
+**The central decision: a provider is configuration the platform *verifies* before it trusts it, and a person
+is their subject, not their e-mail address.** Phase 24 adds OIDC single sign-on and an inbound SCIM 2.0 subset,
+and refuses the four shapes that make enterprise SSO a liability: a callback URL taken from the request, an
+e-mail address treated as the identity, a "link or create" default nobody chose, and MFA quietly skipped because
+the provider said it did some. The callback is derived from configuration and only *displayed* to an operator;
+an `IdentityLink` is `(organisation, issuer, subject)` under `uq_identity_link_org_issuer_subject`; linking is an
+explicit four-value policy (`disabled` / `existing_only` / `verified_email` / `auto_provision`) of which exactly
+one creates accounts; and a federated sign-in passes through the *existing* `evaluate_login_mfa_gate_in_tx`, so a
+provider row can tighten MFA but can never switch off what the organisation requires. A challenge response
+carries no `access_token` at all, which the integration suite asserts by key absence.
+
+**Seven additive tables, no existing table touched.** `identity_providers`, `identity_links`,
+`identity_auth_states`, `scim_provisioning_tokens`, `scim_external_ids`, `scim_groups`, `scim_group_members` —
+`TABLES_AT_BASE = 88` → `TABLES_AT_HEAD = 95`, `users` unchanged, no backfill, and a downgrade that **fails
+closed** while any link or provider is still live. Because the head moved, the earlier phases' "this migration is
+additive" tests were pinned to *their own* revision (`PHASE_REVISION`) instead of the moving `head`: an assertion
+about what 0036 adds must not grow every time a later phase adds a table, and pinning it is what keeps 0037's
+three tables and 0038's seven asserted by the phase that introduced them.
+
+**Secrets are absent by construction, not by redaction.** The provider DTO has no field for the client secret or
+its ciphertext — only `has_client_secret`, `client_secret_key_version` and `secret_needs_rotation` — so no
+template can render one. At rest the secret is AES-256-GCM with AAD binding it to `(organisation_id, provider_id)`
+on the existing MFA keyring; the PostgreSQL suite copies a ciphertext onto another provider row and proves it
+fails `MfaSecretIntegrityError` and that the plaintext appears in no column. A SCIM token is
+`tmucat_scim_` + 20 characters, stored only as a SHA-256 hash plus a display prefix, returned exactly once in the
+201 that created it, and terminal on revocation (`409` on a second attempt, `401` — indistinguishable from
+unknown — to the directory).
+
+**Four real defects the integration tests found, all fixed.** (1) Federation refusal audit rows were rolled back
+with the request transaction, so a hostile callback stream left no evidence. (2) The same rollback un-consumed
+the authorization state, so "single-use" held only for *successful* exchanges — a captured callback was
+replayable. Both are fixed by committing in `_audit_failure`; a burned state is by design. (3) Enabling SSO
+locked out the administrator who enabled it, making an IdP outage unrecoverable by configuration — `admin` is now
+break-glass alongside `platform_admin` (non-escalation: `admin` already owns `allow_local_fallback`), while
+`pm`/`reviewer`/`translator` remain fully subject to the policy. (4) The injected transport's network error was
+not an `OidcTransportError`, so `/check` mis-classified "unreachable" as an internal failure.
+
+**Two defects only PostgreSQL exposed.** `scim_provisioning_tokens.token_prefix` was `VARCHAR(16)` against a
+20-character generated prefix — silently stored by SQLite, `StringDataRightTruncation` on every insert on a real
+server; and `ck_identity_provider_disabled_at` was an *implication*, permitting an `active` provider that also
+carried a `disabled_at`. The first is now `VARCHAR(32)`, the second a biconditional between status and timestamp.
+These two are the argument for the PG16 suite existing rather than trusting SQLite.
+
+**Review round 1 — three findings, all closed.** An independent review of the first head raised three issues
+plus two documentation inconsistencies, and all five are fixed rather than argued with:
+
+1. **SSO was not connected to the sign-in experience.** The backend existed; the journey did not. The login page
+   now carries a workspace-slug field and an SSO button that navigates to the provider; `/login` redeems a
+   **one-shot handoff** (single-use, 60 seconds, hash-only, organisation-scoped) so the session token is
+   delivered in a response body and **never in a redirect URL**; an MFA challenge raised by a federated sign-in
+   is routed into the existing second-factor form; and `sso_error` is mapped to words. Ten frontend tests drive
+   the journey, including the "already used" and refusal-code paths.
+2. **The authorization state was not bound to the initiating browser.** A one-time `state` proves an
+   authorization was *issued*, not that *this* browser asked for it — so login CSRF and cross-browser session
+   confusion were both possible. `start` now mints a browser transaction secret, stores only its SHA-256 on the
+   state row (`browser_binding_hash`), and sets it as an `HttpOnly`, `Secure`, `SameSite=Lax` cookie scoped to
+   `/api/v1/auth/sso` for 300 seconds. The callback must present it, and the check runs **before** consumption so
+   an attacker's attempt cannot burn the legitimate browser's state. Tests prove a second browser is refused
+   while the first still completes, and that the reason is recorded distinctly (`browser_binding_missing` versus
+   `browser_binding_mismatch`).
+3. **The origin check ignored ports.** `https://idp.example.com` accepted `https://idp.example.com:8443` — the
+   same host and a different listener. `oidc.full_origin()` now compares scheme, hostname and effective port (443
+   made explicit for https), and both the discovery validator and the transport use it. Regressions cover a
+   different port, a different scheme, the explicit default port, and a transport bound to a non-default port.
+4. The migration docstring said "four tables" while the upgrade creates seven; corrected, and the three SCIM
+   tables it omitted are now described.
+5. The Phase 23 entry above said "unmerged"; PR #63 merged as `ebb8cb5`, this branch's base.
+
+**Review round 2 — two findings, both closed.** A second review of `a4fab09` raised two issues, and both were
+correct:
+
+1. **The handoff was a bearer credential in a URL.** Round 1 kept the session token out of the redirect but left
+   the one-shot *handoff* in the query string (`/login?sso_handoff=…`) — still written to browser history,
+   `Referer` headers and access logs, and still collectable by anything that can read a URL. The redirect now
+   carries only the marker `sso=complete` plus the sanitised `return_path`; the handoff is an `HttpOnly`,
+   `Secure` cookie scoped to `/api/v1/auth/sso` with a 60-second life (`SameSite` from the Deployment decision
+   below), redeemed by
+   `POST /api/v1/auth/sso/handoff` — a route with no path parameter, no query and no body (the OpenAPI document
+   for it has neither `parameters` nor `requestBody`, and a test asserts that). Redemption additionally requires
+   the `tmu_sso_binding` cookie from the start of the flow, compared before consumption, so the handoff is not
+   transferable: a copied value is refused in another browser *and the legitimate browser can still complete*.
+   Adversarial tests cover cross-browser redemption (missing and mismatched binding), eight concurrent
+   redemptions (exactly one `200`), replay after success, expiry, and organisation isolation; a refused
+   redemption is committed to the ledger as `identity.sso.handoff_refused` before the error is raised, which is
+   the same defect class round 1 found in the callback.
+2. **One setting cannot describe a two-origin deployment.** `TMU_CAT_PUBLIC_APP_BASE_URL` was being used as the
+   API origin (OIDC callback), the frontend origin (outcome redirect) and the base of email deep links. The
+   approved deployment serves Cloudflare Pages and Render as separate hosts, so those are three different
+   answers. `TMU_CAT_PUBLIC_BACKEND_ORIGIN` and `TMU_CAT_PUBLIC_FRONTEND_ORIGIN` are now separate settings with
+   independent validation — bare `scheme://host[:port]`, https in a hardened environment, and the frontend
+   origin present in `TMU_CAT_CORS_ORIGINS`. `build_redirect_uri` uses the API origin and never falls back to the
+   frontend; outcome redirects use the frontend and never the API. `TMU_CAT_PUBLIC_APP_BASE_URL` remains the
+   single-origin fallback, so existing deployments need no new variable. The split-origin suite runs against
+   `https://cat.pages.dev` and `https://cat-api.onrender.com` and asserts the callback URL, the success redirect,
+   the refusal redirect, the provider-error redirect, the unchanged JSON mode, the credentialed CORS the handoff
+   cookie requires, and six rejected configurations.
+
+**Round 3 — one finding, answered by a change of architecture.** `startSso()` called `requestJson()` without
+`credentials: "include"`, and both SSO cookies were `SameSite=Lax` while the approved deployment puts the
+application on `*.pages.dev` and the API on `*.onrender.com` — two different **sites**, not merely two origins.
+A real Chromium confirms the consequence: a `Lax` `Set-Cookie` from a cross-site response is dropped *before it
+reaches the cookie jar*, so the binding was never established and the flow could not complete. The fix is not a
+different `SameSite` value:
+
+* `startSso()` and `redeemSsoHandoff()` send `credentials: "include"` via a named constant, with a real-browser
+  regression test that fails if it is removed (the same call without it stores nothing);
+* **the application and the API must share a registrable domain** — `app.<domain>` on Pages and `api.<domain>`
+  on Render, as custom domains. Cookies are then first-party, `Lax` suffices, and there is no third-party-cookie
+  dependency at all; `Settings` computes the relationship with the browser's own public-suffix rule and
+  `validate_public_origin_configuration` **refuses to start** on a different-site pair;
+* `SameSite=None` exists only behind an explicit `TMU_CAT_ALLOW_CROSS_SITE_SSO_COOKIES` opt-in that documents the
+  dependency it accepts, and is never selected automatically;
+* the required DNS, hosts, TLS, environment variables and sticky routing are written down in
+  `docs/phase24-identity-federation.md` §7.1 — documented only, **nothing was applied**.
+
+Evidence is a real Chromium 158 driven by Playwright across two HTTPS origins (`backend/tests/browser/`, **17
+passed**): binding establishment with and without credentials, the top-level callback presenting the binding,
+the handoff cookie and marker-only redirect, redemption receiving both cookies, a second browser refused,
+replay and six-way concurrency staying single-use, expiry and refusal, nothing credential-bearing in any URL, and
+the cross-site pair failing with `Lax` while working with `None`. The third-party-cookie-blocked case is *not*
+claimed: this browser ignores the blocking flags, which is exactly why the design does not depend on them.
+
+**Round 4 — two evidence failures, and two product defects the new evidence found.** Review round 4 accepted the
+architecture and challenged the proof.
+
+1. **The public-suffix calculation was incomplete** (blocking). The hand-maintained set knew `uk` but not `co.uk`,
+   so `app.alpha.co.uk` and `api.beta.co.uk` — two registrable domains — were accepted as one site, and the
+   application would have chosen `SameSite=Lax` for a cookie flow a browser would refuse. The rule is now the real
+   **Public Suffix List** (`app/site_scope.py`, dependency `publicsuffixlist`, both ICANN and private sections, no
+   fallback heuristic, revision logged at startup, updated as a reviewed dependency bump). 30 regression cases:
+   `co.uk`, `com.au`, `co.nz`, private hosting suffixes, IPv4/IPv6 literals, ordinary `.com`, and agreement with
+   the installed list rather than with a second table.
+2. **The browser tests proved cookie mechanics, not the product.** They drove servers written for the test and
+   chose `credentials: 'include'` themselves. `tests/browser/test_phase24_real_product_browser.py` now runs the
+   real FastAPI app, a synthetic database, the phase's fake provider through the production transport seam, and
+   **the production bundle** in Chromium: the browser clicks the real sign-in button, and a mutation test rewrites
+   `credentials: "include"` out of the built artefact and requires the journey to break.
+
+Driving the shipped path found **two defects that no existing test could reach**, which is the argument for this
+kind of evidence:
+
+* `/api/v1/auth/sso/default/start` — the route the shipped login page actually calls — passed the literal
+  `default` down as a provider key, so every unqualified sign-in failed with `IDENTITY_PROVIDER_NOT_FOUND` right
+  after `/availability` had reported SSO available. `default` is now the documented "resolve the tenant's provider"
+  value, and it is not a legal provider key.
+* `build_redirect_uri` produced the **JSON** callback, so the URL registered with every provider ended the journey
+  by rendering a body containing a session token, and the round-2 redemption design could never run. The registered
+  callback is now `…/callback?redirect=1`, the browser form the redirect-mode service was always emitting.
+
+Both are fixed, with integration *and* browser regressions.
+
+**Round 5 — one pin, one scheme.** Three focused corrections, scope otherwise unchanged.
+
+1. **The Public Suffix List is exactly pinned.** `publicsuffixlist==1.1.2.20261124` replaces the range, because a
+   range would let two installs of this commit make different cookie-scope decisions. The data file's SHA-256 and
+   rule count are asserted, the declaration is parsed out of `pyproject.toml` and checked for exactness, and the
+   startup log still reports the revision.
+2. **Same-site is now schemeful.** `site_scope.is_same_site()` requires both origins to be `https` as well as
+   sharing a registrable domain, so a mixed-scheme pair is no longer granted `SameSite=Lax`; startup refuses it in
+   **every** environment with a message whose remedy is a certificate, not a custom domain, and the site refusal can
+   no longer say "different *sites*" when the sites are equal.
+3. **Regressions** for both, with the existing PSL, private-suffix, browser and mutation tests unchanged.
+
+Strict same-origin return-path validation is unchanged: `sanitize_return_path` is applied on the way in and again
+on the way out, and it is the only non-marker value a redirect ever carries.
+
+**Verification.** Phase 24 suites: `test_phase24_oidc_protocol.py` **99**, `test_phase24_account_linking.py`
+**53**, `test_phase24_scim.py` **85**, `test_phase24_public_suffix.py` **55**,
+`tests/integration/test_phase24_sso_scim.py` **132**, and the new
+`tests/postgres/test_postgresql16_identity_federation.py` **14 passed** on live PostgreSQL 16 (additive
+migration and fail-closed downgrade; per-tenant uniqueness of subject, issuer, active key and external id; the
+authorization state bound to one browser and refused — without being consumed — for a wrong or missing binding;
+**two concurrent callbacks consume one state exactly once** — one `consumed`, one `state_replayed`; four
+concurrent SCIM creates of one `externalId` yield one user and one external id; the closed role vocabulary
+refuses `platform_admin`, `client`, `''` and `ADMIN` but stores `admin`/`pm`/`reviewer`/`translator`/`NULL`;
+structural tenant scoping; unlink revoking sessions; AAD-bound secret; and a `token_hash` of 64 hex characters
+with the raw token in no column). `verify_migrations.sh` PASSED forward → rollback → re-upgrade at head
+`0038_identity_federation` (95 tables excluding `alembic_version`), and all fourteen new tests are registered in
+`scripts/verify_pg16_migrations.py`. Frontend: `tsc` clean, **234 passed / 3 skipped** across 26 files including
+20 federation-console tests and 11 SSO-journey tests, `vite build` ✓.
+
+**Configuration a split deployment must set (documented here, applied nowhere).** One registrable domain with
+`app.<domain>` on Cloudflare Pages and `api.<domain>` on Render as **custom domains** — not `*.pages.dev` and
+`*.onrender.com`, which are different sites and are refused at startup — plus `TMU_CAT_PUBLIC_FRONTEND_ORIGIN`
+(the `app` origin), `TMU_CAT_PUBLIC_BACKEND_ORIGIN` (the `api` origin), that frontend origin in
+`TMU_CAT_CORS_ORIGINS`, `TMU_CAT_ALLOW_CROSS_SITE_SSO_COOKIES` left unset, and one instance or session affinity
+(the handoff store is process-local). A single-origin deployment keeps `TMU_CAT_PUBLIC_APP_BASE_URL` alone and
+behaves exactly as it did before Phase 24. Full table: `docs/phase24-identity-federation.md` §7.1.
+
+**CI is finally real, and it caught a defect local runs could not.** On
+`eb184629fce24fa2e9afd0e92398fc0e0b49fb55` all seven checks executed and passed — Phase 5 backend (including the
+live PostgreSQL 16 migration chain and the reversible chain), Phase 5 frontend, Phase 3 and Phase 4 Docker, IDML,
+Vercel and Cloudflare Pages (runs `46577377737`, `46577377782`, `46577377878`, `46577377703`). The earlier
+`steps=0` failures were an account billing restriction, not a configuration fault. Review round 6 found that two
+workflows still pinned `EXPECTED_HEAD: "0037_report_subscriptions"` after `0038_identity_federation` became the
+head — a guaranteed failure on the first runner that executed it, reproduced locally as exit 1 and now passing in
+CI in both workflows that run it. The pin was removed rather than updated, so the script's own default (the
+current head) is the single source of truth and cannot drift again.
+
+**The browser gap is now closed.** A dedicated workflow, `Phase 24 Real-Browser Verification`, provisions
+Playwright's CI Chromium plus the system libraries it needs and runs the 26 tests that every other workflow
+skipped: **passed=26, skipped=0, failed=0** on head **`b1b5407cd2d13060632ca6381f6cb930a63990d0`**, run
+**`46615969646`** — the head on which the exact driver pin was exercised and against which every other Phase 24
+check was verified. (The workflow re-runs on every push, so the authoritative result for any later head is that
+head's own check run; a documentation-only commit does not change it, as `b8ae32d`/`46620331285` confirms.) The
+intermediate runs (`8ddf774` failed on a snap-shim Chromium; `584e0db` and `8a015ee`
+passed with log-only and then API-readable counts; `25f0a5a` passed with a version range) are superseded and are
+not cited as evidence. The driver is pinned exactly to `playwright-core@1.65.1` —
+the version that produced the evidence — because a range would let npm pick a newer patch and change the browser
+under test. Two guards make the result evidence rather than assertion: the job fails if the browser is unusable
+before the suite, and fails unless exactly 26 pass with zero skips after it. `scripts/build_chromium_nss.sh` was
+found to be unrunnable (wrong NSPR/NSS extraction paths and a 404 NSS repository) and is repaired, though CI no
+longer needs it.
+
+**Non-goals honoured.** No deployment of any kind: no staging or production backend deploy, **no identity provider
+was contacted**, no tenant directory was connected, no Cloudflare/Neon/R2/Render configuration change, `render.yaml`
+and `vercel.json` untouched, and no customer credential, secret, token or real address exists in this repository
+or in any test (the integration suite's `FakeIdentityProvider` mints its own keys and enforces PKCE locally). No
+SAML, no SCIM write-back to the directory, no IdP-initiated sign-in, no password migration. `0038` is additive and
+performs no backfill; no existing endpoint changes behaviour, and the new `/admin/identity` route guard (`admin`)
+is **narrower** than the `/admin` area it sits in (`admin` + `pm`). Pushing the branch produces automated frontend
+**preview** builds; those are previews of a static bundle, not a backend deployment.

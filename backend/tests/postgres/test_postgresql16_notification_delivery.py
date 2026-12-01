@@ -56,7 +56,7 @@ from sqlalchemy.orm import Session
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 #: Current migration head. Phases 20 and 21 are additive, so upgrading to head still proves the Phase 19
 #: schema; the tables Phase 19 owns are asserted explicitly below.
-HEAD = "0037_report_subscriptions"
+HEAD = "0038_identity_federation"
 BASE_OF_PHASE = "0031_sla_automation"
 ORG_ID = "00000000-0000-4000-8000-000000000001"
 
@@ -175,8 +175,10 @@ def test_pg16_notification_delivery_migration_and_fail_closed_downgrade(
             assert "PostgreSQL 16" in str(conn.execute(text("SELECT version()")).scalar_one())
             assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
             tables = set(inspect(conn).get_table_names()) - {"alembic_version"}
-            # 65 tables at 0031 + five Phase 19 tables + four Phase 20 tables + ten Phase 21 tables.
-            assert len(tables) == 88
+            # 65 tables at 0031 + five Phase 19 tables + four Phase 20 + ten Phase 21 + one Phase 22 +
+            # four Phase 23 + seven Phase 24 tables. The exact count is re-derived on every phase that adds a
+            # table; what matters here is that 0032's own five are present and nothing 0031 owned was lost.
+            assert len(tables) == 95
             assert {
                 "notification_deliveries",
                 "notification_delivery_attempts",

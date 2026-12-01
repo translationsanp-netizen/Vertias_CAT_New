@@ -303,6 +303,16 @@ def build_enterprise_router(
         }
         return payload
 
+    #: The same serialiser `POST /api/v1/auth/login` uses, republished on the returned router so Phase 24's SSO
+    #: callback can return an identically shaped `user` object. Reusing it is the point: a federated session and
+    #: a password session must be indistinguishable to the client, or the frontend grows two user models.
+    def _serialize_user_for_db(db_session: Session) -> Callable[[User], dict[str, Any]]:
+        def _serialize(u: User) -> dict[str, Any]:
+            return _serialize_user(u, db_session=db_session)
+
+        return _serialize
+
+
     def _extract_step_up_token(
         payload_token: str | None,
         header_token: str | None,
@@ -3599,4 +3609,5 @@ def build_enterprise_router(
             ],
         }
 
+    router.serialize_user_for_db = _serialize_user_for_db  # type: ignore[attr-defined]
     return router

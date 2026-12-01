@@ -448,6 +448,22 @@ describe("Phase 23 subscriptions workspace", () => {
     expect(line).not.toHaveTextContent("Delivered");
   });
 
+  it("never reports the email channel as queued when no transport is configured", async () => {
+    // The health payload's own invariant is `email_channel_state = pending if email_configured else deferred`
+    // (report_subscription_service.py). This test pins the *screen* to that invariant even when the field
+    // disagrees with `email_configured`: with no transport, "Queued" would claim a delivery that cannot
+    // happen, and an operator reading only this line would go looking for a queue that will never drain.
+    stubWorkspace({
+      health: health({ email_configured: false, email_channel_state: "pending" }),
+    });
+    renderView();
+
+    const line = await screen.findByTestId("subscriptions-email-state");
+    expect(line).toHaveTextContent("Deferred");
+    expect(line).not.toHaveTextContent("Queued");
+    expect(line).toHaveTextContent("no transport is configured");
+  });
+
   it("shows the honest per-channel state for a subscription, not one blended badge", async () => {
     stubWorkspace();
     renderView();

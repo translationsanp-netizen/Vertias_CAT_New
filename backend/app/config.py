@@ -15,6 +15,7 @@ from pathlib import Path
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app import site_scope
 from app.domain.delivery_attestation import (
     ATTESTATION_ALGORITHM,
     b64encode,
@@ -54,6 +55,18 @@ DEFAULT_DEV_MFA_AES256_KEY_HEX = (
 MFA_LOGIN_CHALLENGE_TTL_SECONDS = 300  # Fixed 5-minute security policy for login MFA challenges
 _MFA_KEY_VERSION_RE = re.compile(r"^[A-Za-z0-9_\-]{1,32}$")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+#: A configured public origin must be a bare ``scheme://host[:port]``: no path, no query, no fragment, no
+#: credentials and no wildcard. Anything else cannot be used to compose a redirect or a callback URL without
+#: inventing a meaning for the extra parts.
+_PUBLIC_ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$")
+#: The same-site rule used by `sso_is_single_origin()` / `sso_cookie_samesite()` lives in `app.site_scope`: it
+#: reads the real Public Suffix List rather than a hand-maintained subset. Review round 4 found the subset wrong
+#: (`uk` listed, `co.uk` not, so `app.alpha.co.uk` and `api.beta.co.uk` were attributed to one site), and a
+#: curated list cannot be "browser-equivalent" by construction. `_host_of` / `_registrable_site` remain here as
+#: thin aliases so existing imports keep working and so there is exactly one implementation, not two.
+_host_of = site_scope.host_of
+_registrable_site = site_scope.registrable_site
+
 # Phase 16: delivery attestation signing key identifiers and policy values.
 _ATTESTATION_KEY_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 _ATTESTATION_POLICIES = frozenset({"optional", "required"})
@@ -298,6 +311,21 @@ class Settings(BaseSettings):
     # be unusable outside the browser session, so an email with no base URL is refused rather than sent
     # with a dead link.
     public_app_base_url: str = ""
+    # ── Phase 24 — the two public origins of a split deployment ─────────────
+    #: The origin the **browser application** is served from (Cloudflare Pages in the approved deployment).
+    #: It is where an SSO callback sends the browser afterwards, and the origin a frontend `fetch` to the
+    #: API comes from — so it must also be an allowed CORS origin. Empty means "same origin as the API",
+    #: which is what a single-service deployment (Vercel rewrites) really is.
+    public_frontend_origin: str = ""
+    #: The origin the **API** is served from (Render in the approved deployment). The OIDC callback URL the
+    #: identity provider is registered with is built from *this* origin and never from the frontend's: the
+    #: provider redirects to the service that holds the state, the PKCE verifier and the client secret.
+    public_backend_origin: str = ""
+    #: Set only when a same-site custom domain is genuinely impossible and third-party cookies are an accepted,
+    #: documented trade. Without it, a frontend/API pair on *different sites* (e.g. `*.pages.dev` +
+    #: `*.onrender.com`) is refused at startup, because the transaction cookies cannot work there: Chromium does
+    #: not even store a `SameSite=Lax` cookie set by a cross-site `fetch`. See ADR-24 §2.13 / §2.14.
+    allow_cross_site_sso_cookies: bool = False
     notification_delivery_batch_size: int = 100
     notification_delivery_max_attempts: int = 5
     notification_delivery_lease_seconds: int = 120
@@ -745,8 +773,198 @@ class Settings(BaseSettings):
         return max(int(self.notification_delivery_lease_seconds), transport_bound, 30)
 
     def email_link_base(self) -> str:
-        """Trimmed public origin used to build authenticated links (``""`` when unset)."""
-        return self.public_app_base_url.strip().rstrip("/")
+        """Trimmed public origin used to build authenticated links (``""`` when unset).
+
+        Phase 24: an email lands in a *person's* browser, so a deep link must point at the frontend origin of a
+        split deployment. ``TMU_CAT_PUBLIC_APP_BASE_URL`` stays the single-origin setting and the fallback, so
+        every pre-Phase-24 deployment keeps working unchanged.
+        """
+        return self.frontend_origin() or self.public_app_base_url.strip().rstrip("/")
+
+    # ── Phase 24 — the two public origins of a split deployment ──────────────
+    def _normalized_origin(self, raw: str) -> str:
+        """A configured origin with trailing slashes removed; rejected unless it is a bare origin."""
+        value = (raw or "").strip().rstrip("/")
+        if not value:
+            return ""
+        if not _PUBLIC_ORIGIN_RE.match(value):
+            raise ValueError(
+                "A public origin must be a bare 'scheme://host[:port]' with no path, query, fragment or "
+                f"credentials; got {value!r}."
+            )
+        host_port = value.split("://", 1)[1]
+        if ":" in host_port:
+            port = int(host_port.rsplit(":", 1)[1])
+            if not 1 <= port <= 65_535:
+                raise ValueError(f"A public origin must carry a valid TCP port; got {value!r}.")
+        return value
+
+    def frontend_origin(self) -> str:
+        """The browser application's public origin, or ``""`` when it is not configured separately."""
+        return self._normalized_origin(self.public_frontend_origin)
+
+    def api_origin(self) -> str:
+        """The API's public origin — what an OIDC callback URL is built from.
+
+        Resolution order is deliberate:
+
+        1. ``TMU_CAT_PUBLIC_BACKEND_ORIGIN`` — a split deployment, stated explicitly;
+        2. ``TMU_CAT_PUBLIC_APP_BASE_URL`` — a single-origin deployment, unchanged from before Phase 24.
+
+        There is deliberately no fallback to the frontend origin. A callback URL composed from the frontend
+        host would name a service that holds no state row, no PKCE verifier and no client secret: the user
+        would authenticate successfully and then land on a 404, with nothing in the ledger to explain why.
+        """
+        return self._normalized_origin(self.public_backend_origin) or self.public_app_base_url.strip().rstrip(
+            "/"
+        )
+
+    def sso_outcome_origin(self) -> str:
+        """Where a callback sends the browser afterwards: the frontend, or same-origin when not split."""
+        return self.frontend_origin() or self.api_origin()
+
+    # ── Phase 24, review round 3 — is this deployment actually two sites? ────
+    def sso_is_single_origin(self) -> bool:
+        """Whether the application and the API are the same origin, so the flow needs no cross-site cookie."""
+        frontend = self.frontend_origin()
+        return not frontend or frontend == self.api_origin()
+
+    def sso_cross_site_cookies_required(self) -> bool:
+        """Whether the browser must send a *third-party* cookie for a split-origin sign-in to work.
+
+        This is a different question from "different origin", and conflating the two is the defect review round
+        3 found: `cat.pages.dev` and `cat-api.onrender.com` are different origins **and different sites**, so a
+        `SameSite=Lax` cookie is never sent on the redemption `fetch`, and Chromium does not even *store* the
+        binding cookie set by the cross-site `start` response.
+
+        Review round 5 added the scheme to the question. The registrable domain is necessary and not sufficient:
+        every cookie in this flow is `Secure`, so a pair that mixes `https` with `http` cannot complete the
+        journey in any browser. Such a pair is *not* same-site (see `site_scope.is_same_site`), which makes it
+        fall through to this method's refusal path instead of being quietly granted `SameSite=Lax` because the
+        hostnames happened to match.
+        """
+        frontend = self.frontend_origin()
+        if not frontend:
+            return False
+        return not site_scope.is_same_site(frontend, self.api_origin())
+
+    def sso_secure_transport_required_but_missing(self) -> bool:
+        """True when a split deployment mixes schemes, so no cookie policy can rescue it.
+
+        Reported separately from the site question because the remedy is different: the fix is a certificate and
+        an `https` origin, not a custom domain. `https` in a hardened environment already refuses `http`; this
+        makes the same answer true everywhere, and keeps the two refusals legible to an operator.
+        """
+        frontend = self.frontend_origin()
+        if not frontend:
+            return False
+        backend = self.api_origin()
+        if not backend:
+            return False
+        return not (site_scope.is_secure_origin(frontend) and site_scope.is_secure_origin(backend))
+
+    def sso_cookie_samesite(self) -> str:
+        """The `SameSite` value the transaction cookies must carry, derived from the site relationship.
+
+        * same origin or same site → ``"lax"``: first-party cookies, no third-party-cookie dependency at all,
+          and a cross-site `POST` still cannot carry them.
+        * different site → ``"none"``: the only value a browser will send on the cross-site redemption
+          `fetch`. It is a real dependency on third-party cookies, which is why the deployment is *required*
+          to be same-site (see `validate_public_origin_configuration`) and why this branch exists only for a
+          deployment that has taken that conscious trade — it is refused by default.
+        """
+        return "none" if self.sso_cross_site_cookies_required() else "lax"
+
+    def validate_public_origin_configuration(self) -> None:
+        """Parse and cross-check the public origins at startup, in every environment.
+
+        Three properties are enforced here rather than discovered at first use:
+
+        * each origin is a bare ``scheme://host[:port]`` — a value with a path cannot compose a callback URL
+          without inventing a meaning for the extra segments;
+        * in a hardened environment every configured origin is **https**: an authorization code, a client
+          secret and a session token all travel across these origins;
+        * a configured frontend origin is also an allowed CORS origin, because the approved deployment serves
+          the application from a different site. Without that entry every `fetch` from the application is
+          blocked by the browser, and the symptom looks like an outage rather than a configuration mistake.
+        """
+        frontend = self.frontend_origin()
+        configured_backend = self._normalized_origin(self.public_backend_origin)
+        legacy = self.public_app_base_url.strip().rstrip("/")
+        if legacy and not _PUBLIC_ORIGIN_RE.match(legacy):
+            raise ValueError(
+                "TMU_CAT_PUBLIC_APP_BASE_URL must be an absolute http(s) origin, for example "
+                "https://cat.example.org."
+            )
+        if self.is_hardened_environment():
+            for env_name, origin in (
+                ("TMU_CAT_PUBLIC_BACKEND_ORIGIN", configured_backend),
+                ("TMU_CAT_PUBLIC_APP_BASE_URL", legacy),
+                ("TMU_CAT_PUBLIC_FRONTEND_ORIGIN", frontend),
+            ):
+                if origin and not origin.lower().startswith("https://"):
+                    raise ValueError(
+                        f"{env_name} must be an https origin in '{self.environment}': an SSO callback, the "
+                        "authorization code it carries and the session it produces must never travel over "
+                        "plaintext."
+                    )
+        if frontend:
+            allowed = {origin.rstrip("/").lower() for origin in self.parsed_cors_origins()}
+            if "*" not in allowed and frontend.lower() not in allowed:
+                raise ValueError(
+                    "TMU_CAT_PUBLIC_FRONTEND_ORIGIN is not listed in TMU_CAT_CORS_ORIGINS. A frontend served "
+                    "from a different origin must be allowed to call this API, or every request from the "
+                    "application is refused by the browser."
+                )
+        # ── The site relationship, which decides whether the cookies can work at all ──
+        # The scheme is checked first, because it has a different remedy: a certificate and an https origin, not
+        # a custom domain. Every cookie in this flow is `Secure`, so a plaintext end of a split deployment cannot
+        # store or send them, and no `SameSite` value changes that. Hardened environments already refuse http;
+        # this makes the answer the same in every environment, from the rule rather than from the environment's
+        # name — a browser does not know what an environment is called.
+        if self.sso_secure_transport_required_but_missing():
+            insecure = [
+                entry
+                for entry in (
+                    ("TMU_CAT_PUBLIC_FRONTEND_ORIGIN", frontend),
+                    ("TMU_CAT_PUBLIC_BACKEND_ORIGIN", self.api_origin()),
+                )
+                if entry[1] and not site_scope.is_secure_origin(entry[1])
+            ]
+            raise ValueError(
+                "A split single-sign-on deployment requires https on both origins: "
+                + ", ".join(f"{name}={origin!r} is {site_scope.scheme_of(origin) or 'scheme-less'}" for name, origin in insecure)
+                + ". Every cookie in the sign-in transaction is `Secure`, so a browser will neither store nor "
+                "send it from a plaintext origin, and no SameSite value changes that. Serve both hosts over "
+                "https (the custom domains in docs/phase24-identity-federation.md §7.1 have certificates), or "
+                "use a single https origin via TMU_CAT_PUBLIC_APP_BASE_URL."
+            )
+        if self.sso_cross_site_cookies_required() and not self.allow_cross_site_sso_cookies:
+            frontend_site = site_scope.describe_site(frontend)
+            backend_site = site_scope.describe_site(self.api_origin())
+            # By the time this runs, both origins are secure (the scheme is checked first), so "not same-site"
+            # here always means "different registrable domains" — the message must not say "different sites"
+            # when the sites are in fact equal, which is exactly the confusion review round 5 found.
+            assert frontend_site["site"] != backend_site["site"], (frontend_site, backend_site)
+            raise ValueError(
+                "TMU_CAT_PUBLIC_FRONTEND_ORIGIN and TMU_CAT_PUBLIC_BACKEND_ORIGIN are on different *sites* "
+                f"('{frontend_site['site']}' vs '{backend_site['site']}'). The single sign-on transaction cookies "
+                "would be third-party cookies on the redemption request: browsers do not send them (and "
+                "Chromium does not even store the binding cookie set by a cross-site 'start'), so the browser "
+                "journey would fail after the user had already authenticated. Deploy the two hosts under one "
+                f"registrable domain — for example app.example.com (Cloudflare Pages) and api.example.com "
+                f"(Render) — which needs no third-party cookies at all. This decision uses the Public Suffix "
+                f"List (data revision {site_scope.public_suffix_list_version()}): "
+                + " and ".join(
+                    f"{entry['host']} is under the {entry['section']} suffix '{entry['suffix']}', so its site "
+                    f"is '{entry['site']}'"
+                    for entry in (frontend_site, backend_site)
+                    if entry["host"]
+                )
+                + ". If a same-site custom domain is genuinely impossible, set "
+                "TMU_CAT_ALLOW_CROSS_SITE_SSO_COOKIES=true to accept the third-party-cookie dependency "
+                "explicitly."
+            )
 
     def validate_notification_delivery_configuration(self) -> None:
         """Reject unsafe, inverted or nonsensical Phase 19 delivery settings at startup."""
@@ -802,12 +1020,9 @@ class Settings(BaseSettings):
                 "TMU_CAT_EMAIL_SMTP_USE_TLS (implicit TLS) and TMU_CAT_EMAIL_SMTP_USE_STARTTLS "
                 "(explicit STARTTLS) are mutually exclusive; choose one."
             )
-        base = self.email_link_base()
-        if base and not (base.startswith("https://") or base.startswith("http://")):
-            raise ValueError(
-                "TMU_CAT_PUBLIC_APP_BASE_URL must be an absolute http(s) origin, for example "
-                "https://cat.example.org."
-            )
+        # The origins themselves are validated (and cross-checked against CORS) by
+        # `validate_public_origin_configuration`, which runs eagerly for every environment.
+        self.validate_public_origin_configuration()
 
     def validate_password_reset_configuration(self) -> None:
         """Eagerly reject unsafe, negative, inverted, or weak WP-3 password-reset settings."""
@@ -1184,6 +1399,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_eager_invariants(self) -> Settings:
+        self.validate_public_origin_configuration()
         self.validate_login_abuse_configuration()
         self.validate_password_reset_configuration()
         self.validate_mfa_configuration()
@@ -1206,6 +1422,7 @@ class Settings(BaseSettings):
         if self.session_activity_touch_interval_seconds < 1:
             raise ValueError("TMU_CAT_SESSION_ACTIVITY_TOUCH_INTERVAL_SECONDS must be positive.")
 
+        self.validate_public_origin_configuration()
         self.validate_login_abuse_configuration()
         self.validate_password_reset_configuration()
         self.validate_mfa_configuration()

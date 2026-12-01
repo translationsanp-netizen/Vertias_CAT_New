@@ -4302,3 +4302,317 @@ class ReportSubscriptionEvent(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Phase 24 — enterprise identity federation (OIDC SSO) and SCIM 2.0 provisioning
+# ══════════════════════════════════════════════════════════════════════════════
+class IdentityProvider(Base):
+    """A tenant's OIDC identity-provider configuration.
+
+    One row per provider per tenant, and `uq_identity_provider_org_issuer` makes an issuer unambiguous
+    inside a tenant: an `id_token` can only ever have been authorised by one configuration. The client
+    secret is envelope-encrypted (`client_secret_ciphertext`/`nonce`/`key_version`) with AES-256-GCM whose
+    AAD binds `(organisation_id, provider id, key version)`, so a ciphertext copied to another tenant's row
+    fails authentication rather than decrypting. No endpoint returns the plaintext or the ciphertext.
+
+    `status` is closed (`active`/`disabled`) and `disabled` requires `disabled_at`, enforced by the database:
+    "which providers are live" must be answerable from the row alone. `version` is the compare-and-set token
+    for edits, so two administrators cannot silently overwrite each other's configuration.
+    """
+
+    __tablename__ = "identity_providers"
+    __table_args__ = (
+        UniqueConstraint("organisation_id", "provider_key", name="uq_identity_provider_org_key"),
+        UniqueConstraint("organisation_id", "issuer", name="uq_identity_provider_org_issuer"),
+        CheckConstraint("status IN ('active','disabled')", name="ck_identity_provider_status"),
+        CheckConstraint(
+            "link_policy IN ('disabled','existing_only','verified_email','auto_provision')",
+            name="ck_identity_provider_link_policy",
+        ),
+        CheckConstraint(
+            "mfa_requirement IN ('inherit','require','off')", name="ck_identity_provider_mfa"
+        ),
+        CheckConstraint("version >= 1", name="ck_identity_provider_version"),
+        CheckConstraint(
+            "(status = 'disabled' AND disabled_at IS NOT NULL) "
+            "OR (status = 'active' AND disabled_at IS NULL)",
+            name="ck_identity_provider_disabled_at",
+        ),
+        CheckConstraint("issuer LIKE 'https://%'", name="ck_identity_provider_issuer_https"),
+        CheckConstraint("length(issuer) <= 512", name="ck_identity_provider_issuer_len"),
+        CheckConstraint("length(client_id) >= 1", name="ck_identity_provider_client_id"),
+        Index("ix_identity_provider_org_status", "organisation_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    provider_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(160), nullable=False, default="")
+    issuer: Mapped[str] = mapped_column(String(512), nullable=False)
+    client_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    client_secret_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    client_secret_nonce: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    client_secret_key_version: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    scopes: Mapped[str] = mapped_column(
+        String(512), nullable=False, default="openid email profile"
+    )
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="disabled")
+    link_policy: Mapped[str] = mapped_column(String(24), nullable=False, default="disabled")
+    email_claim: Mapped[str] = mapped_column(String(64), nullable=False, default="email")
+    name_claim: Mapped[str] = mapped_column(String(64), nullable=False, default="name")
+    subject_claim: Mapped[str] = mapped_column(String(64), nullable=False, default="sub")
+    require_verified_email: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True
+    )
+    mfa_requirement: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="inherit"
+    )
+    allow_local_fallback: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    updated_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class IdentityLink(Base):
+    """The binding between an external `(issuer, subject)` and a platform `User`.
+
+    The row *is* the security decision: it says "this external identity authenticates as this person". It is
+    therefore never created implicitly from an unverified claim — see
+    `app.identity.federation` for the linking policy — and revocation is a soft, auditable state
+    (`revoked_at`/`revoked_reason`) rather than a delete.
+
+    `uq_identity_link_org_issuer_subject` is scoped to the organisation, which is what makes a cross-tenant
+    subject collision a **different row** rather than a takeover: tenant A's `sub=alice` and tenant B's
+    `sub=alice` are unrelated identities even under a shared issuer. The issuer and subject are copied onto
+    the link so a later provider edit cannot rebind an existing link to a different external identity.
+    """
+
+    __tablename__ = "identity_links"
+    __table_args__ = (
+        UniqueConstraint(
+            "organisation_id", "issuer", "subject", name="uq_identity_link_org_issuer_subject"
+        ),
+        Index("ix_identity_link_org_user", "organisation_id", "user_id"),
+        Index("ix_identity_link_provider", "provider_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    provider_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("identity_providers.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    issuer: Mapped[str] = mapped_column(String(512), nullable=False)
+    subject: Mapped[str] = mapped_column(String(255), nullable=False)
+    email_at_link: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    linked_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    revoked_reason: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+
+
+class IdentityAuthState(Base):
+    """A single in-flight OIDC authorization: PKCE verifier, nonce, state and expiry.
+
+    The `state` is stored as a hash and is **single-use** (`consumed_at`): a replayed callback finds a row
+    that has already been consumed and is refused. `nonce` is stored in plaintext because it is compared
+    against the `id_token` and is not itself a credential — it is bound to this session's authorization.
+
+    Rows are short-lived (`expires_at`, minutes) and pruned by the service; nothing here is evidence, so a
+    delete is the correct lifecycle. It is a table rather than a signed cookie because a replay must be
+    detectable server-side even when the attacker holds a copy of the cookie.
+
+    `browser_binding_hash` binds the row to the browser that started the authorization. `state` is returned
+    through the identity provider's redirect and therefore travels through a third party; the binding secret
+    never does — it stays in this browser as an HttpOnly cookie. A callback must present both, which is what
+    turns "this state was issued once" into "this state was issued to *this* browser".
+    """
+
+    __tablename__ = "identity_auth_states"
+    __table_args__ = (
+        CheckConstraint("length(code_verifier) >= 43", name="ck_identity_auth_state_pkce_len"),
+        Index("ix_identity_auth_state_expiry", "expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    provider_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("identity_providers.id", ondelete="CASCADE"), nullable=False
+    )
+    state_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    #: SHA-256 of the browser transaction secret. The raw value exists only in a short-lived HttpOnly cookie,
+    #: so a `state` captured from one browser cannot be completed in another: the callback must present a
+    #: cookie whose hash matches *this* row. One-time use alone proves the state was issued once; this proves
+    #: it was issued *to this browser*.
+    browser_binding_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    nonce: Mapped[str] = mapped_column(String(128), nullable=False)
+    code_verifier: Mapped[str] = mapped_column(String(128), nullable=False)
+    redirect_uri: Mapped[str] = mapped_column(String(512), nullable=False)
+    return_path: Mapped[str] = mapped_column(String(512), nullable=False, default="/")
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class ScimProvisioningToken(Base):
+    """A bearer credential an identity provider uses for SCIM 2.0 provisioning.
+
+    Stored as a **hash only**, domain-separated from session-token hashes so a leaked session table cannot be
+    replayed as a provisioning credential (and vice versa). `token_prefix` is a short, non-secret fragment so
+    an administrator can tell two tokens apart in the UI without ever seeing either in full.
+
+    Rotation is "create a new token, revoke the old one", not "mutate the hash": a rotation that silently
+    replaced the value would strand every provider still holding the old one with no record of why its
+    requests began failing. Revocation is terminal (`status='revoked'` requires `revoked_at`).
+    """
+
+    __tablename__ = "scim_provisioning_tokens"
+    __table_args__ = (
+        CheckConstraint("status IN ('active','revoked')", name="ck_scim_token_status"),
+        CheckConstraint(
+            "status != 'revoked' OR revoked_at IS NOT NULL", name="ck_scim_token_revoked_at"
+        ),
+        Index("ix_scim_token_org_status", "organisation_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    label: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    #: ``tmucat_scim_`` + an 8-character display fragment; 32 leaves headroom.
+    token_prefix: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    revoked_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_reason: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class ScimExternalId(Base):
+    """A tenant-scoped external identifier for a platform user.
+
+    Deliberately **not** a column on `users`: a person may be provisioned by a provider and also hold a local
+    identity, and a stale external id on a shared column would be indistinguishable from a deliberate one.
+    `uq_scim_external_id_org` is tenant-scoped because two tenants may legitimately use the same string.
+    """
+
+    __tablename__ = "scim_external_ids"
+    __table_args__ = (
+        UniqueConstraint("organisation_id", "external_id", name="uq_scim_external_id_org"),
+        UniqueConstraint("user_id", name="uq_scim_external_id_user"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    external_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class ScimGroup(Base):
+    """A SCIM group, and the *only* place group membership can become privilege.
+
+    `role_mapping` is nullable and closed. A group with no mapping grants nothing: membership is a container
+    relation, never an authorisation. A group *with* a mapping is an explicit, audited statement that its
+    members receive that role — and the service re-validates that the granted role is one SCIM is permitted
+    to assign at all (never `platform_admin`, never `client`) and records an audit event per change.
+    """
+
+    __tablename__ = "scim_groups"
+    __table_args__ = (
+        CheckConstraint(
+            "role_mapping IS NULL OR role_mapping IN ('admin','pm','reviewer','translator')",
+            name="ck_scim_group_role_mapping",
+        ),
+        UniqueConstraint("organisation_id", "display_name", name="uq_scim_group_org_name"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    display_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    external_id: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    role_mapping: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class ScimGroupMember(Base):
+    """Membership of a `ScimGroup`. `uq_scim_group_member` makes re-provisioning idempotent."""
+
+    __tablename__ = "scim_group_members"
+    __table_args__ = (
+        UniqueConstraint("group_id", "user_id", name="uq_scim_group_member"),
+        Index("ix_scim_group_member_org", "organisation_id", "user_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    group_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("scim_groups.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )

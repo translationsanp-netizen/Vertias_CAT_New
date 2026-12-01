@@ -17,6 +17,7 @@ import {
 } from "./components/GovernanceAndAdminViews";
 import { ReportingWorkspaceView } from "./components/ReportingWorkspaceView";
 import { ReportSubscriptionsView } from "./components/ReportSubscriptionsView";
+import { IdentityFederationView } from "./components/IdentityFederationView";
 import {
   TermbaseManagementView,
   TmManagementView,
@@ -338,6 +339,19 @@ const ProtectedWorkspaceShell: React.FC = () => {
     content = (
       <RequireAuth allowedRoles={["admin", "pm"]}>
         <NotificationDeliveryOperationsView currentRole={currentRole} />
+      </RequireAuth>
+    );
+  } else if (pathname === "/admin/identity") {
+    // Phase 24 — federated sign-in and directory provisioning. The guard is `admin` only, which is *narrower*
+    // than `/admin`'s (admin + pm): deciding how everyone in a tenant authenticates is not a project
+    // manager's decision, and the API enforces the same set (IDENTITY_ADMIN_ROLES).
+    breadcrumbs = [
+      { label: "Governance", to: "/admin" },
+      { label: "Identity federation" },
+    ];
+    content = (
+      <RequireAuth allowedRoles={["admin"]}>
+        <IdentityFederationView currentRole={currentRole} />
       </RequireAuth>
     );
   } else if (pathname === "/admin/operations-scheduling") {

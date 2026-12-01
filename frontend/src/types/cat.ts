@@ -3923,3 +3923,181 @@ export interface ReportSubscriptionDefinitionPayload {
   retry_base_seconds?: number | null;
   retry_max_seconds?: number | null;
 }
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   PHASE 24 — IDENTITY FEDERATION (SSO & SCIM)
+
+   The shapes below mirror `backend/app/api/identity_admin_routes.py` exactly. Two properties of those
+   shapes are load-bearing in the UI and must not be "helpfully" widened here:
+
+   * there is **no** client-secret field on a provider DTO — only `has_client_secret` and
+     `client_secret_key_version`, so no component can render a secret even by accident;
+   * a provisioning token's raw value exists on exactly one response (`ScimTokenIssuedDto.token`), which is
+     returned once at creation and never listed.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+export type IdentityProviderStatus = "active" | "disabled";
+export type IdentityLinkPolicy = "disabled" | "existing_only" | "verified_email" | "auto_provision";
+export type IdentityMfaRequirement = "inherit" | "require" | "off";
+
+export interface IdentityProviderDto {
+  id: string;
+  provider_key: string;
+  display_name: string;
+  issuer: string;
+  client_id: string;
+  scopes: string;
+  status: IdentityProviderStatus | string;
+  link_policy: IdentityLinkPolicy | string;
+  email_claim: string;
+  name_claim: string;
+  subject_claim: string;
+  require_verified_email: boolean;
+  mfa_requirement: IdentityMfaRequirement | string;
+  allow_local_fallback: boolean;
+  version: number;
+  has_client_secret: boolean;
+  client_secret_key_version: number | null;
+  secret_needs_rotation: boolean;
+  disabled_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  callback_path: string;
+}
+
+export interface IdentityProviderListResponse {
+  providers: IdentityProviderDto[];
+  sso_available: boolean;
+}
+
+export interface IdentityProviderPayload {
+  provider_key: string;
+  display_name?: string;
+  issuer: string;
+  client_id: string;
+  /** Write-only. Never echoed by the API, never stored in component state beyond the form. */
+  client_secret?: string | null;
+  scopes?: string;
+  link_policy?: string;
+  email_claim?: string;
+  name_claim?: string;
+  subject_claim?: string;
+  mfa_requirement?: string;
+  allow_local_fallback?: boolean;
+  require_verified_email?: boolean;
+}
+
+export interface IdentityProviderDiagnosticCheck {
+  name: string;
+  status: "ok" | "failed" | "skipped" | string;
+  detail: string;
+}
+
+export interface IdentityProviderDiagnosisDto {
+  provider_id: string;
+  provider_key: string;
+  issuer: string;
+  ready: boolean;
+  blocking_problem: string | null;
+  callback_url: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  jwks_uri: string;
+  signing_algorithms: string[];
+  jwks_key_count: number;
+  checked_at: string | null;
+  checks: IdentityProviderDiagnosticCheck[];
+}
+
+export interface IdentityLinkDto {
+  id: string;
+  provider_id: string;
+  provider_key: string;
+  user_id: string;
+  user_email: string;
+  user_display_name: string;
+  issuer: string;
+  subject: string;
+  email_at_link: string | null;
+  created_at: string | null;
+  last_login_at: string | null;
+  revoked_at: string | null;
+  revoked_reason: string | null;
+  active: boolean;
+}
+
+export interface IdentityLinkListResponse {
+  links: IdentityLinkDto[];
+}
+
+export interface ScimTokenDto {
+  id: string;
+  label: string;
+  token_prefix: string;
+  status: "active" | "revoked" | string;
+  expires_at: string | null;
+  last_used_at: string | null;
+  created_at: string | null;
+  revoked_at: string | null;
+  revoked_reason: string | null;
+}
+
+/** The one response that carries the raw provisioning token. There is no read-back for it. */
+export interface ScimTokenIssuedDto extends ScimTokenDto {
+  token: string;
+  warning: string;
+}
+
+export interface ScimTokenListResponse {
+  tokens: ScimTokenDto[];
+}
+
+export interface ScimGroupDto {
+  id: string;
+  display_name: string;
+  external_id: string | null;
+  role_mapping: string | null;
+  member_count: number;
+  updated_at: string | null;
+}
+
+export interface ScimGroupListResponse {
+  groups: ScimGroupDto[];
+  assignable_roles: string[];
+  reserved_roles_note: string;
+}
+
+/** What `GET /api/v1/auth/sso/availability` discloses, which is deliberately almost nothing. */
+export interface SsoAvailabilityDto {
+  available: boolean;
+  provider_key: string | null;
+  display_name: string | null;
+  requires_provider_key?: boolean;
+}
+
+export interface SsoStartResponse {
+  authorization_url: string;
+  state: string;
+  expires_at: string;
+  display_name: string;
+}
+
+/** The callback either issues a session or a challenge; it never issues both. */
+export interface SsoCallbackResponse {
+  status: "authenticated" | "mfa_required" | "mfa_enrollment_required" | string;
+  mfa_required: boolean;
+  mfa_enrollment_required: boolean;
+  access_token?: string;
+  token_type?: string;
+  session_id?: string;
+  expires_at?: string;
+  idle_expires_at?: string;
+  challenge_token?: string;
+  challenge_expires_at?: string | null;
+  expires_in_seconds?: number;
+  methods?: string[];
+  return_path: string;
+  user_created: boolean;
+  linked_existing: boolean;
+  user?: AuthMeResponse;
+}

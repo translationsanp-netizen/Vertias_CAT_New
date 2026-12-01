@@ -43,6 +43,10 @@ export interface AuthContextValue {
   setIntendedPath: (path: string | null) => void;
   clearSessionNotice: () => void;
   signIn: (email: string, password: string) => Promise<AuthMeResponse | null>;
+  beginSsoSignIn: (organisationSlug: string, returnPath?: string | null) => Promise<boolean>;
+  redeemSsoHandoff: () => Promise<AuthMeResponse | null>;
+  ssoError: string | null;
+  clearSsoError: () => void;
   completeMfaSignIn: (code: string) => Promise<AuthMeResponse>;
   commitPreSessionEnrollment: (
     accessToken: string,
@@ -133,6 +137,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [intendedPath, setIntendedPath] = useState<string | null>(null);
   const [pendingMfaChallenge, setPendingMfaChallenge] =
     useState<PendingMfaChallengeState | null>(null);
+  //: Why a federated sign-in was refused. The backend deliberately does not say: the *reason* is on the
+  //: security ledger, and the redirect carries only a code. This is the one place a code becomes words.
+  const [ssoError, setSsoError] = useState<string | null>(null);
 
   const locationRef = useRef({ pathname, search });
   locationRef.current = { pathname, search };
@@ -402,6 +409,98 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     [intendedPath, loadAuthenticatedIdentity, navigate]
   );
 
+  /**
+   * Start a federated sign-in.
+   *
+   * The API returns a provider URL; the browser is sent there. Nothing about the authorization state, the PKCE
+   * verifier or the client secret is handled here — the platform holds those, and the browser's only job is to
+   * carry a cookie the API set and come back.
+   */
+  const beginSsoSignIn = useCallback(
+    async (organisationSlug: string, returnPath?: string | null): Promise<boolean> => {
+      setSsoError(null);
+      try {
+        const start = await api.startSso({
+          organisation_slug: organisationSlug,
+          return_path: returnPath || intendedPath || null,
+        });
+        // A full navigation, not a router push: the identity provider is a different origin.
+        window.location.assign(start.authorization_url);
+        return true;
+      } catch (err) {
+        setSsoError(
+          err instanceof ApiClientError
+            ? err.message
+            : "Single sign-on could not be started. Please try again, or sign in with your password."
+        );
+        return false;
+      }
+    },
+    [intendedPath]
+  );
+
+  /**
+   * Redeem the one-shot handoff the callback left as a cookie.
+   *
+   * This is the reason no session token ever appears in a URL: the callback redirects with a non-secret marker,
+   * the handoff itself is an `HttpOnly` cookie scoped to the API's SSO routes, and this exchange turns it into
+   * the ordinary login payload in a response body. Nothing is passed in — there is no value for this code to
+   * mishandle, and none for a log to capture. It is called once, on mount, by the page the callback redirected to.
+   */
+  const redeemSsoHandoff = useCallback(
+    async (): Promise<AuthMeResponse | null> => {
+      setSsoError(null);
+      setStatus("checking");
+      try {
+        const result = await api.redeemSsoHandoff();
+        if (result.status === "authenticated" && result.access_token) {
+          setStoredSessionToken(result.access_token, result.expires_at ?? null);
+          setPendingMfaChallenge(null);
+          const me = await loadAuthenticatedIdentity();
+          setSessionNotice(null);
+          const target = resolvePostLoginDestination(result.return_path || intendedPath, me.user.role);
+          setIntendedPath(null);
+          navigate(target, { replace: true });
+          return me;
+        }
+        if (result.challenge_token) {
+          // The second factor is the ordinary one: same challenge shape, same completion endpoint. Federation
+          // answered "who are you"; it did not answer "have you satisfied this organization's second factor".
+          setPendingMfaChallenge({
+            status: result.status === "mfa_enrollment_required" ? "mfa_enrollment_required" : "mfa_required",
+            challengeToken: result.challenge_token,
+            mfaEnrollmentRequired: Boolean(result.mfa_enrollment_required),
+            expiresAt: result.challenge_expires_at || "",
+            expiresInSeconds: result.expires_in_seconds ?? 0,
+            methods: result.methods ?? [],
+          });
+          setStatus("unauthenticated");
+          return null;
+        }
+        setSsoError("Single sign-on did not complete. Please try again.");
+        setStatus("unauthenticated");
+        return null;
+      } catch (err) {
+        // 410 means the handoff was already redeemed or expired — the common case is a page reload after a
+        // successful sign-in, which must read as "sign in again", not as an error storm.
+        setSsoError(
+          err instanceof ApiClientError && err.status === 410
+            ? "That single sign-on link has already been used. Please sign in again."
+            : err instanceof ApiClientError
+              ? err.message
+              : "Single sign-on could not be completed. Please sign in again."
+        );
+        setStatus("unauthenticated");
+        return null;
+      }
+    },
+    [intendedPath, loadAuthenticatedIdentity, navigate]
+  );
+
+  const clearSsoError = useCallback(() => {
+    setSsoError(null);
+  }, []);
+
   const cancelPendingMfaChallenge = useCallback(() => {
     setPendingMfaChallenge(null);
   }, []);
@@ -437,6 +536,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setIntendedPath,
       clearSessionNotice,
       signIn,
+      beginSsoSignIn,
+      redeemSsoHandoff,
+      ssoError,
+      clearSsoError,
       completeMfaSignIn,
       commitPreSessionEnrollment,
       cancelPendingMfaChallenge,
@@ -453,6 +556,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       pendingMfaChallenge,
       clearSessionNotice,
       signIn,
+      beginSsoSignIn,
+      redeemSsoHandoff,
+      ssoError,
+      clearSsoError,
       completeMfaSignIn,
       commitPreSessionEnrollment,
       cancelPendingMfaChallenge,

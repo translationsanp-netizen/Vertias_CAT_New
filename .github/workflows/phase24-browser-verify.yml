@@ -1,0 +1,190 @@
+name: Phase 24 Real-Browser Verification
+
+# The suite in backend/tests/browser asserts things only a browser engine can answer: whether a `Set-Cookie` is
+# stored at all, whether it is sent on a cross-origin `fetch`, and how the site relationship between the
+# application and the API decides both. `TestClient` has a cookie jar and no browser in it.
+#
+# Every other workflow skips those 26 tests, because `ubuntu-latest` has no browser. That was honest but it left
+# a real gap: the phase's central security claims were only ever verified on a developer machine. This job closes
+# it by provisioning a browser and running the suite, and — crucially — **fails** rather than skipping if the
+# browser is missing, so the gap cannot silently reopen.
+#
+# Nothing here contacts an identity provider or any live system: the suite's `FakeIdentityProvider` mints its own
+# keys and enforces PKCE locally, and every server it starts is on 127.0.0.1.
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Chromium's own shared libraries (libnss3 and friends). The browser is the *distribution* one below, so the
+  # repository's from-source NSS build is not needed here — that path exists for sandboxes with no distro mirror.
+  DEBIAN_FRONTEND: noninteractive
+
+jobs:
+  browser-phase24:
+    name: Phase 24 Real Chromium — SSO, cookies, same-site & real product
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Playwright core (the driver the suite uses)
+        run: |
+          # The suite drives Chromium through `playwright-core`, resolved by an explicit path. Installed outside the
+          # application's package.json on purpose: the running application does not need a browser, only this test.
+          #
+          # **Exact pin, no range.** `playwright-core` drives the browser and decides which Chromium build
+          # `install` fetches, so a patch bump changes what is under test. `@1.65` was a caret-style range: it
+          # happens to resolve to 1.65.1 today, but npm would silently pick up 1.65.2 the moment it is published,
+          # which would make two runs of the same commit test different browsers. 1.65.1 is the version the 26/26
+          # evidence was produced with, so it is pinned exactly, and the assertion below fails the job if npm
+          # somehow installs anything else.
+          PLAYWRIGHT_CORE_VERSION="1.65.1"
+          mkdir -p /tmp/tmu-browser
+          cd /tmp/tmu-browser
+          npm install --no-audit --no-fund --no-save "playwright-core@${PLAYWRIGHT_CORE_VERSION}"
+          echo "TMU_CAT_TEST_PLAYWRIGHT_CORE=/tmp/tmu-browser/node_modules" >> "$GITHUB_ENV"
+          INSTALLED="$(node -e "console.log(require('/tmp/tmu-browser/node_modules/playwright-core/package.json').version)")"
+          echo "playwright-core requested=${PLAYWRIGHT_CORE_VERSION} installed=${INSTALLED}"
+          if [ "$INSTALLED" != "$PLAYWRIGHT_CORE_VERSION" ]; then
+            echo "::error::playwright-core resolved to ${INSTALLED}, expected exactly ${PLAYWRIGHT_CORE_VERSION}."
+            exit 1
+          fi
+
+      - name: Install Chromium and its shared libraries
+        run: |
+          # A distribution `chromium` package is NOT usable here: on ubuntu-latest it is a snap transitional
+          # package that cannot start on a runner, which is exactly how the first attempt at this job failed
+          # ("No usable Chromium found after installation"). Playwright's own installer is the supported path --
+          # it fetches a Chromium built for CI and installs the precise system libraries that build needs, with
+          # `install-deps` resolving them through apt under the hood. That keeps the browser and driver versions
+          # matched, which a hand-assembled browser and a separately-installed NSS cannot guarantee.
+          cd /tmp/tmu-browser
+          # `INSTALL_DIR` is not consulted by the browser-policy code path; the suite is told where the browser is
+          # through `TMU_CAT_TEST_CHROMIUM` below, which is the harness's documented and only supported way in.
+          node "node_modules/playwright-core/cli.js" install --with-deps chromium
+          # Record what was actually installed, so the evidence names a version rather than "latest".
+          CHROME_BIN="$(node -e "
+            const { chromium } = require('/tmp/tmu-browser/node_modules/playwright-core');
+            console.log(chromium.executablePath());
+          ")"
+          if [ ! -x "$CHROME_BIN" ]; then
+            echo "::error::Playwright reported $CHROME_BIN but it is not executable; the browser suite cannot run."
+            exit 1
+          fi
+          echo "TMU_CAT_TEST_CHROMIUM=$CHROME_BIN" >> "$GITHUB_ENV"
+          "$CHROME_BIN" --version
+
+      - name: Create backend/.venv and install packages
+        run: |
+          python -m venv backend/.venv
+          backend/.venv/bin/pip install --quiet -e "backend[dev]" -e ocr_worker -e sidecar
+
+      - name: Install frontend dependencies (the real-product suite builds the bundle)
+        run: npm --prefix frontend ci --no-audit --no-fund
+
+      - name: Assert the browser is usable before running anything
+        run: |
+          # If this step fails, the job fails. That is the whole point: an unavailable browser must not be
+          # reported as a passing suite, which is what a `skipif` would otherwise do.
+          "${TMU_CAT_TEST_CHROMIUM}" --version
+          cd backend
+          ./.venv/bin/python -c "
+          import sys
+          from tests.browser.sso_browser_support import (
+              BROWSER_AVAILABLE, BROWSER_MISSING_REASON, CHROMIUM, PLAYWRIGHT, BROWSER_PROBLEM,
+          )
+          print('chromium=' + (CHROMIUM or '<missing>'))
+          print('playwright_core=' + (PLAYWRIGHT or '<missing>'))
+          print('probe_problem=' + (BROWSER_PROBLEM or '<none>'))
+          if not BROWSER_AVAILABLE:
+              print('::error::The browser suite would skip, not run: ' + BROWSER_MISSING_REASON)
+              sys.exit(1)
+          "
+
+      - name: Phase 24 browser suite (26 tests)
+        run: |
+          set -o pipefail
+          cd backend
+          # `-rs` prints the skip reasons, and the assertion below fails the job if anything skipped — so a
+          # partially-provisioned browser cannot turn 26 real tests into 26 silent skips.
+          ./.venv/bin/python -m pytest tests/browser -v -o addopts="" -p no:cacheprovider -rs \
+            2>&1 | tee /tmp/browser-pytest.log
+
+      - name: Assert that all 26 tests actually executed
+        if: always()
+        run: |
+          log=/tmp/browser-pytest.log
+          if [ ! -f "$log" ]; then
+            echo "::error::No pytest log was produced; cannot prove the browser tests ran."
+            exit 1
+          fi
+          passed=$(grep -oE '[0-9]+ passed' "$log" | tail -1 | grep -oE '[0-9]+' || echo 0)
+          skipped=$(grep -oE '[0-9]+ skipped' "$log" | tail -1 | grep -oE '[0-9]+' || echo 0)
+          failed=$(grep -oE '[0-9]+ failed' "$log" | tail -1 | grep -oE '[0-9]+' || echo 0)
+          echo "executed-and-passed=$passed  skipped=$skipped  failed=$failed"
+          # A `notice` annotation, unlike the job log, is readable through the API. That makes the counts
+          # permanently auditable evidence rather than something only visible to someone who opens the log.
+          echo "::notice::Phase 24 browser suite — passed=$passed skipped=$skipped failed=$failed (head ${GITHUB_SHA})"
+          {
+            echo "### Phase 24 browser suite"
+            echo ""
+            echo "| Result | Count |"
+            echo "| --- | --- |"
+            echo "| passed | $passed |"
+            echo "| failed | $failed |"
+            echo "| skipped | $skipped |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # The whole point of this job. A skip here means the browser was not really provisioned.
+          if [ "$skipped" != "0" ]; then
+            echo "::error::$skipped browser test(s) were SKIPPED — the browser was not fully provisioned, so this does not count as coverage."
+            exit 1
+          fi
+          if [ "$passed" != "26" ]; then
+            echo "::error::Expected 26 browser tests to execute and pass, got $passed."
+            exit 1
+          fi
+          if [ "$failed" != "0" ]; then
+            echo "::error::$failed browser test(s) failed."
+            exit 1
+          fi
+
+      - name: Annotate browser failures
+        if: failure()
+        run: |
+          if [ -f /tmp/browser-pytest.log ]; then
+            fails=$(grep -E '^(FAILED|ERROR) ' /tmp/browser-pytest.log | head -n 40 | paste -sd ';' - || true)
+            if [ -n "$fails" ]; then
+              echo "::error::Browser suite failing tests: $fails"
+            else
+              echo "::error::Browser suite failed without a FAILED summary; inspect the job log."
+            fi
+          fi
+
+      - name: Upload browser evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase24-browser-evidence
+          path: /tmp/browser-pytest.log
+          if-no-files-found: warn
+          retention-days: 14
