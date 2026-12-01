@@ -1725,8 +1725,14 @@ Vercel and Cloudflare Pages (runs `46577377737`, `46577377782`, `46577377878`, `
 workflows still pinned `EXPECTED_HEAD: "0037_report_subscriptions"` after `0038_identity_federation` became the
 head — a guaranteed failure on the first runner that executed it, reproduced locally as exit 1 and now passing in
 CI in both workflows that run it. The pin was removed rather than updated, so the script's own default (the
-current head) is the single source of truth and cannot drift again. The 26 browser tests remain **skipped** on the
-runner for want of a provisioned Chromium: a limitation, not a pass.
+current head) is the single source of truth and cannot drift again.
+
+**The browser gap is now closed.** A dedicated workflow, `Phase 24 Real-Browser Verification`, provisions
+Playwright's CI Chromium plus the system libraries it needs and runs the 26 tests that every other workflow
+skipped: **passed=26, skipped=0, failed=0** on head `8a015ee` (run `46600754321`). Two guards make that evidence
+rather than assertion — the job fails if the browser is unusable before the suite, and fails unless exactly 26 pass
+with zero skips after it. `scripts/build_chromium_nss.sh` was found to be unrunnable (wrong NSPR/NSS extraction
+paths and a 404 NSS repository) and is repaired, though CI no longer needs it.
 
 **Non-goals honoured.** No deployment of any kind: no staging or production backend deploy, **no identity provider
 was contacted**, no tenant directory was connected, no Cloudflare/Neon/R2/Render configuration change, `render.yaml`

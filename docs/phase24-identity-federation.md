@@ -549,8 +549,8 @@ tenant authenticates is not a project manager's decision.
 | `tests/postgres/test_postgresql16_identity_federation.py` | **14 passed** on live PostgreSQL 16 |
 | `frontend` `phase24_identity_federation_ui.test.tsx` | **20 passed** |
 | `frontend` `phase24_sso_login_ui.test.tsx` | **11 passed** |
-| `tests/browser/test_phase24_sso_browser_flow.py` | **19 passed** in real Chromium 158 (§5.1) |
-| `tests/browser/test_phase24_real_product_browser.py` | **7 passed** — shipped frontend + real API (§5.2) |
+| `tests/browser/test_phase24_sso_browser_flow.py` | **19 passed** in real Chromium, now in CI too (§5.1, §5.0b) |
+| `tests/browser/test_phase24_real_product_browser.py` | **7 passed** — shipped frontend + real API, now in CI too (§5.2, §5.0b) |
 | `tests/unit/test_phase24_public_suffix.py` | **55 passed** — the site rule, the pin, and schemeful same-site |
 
 Whole-suite results at this head: backend `tests/unit` + `tests/integration` **2243 passed, 1 skipped** (815 s);
@@ -597,10 +597,41 @@ reversible-migration step pinned `EXPECTED_HEAD: "0037_report_subscriptions"` wh
 `0038_identity_federation`; `verify_migrations.sh` asserts the revision after every stage, so that step would have
 failed on the first runner to execute it. It now reads "current head" and **passed in both** workflows that run it.
 
-**What CI still does not cover, stated plainly.** The browser suite is **26 skipped** on the runner — GitHub's
-`ubuntu-latest` has no provisioned Chromium/NSS, so the 26 browser tests did not execute there and CI neither
-passes nor fails them. Local evidence for those exists (§5.1) but is not CI evidence. The same applies to this
-sandbox: without a browser they skip, and that is a skip, never a pass.
+### 5.0b The browser gap is closed — all 26 browser tests execute in CI
+
+CI used to report **26 skipped** for the browser suite: `ubuntu-latest` provisions no browser, so the phase's
+central security claims were verified only on a developer machine. That gap is now closed by
+`.github/workflows/phase24-browser-verify.yml`:
+
+| Item | Value |
+| --- | --- |
+| Workflow / job | `Phase 24 Real-Browser Verification` / `Phase 24 Real Chromium — SSO, cookies, same-site & real product` |
+| Run | `46600754321` (on head `8a015eea778cc8a58665ee9d03a3a30268e5f4b6`) |
+| Test command | `./.venv/bin/python -m pytest tests/browser -v -o addopts="" -p no:cacheprovider -rs` |
+| Browser | Playwright's CI Chromium, installed with `playwright-core@1.65 install --with-deps chromium` |
+| Driver | `playwright-core@1.65` (pinned), resolved by the suite through `TMU_CAT_TEST_CHROMIUM` / `TMU_CAT_TEST_PLAYWRIGHT_CORE` |
+| System libraries | resolved by `install --with-deps` (libnss3, libnspr4, libatk*, libgbm, fonts, …) |
+| **Result** | **passed=26, skipped=0, failed=0** — emitted as a check-run notice, so the counts are API-auditable |
+
+Two guards make this evidence rather than a claim:
+
+1. **Before** the suite, a step imports the harness's own `BROWSER_AVAILABLE` and fails the job if the browser is
+   unusable. A missing browser cannot be reported as a passing suite.
+2. **After** the suite, a step parses the pytest log and fails unless exactly `26 passed`, `0 failed`, `0 skipped`.
+   A partially provisioned runner cannot silently turn 26 real tests into 26 skips.
+
+The distribution `chromium` package does **not** work here: on `ubuntu-latest` it is a snap transitional shim that
+installs but cannot start, which is exactly how the first attempt at this job failed ("No usable Chromium found
+after installation"). Playwright's installer is used instead so the browser and driver are a matched pair.
+
+`scripts/build_chromium_nss.sh` was also repaired. Its NSPR step `cd`-ed into `nspr-4.36/nspr` and its NSS step
+into `nss-3.101/nss`, and it fetched NSS from `nss-dev/nss`. The tarballs actually extract to
+`nspr-NSPR_4_36_RTM` and `nss-NSS_3_101_RTM` with sources at the root, and NSS lives at `mozilla/nss` — so the
+script could never have succeeded for anyone who ran it. Both trees are now resolved by their build entry point
+(`configure`, `build.sh`) rather than a hardcoded name. CI needs none of it, because it uses the packaged browser.
+
+Nothing in the suite contacts a live system: `FakeIdentityProvider` mints its own keys and enforces PKCE locally,
+and every server it starts binds `127.0.0.1`.
 
 ### Four defects the tests found, and what each one was
 
