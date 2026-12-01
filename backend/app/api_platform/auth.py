@@ -117,17 +117,29 @@ def resolve_api_credential(
     if not raw or not is_plausible_api_token(raw):
         raise credential_denied("malformed_token")
 
-    # Look up by digest directly; the hash is deterministic under our derived key, so this is one indexed query
-    # rather than a scan-and-compare.
-    from app.api_platform.secrets import hash_api_token
+    # Look up by digest directly; the hash is deterministic under each keyring generation, so this is one indexed
+    # query per *configured generation* rather than a scan-and-compare.
+    #
+    # Why every generation and not just the active one: rotation must not lock out live clients. A credential
+    # issued before a rotation carries the version that hashed it, and stays verifiable as long as that generation
+    # remains in the keyring. Only the token hash is derived per generation — the token itself has no version.
+    from app.api_platform.secrets import ApiCredentialKeyError, hash_api_token
 
-    row = db.scalar(
-        select(ApiCredential).where(ApiCredential.token_hash == hash_api_token(settings, raw))
-    )
+    row = None
+    for key_version in settings.parsed_api_credential_hash_keys():
+        try:
+            candidate_hash = hash_api_token(settings, raw, key_version=key_version)
+        except ApiCredentialKeyError:  # pragma: no cover - the version came from the keyring
+            continue
+        row = db.scalar(select(ApiCredential).where(ApiCredential.token_hash == candidate_hash))
+        if row is not None:
+            break
     if row is None:
         raise credential_denied("unknown_token")
-    if not verify_api_token(settings, raw, row.token_hash):  # pragma: no cover - lookup already matched
-        raise credential_denied("token_mismatch")
+    # Verify against the generation recorded on the row, and refuse a row whose generation is unavailable rather
+    # than falling back to a different one.
+    if not verify_api_token(settings, raw, row.token_hash, key_version=row.hash_key_version):
+        raise credential_denied("token_mismatch")  # pragma: no cover - lookup already matched
     if row.status != "active" or row.revoked_at is not None:
         raise credential_denied("revoked_token")
     expires_at = ensure_utc(row.expires_at)

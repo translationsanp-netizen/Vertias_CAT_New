@@ -308,6 +308,26 @@ def run_cycle(
                 "error_class": delivery_summary.error_class,
             }
         )
+        # Order 3 — Phase 25 retention cleanup. It runs *after* delivery so a delivery this cycle made terminal is
+        # still inside its retention window, and it is included here so the retention policies have an execution
+        # path in deployments that already invoke the operational cycle, without a second scheduler to forget.
+        # It cannot lose work: every policy is bounded and idempotent, and a failure here is reported separately
+        # rather than being allowed to fail the delivery steps.
+        cleanup_summary = None
+        if settings.api_platform_enabled:
+            from app.services.api_platform_cleanup import run_once as run_cleanup_once
+
+            cleanup_summary = run_cleanup_once(session_factory, settings)
+            result["cleanup"] = cleanup_summary.as_dict()
+            result["steps"].append(
+                {
+                    "order": 3,
+                    "name": "api_platform_cleanup",
+                    "ran": True,
+                    "status": cleanup_summary.status,
+                    "error_class": cleanup_summary.error_class,
+                }
+            )
         failed = sla_summary.status != "succeeded" or delivery_summary.status != "succeeded"
         result["status"] = "failed" if failed else "succeeded"
         result["exit_code"] = EXIT_STEP_FAILED if failed else EXIT_OK
@@ -338,6 +358,16 @@ def run_cycle(
                 {
                     "order": 2,
                     "name": "notification_delivery",
+                    "ran": False,
+                    "status": "not_run",
+                    "error_class": "",
+                }
+            )
+        if settings.api_platform_enabled and "api_platform_cleanup" not in ran:
+            result["steps"].append(
+                {
+                    "order": 3,
+                    "name": "api_platform_cleanup",
                     "ran": False,
                     "status": "not_run",
                     "error_class": "",

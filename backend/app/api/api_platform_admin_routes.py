@@ -317,13 +317,14 @@ def build_api_platform_admin_router(
         else:
             expires_in_days = payload.expires_in_days
 
-        raw_token, token_hash, prefix = generate_api_token(settings)
+        raw_token, token_hash, prefix, hash_key_version = generate_api_token(settings)
         now = utcnow()
         row = ApiCredential(
             organisation_id=actor.organisation_id,
             label=(payload.label or "").strip()[:120],
             token_hash=token_hash,
             token_prefix=prefix,
+            hash_key_version=hash_key_version,
             scopes=requested,
             status="active",
             expires_at=(now + timedelta(days=expires_in_days)) if expires_in_days else None,

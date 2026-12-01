@@ -64,9 +64,13 @@ def phase25_settings(tmp_path: Path, name: str = "phase25.db", **overrides: Any)
         email_backend="memory_test",
         email_smtp_from_address="no-reply@cat.example.org",
         public_app_base_url="https://cat.example.org",
-        # A dedicated rate-limit bucket key. Required in a hardened environment when the API platform is on: the
-        # fail-closed rule in `Settings` refuses to derive bucket keys from the session secret alone.
-        login_rate_limit_hmac_secret="rl-" + SESSION_SECRET,
+        # Dedicated key material, one per purpose, deliberately *not* derived from `session_secret`. `Settings`
+        # refuses to start with the platform enabled and either of these missing, so the fixtures exercise the
+        # same fail-closed rule production does. The credential-hash key is a versioned keyring: even the fixture
+        # carries two generations so rotation is exercised against the real shape.
+        api_credential_hash_keys=f"v1:{CREDENTIAL_HASH_SECRET_V1},v2:{CREDENTIAL_HASH_SECRET_V2}",
+        api_credential_hash_active_key_version="v2",
+        api_rate_limit_hmac_secret=RATE_LIMIT_SECRET,
         mfa_encryption_keys=f"v1:{MFA_KEY_HEX}",
         mfa_encryption_active_key_version="v1",
         # The Phase 25 switches. `api_platform_enabled` requires `api_rate_limit_enabled`; Settings refuses the
@@ -84,6 +88,38 @@ def phase25_settings(tmp_path: Path, name: str = "phase25.db", **overrides: Any)
     )
     values.update(overrides)
     return Settings(**values)
+
+
+#: Dedicated, purpose-specific key material for the Phase 25 fixtures.
+#:
+#: Two credential-hash generations, with ``v2`` active, so the fixture reproduces the real rotation shape: rows may
+#: carry either generation and both must verify. Distinct from ``SESSION_SECRET`` on purpose — a test that derived
+#: these from the session secret would not notice the coupling these exist to remove.
+CREDENTIAL_HASH_SECRET_V1 = "phase25-credential-hash-generation-one-32+"
+CREDENTIAL_HASH_SECRET_V2 = "phase25-credential-hash-generation-two-32+"
+RATE_LIMIT_SECRET = "phase25-rate-limit-bucket-key-32-chars+"
+
+
+#: A public address the fixture resolver returns for any hostname. Public on purpose: the SSRF control must be
+#: *satisfied* by these tests, not disabled. Tests that need a refusal substitute their own resolver.
+FIXTURE_PUBLIC_ADDRESS = "93.184.216.34"
+
+
+def install_fixture_resolver(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make webhook address resolution deterministic, without DNS.
+
+    The delivery path resolves and pins the destination on every attempt (the DNS-rebinding control), which is
+    correct in production but would make the whole suite depend on the sandbox's DNS and on a name that happens to
+    resolve publicly. This substitutes the module-level resolver with one that answers with a public address, so the
+    control runs and passes rather than being skipped.
+    """
+    from app.api_platform import endpoint_policy
+
+    monkeypatch.setattr(
+        endpoint_policy,
+        "RESOLVER",
+        lambda hostname, port: [FIXTURE_PUBLIC_ADDRESS],
+    )
 
 
 @dataclass
@@ -125,8 +161,11 @@ class Phase25Env:
 
 
 @pytest.fixture()
-def phase25_env(tmp_path: Path) -> Iterator[Phase25Env]:
+def phase25_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Phase25Env]:
     """A running app with an initialised schema and a seeded administrator."""
+    # Deterministic address resolution: the delivery path pins a validated address on every attempt, and that
+    # control must run (and pass) rather than be skipped for want of DNS.
+    install_fixture_resolver(monkeypatch)
     settings = phase25_settings(tmp_path)
     app = create_app(settings)
     with TestClient(app, base_url="https://testserver") as client:
@@ -204,13 +243,14 @@ def insert_credential(
     Used only where a test needs a state the API cannot produce (an already-expired credential, a row in a second
     tenant), so the *authentication* path is still the real one.
     """
-    raw, token_hash, prefix = generate_api_token(env.settings)
+    raw, token_hash, prefix, hash_key_version = generate_api_token(env.settings)
     with env.session_factory() as session:
         row = ApiCredential(
             organisation_id=organisation_id or env.organisation_id,
             label=label,
             token_hash=token_hash,
             token_prefix=prefix,
+            hash_key_version=hash_key_version,
             scopes=scopes,
             status=status,
             expires_at=expires_at,

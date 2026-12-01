@@ -20,6 +20,11 @@ Design notes that matter
   believed.
 * **Keys are digests.** The bucket key is a domain-separated HMAC of the credential/organisation id, so the
   table never reveals which tenant a row belongs to beyond correlation by someone who already holds the key.
+* **Key material is dedicated.** ``TMU_CAT_API_RATE_LIMIT_HMAC_SECRET``, not ``session_secret``. Buckets are
+  ephemeral, so the key is rotatable on its own schedule, and rotating it merely resets live counters. Deriving it
+  from the session secret would have coupled two unrelated lifecycles: an operator rotating the session secret
+  would have reset every API client's counter (harmless) *and* — because the code path was shared — silently
+  invalidated machine credentials (not harmless; see `app.api_platform.secrets`).
 """
 
 from __future__ import annotations
@@ -40,8 +45,13 @@ _BUCKET_KEY_DOMAIN = b"veritascat:phase25:api-rate-limit-bucket:v1"
 
 
 def _bucket_key(settings: Settings, *, scope: str, identifier: str) -> str:
-    """A 64-character hex digest of the credential/organisation id, domain- and scope-separated."""
-    root = settings.session_secret.encode("utf-8")
+    """A 64-character hex digest of the credential/organisation id, domain- and scope-separated.
+
+    Keyed from the dedicated rate-limit secret. ``validate_deployment_security`` refuses to start with API rate
+    limiting on and this unset, so the empty fallback below is never a production path — it exists only so a
+    settings object built directly in a unit test cannot raise here instead of at validation.
+    """
+    root = settings.api_rate_limit_hmac_secret.encode("utf-8")
     key = hmac.new(root, _BUCKET_KEY_DOMAIN + scope.encode("utf-8"), hashlib.sha256).digest()
     return hmac.new(key, identifier.encode("utf-8"), hashlib.sha256).hexdigest()
 

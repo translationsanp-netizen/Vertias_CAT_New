@@ -110,6 +110,7 @@ from app.domain.workflow_definition import (
     starter_stages,
     validate_definition,
 )
+from app.api_platform.events import publish_workflow_transition_completed
 from app.security.auth import ActorContext
 from app.security.permissions import (
     ROLE_CLIENT,
@@ -2517,6 +2518,18 @@ def transition_instance(
                 "to_stage": next_stage.stage_key,
                 "instance_revision": instance.revision,
             },
+        )
+        # Phase 25 — `workflow.transition_completed`, in the same transaction as the transition itself.
+        # Emitted only on this branch, where a stage was completed and the instance moved to the *next* one:
+        # pause/resume/block/cancel change the status without moving a stage, and the terminal case below completes
+        # the workflow rather than transitioning to another stage.
+        publish_workflow_transition_completed(
+            session,
+            organisation_id=instance.organisation_id,
+            instance_id=instance.id,
+            project_id=instance.project_id,
+            from_stage=current_stage.stage_key,
+            to_stage=next_stage.stage_key,
         )
     else:
         session.execute(

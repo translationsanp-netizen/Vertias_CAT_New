@@ -48,6 +48,8 @@ from app.identity.secrets import hash_scim_token
 # The Phase 25 support module lives beside the integration fixtures, as the Phase 24 one does.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
 from phase25_support import (
+    CREDENTIAL_HASH_SECRET_V1,
+    CREDENTIAL_HASH_SECRET_V2,
     PASSWORD,
     Phase25Env,
     bearer,
@@ -522,9 +524,42 @@ class TestRateLimitConfigurationFailsClosed:
         with pytest.raises(ValueError, match="RETENTION_SECONDS"):
             phase25_settings(tmp_path, api_rate_limit_window_seconds=600, api_rate_limit_retention_seconds=60)
 
-    def test_a_hardened_deployment_without_a_bucket_key_is_refused(self, tmp_path) -> None:
-        with pytest.raises(ValueError, match="LOGIN_RATE_LIMIT_HMAC_SECRET"):
-            phase25_settings(tmp_path, login_rate_limit_hmac_secret="")
+    def test_a_deployment_without_a_dedicated_bucket_key_is_refused(self, tmp_path) -> None:
+        """A dedicated bucket key is required — the *login* key is not a substitute for it.
+
+        The old rule required ``login_rate_limit_hmac_secret`` and then derived bucket keys from
+        ``session_secret``: a real requirement on one variable and a silent fallback to another. This asserts the
+        rule that actually matches the code path.
+        """
+        with pytest.raises(ValueError, match="API_RATE_LIMIT_HMAC_SECRET"):
+            phase25_settings(tmp_path, api_rate_limit_hmac_secret="")
+
+    def test_the_login_key_no_longer_stands_in_for_the_api_keys(self, tmp_path) -> None:
+        """Setting only the login key must fail: it is not used by the API limiter or the credential hasher."""
+        with pytest.raises(ValueError, match="API_RATE_LIMIT_HMAC_SECRET"):
+            phase25_settings(tmp_path, api_rate_limit_hmac_secret="", login_rate_limit_hmac_secret="x" * 40)
+
+    def test_a_hardened_deployment_refuses_a_short_bucket_key(self, tmp_path) -> None:
+        with pytest.raises(ValueError, match="at least 32 characters"):
+            phase25_settings(tmp_path, api_rate_limit_hmac_secret="short")
+
+    def test_the_platform_is_refused_without_credential_hash_keys(self, tmp_path) -> None:
+        """Credential key material is mandatory and has no session-secret fallback."""
+        with pytest.raises(ValueError, match="API_CREDENTIAL_HASH_KEYS"):
+            phase25_settings(tmp_path, api_credential_hash_keys="")
+
+    def test_the_active_hash_generation_must_exist_in_the_keyring(self, tmp_path) -> None:
+        with pytest.raises(ValueError, match="ACTIVE_KEY_VERSION"):
+            phase25_settings(tmp_path, api_credential_hash_active_key_version="v9")
+
+    def test_a_duplicate_key_generation_is_refused(self, tmp_path) -> None:
+        with pytest.raises(ValueError, match="more than once"):
+            phase25_settings(tmp_path, api_credential_hash_keys="v2:one-secret-that-is-long-enough,v2:another-" + "x" * 20)
+
+    def test_a_malformed_keyring_entry_is_refused_rather_than_skipped(self, tmp_path) -> None:
+        """Silently skipping a bad entry would invalidate every credential hashed under it."""
+        with pytest.raises(ValueError, match="<version>:<secret>"):
+            phase25_settings(tmp_path, api_credential_hash_keys="v2:" + "k" * 40 + ",broken-entry")
 
     def test_the_platform_is_off_by_default(self) -> None:
         base = Settings(
@@ -754,7 +789,7 @@ class TestCredentialPrimitives:
 
     def test_verification_rejects_a_wrong_token(self, phase25_env: Phase25Env) -> None:
         env = phase25_env
-        raw, digest, _prefix = generate_api_token(env.settings)
+        raw, digest, _prefix, _version = generate_api_token(env.settings)
         assert verify_api_token(env.settings, raw, digest)
         assert not verify_api_token(env.settings, raw + "x", digest)
         assert not verify_api_token(env.settings, raw, "")
@@ -767,5 +802,71 @@ class TestCredentialPrimitives:
         env = phase25_env
         raw = "tmucat_ak_deterministic-value"
         assert hash_api_token(env.settings, raw) == hash_api_token(env.settings, raw)
-        other = phase25_settings(tmp_path, "other.db", session_secret="9" * 64)
+        # Keyed: different key material, different digest.
+        other = phase25_settings(
+            tmp_path, "other.db", api_credential_hash_keys="v2:" + "9" * 64
+        )
         assert hash_api_token(env.settings, raw) != hash_api_token(other, raw)
+        # Different *generation* of the same deployment is also a different digest, so a row hashed under one
+        # generation can never verify under another by accident.
+        assert hash_api_token(env.settings, raw, key_version="v1") != hash_api_token(
+            env.settings, raw, key_version="v2"
+        )
+
+    def test_rotating_the_session_secret_does_not_change_credential_hashes(
+        self, phase25_env: Phase25Env, tmp_path
+    ) -> None:
+        """The defect this fixed: credential validity was silently coupled to ``session_secret``.
+
+        Rotating a session secret is a routine recovery action for an unrelated incident. Before this change it
+        silently invalidated every API credential in the deployment, because the hashing key was derived from it.
+        """
+        env = phase25_env
+        raw, digest, _prefix, version = generate_api_token(env.settings)
+        rotated = phase25_settings(tmp_path, "rotated.db", session_secret="7" * 64)
+        assert rotated.session_secret != env.settings.session_secret
+        assert hash_api_token(rotated, raw, key_version=version) == digest
+        assert verify_api_token(rotated, raw, digest, key_version=version)
+
+    def test_rotating_the_credential_keyring_does_not_invalidate_live_credentials(
+        self, phase25_env: Phase25Env, tmp_path
+    ) -> None:
+        """A rotation adds a generation; rows written under the old one keep verifying.
+
+        This is what ``api_credentials.hash_key_version`` buys: the request path verifies against the generation
+        recorded on the row, so promoting ``v3`` does not lock out every client issued under ``v2``.
+        """
+        env = phase25_env
+        raw, digest, _prefix, written_under = generate_api_token(env.settings)
+        assert written_under == "v2"
+        after_rotation = phase25_settings(
+            tmp_path,
+            "after-rotation.db",
+            api_credential_hash_keys=(
+                "v1:" + CREDENTIAL_HASH_SECRET_V1 + ",v2:" + CREDENTIAL_HASH_SECRET_V2 + ",v3:" + "n" * 40
+            ),
+            api_credential_hash_active_key_version="v3",
+        )
+        # New credentials use the new generation...
+        _raw3, _digest3, _prefix3, version3 = generate_api_token(after_rotation)
+        assert version3 == "v3"
+        # ...and the old credential still verifies against the generation it was hashed with.
+        assert verify_api_token(after_rotation, raw, digest, key_version=written_under)
+
+    def test_a_stored_generation_missing_from_the_keyring_is_refused(self, phase25_env: Phase25Env) -> None:
+        """A row whose generation this deployment no longer holds must not verify under another one."""
+        env = phase25_env
+        raw = "tmucat_ak_some-value"
+        # A settings object holding only v2, asked to verify a hash written under v1.
+        only_v2 = Settings(
+            **{
+                **{
+                    field: getattr(env.settings, field)
+                    for field in type(env.settings).model_fields
+                    if field != "api_credential_hash_keys"
+                },
+                "api_credential_hash_keys": "v2:" + CREDENTIAL_HASH_SECRET_V2,
+            }
+        )
+        v1_hash = hash_api_token(env.settings, raw, key_version="v1")
+        assert not verify_api_token(only_v2, raw, v1_hash, key_version="v1")

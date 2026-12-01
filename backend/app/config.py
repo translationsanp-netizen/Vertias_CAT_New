@@ -286,6 +286,30 @@ class Settings(BaseSettings):
     api_rate_limit_retention_seconds: int = 3600
     api_idempotency_retention_seconds: int = 86400  # how long a replay key stays replayable (documented)
     api_credential_max_lifetime_days: int = 365  # 0 disables the cap
+
+    #: Dedicated key material for API credential hashing, as a *versioned keyring* so the key can be rotated
+    #: without invalidating live credentials:
+    #:
+    #:     TMU_CAT_API_CREDENTIAL_HASH_KEYS="v1:<32+ char secret>"       # one generation
+    #:     TMU_CAT_API_CREDENTIAL_HASH_KEYS="v1:<old>,v2:<new>"           # rotation in progress
+    #:
+    #: Rotating means adding a generation and pointing ``api_credential_hash_active_key_version`` at it. Rows
+    #: written under an older generation keep verifying against that generation, because each credential stores
+    #: the generation that hashed it (``api_credentials.hash_key_version``). A credential is only rewritten when it
+    #: is rotated by its owner, so a key rotation never silently locks out an integrator.
+    #:
+    #: This must be **independent of ``session_secret``**: a machine credential's validity is a durable
+    #: integration contract, and rotating a session secret (which operators do for unrelated reasons) must not
+    #: invalidate every API client at once. Required whenever the platform is enabled — see
+    #: ``validate_deployment_security``.
+    api_credential_hash_keys: str = ""
+    api_credential_hash_active_key_version: str = "v1"
+
+    #: Dedicated key material for rate-limit bucket keys. Independent of both ``session_secret`` and the
+    #: credential-hash keyring: buckets are ephemeral (they expire within
+    #: ``api_rate_limit_retention_seconds``), so rotating this key merely resets counters — a property an operator
+    #: can use deliberately, and one that must never be entangled with credential validity.
+    api_rate_limit_hmac_secret: str = ""
     webhook_delivery_max_attempts: int = 6
     webhook_delivery_timeout_seconds: int = 10
     webhook_retry_base_seconds: int = 30
@@ -584,6 +608,54 @@ class Settings(BaseSettings):
     default_client_id: str = "00000000-0000-4000-8000-000000000014"
     default_demo_password: str = DEFAULT_DEV_DEMO_PASSWORD
 
+    def parsed_api_credential_hash_keys(self) -> dict[str, str]:
+        """Parse ``api_credential_hash_keys`` into ``{version: secret}``.
+
+        Format: ``v1:<secret>,v2:<secret>``. Parsing is strict — a malformed keyring is a configuration error the
+        operator must see, not something to skip over, because silently dropping a generation would invalidate
+        every credential written under it.
+        """
+        parsed: dict[str, str] = {}
+        for entry in self.api_credential_hash_keys.split(","):
+            chunk = entry.strip()
+            if not chunk:
+                continue
+            version, separator, secret = chunk.partition(":")
+            version = version.strip()
+            secret = secret.strip()
+            if not separator or not version or not secret:
+                raise ValueError(
+                    "TMU_CAT_API_CREDENTIAL_HASH_KEYS must be a comma-separated list of '<version>:<secret>' "
+                    "entries, for example 'v1:<32+ char secret>'."
+                )
+            if version in parsed:
+                raise ValueError(
+                    f"TMU_CAT_API_CREDENTIAL_HASH_KEYS declares the key version '{version}' more than once."
+                )
+            parsed[version] = secret
+        return parsed
+
+    def _validate_api_credential_hash_keys(self) -> None:
+        keys = self.parsed_api_credential_hash_keys()
+        if not keys:
+            raise ValueError(
+                "Enabling the API platform requires TMU_CAT_API_CREDENTIAL_HASH_KEYS: API credential hashes must "
+                "use dedicated, rotatable key material rather than the session secret, so that rotating the "
+                "session secret cannot invalidate live credentials."
+            )
+        active = self.api_credential_hash_active_key_version.strip()
+        if active not in keys:
+            raise ValueError(
+                f"TMU_CAT_API_CREDENTIAL_HASH_ACTIVE_KEY_VERSION '{active}' is not present in "
+                f"TMU_CAT_API_CREDENTIAL_HASH_KEYS (which declares {sorted(keys)})."
+            )
+        shortest = len(keys[active])
+        if self.is_hardened_environment() and shortest < 32:
+            raise ValueError(
+                "Every TMU_CAT_API_CREDENTIAL_HASH_KEYS secret must be at least 32 characters in a hardened "
+                "environment."
+            )
+
     def is_hardened_environment(self) -> bool:
         env_norm = self.environment.strip().lower()
         return env_norm in {"staging", "production"} or env_norm.startswith(
@@ -775,14 +847,23 @@ class Settings(BaseSettings):
                 "without per-credential and per-organisation rate limits is a denial-of-service surface that "
                 "would otherwise look protected. Enable both, or neither."
             )
-        if self.api_rate_limit_enabled and self.is_hardened_environment():
-            # Fail closed: enabling the platform in a hardened deployment without a dedicated bucket key would
-            # derive bucket keys from the session secret. That is acceptable, but silently so is not; we require
-            # the operator to have set the rate-limit key so bucket rotation is independent of session rotation.
-            if not self.login_rate_limit_hmac_secret:
+        if self.api_platform_enabled or self.api_rate_limit_enabled:
+            # Fail closed on key material. Both were previously derived from `session_secret`, which meant an
+            # operator rotating that secret to recover from an unrelated incident silently invalidated every API
+            # credential in the deployment. Credential validity is a durable integration contract, so the key that
+            # protects it must be its own, documented, rotatable generation — and startup refuses rather than
+            # quietly falling back.
+            self._validate_api_credential_hash_keys()
+        if self.api_rate_limit_enabled:
+            if not self.api_rate_limit_hmac_secret.strip():
                 raise ValueError(
-                    "TMU_CAT_API_RATE_LIMIT_ENABLED requires TMU_CAT_LOGIN_RATE_LIMIT_HMAC_SECRET in a hardened "
-                    "environment: API rate-limit bucket keys must not be derived from the session secret alone."
+                    "TMU_CAT_API_RATE_LIMIT_ENABLED requires TMU_CAT_API_RATE_LIMIT_HMAC_SECRET: API rate-limit "
+                    "bucket keys must come from their own dedicated key, not from the session secret. Rotating "
+                    "this key resets live counters (which is safe); rotating the session secret must not."
+                )
+            if self.is_hardened_environment() and len(self.api_rate_limit_hmac_secret.strip()) < 32:
+                raise ValueError(
+                    "TMU_CAT_API_RATE_LIMIT_HMAC_SECRET must be at least 32 characters in a hardened environment."
                 )
         if self.login_account_ip_elevated_max_attempts > self.login_account_ip_max_attempts:
             raise ValueError(

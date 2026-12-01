@@ -21,7 +21,9 @@ called out below rather than quietly absorbed.
 | Rate limiting | `app/api_platform/rate_limit.py` | Per-credential and per-organisation fixed windows in PostgreSQL |
 | Idempotency | `app/api_platform/idempotency.py` | Fingerprinted replay with stored outcomes and explicit expiry |
 | Webhooks | `app/api_platform/webhooks.py` | Signing, bounded exponential retry, append-only attempts, dead-letter |
-| Endpoint policy | `app/api_platform/endpoint_policy.py` | Outbound URL validation (the SSRF surface) |
+| Endpoint policy | `app/api_platform/endpoint_policy.py` | Outbound URL validation plus resolve-and-pin for the delivered address (the SSRF surface, §3.5) |
+| Events | `app/api_platform/events.py` | The single publishing path: deterministic identity, tenant-scoped fan-out, one typed wrapper per event (§3.12) |
+| Retention | `app/services/api_platform_cleanup.py`, `app/workers/api_platform_cleanup.py` | Bounded retention sweeps with an invocation path — CLI and operational-cycle step 3 (§6) |
 | Contract | `app/api_platform/openapi_contract.py` | validators for the generated OpenAPI document |
 | Admin API | `app/api/api_platform_admin_routes.py` | `/api/v1/api-platform/...` — session-authenticated, admin only |
 | Public API | `app/api/api_platform_routes.py` | `/api/v1/api/...` — credential-authenticated, scope-checked |
@@ -38,7 +40,7 @@ unless `TMU_CAT_API_RATE_LIMIT_ENABLED` is also on (§4).
 | # | Criterion | Proven by |
 | --- | --- | --- |
 | 1 | Tenant isolation, incl. PostgreSQL-level | `TestTenantIsolation` (SQLite, 3 tests), `TestTenantIsolationInPostgreSQL` (PG16, 2), `TestWebhookClaimingInPostgreSQL` |
-| 2 | Hash-only storage, one-time reveal, terminal revocation | `TestCredentialSecretHandling` (7), `TestSecretHygiene` (OpenAPI, 4) |
+| 2 | Hash-only storage, one-time reveal, terminal revocation | `TestCredentialSecretHandling` (7), `TestSecretHygiene` (OpenAPI, 4), `TestCredentialKeyRotation` (7) |
 | 3 | Closed scope vocabulary in app logic **and** PostgreSQL | `TestScopeVocabulary` (11), `TestScopeVocabularyInPostgreSQL` (PG16, 15) |
 | 4 | Idempotency: one side effect, original outcome on replay | `TestIdempotency` (8), `TestIdempotencyInPostgreSQL` (2) |
 | 5 | Bounded retry, append-only attempts, terminal dead-letter | `TestRetryAndAttempts` (11), `TestDeliveryWorker` (4) |
@@ -47,6 +49,11 @@ unless `TMU_CAT_API_RATE_LIMIT_ENABLED` is also on (§4).
 | 8 | Backward compatibility of `/api/v1` session behaviour | `TestBackwardCompatibility` (6), `TestBackwardCompatibilityOfTheDocument` (2) |
 | 9 | Additive migration, tested downgrade, no hardcoded head | `TestMigrationLadder` (PG16, 5) |
 | 10 | Audited mutations with no secret material | `test_raw_token_is_absent_from_the_audit_trail`, `test_reveal_is_the_only_response_that_carries_the_token` |
+
+Two criteria are additionally proved *end to end* rather than unit-by-unit: `tests/unit/test_phase25_publishers.py`
+(26) performs real HTTP operations (project creation, a glossary concept, a document upload) and asserts they
+produce delivery rows, then drives each operation through the publisher/signed-request loop; and the SSRF criterion
+is proved with a real TLS server in `test_phase25_webhook_tls_pin.py` besides the 33 policy tests.
 
 Counts are the test *functions* in each class at the time of writing; the authoritative tally is the pytest/vitest
 summary pasted in the pull request.
@@ -105,13 +112,37 @@ existing MFA keyring, with additional authenticated data binding the ciphertext 
 `(domain, organisation_id, endpoint_id, key_version)`. A ciphertext copied into another endpoint's row — or
 another tenant's — fails authentication rather than decrypting into a usable secret, and a test proves both.
 
-### 3.5 The endpoint URL policy does not resolve DNS, and says so
+### 3.5 The endpoint URL policy resolves DNS **and delivers to the address it checked**
 
-The validator refuses non-HTTPS, credentials in the URL, query strings, fragments, loopback/link-local/private/
-reserved address literals in every notation Python parses, single-label hosts, reserved suffixes, and ports other
-than 443/8443/9443. It does **not** resolve the hostname: resolution at write time does not constrain resolution
-at delivery time. The residual DNS-rebinding risk is mitigated by refusing redirects in the transport (a 30x
-could move the signed body to an origin nobody approved) and is documented here rather than represented as solved.
+The write-time validator refuses non-HTTPS, credentials in the URL, query strings, fragments,
+loopback/link-local/private/reserved address literals in every notation Python parses, single-label hosts,
+reserved suffixes, and ports other than 443/8443/9443.
+
+That alone is only half the guarantee: a hostname that resolves publicly when the endpoint is saved can resolve
+to `169.254.169.254` when a delivery runs — classic DNS rebinding — and a validator that checks the *name* while
+the socket resolves the name again has verified nothing about the connection it actually makes.
+
+So delivery is **resolve-and-pin** (`endpoint_policy.resolve_and_pin`):
+
+* The hostname is resolved once per attempt, and the attempt is refused unless **every** returned `A`/`AAAA`
+  address is public — membership, not "the first one". A host with one public and one private answer is a hostile
+  host, not a mostly-good one. An empty answer set is also a refusal.
+* The socket is then opened to the pinned address (the first, for connect), not to the name, so no second lookup
+  can redirect it. `Host` is set to the original hostname, and TLS sends `sni_hostname` from
+  `PinnedURL.sni_hostname()` — so certificate verification still names the endpoint the operator approved.
+* Resolver exceptions are converted into refusals, and a refusal is terminal for that attempt: its recorded
+  `last_error` names the policy, never the resolved address. Echoing the address back would turn the admin UI into
+  a port scanner for the operator's own network.
+* Redirects stay off, so a `30x` cannot move the signed body to an unapproved origin.
+
+The TLS half is proved with a real server and a real certificate: `tests/unit/test_phase25_webhook_tls_pin.py`
+stands up a TLS listener, delivers to a pinned pin and asserts the handshake succeeds, then repeats against a
+certificate for a different name and asserts it is refused. Removing the single `sni_hostname` line makes that
+test fail — the mechanism is measured, not asserted by inspection.
+
+The residual limit is honest and narrow: the pin protects the connection this worker makes, so it is only as good
+as the certificate. A host whose certificate legitimately covers a name it rebinds is out of scope for pinning and
+is handled by revoking the endpoint.
 
 ### 3.6 Attempt accounting has exactly one increment site
 
@@ -202,6 +233,87 @@ The general lesson matches §3.9: an assertion that names a *derived* value — 
 minified identifier — is a test that fails on the next unrelated correct change. Derive it, and assert the property
 you actually meant.
 
+## 3.11 A credential outlives the session secret, so its key material is separate and versioned
+
+The first implementation derived the credential hash from `TMU_CAT_SESSION_SECRET`. That is a real bug wearing
+config's clothing: rotating the session secret is a routine response to an unrelated incident, and it would have
+silently invalidated **every** API credential in the deployment — every integration would start returning the
+generic 401 of §5.1, with nothing in the logs saying why. A machine credential is a durable integration contract;
+the key beneath it needs its own lifecycle.
+
+Two dedicated settings carry the key material, both refused by config when the platform is enabled and either is
+missing:
+
+* `TMU_CAT_API_CREDENTIAL_HASH_KEYS` — a **versioned keyring**, `v1:<secret>[,v2:<secret>…]`.
+* `TMU_CAT_API_CREDENTIAL_HASH_ACTIVE_KEY_VERSION` — which generation hashes *new* credentials.
+* `TMU_CAT_API_RATE_LIMIT_HMAC_SECRET` — bucket keys only, never shared with the keyring.
+
+The hash is `HMAC-SHA256(keyring[version], "tmu-cat-api-credential-v1|" + version)` — the version is inside the
+message, so one secret cannot produce the same digest under two labels. Each `api_credentials` row stores the
+generation that hashed it (`hash_key_version`, added by `0039`), and **verification uses the row's own generation,
+not the active one**. That single choice is what makes rotation non-disruptive:
+
+| Operation | Effect on live credentials |
+| --- | --- |
+| Add `v2`, point `ACTIVE` at it | none — `v1` rows keep verifying against `v1` |
+| Re-issue or revoke a credential | it is hashed under the active generation from then on |
+| Remove `v1` while a `v1` row exists | those credentials stop authenticating (refused, never a silent fallback) |
+
+A row naming a generation that is absent from the keyring is refused rather than tried against every key: trying
+all of them would turn rotation into an expensive brute force on every request and would mask a misconfiguration
+as a wrong token. Seven tests cover the ladder — issue-under-v2, verify-after-rotation, missing-generation
+refusal, digest stability across restarts, and the config validation itself.
+
+The rate-limit key is deliberately *not* versioned: buckets are ephemeral, so rotating it just resets live
+counters. It is still separate from both other secrets, because sharing one value across three purposes means one
+leak compromises all three.
+
+## 3.12 The event publisher exists so "webhooks" is not a table with no writer
+
+`WebhookEndpoint`, `WebhookDelivery` and the delivery worker were all correct and all unreachable: nothing in the
+application ever produced a delivery row. A webhook system that no domain operation feeds is a schema, not a
+feature, and no amount of worker correctness would have shown it.
+
+`app/api_platform/events.py` is now the single publishing path, and real request paths call it:
+
+| Event | Identity key | Emitted from |
+| --- | --- | --- |
+| `document.created` | `(document_id, version_number)` | `document_service` upload |
+| `document.approved` | `(document_id)` | `document_service` approval |
+| `document.exported` | `(artifact_id)` | `document_service` export |
+| `project.created` | `(project_id)` | `main.create_project` |
+| `glossary.updated` | `(concept_id)` | `main.add_termbase_concept` |
+| `quality.evaluation_completed` | `(evaluation_id)` | `quality_service` |
+| `delivery.published` | `(package_id, delivered-transition count)` | `delivery_service` |
+| `workflow.transition_completed` | `(instance_id, from_stage, to_stage)` | `workflow_service.transition_instance` |
+
+Three properties of that table are load-bearing:
+
+* **The identity is derived from the business fact, not generated.** `event_identity(event_type, *parts)` is a
+  deterministic uuid5 over the event type and its natural key. Replaying the same committed fact therefore
+  produces the *same* `event_id`, and the `(endpoint_id, event_id)` unique index absorbs the duplicate inside a
+  savepoint. Visibility is not a retry: only the underlying fact being created again can cause a second delivery.
+* **Selection is structural.** Tenant and state are filtered in SQL (`organisation_id`, `status='active'`), and
+  the `event_types` match is whole-token, so `document.created` never matches a subscription to
+  `document.exported`. An event type outside `PUBLISHED_EVENT_TYPES` raises rather than silently fanning out to
+  nobody.
+* **Fan-out is skipped when nobody listens.** With no subscribed endpoint it is a no-op returning `fanout=0`, so a
+  deployment that has configured no webhooks pays nothing for the call site — which is why adding these calls to
+  `document_service` did not change the timing or the failure behaviour of any existing operation.
+
+`workflow.transition_completed` is emitted **only when a next stage exists**. A transition that completes an
+instance has no successor stage to name, and publishing it from the terminal branch meant the payload builder
+dereferenced `None` — five Phase 17 tests caught it immediately. The event says "a transition moved the instance
+*to* a stage", so an event with no destination is not a smaller version of this event; it is a different one.
+
+Payload: `{schema_version, event_id, event_type, organisation_id, occurred_at, data}`, sorted keys, refused above
+32 KiB. Publishing happens **before** the handler's commit, because this application has no auto-commit and a
+publish after the commit point would be unreachable on the error path.
+
+`publish_event` opens a savepoint whose release is independent of the enclosing transaction, so a test cannot
+"prove" a phantom event was avoided by publishing and then rolling back — it will still see the row. The tests
+drive a real refused request instead, which is what actually keeps the row from being created.
+
 ## 4. Configuration
 
 | Variable | Default | Meaning |
@@ -219,7 +331,9 @@ you actually meant.
 | `TMU_CAT_WEBHOOK_RETRY_BASE_SECONDS` | `30` | First backoff step |
 | `TMU_CAT_WEBHOOK_RETRY_MAX_SECONDS` | `3600` | Backoff cap |
 | `TMU_CAT_WEBHOOK_DELIVERY_RETENTION_DAYS` | `30` | Terminal deliveries kept before the sweep |
-| `TMU_CAT_LOGIN_RATE_LIMIT_HMAC_SECRET` | *(none)* | **Required** when the platform is on in a hardened environment |
+| `TMU_CAT_API_CREDENTIAL_HASH_KEYS` | *(none)* | **Required** when the platform is on — versioned keyring `v1:<secret>[,v2:<secret>]` |
+| `TMU_CAT_API_CREDENTIAL_HASH_ACTIVE_KEY_VERSION` | `v1` | Generation used to hash **new** credentials |
+| `TMU_CAT_API_RATE_LIMIT_HMAC_SECRET` | *(none)* | **Required** when the platform is on — bucket keys only |
 
 **Fail closed.** `Settings` refuses to start on any of these, rather than running a state that looks protected and
 is not:
@@ -230,7 +344,12 @@ is not:
   limit);
 * a retention shorter than the window (a bucket would expire before its window closed, resetting a client
   mid-window);
-* the platform enabled in a hardened environment without a dedicated rate-limit bucket key.
+* the platform enabled without a credential keyring or without a dedicated rate-limit bucket key;
+* a keyring missing its active generation, or an active version that names no secret;
+* a keyring secret shorter than 32 characters in a hardened environment.
+
+Neither the credential keyring nor the rate-limit key falls back to `TMU_CAT_SESSION_SECRET`. Config fails to start
+instead, because a credential key silently derived from the session secret is the bug §3.11 fixes.
 
 ---
 
@@ -285,6 +404,26 @@ X-Vertias-Delivery-Semantics: at-least-once; ordering not guaranteed
   claimed again, visible to administrators with its last error and full attempt history. There is no silent
   infinite retry. `dead_letter` requires a non-empty `last_error`, enforced by a CHECK constraint.
 * **Redirects are not followed**, so a `30x` cannot move the signed body to an unapproved origin.
+* **The delivered address is the checked address** (§3.5): the hostname is resolved per attempt, every answer must
+  be public, and the socket is pinned to it while TLS still verifies the approved hostname.
+
+#### The eight event types
+
+| Event | `data` identity | Subscribed when the endpoint lists |
+| --- | --- | --- |
+| `document.created` | `document_id`, `version_number` | `document.created` |
+| `document.approved` | `document_id` | `document.approved` |
+| `document.exported` | `artifact_id` | `document.exported` |
+| `project.created` | `project_id` | `project.created` |
+| `glossary.updated` | `concept_id` | `glossary.updated` |
+| `quality.evaluation_completed` | `evaluation_id` | `quality.evaluation_completed` |
+| `delivery.published` | `package_id`, delivered-transition count | `delivery.published` |
+| `workflow.transition_completed` | `instance_id`, `from_stage`, `to_stage` | `workflow.transition_completed` |
+
+`PUBLISHED_EVENT_TYPES` is asserted equal to the admin `WEBHOOK_EVENT_TYPES` vocabulary *and* to the eight
+`EVENT_*` constants, with exactly one typed wrapper per constant — so a ninth constant cannot be added without a
+publisher, and a publisher cannot be added for a type an endpoint cannot subscribe to. `workflow.
+transition_completed` is emitted only when the transition has a destination stage (§3.12).
 
 ### 5.5 Error contract
 
@@ -317,6 +456,13 @@ the name, so a client's string comparison is stable; codes are added, never repu
   (`SELECT … FOR UPDATE SKIP LOCKED` on PostgreSQL) and commits **one transaction per delivery**, so a poisoned
   row cannot stall the batch. Like the platform's other workers it is *not* started by the application lifespan and
   no scheduler was added: running it is an operator decision.
+* **Retention worker.** `python -m app.workers.api_platform_cleanup --once` applies all three retention policies
+  in one bounded pass (bucket rows, expired idempotency records, terminal deliveries past retention), and is step 3
+  of `app.workers.operational_cycle.run_once` when the platform is enabled. `run_once(session_factory, settings,
+  batch_size≤5000, max_batches≤100)` reports `more_work_remaining` rather than looping forever, a failure in one
+  table does not stop the others (the run is reported `status="failed"` with the per-table detail), and a
+  **pending or retrying delivery is never collected** — retention only touches terminal rows, so a sweep can never
+  delete work the delivery worker still owes. Without this invocation the retention settings alone collect nothing.
 * **Downgrade.** `0039` refuses to drop while any **active** API credential or any **non-terminal** webhook
   delivery exists. Both are live state, not configuration. An inert endpoint does not block a rollback — refusing
   to let an operator remove unused configuration would make the rollback useless.
@@ -325,7 +471,9 @@ the name, so a client's string comparison is stable; codes are added, never repu
 
 ## 7. What this phase does **not** do
 
-* No external integration is activated; no real endpoint is contacted by any test or by a default configuration.
+* No external integration is activated; no third-party endpoint is contacted by any test or by a default
+  configuration. Tests that need a wire either use a recording transport or a TLS server the test itself starts on
+  loopback, so no test depends on the network being reachable.
 * No Redis, no broker, no paid service, no new infrastructure.
 * No change to DNS, Cloudflare, Render, Neon, R2 or Vercel, and no staging or production migration was applied.
 * No SMTP or scheduler activation.
@@ -343,12 +491,12 @@ the name, so a client's string comparison is stable; codes are added, never repu
 
 | Suite | Command | Result |
 | --- | --- | --- |
-| Phase 25 unit | `pytest tests/unit/test_phase25_*.py` | 137 passed (63 API platform + 59 webhooks + 15 OpenAPI) |
-| Phase 25 PostgreSQL 16 | `pytest tests/postgres/test_postgresql16_api_platform.py` | 30 passed |
-| PostgreSQL 16, whole chain | `pytest tests/postgres` | 123 passed |
-| `verify_pg16_migrations.py` on that JUnit report | `python3 scripts/verify_pg16_migrations.py` | 123 tests, 0 failed, 0 skipped, required evidence present |
+| Phase 25 unit | `pytest tests/unit/test_phase25_*.py` | 207 passed (72 API platform + 59 webhooks + 15 OpenAPI + 33 SSRF + 2 TLS pinning + 26 publishers) |
+| Phase 25 PostgreSQL 16 | `pytest tests/postgres/test_postgresql16_api_platform.py` | 33 passed |
+| PostgreSQL 16, whole chain | `pytest tests/postgres` | 126 passed |
+| `verify_pg16_migrations.py` on that JUnit report | `python3 scripts/verify_pg16_migrations.py` | 126 tests, 0 failed, 0 skipped, required evidence present |
 | Migration ladder | `bash scripts/verify_migrations.sh` | forward → rollback → re-upgrade, head `0039_api_platform` |
-| Backend regression | `pytest tests/unit tests/integration` | 2449 passed, 1 skipped |
+| Backend regression | `pytest tests/unit tests/integration` | 2528 passed, 2 skipped |
 | Frontend | `npx vitest run` | 263 passed, 3 skipped (26 files passed, 1 skipped) |
 | Phase 24 Chromium (CI) | `pytest tests/browser` | 26 passed, 0 failed, 0 skipped |
 | Bundle-mutation unit tests | `pytest tests/unit/test_phase24_bundle_mutation.py` | 10 passed |

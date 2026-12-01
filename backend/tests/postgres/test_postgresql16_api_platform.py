@@ -36,7 +36,7 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config as AlembicConfig
-from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy import create_engine, func, inspect, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -80,6 +80,13 @@ PHASE25_TABLES = {
 }
 MFA_KEY_HEX = "3a5c7e9012b4d6f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70"
 SESSION_SECRET = "556677889900aabbccddeeff00112233445566778899aabbccddeeff00112233"
+
+#: Dedicated, purpose-specific key material, distinct from ``SESSION_SECRET`` on purpose: the whole finding was that
+#: credential hashes and bucket keys were derived from the session secret, so rotating it invalidated every API
+#: credential. Two generations with ``v2`` active reproduce the real rotation shape.
+PG_HASH_KEY_V1 = "pg16-credential-hash-generation-one-32ch"
+PG_HASH_KEY_V2 = "pg16-credential-hash-generation-two-32ch"
+PG_RATE_LIMIT_KEY = "pg16-rate-limit-bucket-key-32-characters"
 
 
 # ── Connection & migration plumbing (same shape as the other PG16 suites) ────
@@ -143,6 +150,11 @@ def _settings(pg_url: str, **overrides) -> Settings:
         mfa_encryption_keys=f"v1:{MFA_KEY_HEX}",
         mfa_encryption_active_key_version="v1",
         login_rate_limit_hmac_secret="rl-" + SESSION_SECRET,
+        # Dedicated key material, independent of the session secret (see `Settings`): credential hashing uses a
+        # versioned keyring so rotation does not invalidate live credentials, and bucket keys use their own secret.
+        api_credential_hash_keys=f"v1:{PG_HASH_KEY_V1},v2:{PG_HASH_KEY_V2}",
+        api_credential_hash_active_key_version="v2",
+        api_rate_limit_hmac_secret=PG_RATE_LIMIT_KEY,
         api_platform_enabled=True,
         api_rate_limit_enabled=True,
         api_rate_limit_per_credential=10,
@@ -188,12 +200,13 @@ def _credential(
     label: str = "pg16",
     expires_at=None,
 ) -> tuple[ApiCredential, str]:
-    raw, token_hash, prefix = generate_api_token(settings)
+    raw, token_hash, prefix, hash_key_version = generate_api_token(settings)
     row = ApiCredential(
         organisation_id=organisation_id,
         label=label,
         token_hash=token_hash,
         token_prefix=prefix,
+        hash_key_version=hash_key_version,
         scopes=scopes,
         status="active",
         expires_at=expires_at,
@@ -204,7 +217,14 @@ def _credential(
     return row, raw
 
 
-def _endpoint(session: Session, settings: Settings, *, organisation_id: str = ORG_ID, url: str = "https://pg16.example.org/hooks/a") -> WebhookEndpoint:
+def _endpoint(
+    session: Session,
+    settings: Settings,
+    *,
+    organisation_id: str = ORG_ID,
+    url: str = "https://pg16.example.org/hooks/a",
+    event_types: str = "document.approved",
+) -> WebhookEndpoint:
     secret, prefix = generate_webhook_secret()
     endpoint_id = str(uuid.uuid4())
     ciphertext, nonce, version = encrypt_webhook_secret(
@@ -214,7 +234,7 @@ def _endpoint(session: Session, settings: Settings, *, organisation_id: str = OR
         id=endpoint_id,
         organisation_id=organisation_id,
         url=url,
-        event_types="document.approved",
+        event_types=event_types,
         secret_ciphertext=ciphertext,
         secret_nonce=nonce,
         secret_key_version=version,
@@ -427,7 +447,7 @@ class TestScopeVocabularyInPostgreSQL:
     def test_pg16_the_scope_vocabulary_is_closed_in_the_database(self, migrated_url, scopes: str) -> None:
         url, settings = migrated_url
         engine = create_engine(url, future=True)
-        _raw, token_hash, prefix = generate_api_token(settings)
+        _raw, token_hash, prefix, hash_key_version = generate_api_token(settings)
         with pytest.raises(IntegrityError), Session(engine) as session:
             session.add(
                 ApiCredential(
@@ -435,6 +455,7 @@ class TestScopeVocabularyInPostgreSQL:
                     label="invalid",
                     token_hash=token_hash,
                     token_prefix=prefix,
+                    hash_key_version=hash_key_version,
                     scopes=scopes,
                     status="active",
                     created_at=utcnow(),
@@ -790,3 +811,169 @@ class TestIdempotencyInPostgreSQL:
                 is None
             )
         engine.dispose()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Remediation — event publishing, key rotation and concurrency on a real server
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+class TestEventPublishingInPostgreSQL:
+    """Only a real server can prove the fan-out constraint does what the publisher relies on."""
+
+    def test_pg16_concurrent_publishes_of_one_event_create_one_delivery_per_endpoint(
+        self, migrated_url
+    ) -> None:
+        """Two runners publishing the same business fact must not fan out twice.
+
+        The publisher deduplicates on ``(endpoint_id, event_id)``. On SQLite the savepoint absorbs the duplicate
+        serially; on PostgreSQL two *genuinely concurrent* transactions both try the insert, one blocks on the
+        unique index and then fails with a constraint violation that the publisher must absorb rather than
+        propagate. That is the behaviour this proves.
+        """
+        from sqlalchemy import func
+
+        from app.api_platform.events import EVENT_PROJECT_CREATED, publish_event
+        from app.db.models import WebhookDelivery
+
+        url, _migrated = migrated_url
+        engine = create_engine(url, future=True)
+        try:
+            with Session(engine) as session:
+                _seed_orgs(session)
+                endpoint = _endpoint(
+                    session,
+                    _settings(url),
+                    event_types=EVENT_PROJECT_CREATED,
+                )
+                endpoint_id = endpoint.id
+                session.commit()
+
+            barrier = threading.Barrier(2, timeout=30)
+            errors: list[BaseException] = []
+
+            def _publish() -> None:
+                try:
+                    with Session(engine) as session:
+                        # Separate transactions, forced to contend at the same moment.
+                        barrier.wait()
+                        publish_event(
+                            session,
+                            organisation_id=ORG_ID,
+                            event_type=EVENT_PROJECT_CREATED,
+                            data={"project_id": "concurrent"},
+                            identity=("concurrent",),
+                        )
+                        session.commit()
+                except BaseException as exc:  # noqa: BLE001 - recorded and asserted below
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_publish) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=60)
+
+            assert errors == [], [str(error) for error in errors]
+            with Session(engine) as session:
+                count = session.scalar(
+                    select(func.count())
+                    .select_from(WebhookDelivery)
+                    .where(WebhookDelivery.endpoint_id == endpoint_id)
+                )
+            assert count == 1, f"the unique constraint must hold under concurrency, saw {count}"
+        finally:
+            engine.dispose()
+
+    def test_pg16_publishing_is_tenant_scoped_in_sql(self, migrated_url) -> None:
+        """A subscribed endpoint in another tenant must never be selected."""
+        from app.api_platform.events import EVENT_PROJECT_CREATED, publish_event
+        from app.db.models import WebhookDelivery
+
+        url, _migrated = migrated_url
+        engine = create_engine(url, future=True)
+        try:
+            # A tenant created by *this* test, so a leftover endpoint in the shared fixture database cannot make
+            # the assertion pass for the wrong reason. The other tenant holds the only subscription.
+            with Session(engine) as session:
+                subject_org = Organisation(name="PG16 Scoped Subject", slug="pg16-scoped-subject")
+                session.add(subject_org)
+                session.flush()
+                subject_org_id = subject_org.id
+                _endpoint(
+                    session,
+                    _settings(url),
+                    organisation_id=OTHER_ORG_ID,
+                    url="https://pg16.example.org/hooks/other",
+                    event_types=EVENT_PROJECT_CREATED,
+                )
+                session.commit()
+
+            with Session(engine) as session:
+                published = publish_event(
+                    session,
+                    organisation_id=subject_org_id,
+                    event_type=EVENT_PROJECT_CREATED,
+                    data={"project_id": "scoped"},
+                    identity=("scoped",),
+                )
+                session.commit()
+            # The subscription belongs to another tenant: nothing is queued for this one.
+            assert published.fanout == 0
+            with Session(engine) as session:
+                assert (
+                    session.scalar(
+                        select(func.count())
+                        .select_from(WebhookDelivery)
+                        .where(WebhookDelivery.organisation_id == subject_org_id)
+                    )
+                    == 0
+                )
+        finally:
+            engine.dispose()
+
+    def test_pg16_the_key_generation_is_stored_and_survives_a_rotation(
+        self, migrated_url
+    ) -> None:
+        """``api_credentials.hash_key_version`` is what makes a rotation non-disruptive.
+
+        Server-side because the column is added by the migration: a model/migration mismatch would only show up
+        here, and only after a real upgrade.
+        """
+        from app.api_platform.secrets import verify_api_token
+        from app.db.models import ApiCredential
+
+        url, settings = migrated_url
+        engine = create_engine(url, future=True)
+        try:
+            with Session(engine) as session:
+                _seed_orgs(session)
+                row, raw = _credential(session, settings, scopes="projects:read")
+                session.commit()
+                credential_id = row.id
+
+            with Session(engine) as session:
+                stored = session.get(ApiCredential, credential_id)
+                # Written under the active generation...
+                assert stored.hash_key_version == "v2"
+                # ...and verifiable with it.
+                assert verify_api_token(
+                    settings, raw, stored.token_hash, key_version=stored.hash_key_version
+                )
+
+            # Now the same deployment with a *new* active generation added: the existing row still verifies,
+            # because verification uses the row's own generation rather than the active one.
+            rotated = _settings(
+                url,
+                api_credential_hash_keys=(
+                    f"v1:{PG_HASH_KEY_V1},v2:{PG_HASH_KEY_V2},v3:another-32-character-secret-material"
+                ),
+                api_credential_hash_active_key_version="v3",
+            )
+            with Session(engine) as session:
+                stored = session.get(ApiCredential, credential_id)
+                assert verify_api_token(
+                    rotated, raw, stored.token_hash, key_version=stored.hash_key_version
+                )
+        finally:
+            engine.dispose()

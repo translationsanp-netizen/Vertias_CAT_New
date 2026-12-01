@@ -163,6 +163,12 @@ def upgrade() -> None:
         sa.Column("token_hash", sa.String(64), nullable=False, unique=True),
         #: `tmucat_ak_` plus an 8-character fragment: enough to tell two credentials apart, not enough to use.
         sa.Column("token_prefix", sa.String(32), nullable=False, server_default=""),
+        #: The generation of `TMU_CAT_API_CREDENTIAL_HASH_KEYS` that produced `token_hash`. Stored so that
+        #: rotating the keyring adds a generation instead of invalidating every live credential: the request path
+        #: verifies against the row's own generation. Server-defaulted for the additive path.
+        sa.Column(
+            "hash_key_version", sa.String(32), nullable=False, server_default="v1"
+        ),
         #: Space-joined closed-vocabulary scopes. At least one is required (see `ck_api_credential_scopes`):
         #: a credential that can do nothing is a configuration mistake, not a valid state.
         sa.Column("scopes", sa.String(512), nullable=False),

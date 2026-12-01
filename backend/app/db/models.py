@@ -4723,6 +4723,13 @@ class ApiCredential(Base):
     token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
     #: ``tmucat_ak_`` + an 8-character display fragment.
     token_prefix: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    #: The generation of ``TMU_CAT_API_CREDENTIAL_HASH_KEYS`` that produced ``token_hash``.
+    #:
+    #: Stored with the hash, not assumed at verification time. That single column is what makes key rotation
+    #: non-disruptive: adding a generation and pointing the active version at it leaves every existing credential
+    #: verifying against the generation that hashed it, so an operator rotating credential key material does not
+    #: lock out every integrator on the estate. Without it, rotation could only mean invalidation.
+    hash_key_version: Mapped[str] = mapped_column(String(32), nullable=False, default="v1")
     #: Space-joined closed-vocabulary scopes. A separate row per scope would be more relational, but a credential
     #: is always read as a whole and never queried by scope, so this stays one column and one CHECK.
     scopes: Mapped[str] = mapped_column(String(512), nullable=False, default="")

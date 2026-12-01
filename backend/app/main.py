@@ -22,6 +22,7 @@ from starlette.background import BackgroundTask
 from app import site_scope
 from app.api.enterprise_routes import build_enterprise_router, parse_iso_datetime
 from app.api.api_platform_admin_routes import build_api_platform_admin_router
+from app.api_platform.events import publish_glossary_updated, publish_project_created
 from app.api.api_platform_routes import build_api_platform_router
 from app.api.identity_admin_routes import build_identity_admin_router
 from app.api.identity_sso_routes import build_identity_sso_router
@@ -647,6 +648,16 @@ def create_app(
             entity_type="project",
             entity_id=proj.id,
             summary=f"Created project '{proj.name}' ({src_loc} -> {tgt_loc}).",
+        )
+        # Phase 25 — a webhook event is queued in the same transaction as the project (§`app.api_platform.events`).
+        publish_project_created(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=proj.id,
+            name=proj.name,
+            source_locale=src_loc,
+            target_locale=tgt_loc,
+            created_by_id=actor.user_id,
         )
         session.commit()
         return get_project_detail(proj.id, session=session, actor=actor)
@@ -1622,6 +1633,14 @@ def create_app(
             entity_type="term_concept",
             entity_id=concept.id,
             summary=f"Added terminology concept to '{tb.name}'.",
+        )
+        # Phase 25 — `glossary.updated`, same transaction as the concept (see `app.api_platform.events`).
+        publish_glossary_updated(
+            session,
+            organisation_id=actor.organisation_id,
+            termbase_id=tb.id,
+            concept_id=concept.id,
+            termbase_name=tb.name,
         )
         session.commit()
         return {"concept_id": concept.id, "items": list_termbase_concepts(session, tb.id)}

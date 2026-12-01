@@ -43,6 +43,7 @@ from typing import Any, Protocol
 from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
+from app.api_platform.endpoint_policy import PinnedURL, WebhookAddressRefused, resolve_and_pin
 from app.api_platform.secrets import decrypt_webhook_secret
 from app.config import Settings
 from app.db.models import (
@@ -119,21 +120,55 @@ class WebhookTransport(Protocol):
     socket, and so a deployment can substitute a transport that egresses through a proxy.
     """
 
-    def post(self, url: str, *, body: bytes, headers: dict[str, str], timeout: float) -> tuple[int, str]:
-        """Return ``(status_code, response_text)``; raise on a transport-level failure."""
+    def post(
+        self, url: Any, *, body: bytes, headers: dict[str, str], timeout: float
+    ) -> tuple[int, str]:
+        """``url`` is a :class:`PinnedURL` (an address literal plus the registered name), not a hostname.
+
+        Typed loosely because the seam must also accept a plain string in tests and in a substitute transport;
+        an implementation that receives a string is expected to call
+        :func:`~app.api_platform.endpoint_policy.resolve_and_pin` itself. Return ``(status_code, response_text)``;
+        raise on a transport-level failure.
+        """
         ...
 
 
 @dataclass
 class HttpWebhookTransport:
-    """Default transport. Redirects are *not* followed: a 30x to another host would move the signed body to an
-    origin the administrator never approved."""
+    """The real transport. Two properties, both load-bearing against SSRF:
 
-    def post(self, url: str, *, body: bytes, headers: dict[str, str], timeout: float) -> tuple[int, str]:
+    * **Redirects are not followed.** A 30x to another host would move the signed body to an origin the
+      administrator never approved — and, because the redirect target is chosen by the responder, it would bypass
+      the per-attempt address check entirely.
+    * **It connects to a pinned address.** It receives a
+      :class:`~app.api_platform.endpoint_policy.PinnedURL`, whose ``connect_host`` was validated immediately
+      before the call, and connects there directly. The registered hostname is *not* resolved again inside the
+      HTTP client.
+
+    The original name is preserved for TLS SNI, certificate verification and the ``Host`` header, so the receiver
+    sees an ordinary request for its own domain while the socket can only reach the address we checked. ``httpcore``
+    reads ``request.extensions["sni_hostname"]`` and passes it to ``start_tls`` as ``server_hostname``, which is
+    both what is presented in SNI and what the certificate is verified against; without that override it would
+    default to the URL host — now a literal — and every request to a name-based receiver would fail verification.
+
+    That is the difference between "the policy once validated this hostname" and "this socket reaches the address
+    that was validated".
+    """
+
+    def post(self, url: Any, *, body: bytes, headers: dict[str, str], timeout: float) -> tuple[int, str]:
         import httpx
 
-        with httpx.Client(follow_redirects=False, timeout=timeout) as client:
-            response = client.post(url, content=body, headers=headers)
+        pinned = url if isinstance(url, PinnedURL) else resolve_and_pin(str(url))
+        request_headers = dict(headers)
+        # The connection URL carries the literal; the ``Host`` header must still be the registered name.
+        request_headers["Host"] = pinned.host_header()
+        with httpx.Client(follow_redirects=False, timeout=timeout, verify=True) as client:
+            request = client.build_request(
+                "POST", pinned.request_url(), content=body, headers=request_headers
+            )
+            # Verify and present the registered hostname, not the address we dialled.
+            request.extensions["sni_hostname"] = pinned.sni_hostname()
+            response = client.send(request)
             # Bounded: a receiver returning a megabyte of HTML must not bloat the delivery row.
             return response.status_code, response.text[:500]
 
@@ -308,12 +343,24 @@ def deliver_one(
         body=body,
     )
 
+    # Re-validate and pin the destination on *every* attempt. This is the SSRF control that matters: the URL was
+    # checked when the subscription was created, but a hostname that was public then can resolve privately now
+    # (DNS rebinding) and no write-time check can see that. Doing it here — in the delivery path, once per attempt
+    # — is what makes the guarantee hold for retries too.
+    try:
+        pinned = resolve_and_pin(endpoint.url)
+    except WebhookAddressRefused as exc:
+        # Terminal, not retryable: the operator registered a destination that does not currently resolve to a
+        # public address. Retrying would keep resolving the same name and could connect to an internal service the
+        # moment the attacker flips the record. An administrator has to fix the endpoint.
+        return _fail("terminal_failure", status=None, error=f"address_refused:{exc}", retry=False)
+
     try:
         # The response body is deliberately discarded: persisting any part of a receiver's response would put
         # arbitrary remote content in our database, and the status code plus the exception class are what an
         # administrator can act on.
         status_code, _text = transport.post(
-            endpoint.url,
+            pinned,
             body=body,
             headers=headers,
             timeout=float(settings.webhook_delivery_timeout_seconds),

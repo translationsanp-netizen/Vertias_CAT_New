@@ -51,6 +51,7 @@ from app.services.mfa_service import MfaSecretIntegrityError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
 from phase25_support import (
+    FIXTURE_PUBLIC_ADDRESS,
     Phase25Env,
     RecordingTransport,
     create_endpoint,
@@ -171,7 +172,12 @@ class TestDeliveredSignatureOverTheWire:
         )
         assert call["headers"][EVENT_ID_HEADER] == "evt-wire-1"
         # Redirects must not be followed: the transport is asked for the configured URL and nothing else.
-        assert call["url"] == "https://receiver.example.org/hooks/vertias"
+        # The transport is given a *pinned* destination, not a hostname: the registered name is preserved for
+        # SNI/Host, and the connection is bound to the address that was validated for this attempt.
+        assert call["url"].url == "https://receiver.example.org/hooks/vertias"
+        assert call["url"].hostname == "receiver.example.org"
+        assert call["url"].sni_hostname() == "receiver.example.org"
+        assert call["url"].connect_host == FIXTURE_PUBLIC_ADDRESS
 
 
 # ══════════════════════════════════════════════════════════════════════════════

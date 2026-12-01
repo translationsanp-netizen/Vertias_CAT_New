@@ -135,6 +135,13 @@ DEFAULT_REQUIRED = (
     "test_pg16_concurrent_webhook_claims_are_disjoint",
     "test_pg16_api_tenancy_is_structural_in_sql",
     "test_pg16_the_idempotency_key_is_unique_per_credential",
+    # Phase 25 remediation: the event publisher is only correct if a real server enforces the fan-out constraint.
+    # Two concurrent transactions publishing one business fact must produce one delivery (the duplicate is absorbed
+    # through a savepoint), tenancy must be structural in the query, and the credential key *generation* must be a
+    # real column that keeps a live credential verifiable across a rotation.
+    "test_pg16_concurrent_publishes_of_one_event_create_one_delivery_per_endpoint",
+    "test_pg16_publishing_is_tenant_scoped_in_sql",
+    "test_pg16_the_key_generation_is_stored_and_survives_a_rotation",
 )
 
 
