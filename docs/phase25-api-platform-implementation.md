@@ -173,6 +173,35 @@ migration and its two fail-closed downgrade guards, the closed scope CHECK, conc
 disjoint concurrent webhook claims), so Phase 25's PostgreSQL coverage is a named CI result rather than something
 buried in an aggregate run.
 
+## 3.10 The Phase 24 browser suite was coupled to a minified name
+
+Adding `frontend/src/components/ApiPlatformView.tsx` failed the Phase 24 Chromium job, and the failure reproduced on
+a re-run — so it was a real consequence of this phase, not a flake.
+
+**Cause.** `tests/browser/test_phase24_real_product_browser.py` proves finding 6(a) by rewriting the *built* bundle:
+it replaces the compiled `include` credential mode with `same-origin` and asserts the sign-in journey breaks. It
+tried the unminified form first, then fell back to a hardcoded **`hp="include"`** — a name esbuild had assigned. One
+more module in the chunk shifted esbuild's scope analysis, the constant became `pp`, the mutation matched nothing,
+and a correct frontend change failed the suite looking like an SSO regression.
+
+The failure was safe (the guard asserted the mutation changed something, so the job failed rather than passing
+vacuously), but the test depended on a build detail it cannot know.
+
+**Fix, and a wrong first fix.** The identifier is derived from the artefact. Accepting any `<id>="include"` binding
+was too broad: React ships `a.crossOrigin==="use-credentials"?r.credentials="include"`, so a blanket match rewrote
+the bundled framework and contradicted the test's own claim that the only edit is one string. A candidate binding is
+now rewritten only when the same chunk also passes it as `credentials: <id>` — exactly what `SSO_CREDENTIALS`
+compiles to, and something a member assignment can never satisfy. Against the real built chunk: one binding
+rewritten, React's untouched.
+
+`tests/unit/test_phase24_bundle_mutation.py` pins both directions, the "no match on an unknown bundle" case, and
+(when `frontend/dist` exists) that the real chunk is mutated exactly once. It is a unit test because the browser job
+asserts that exactly 26 tests execute; adding a 27th there would fail its own assertion.
+
+The general lesson matches §3.9: an assertion that names a *derived* value — a head revision, a table count, a
+minified identifier — is a test that fails on the next unrelated correct change. Derive it, and assert the property
+you actually meant.
+
 ## 4. Configuration
 
 | Variable | Default | Meaning |
@@ -321,6 +350,8 @@ the name, so a client's string comparison is stable; codes are added, never repu
 | Migration ladder | `bash scripts/verify_migrations.sh` | forward → rollback → re-upgrade, head `0039_api_platform` |
 | Backend regression | `pytest tests/unit tests/integration` | 2449 passed, 1 skipped |
 | Frontend | `npx vitest run` | 263 passed, 3 skipped (26 files passed, 1 skipped) |
+| Phase 24 Chromium (CI) | `pytest tests/browser` | 26 passed, 0 failed, 0 skipped |
+| Bundle-mutation unit tests | `pytest tests/unit/test_phase24_bundle_mutation.py` | 10 passed |
 | Typecheck | `npm run typecheck` | clean |
 | Lint (not a project gate) | `ruff check` on the new modules | 31 remaining, all `B008` (`Depends()` in defaults) |
 
