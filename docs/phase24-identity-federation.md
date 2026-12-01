@@ -603,15 +603,15 @@ CI used to report **26 skipped** for the browser suite: `ubuntu-latest` provisio
 central security claims were verified only on a developer machine. That gap is now closed by
 `.github/workflows/phase24-browser-verify.yml`:
 
-**The authoritative evidence is the final head.** `46602023096` ran on
-`25f0a5aa09bdd9a75d4cb3823e04d280f3505b5e`, which is the head every other check in §5.0 was verified against. The
-earlier runs named below are recorded only so the sequence is auditable — they are **not** final-head evidence and
-must not be cited as such.
+**The authoritative evidence is the final head.** `46615969646` ran on
+`b1b5407cd2d13060632ca6381f6cb930a63990d0`, which is the head every other check in §5.0 was verified against, with
+the driver pinned exactly as described below. The earlier runs named below are recorded only so the sequence is
+auditable — they are **not** final-head evidence and must not be cited as such.
 
 | Item | Value |
 | --- | --- |
-| **Final head** | **`25f0a5aa09bdd9a75d4cb3823e04d280f3505b5e`** |
-| **Final run** | **`46602023096`** — `Phase 24 Real-Browser Verification` |
+| **Final head** | **`b1b5407cd2d13060632ca6381f6cb930a63990d0`** |
+| **Final run** | **`46615969646`** — `Phase 24 Real-Browser Verification` |
 | **Final result** | **passed=26, skipped=0, failed=0** |
 | Job | `Phase 24 Real Chromium — SSO, cookies, same-site & real product` |
 | Test command | `./.venv/bin/python -m pytest tests/browser -v -o addopts="" -p no:cacheprovider -rs` |
@@ -632,7 +632,8 @@ installed version equals it exactly.
 | --- | --- | --- |
 | `8ddf774` | `46599515762` | **Failed** — "No usable Chromium found after installation": the distribution `chromium` package is a snap shim that cannot start on a runner. The guard reported this instead of letting 26 tests skip. |
 | `584e0db` | `46600074977` | First suite to execute and pass 26/26, using Playwright's Chromium. Counts were log-only. |
-| `8a015ee` | `46600754321` | Added the API-readable notice. Superseded by `25f0a5a` when the documentation was updated. |
+| `8a015ee` | `46600754321` | Added the API-readable notice. Superseded by `25f0a5a` (docs), then by `b1b5407`. |
+| `25f0a5a` | `46602023096` | 26/26 with a `playwright-core@1.65` **range**. Superseded by `b1b5407`, which pins `1.65.1` exactly. |
 
 Two guards make the final result evidence rather than a claim:
 
