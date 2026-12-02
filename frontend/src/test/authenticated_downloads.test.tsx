@@ -713,15 +713,13 @@ describe("DEF-010 Authenticated Browser Downloads & Vercel SPA Config", () => {
     // The authenticated application's own build stays available and unaware of the public site.
     expect(frontendPackageJson.scripts["build:app"]).toBe("tsc -b && vite build");
 
-    // Phase 26 adds a rule for the root so the prerendered homepage (`/home.html`) can be served at `/` without
-    // putting marketing markup inside `dist/index.html`, which every authenticated deep link falls back to. The
-    // application's own fallback is still there and still points at the app shell; this test pins both halves.
-    expect(frontendVercelConfig.rewrites).toHaveLength(2);
-    const homeRewrite = frontendVercelConfig.rewrites.find((r) => r.source === "/");
-    expect(homeRewrite?.destination).toBe("/home.html");
-    const spaRewrite = frontendVercelConfig.rewrites.find((r) => r.destination === "/index.html");
-    expect(spaRewrite, "no SPA fallback to /index.html").toBeDefined();
-    if (!spaRewrite) throw new Error("unreachable: asserted above");
+    // Phase 26 must not add a rewrite for `/`: the bare root still belongs to the application, which redirects an
+    // unauthenticated visitor to `/login`. The website's home page is `/home`, prerendered to `home.html`, and it is
+    // reached through the ordinary SPA fallback like any other deep link.
+    expect(frontendVercelConfig.rewrites).toHaveLength(1);
+    expect(frontendVercelConfig.rewrites.some((r) => r.source === "/")).toBe(false);
+    const spaRewrite = frontendVercelConfig.rewrites[0];
+    expect(spaRewrite.destination).toBe("/index.html");
 
     const routeRegex = new RegExp(`^${spaRewrite.source}$`);
     const spaDeepLinks = [
@@ -753,6 +751,7 @@ describe("DEF-010 Authenticated Browser Downloads & Vercel SPA Config", () => {
     // no prerendered file must still fall back to the application shell rather than 404ing at the edge. Trailing
     // slashes are normalised so `/features/quality/` and `/features/quality` cannot diverge.
     const publicDeepLinks = [
+      "/home",
       "/platform",
       "/solutions/lsp",
       "/solutions/enterprise",

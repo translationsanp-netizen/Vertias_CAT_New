@@ -101,7 +101,7 @@ export const PublicSite: React.FC<{ pathname: string }> = ({ pathname: initialPa
 };
 
 function renderPage(pathname: string, onNavigate: (to: string) => void): React.ReactNode {
-  if (pathname === "/") return <HomePage onNavigate={onNavigate} />;
+  if (pathname === "/home") return <HomePage onNavigate={onNavigate} />;
   if (pathname === "/platform") return <PlatformPage onNavigate={onNavigate} />;
   if (pathname === "/integrations") return <IntegrationsPage onNavigate={onNavigate} />;
   if (pathname === "/security") return <SecurityPage onNavigate={onNavigate} />;

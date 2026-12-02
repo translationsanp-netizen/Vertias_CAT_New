@@ -16,8 +16,13 @@ before it is. Each item names who has to decide it.
 - [ ] **Contact channel.** There is no approved submission endpoint, so `/contact` renders no form — deliberately,
       because a form that silently discards a message is worse than none. Either a backend is approved and built, or a
       monitored mailbox is published. **Owner.**
-- [ ] **The `/` behaviour change.** `/` now serves the website to a visitor with no stored session instead of
-      redirecting to `/login`. Sign-in remains at `/login` and every sign-in link points there. **Owner sign-off.**
+- [ ] **Where the website lives.** The front page is `/home`, not `/`. The bare `/` still redirects an unauthenticated
+      visitor to `/login`, because that is the authenticated platform's entry point and the Phase 24 SSO browser suite
+      signs in from there. Moving the website onto `/` is a legitimate choice but requires changing the application's
+      entry behaviour and the browser suite's entry contract together, then re-verifying the SSO journey at its new
+      URL. **Owner decision; not done in this phase.**
+- [ ] **Website root discoverability.** Until `/` is decided, confirm the intended path: a visitor landing on the bare
+      domain reaches a sign-in form, and reaches the site only via `/home` or a direct link.
 
 ## Required before launch — content and claims
 

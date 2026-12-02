@@ -522,7 +522,7 @@ export const NotFoundPage: React.FC<{ onNavigate: Nav }> = ({ onNavigate }) => (
         The address may be mistyped, or the page may have moved. The rest of the site is still where you left it.
       </p>
       <div className="vc-btn-row" style={{ justifyContent: "center", marginTop: 28 }}>
-        <PublicLink to="/" onNavigate={onNavigate} className="vc-btn vc-btn--primary">
+        <PublicLink to="/home" onNavigate={onNavigate} className="vc-btn vc-btn--primary">
           Back to the homepage
         </PublicLink>
         <PublicLink to="/platform" onNavigate={onNavigate} className="vc-btn vc-btn--secondary">

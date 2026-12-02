@@ -492,7 +492,7 @@ export interface PageMeta {
 
 export const PAGE_METADATA: PageMeta[] = [
   {
-    path: "/",
+    path: "/home",
     title: "VeritasCAT — Enterprise translation management",
     description:
       "Enterprise translation management and CAT: production, translation memory, linguistic quality, workflow, delivery governance, reporting and a scoped API.",
@@ -610,10 +610,8 @@ export function normalizePath(pathname: string): string {
   out = out.replace(/\/{2,}/g, "/");
   if (out.length > 1) out = out.replace(/\/+$/, "");
   out = out === "" ? "/" : out;
-  // The prerenderer writes the homepage to `home.html` so it never shares `index.html` with the application shell.
-  // A static host that has no rewrite rule for `/` (a plain file server, a bucket, a preview) hands that filename to
-  // the browser, and the canonical address is still the root.
-  if (out === "/home.html") return "/";
+  // The prerenderer writes the homepage to `home.html`; the public route for it is `/home`.
+  if (out === "/home.html") return "/home";
   return out;
 }
 
@@ -624,26 +622,20 @@ export function isPublicPath(pathname: string): boolean {
 /**
  * Which of the two experiences owns this path.
  *
- * `/` belongs to neither experience outright, and both have a fair claim to it: an unauthenticated visitor arriving
- * at the bare domain should see the website, while a signed-in user typing the domain should land back in their
- * workspace rather than be shown marketing for a product they are already using.
+ * The public namespaces own their paths outright. Everything else — including `/` — belongs to the application,
+ * unchanged.
  *
- * The tie is broken on a single piece of evidence — whether a session token is already stored — and on nothing
- * else. This is a presentation decision only. It does not authenticate, authorise or vouch for anything: the token
- * is never validated here, `AuthProvider` still calls `/api/v1/auth/me`, and every application route still passes
- * through `RequireAuth`. A stale or forged token selects the application shell and is then rejected server-side
- * exactly as it is today.
+ * `/` deliberately stays with the application. An unauthenticated visitor to `/` is redirected to `/login` by
+ * `RequireAuth`, and the SSO sign-in journey that the Phase 24 browser suite verifies begins at exactly that URL.
+ * Serving marketing copy there would change the authenticated platform's entry behaviour and invalidate that
+ * suite, which this phase is not permitted to do. The website's home page therefore lives at `/home`.
  *
- * `hasStoredSession` is required rather than defaulted so a caller cannot silently get the wrong branch.
+ * Making `/` the marketing homepage is an owner decision that requires changing the application's unauthenticated
+ * root behaviour *and* the browser suite's entry contract together. It is recorded on the launch checklist rather
+ * than done here.
  */
-export function resolveExperience(
-  pathname: string,
-  hasStoredSession: boolean
-): "public" | "app" {
-  if (isPublicNamespacePath(pathname)) return "public";
-  const path = normalizePath(pathname);
-  if (path === "/" && !hasStoredSession) return "public";
-  return "app";
+export function resolveExperience(pathname: string): "public" | "app" {
+  return isPublicNamespacePath(pathname) ? "public" : "app";
 }
 
 export function isPublicNamespacePath(pathname: string): boolean {

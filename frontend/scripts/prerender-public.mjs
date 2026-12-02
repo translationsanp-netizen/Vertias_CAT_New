@@ -118,16 +118,15 @@ try {
   let written = 0;
   for (const page of pages) {
     /*
-     * `/` is prerendered to `home.html`, not to `index.html`.
+     * The home page is prerendered to `home.html`; every other page goes to `<route>/index.html`.
      *
-     * `dist/index.html` is the shell that every authenticated deep link falls back to (`vercel.json` rewrites
-     * `/dashboard`, `/projects/...` and so on to it). Putting marketing markup there would show a storefront to a
-     * signed-in user opening a workspace URL before the app replaced it. Keeping the app shell untouched and
-     * emitting the homepage alongside it means `/` can be statically served without the application sharing a byte
-     * of that document.
+     * `dist/index.html` stays exactly what it was: the shell that every authenticated deep link falls back to
+     * (`vercel.json` rewrites `/dashboard`, `/projects/...` and so on to it) and that an unauthenticated visitor to
+     * `/` boots before being redirected to `/login`. Marketing markup must not enter that document, or a signed-in
+     * user opening a workspace URL would see a storefront first. `home.html` is reached at `/home`.
      */
     const target =
-      page.path === "/"
+      page.path === "/home"
         ? path.join(DIST, "home.html")
         : path.join(DIST, page.path.replace(/^\//, ""), "index.html");
     await mkdir(path.dirname(target), { recursive: true });

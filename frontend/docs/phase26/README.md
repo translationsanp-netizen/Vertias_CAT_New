@@ -12,12 +12,16 @@ on `phase26-public-website-design`), kept open as the IA/spec source and **not**
 
 ## Route inventory (14)
 
-`/` · `/platform` · `/solutions/lsp` · `/solutions/enterprise` · `/features/cat-editor` ·
+`/home` · `/platform` · `/solutions/lsp` · `/solutions/enterprise` · `/features/cat-editor` ·
 `/features/translation-memory` · `/features/quality` · `/features/workflow` · `/integrations` · `/security` ·
 `/about` · `/contact` · `/legal/privacy` · `/legal/terms`
 
 Trailing slashes are normalised (`/features/quality/` === `/features/quality`). An unknown path under a public
 namespace renders the site's own 404 page.
+
+**`/` is not a website route.** The bare root belongs to the application and redirects an unauthenticated visitor to
+`/login` — which is also where the Phase 24 SSO browser suite enters. The website's front page is `/home`. See
+`architecture.md` for why, and the launch checklist for the owner decision that would change it.
 
 ## Where the code lives
 

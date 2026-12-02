@@ -21,7 +21,9 @@ import {
  */
 
 const isActive = (pathname: string, to: string): boolean => {
-  if (to === "/") return pathname === "/";
+  // `/home` is the site's front page, so it is only "current" on itself; a prefix match here would mark it active on
+  // nothing else, but the explicit case documents that the root is not the website's home.
+  if (to === "/home") return pathname === "/home";
   return pathname === to || pathname.startsWith(`${to}/`);
 };
 
@@ -69,7 +71,7 @@ export const PublicLink: React.FC<LinkProps> = ({
 };
 
 const Brand: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => (
-  <PublicLink to="/" onNavigate={onNavigate} className="vc-brand" testId="public-brand">
+  <PublicLink to="/home" onNavigate={onNavigate} className="vc-brand" testId="public-brand">
     <img
       src="/brand/veritascat-logo-nav.png"
       alt={`VeritasCAT — ${SITE_TAGLINE}`}

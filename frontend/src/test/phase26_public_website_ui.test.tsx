@@ -46,7 +46,7 @@ afterEach(() => {
 describe("Phase 26 route inventory", () => {
   it("has metadata for every advertised public path and nothing else", () => {
     expect(PUBLIC_PATHS.length).toBe(14);
-    expect(PUBLIC_PATHS).toContain("/");
+    expect(PUBLIC_PATHS).toContain("/home");
     expect(new Set(PUBLIC_PATHS).size).toBe(PUBLIC_PATHS.length);
     for (const path of PUBLIC_PATHS) {
       const meta = PAGE_METADATA.find((page) => page.path === path);
@@ -78,7 +78,9 @@ describe("Phase 26 route inventory", () => {
     expect(normalizePath("")).toBe("/");
     expect(isPublicNamespacePath("/features/quality/")).toBe(true);
     // `/` is public content but is served by the application (see isPublicNamespacePath), so it is not claimed.
-    expect(isPublicPath("/")).toBe(true);
+    expect(isPublicPath("/home")).toBe(true);
+    // The bare root normalises to itself but belongs to the application, not the website.
+    expect(isPublicPath("/")).toBe(false);
   });
 
   it("keeps unknown paths under a public namespace inside the public site", () => {
@@ -97,7 +99,7 @@ describe("Phase 26 route inventory", () => {
 
 describe("Phase 26 every public route renders", () => {
   const cases: Array<[string, RegExp]> = [
-    ["/", /Translation production that an enterprise/i],
+    ["/home", /Translation production that an enterprise/i],
     ["/platform", /integrated translation-production environment/i],
     ["/solutions/lsp", /Run more projects without adding more coordination/i],
     ["/solutions/enterprise", /Centralized multilingual production/i],
@@ -140,7 +142,7 @@ describe("Phase 26 the public site is not the application", () => {
     const fetchSpy = vi.fn();
     globalThis.fetch = fetchSpy as unknown as typeof fetch;
 
-    renderAt("/");
+    renderAt("/home");
     await waitFor(() => expect(screen.getByTestId("public-site")).toBeTruthy());
     renderAt("/security");
     await waitFor(() => expect(screen.getAllByTestId("public-site").length).toBeGreaterThan(0));
@@ -157,13 +159,13 @@ describe("Phase 26 the public site is not the application", () => {
   });
 
   it("links to the existing sign-in entry point without changing it", () => {
-    renderAt("/");
+    renderAt("/home");
     const signIn = screen.getByTestId("header-sign-in");
     expect(signIn.getAttribute("href")).toBe("/login");
   });
 
   it("never renders workspace navigation or tenant controls", () => {
-    renderAt("/");
+    renderAt("/home");
     for (const forbidden of [/Dashboard/i, /My Work/i, /Sign out/i, /Administration/i]) {
       expect(screen.queryByRole("link", { name: forbidden })).toBeNull();
     }
@@ -172,7 +174,7 @@ describe("Phase 26 the public site is not the application", () => {
 
 describe("Phase 26 navigation", () => {
   it("exposes every primary destination as a real href", () => {
-    renderAt("/");
+    renderAt("/home");
     const hrefs = Array.from(document.querySelectorAll(".vc-nav a")).map((a) => a.getAttribute("href"));
     for (const expected of ["/platform", "/integrations", "/security", "/about"]) {
       expect(hrefs).toContain(expected);
@@ -181,7 +183,7 @@ describe("Phase 26 navigation", () => {
 
   it("navigates without a full page load and updates the head", async () => {
     const user = userEvent.setup();
-    renderAt("/");
+    renderAt("/home");
     await user.click(screen.getByTestId("nav-platform"));
     await waitFor(() => expect(window.location.pathname).toBe("/platform"));
     await waitFor(() => expect(document.title).toMatch(/Platform overview/));
@@ -192,7 +194,7 @@ describe("Phase 26 navigation", () => {
 
   it("opens the solutions dropdown on click and closes it on Escape", async () => {
     const user = userEvent.setup();
-    renderAt("/");
+    renderAt("/home");
     const trigger = screen.getByTestId("nav-group-solutions");
     expect(trigger.getAttribute("aria-expanded")).toBe("false");
 
@@ -211,7 +213,7 @@ describe("Phase 26 navigation", () => {
 
   it("operates the mobile menu by keyboard", async () => {
     const user = userEvent.setup();
-    renderAt("/");
+    renderAt("/home");
     const toggle = screen.getByTestId("mobile-menu-toggle");
     const panel = screen.getByTestId("mobile-menu");
 
@@ -230,7 +232,7 @@ describe("Phase 26 navigation", () => {
 
   it("closes the mobile menu after navigating", async () => {
     const user = userEvent.setup();
-    renderAt("/");
+    renderAt("/home");
     await user.click(screen.getByTestId("mobile-menu-toggle"));
     expect(screen.getByTestId("mobile-menu").hidden).toBe(false);
     await user.click(screen.getByTestId("mobile-nav-about"));
@@ -239,7 +241,7 @@ describe("Phase 26 navigation", () => {
   });
 
   it("offers a skip link as the first focusable element", () => {
-    renderAt("/");
+    renderAt("/home");
     const skip = document.querySelector(".vc-skip-link");
     expect(skip?.getAttribute("href")).toBe("#vc-main");
     expect(document.querySelector("main")?.id).toBe("vc-main");
@@ -283,7 +285,7 @@ describe("Phase 26 SEO and indexing", () => {
   });
 
   it("does not emit analytics, advertising or third-party trackers", () => {
-    renderAt("/");
+    renderAt("/home");
     const scripts = Array.from(document.querySelectorAll("script")).map((s) => s.src);
     expect(scripts.every((src) => !src || !/google|analytics|gtag|facebook|hotjar|segment/i.test(src))).toBe(true);
     expect(document.querySelectorAll('meta[name="robots"]').length).toBe(1);
@@ -339,38 +341,51 @@ describe("Phase 26 head management", () => {
 });
 
 describe("Phase 26 root ownership", () => {
-  // `/` is the only contested path: both the website and the workspace have a claim to it. These cases pin the rule
-  // so a future refactor cannot quietly hand the root back to a bare redirect, or hand a signed-in user a storefront.
-  it("shows the website at / to a visitor with no session", () => {
-    expect(resolveExperience("/", false)).toBe("public");
+  /*
+   * `/` belongs to the application and this phase does not change that.
+   *
+   * An unauthenticated visitor to `/` is still redirected to `/login` by `RequireAuth`, and that URL is where the
+   * Phase 24 SSO browser suite begins its real-browser sign-in journey. Serving marketing copy there would change the
+   * authenticated platform's entry behaviour and invalidate that suite — neither is permitted here. The website's
+   * home page is served at `/home`, and these cases pin that so a later edit cannot quietly move it back onto the
+   * root and break the sign-in tests again.
+   */
+  it("leaves the bare root with the application", () => {
+    expect(resolveExperience("/")).toBe("app");
+    expect(isPublicNamespacePath("/")).toBe(false);
   });
 
-  it("returns a visitor with a stored session to the workspace at /", () => {
-    expect(resolveExperience("/", true)).toBe("app");
+  it("serves the website home page at /home", () => {
+    expect(resolveExperience("/home")).toBe("public");
+    expect(isPublicPath("/home")).toBe(true);
   });
 
-  it("never lets a session change what a marketing route serves", () => {
-    for (const path of PUBLIC_PATHS.filter((p) => p !== "/")) {
-      expect(resolveExperience(path, false), path).toBe("public");
-      expect(resolveExperience(path, true), path).toBe("public");
+  it("never lets the root redirect an unauthenticated visitor to the website", () => {
+    // The application's own route handling sends `/` to `/login`; the public site must not intercept it.
+    expect(PUBLIC_PATHS).not.toContain("/");
+    expect(PUBLIC_PATHS).toContain("/home");
+  });
+
+  it("keeps every application route in the application", () => {
+    for (const path of ["/", "/login", "/dashboard", "/projects", "/admin", "/settings", "/resources/tm", "/qa"]) {
+      expect(resolveExperience(path), path).toBe("app");
     }
   });
 
-  it("keeps every application route in the application regardless of session", () => {
-    for (const path of ["/login", "/dashboard", "/projects", "/admin", "/settings", "/resources/tm", "/qa"]) {
-      expect(resolveExperience(path, false), path).toBe("app");
-      expect(resolveExperience(path, true), path).toBe("app");
+  it("treats every marketing route as public", () => {
+    for (const path of PUBLIC_PATHS) {
+      expect(resolveExperience(path), path).toBe("public");
     }
   });
 
-  it("treats the prerendered homepage file name as the root", () => {
-    expect(resolveExperience("/home.html", false)).toBe("public");
-    expect(resolveExperience("/home.html", true)).toBe("app");
+  it("treats the prerendered homepage file name as the public home route", () => {
+    expect(resolveExperience("/home.html")).toBe("public");
+    expect(isPublicPath("/home.html"), "/home.html normalises to /home").toBe(true);
   });
 
   it("signs in at the existing application entry point, not at a page this phase invented", () => {
     expect(SIGN_IN_PATH).toBe("/login");
-    expect(resolveExperience(SIGN_IN_PATH, false)).toBe("app");
+    expect(resolveExperience(SIGN_IN_PATH)).toBe("app");
   });
 });
 
@@ -417,7 +432,7 @@ describe("Phase 26 content honesty", () => {
   });
 
   it("labels every product preview as synthetic", () => {
-    renderAt("/");
+    renderAt("/home");
     const previews = document.querySelectorAll(".vc-preview");
     expect(previews.length).toBeGreaterThan(0);
     const notes = document.querySelectorAll(".vc-synthetic-note");
@@ -445,7 +460,7 @@ describe("Phase 26 content honesty", () => {
 
 describe("Phase 26 accessibility structure", () => {
   it("uses semantic landmarks with accessible names", () => {
-    renderAt("/");
+    renderAt("/home");
     expect(screen.getByRole("banner")).toBeTruthy();
     expect(screen.getByRole("main")).toBeTruthy();
     expect(screen.getByRole("contentinfo")).toBeTruthy();
@@ -456,13 +471,13 @@ describe("Phase 26 accessibility structure", () => {
   });
 
   it("gives the brand image a descriptive alternative", () => {
-    renderAt("/");
+    renderAt("/home");
     const logo = screen.getByTestId("public-brand").querySelector("img");
     expect(logo?.getAttribute("alt")).toMatch(/VeritasCAT/);
   });
 
   it("labels decorative previews without exposing their contents as text to a screen reader", () => {
-    renderAt("/");
+    renderAt("/home");
     const preview = document.querySelector(".vc-preview");
     // The preview is a picture of an interface; its segment text is illustrative, so it carries a single role and a
     // label rather than being announced line by line.
@@ -471,7 +486,7 @@ describe("Phase 26 accessibility structure", () => {
   });
 
   it("marks the footer's pre-launch state rather than implying a live publication", () => {
-    renderAt("/");
+    renderAt("/home");
     expect(screen.getByTestId("footer-pre-launch-status").textContent).toMatch(/Pre-launch/i);
   });
 });

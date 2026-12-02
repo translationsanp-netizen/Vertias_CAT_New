@@ -30,28 +30,28 @@ So the site is built as **two React roots against one build**, chosen before any
 
 | Path | Experience | Session required |
 |---|---|---|
-| `/` | public if no stored session, otherwise app | no (public branch) |
+| `/home` | public (the website's front page) | no |
 | `/platform`, `/solutions/*`, `/features/*`, `/integrations`, `/security`, `/about`, `/contact`, `/legal/*` | public | no |
 | unknown path under a public namespace, e.g. `/features/nope` | public 404 page | no |
+| `/` | app — redirects an unauthenticated visitor to `/login` | yes, unchanged |
 | `/login`, `/dashboard`, `/projects/*`, `/resources/*`, `/qa`, `/reports`, `/settings`, `/admin`, `/my-work` | app | yes, unchanged |
 | any other unknown path | app (unchanged) | yes, unchanged |
 
-### Why `/` is settled that way
+### Why `/` stays with the application
 
-Both experiences have a fair claim to the bare root, so the tie is broken on exactly one piece of evidence — whether a
-session token is already in storage:
+This was implemented differently first, and reverted. Serving the website at `/` to a visitor with no session looked
+like the right tie-break, but it broke the authenticated platform's entry contract: an unauthenticated visitor to `/`
+is redirected to `/login` by `RequireAuth`, and **that URL is where the Phase 24 real-Chromium SSO suite begins its
+sign-in journey**. Seven browser tests in that suite load `spec.frontend + '/'` and wait for the SSO organisation
+input, so moving marketing copy onto `/` failed them in CI.
 
-- **no session** → the website. A prospective visitor arriving at the domain should not be shown a login form.
-- **session present** → the application. A signed-in user typing the domain should land back in their workspace.
+Two constraints ruled out the alternatives: this phase must not change the authenticated platform's behaviour, and it
+must not weaken or edit tests to make new work pass. So `/` keeps its existing behaviour, and the website's front page
+is `/home`.
 
-This is a presentation decision only. The token is **never validated, decoded or trusted** in `main.tsx`;
-`AuthProvider` still calls `/api/v1/auth/me` and every application route still passes through `RequireAuth`. A stale or
-forged token selects the application shell and is then rejected server-side exactly as it is today. `resolveExperience`
-requires `hasStoredSession` as an explicit argument so a caller cannot silently get the wrong branch, and
-`frontend/src/test/phase26_public_website_ui.test.tsx` pins all of it.
-
-**This is the one deliberate behaviour change in the phase, and it needs owner sign-off:** `/` now shows the website
-instead of redirecting to `/login`. Every sign-in link still targets `/login`.
+Making `/` the marketing homepage is a legitimate future change, but it has to move the application's entry point and
+the browser suite's entry contract together, deliberately, with the SSO journey re-verified at its new URL. That is an
+owner decision and is recorded on the launch checklist.
 
 ### Static hosting
 
@@ -60,17 +60,19 @@ instead of redirecting to `/login`. Every sign-in link still targets `/login`.
 
 ```json
 { "rewrites": [
-    { "source": "/", "destination": "/home.html" },
     { "source": "/((?!assets/|favicon\\.ico|home\\.html|index\\.html).*)", "destination": "/index.html" }
 ] }
 ```
 
-If the bundle clears a prerendered document to mount the application (the signed-in-at-`/` case), it removes the
-`data-prerendered="public"` marker and empties the container **before** `createRoot`, so no marketing content is
-painted behind the workspace. On a host with no rewrite rule the document arrives as `/home.html`; the entry point
-normalises the address bar to `/` in both branches.
+There is deliberately **no rewrite for `/`**: the bare root must reach the application shell, which is what redirects an
+unauthenticated visitor to `/login`. The home page is reached at `/home`, resolved by the ordinary SPA fallback.
 
-`/home.html` is also mapped to `/` by `normalizePath`, so `isPublicPath`, `metadataFor` and the router all agree with
+If the bundle clears a prerendered document to mount the application, it removes the `data-prerendered="public"`
+marker and empties the container **before** `createRoot`, so no marketing content is painted behind the workspace. On a
+host with no rewrite rule the home document arrives as `/home.html`; the entry point rewrites the address bar to
+`/home`.
+
+`/home.html` also normalises to `/home` in `normalizePath`, so `isPublicPath`, `metadataFor` and the router agree with
 what the address bar shows.
 
 ## 3. Design system
