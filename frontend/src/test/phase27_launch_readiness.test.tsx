@@ -188,6 +188,19 @@ describe("Phase 27 bundle split", () => {
     expect(config).toContain("react-vendor");
   });
 
+  it("preloads the application chunk from the application document only", () => {
+    // Lazy-loading `App` means the application's chunk is discovered only after the entry module parses, so a
+    // signed-in visitor pays a second round trip. `prerender-public.mjs` declares it in `index.html` — the
+    // application's own document — which restores the parallel fetch. It must not leak onto a public page, where
+    // it would undo the entire split.
+    const prerender = read("scripts/prerender-public.mjs");
+    expect(prerender).toContain("modulepreload");
+    expect(prerender).toContain("isDynamicEntry");
+    // The manifest is what supplies the hashed filename; a glob could preload a stale chunk.
+    expect(read("vite.config.ts")).toMatch(/manifest:\s*true/);
+    expect(prerender).toContain('path.join(DIST, "index.html")');
+  });
+
   it("does not lazy-load the public site behind a chunk that a crawler cannot see", () => {
     // The public pages are prerendered, but hydrating them must not need a second round trip: PublicSite stays a
     // static import so the markup and the client agree immediately.

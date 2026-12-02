@@ -5,7 +5,7 @@ authenticated platform.
 
 | Document | Purpose |
 |---|---|
-| [`audit-report.md`](./audit-report.md) | What was audited, the eight findings, before/after performance evidence |
+| [`audit-report.md`](./audit-report.md) | What was audited, the nine findings, before/after performance evidence |
 | [`hosting.md`](./hosting.md) | The five static-host rules, per-host configuration, tested behaviour, failure modes |
 | [`environments.md`](./environments.md) | Preview vs staging vs production, and the indexing switch |
 | [`launch-checklist.md`](./launch-checklist.md) | Every outstanding decision with an explicit acceptance criterion |

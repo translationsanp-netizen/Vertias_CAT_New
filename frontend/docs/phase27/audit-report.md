@@ -1,6 +1,6 @@
 # Phase 27 — Launch readiness and operational hardening
 
-Audit of the public website merged in Phase 26 (PR #67). Eight defects found and fixed. Every finding below
+Audit of the public website merged in Phase 26 (PR #67). Nine defects found and fixed — two of them only visible after the first fix. Every finding below
 was reproduced in a real browser before it was changed, and re-checked after.
 
 **Not launched.** No DNS, no deployment, no indexing, no staging writes. The authenticated platform is unchanged.
@@ -107,7 +107,33 @@ tells a crawler the page is real and canonical, so a mistyped URL could be index
 always `noindex, nofollow` and never canonicalised, whatever the launch switch says. Verified in both build modes; the
 sitemap contains exactly the 14 real routes and never the 404.
 
-### F8 — LOW: the bundle warning threshold did not describe the bundle
+### F8 — HIGH: lazy-loading the application put it behind an extra round trip
+
+**Found by:** CI. The Phase 24 browser suite failed with 25 of 26 passing, and the one failure was not a sign-in
+defect — it was this rig's own guard:
+
+> ```
+> assert "/assets/" + chunk.name in index
+> ```
+
+The suite fetches the shipped `index.html` and serves a mutated copy of the chunk that contains the API client, so it
+can prove that removing `credentials: "include"` really breaks the journey. Once `App` became a dynamic import, that
+chunk was no longer reachable from `index.html`, so the mutation would have had nothing to mutate — the guard was
+right to fail, and the assertion would have become vacuous if it had been relaxed.
+
+The same fact is a real cost, not just a test problem: a signed-in visitor's browser could not start fetching the
+application until it had parsed the entry module, adding a round trip to every workspace load.
+
+**Fixed** by having the prerender step declare the application chunk in `index.html` — and only there — using the
+hashed filename from Vite's build manifest. The application document gets its parallel fetch back; the public
+documents keep the split. Verified: `dist/index.html` names the chunk once, `home.html`, every route page and
+`404.html` name it zero times, and per-route measurement is unchanged at 231 kB with `appChunkLoaded: false`.
+
+The lookup is deliberately from the manifest rather than a glob: a glob can pick up a leftover chunk from an earlier
+build and preload a file nothing references. If the manifest ever stops reporting a dynamic entry, the prerender step
+says so, because that would mean the split had been undone.
+
+### F9 — LOW: the bundle warning threshold did not describe the bundle
 
 The 500 kB warning fired on the application chunk, which is behind a sign-in. Raised to 900 kB with a comment
 explaining what the remaining chunk is, so a real regression in the public bundle is not hidden by routine noise.
@@ -241,7 +267,8 @@ honest disclaimer on `/security`, which states that no certification is claimed.
 | 5 | Medium | Explicit two-tone focus ring | Ring inspected on light and dark surfaces |
 | 6 | Medium | Export `PreviewFrame`; use it for the inline preview | All previews carry `role`, `aria-label`, synthetic note |
 | 7 | High | 404 stays `noindex` and uncanonicalised once indexing is enabled | Both build modes checked; sitemap has 14 entries |
-| 8 | Low | Raise the chunk warning threshold with a comment | Build is warning-free |
+| 8 | High | Preload the application chunk from `index.html` only | Phase 24 suite passes; public pages unchanged at 231 kB |
+| 9 | Low | Raise the chunk warning threshold with a comment | Build is warning-free |
 
 ---
 

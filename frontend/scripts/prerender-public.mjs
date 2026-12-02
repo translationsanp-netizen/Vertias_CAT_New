@@ -146,6 +146,46 @@ try {
   }
 
   /*
+   * `dist/index.html` is the application's own document, and it must stay that way: nothing above is written into it.
+   *
+   * The application now loads lazily (`main.tsx` imports `./App` dynamically), which is what keeps ~785 kB off every
+   * public page. The cost is that the application's chunk is only discovered after the entry module parses, so a
+   * signed-in user pays a second round trip. Declaring it here restores the parallel fetch without putting it back on
+   * the public pages, which is the whole point: this is the *only* document that preloads it.
+   *
+   * The filenames come from Vite's manifest, not from a glob. A glob could pick up a stale chunk from an earlier
+   * build and preload a file that is no longer referenced by anything.
+   */
+  const manifestPath = path.join(DIST, ".vite/manifest.json");
+  if (existsSync(manifestPath)) {
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    // Vite keys the HTML entry by its source file (`index.html`), not by the module it imports.
+    const entry = manifest["index.html"] ?? Object.values(manifest).find((chunk) => chunk.isEntry);
+    const appChunk = entry?.dynamicImports
+      ?.map((key) => manifest[key])
+      .find((chunk) => chunk && chunk.isDynamicEntry);
+    if (appChunk?.file) {
+      const appDocument = await readFile(path.join(DIST, "index.html"), "utf8");
+      if (!appDocument.includes(appChunk.file)) {
+        await writeFile(
+          path.join(DIST, "index.html"),
+          appDocument.replace(
+            "</head>",
+            `    <link rel="modulepreload" crossorigin href="/${appChunk.file}">\n  </head>`
+          ),
+          "utf8"
+        );
+      }
+      console.log(`prerender-public: index.html preloads the application chunk (${path.basename(appChunk.file)}).`);
+    } else {
+      console.error(
+        "prerender-public: the manifest names no dynamic entry for the application. If the application stopped being " +
+          "imported dynamically, the bundle split has been undone and the public pages are carrying it again."
+      );
+    }
+  }
+
+  /*
    * `404.html` is the document a static host serves when nothing matches. Without it, a host either returns its own
    * unbranded error page or - worse - a rewrite rule sends the visitor to the application shell, which redirects an
    * unauthenticated visitor to a sign-in form that has nothing to do with the link they followed. Netlify,

@@ -46,6 +46,9 @@ export default defineConfig({
     },
     // The remaining chunk is the authenticated application, which is behind a sign-in and is not the page a
     // prospect loads. Warning at 500 kB for it would be noise, so the threshold reflects what it actually is.
+    // The prerender step preloads the application's dynamically-imported chunk into `index.html` (and only there).
+    // It needs the real hashed filenames to do that, so Vite writes a manifest rather than the script guessing.
+    manifest: true,
     chunkSizeWarningLimit: 900,
   },
   test: {
