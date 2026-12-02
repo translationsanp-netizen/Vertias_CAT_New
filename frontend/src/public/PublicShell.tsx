@@ -333,7 +333,9 @@ export const Section: React.FC<{
     .filter(Boolean)
     .join(" ");
   return (
-    <section className={classes} id={id}>
+    // `data-surface` is what the stylesheet keys light-on-dark text off. It is declared here, once, so a navy
+    // section cannot be added without the text rules that make its contents readable.
+    <section className={classes} id={id} data-surface={variant === "navy" ? "dark" : undefined}>
       <div className="vc-container">{children}</div>
     </section>
   );

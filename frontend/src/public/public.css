@@ -12,7 +12,7 @@
   --vc-navy-deep: #10293d;
   --vc-navy-ink: #0c1f2e;
   --vc-cyan: #06beef;
-  --vc-cyan-deep: #0396c4;
+  --vc-cyan-deep: #02719a;
   --vc-white: #ffffff;
 
   /* Neutral surfaces, all paired with text that meets WCAG AA */
@@ -25,9 +25,13 @@
   /* Text */
   --vc-text: #10293d;
   --vc-text-secondary: #4a6176;
-  --vc-text-muted: #6b8095;
+  --vc-text-muted: #596e83;
   --vc-text-on-dark: #f2f7fa;
   --vc-text-on-dark-secondary: #b7cbd9;
+
+  /* Focus affordance: outer ring reads against light surfaces, inner ring reads against the navy sections. */
+  --vc-focus-ring-outer: #02719a;
+  --vc-focus-ring-inner: #ffffff;
 
   --vc-radius-sm: 4px;
   --vc-radius-md: 8px;
@@ -91,9 +95,17 @@
 
 /* ── Focus: visible, consistent, never removed ─────────────────────────────── */
 
+/*
+ * Two rings, deliberately.
+ *
+ * A single ring colour cannot clear 3:1 against both the white/slate sections and the navy sections: a dark ring
+ * disappears on navy, a light ring disappears on white. The outline is the dark ring and the box-shadow just inside
+ * it is the light one, so whichever background the control sits on, one of the two is always visible.
+ */
 .vc-public :focus-visible {
-  outline: 3px solid var(--vc-cyan-deep);
+  outline: 3px solid var(--vc-focus-ring-outer);
   outline-offset: 3px;
+  box-shadow: 0 0 0 3px var(--vc-focus-ring-inner);
   border-radius: var(--vc-radius-sm);
 }
 
@@ -136,18 +148,56 @@
   border-bottom: 1px solid var(--vc-border);
 }
 
-.vc-section--navy {
-  background: var(--vc-navy);
+/*
+ * Every navy surface carries `data-surface="dark"`, and all light-on-dark text rules key off that attribute.
+ *
+ * This used to be `.vc-section--navy` only, which covered exactly one of the four navy surfaces on the site — the
+ * hero, the dark pathway card and the closing call to action were all navy with dark body text and dark eyebrows on
+ * them, at 1.9:1 and 2.2:1 contrast. Keying on the surface rather than on one class means a new navy block inherits
+ * the correct text colour instead of silently failing contrast.
+ */
+[data-surface="dark"] {
   color: var(--vc-text-on-dark);
 }
 
-.vc-section--navy h2,
-.vc-section--navy h3 {
+[data-surface="dark"] h1:not([data-surface="light"] *),
+[data-surface="dark"] h2:not([data-surface="light"] *),
+[data-surface="dark"] h3:not([data-surface="light"] *),
+[data-surface="dark"] h4:not([data-surface="light"] *) {
   color: var(--vc-white);
 }
 
-.vc-section--navy p {
+/*
+ * A navy section can contain a light panel — the synthetic product previews sit inside the hero and the CTA. Those
+ * panels paint their own white or slate background, so the light-on-dark text must not cascade into them: inheriting
+ * #b7cbd9 there produced 1.5:1 text on white. `:not([data-surface="light"] *)` stops the rule at the panel boundary,
+ * and every panel declares its own surface.
+ */
+[data-surface="dark"] p:not([data-surface="light"] *),
+[data-surface="dark"] li:not([data-surface="light"] *),
+[data-surface="dark"] span:not(.vc-eyebrow):not(.vc-pill):not(.vc-btn):not([data-surface="light"] *) {
   color: var(--vc-text-on-dark-secondary);
+}
+
+[data-surface="dark"] .vc-heading-xl:not([data-surface="light"] *),
+[data-surface="dark"] .vc-heading-lg:not([data-surface="light"] *),
+[data-surface="dark"] .vc-heading-md:not([data-surface="light"] *),
+[data-surface="dark"] .vc-heading-sm:not([data-surface="light"] *) {
+  color: var(--vc-white);
+}
+
+[data-surface="dark"] .vc-lede:not([data-surface="light"] *) {
+  color: var(--vc-text-on-dark-secondary);
+}
+
+/* The eyebrow is the one small-caps label that must stay cyan on navy: #06beef is 5.57:1 there. */
+[data-surface="dark"] .vc-eyebrow:not([data-surface="light"] *) {
+  color: var(--vc-cyan);
+}
+
+.vc-section--navy {
+  background: var(--vc-navy);
+  color: var(--vc-text-on-dark);
 }
 
 .vc-eyebrow {
@@ -160,9 +210,7 @@
   margin-bottom: 16px;
 }
 
-.vc-section--navy .vc-eyebrow {
-  color: var(--vc-cyan);
-}
+
 
 .vc-heading-xl {
   font-size: clamp(38px, 5vw, 60px);
@@ -191,9 +239,7 @@
   max-width: 68ch;
 }
 
-.vc-section--navy .vc-lede {
-  color: var(--vc-text-on-dark-secondary);
-}
+
 
 .vc-body {
   font-size: 16px;

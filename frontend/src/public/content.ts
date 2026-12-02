@@ -596,6 +596,13 @@ export const PUBLIC_NAMESPACES = [
 export const PUBLIC_PATHS: string[] = PAGE_METADATA.map((page) => page.path);
 
 /**
+ * The same inventory as a set, for callers that ask "is this a real page?". A path is routable only if it is in
+ * `PAGE_METADATA`; anything else is the site's 404 and must never be indexed or canonicalised, whatever the launch
+ * switch says.
+ */
+export const PUBLIC_ROUTE_PATHS: ReadonlySet<string> = new Set(PUBLIC_PATHS);
+
+/**
  * Normalise a pathname to the form this module compares against.
  *
  * `/features/quality/` and `/features/quality` are the same page. Serving a static build puts an `index.html` inside

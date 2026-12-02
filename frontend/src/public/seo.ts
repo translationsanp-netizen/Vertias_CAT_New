@@ -12,7 +12,7 @@
  *    phase does not make.
  */
 
-import { PAGE_METADATA, metadataFor } from "./content";
+import { PAGE_METADATA, PUBLIC_ROUTE_PATHS, metadataFor } from "./content";
 
 const RAW_SITE_ORIGIN = (import.meta.env.VITE_PUBLIC_SITE_ORIGIN ?? "").trim();
 const RAW_ALLOW_INDEXING = (import.meta.env.VITE_PUBLIC_SITE_ALLOW_INDEXING ?? "").trim();
@@ -61,6 +61,7 @@ export interface HeadTag {
 /** The complete head for one public page, as data so a test can assert it without parsing the DOM. */
 export function headTagsFor(pathname: string): HeadTag[] {
   const meta = metadataFor(pathname);
+  const isUnknownPage = !PUBLIC_ROUTE_PATHS.has(meta.path);
   const canonical = canonicalUrl(meta.path);
   const image = SITE_ORIGIN ? `${SITE_ORIGIN}${OG_IMAGE_PATH}` : OG_IMAGE_PATH;
 
@@ -68,7 +69,9 @@ export function headTagsFor(pathname: string): HeadTag[] {
     { tag: "title", attrs: {}, content: meta.title },
     ...FAVICON_TAGS,
     { tag: "meta", attrs: { name: "description" }, content: meta.description },
-    { tag: "meta", attrs: { name: "robots" }, content: robotsDirective() },
+    // A page that does not exist is not indexable even after launch has approved indexing. Canonicalising a 404 would
+    // tell a crawler to treat it as the real thing.
+    { tag: "meta", attrs: { name: "robots" }, content: isUnknownPage ? "noindex, nofollow" : robotsDirective() },
     // Social previews are useful even before launch: they are what a reviewer sees when a staging link is shared.
     { tag: "meta", attrs: { property: "og:type" }, content: "website" },
     { tag: "meta", attrs: { property: "og:site_name" }, content: "VeritasCAT" },
@@ -83,7 +86,7 @@ export function headTagsFor(pathname: string): HeadTag[] {
     { tag: "meta", attrs: { name: "twitter:image" }, content: image },
   ];
 
-  if (canonical) {
+  if (canonical && !isUnknownPage) {
     tags.push({ tag: "link", attrs: { rel: "canonical", href: canonical } });
     tags.push({ tag: "meta", attrs: { property: "og:url" }, content: canonical });
   }

@@ -22,6 +22,32 @@ export default defineConfig({
       },
     },
   },
+  build: {
+    /*
+     * One bundle is shipped for two experiences, and the public site needs only a fraction of it: measured in
+     * isolation the marketing pages are ~234 kB raw / ~70 kB gzipped, but the single shared chunk was ~1,021 kB /
+     * ~251 kB gzipped because `main.tsx` imports the entire authenticated application too. A visitor reading a
+     * marketing page downloaded roughly 790 kB of code that page never executes.
+     *
+     * React itself is the one thing both experiences need, so it is split into its own long-lived vendor chunk and
+     * cached across deploys. The entry module decides which of the two roots to load, so the application chunk is
+     * only fetched by the application.
+     */
+    rollupOptions: {
+      output: {
+        manualChunks(id: string) {
+          if (!id.includes("node_modules")) return undefined;
+          if (id.includes("/react-dom/") || id.includes("/react/") || id.includes("/scheduler/")) {
+            return "react-vendor";
+          }
+          return undefined;
+        },
+      },
+    },
+    // The remaining chunk is the authenticated application, which is behind a sign-in and is not the page a
+    // prospect loads. Warning at 500 kB for it would be noise, so the threshold reflects what it actually is.
+    chunkSizeWarningLimit: 900,
+  },
   test: {
     environment: "jsdom",
     globals: true,

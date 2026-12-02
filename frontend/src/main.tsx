@@ -1,6 +1,5 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
-import { App } from "./App";
 import { PublicSite } from "./public/PublicSite";
 import { normalizePath, resolveExperience } from "./public/content";
 import "./styles/app.css";
@@ -30,9 +29,16 @@ if (window.location.pathname === "/home.html") {
   window.history.replaceState(null, "", "/home");
 }
 
-const experience = resolveExperience(pathname);
-
 const container = document.getElementById("root")!;
+
+/*
+ * `404.html` is the document a static host serves for a path it cannot match, and it is rendered here rather than by
+ * the application. Without this case the bundle would treat the requested path as an application route, clear the
+ * 404 markup and redirect an unauthenticated visitor to `/login` - so a broken link on the marketing site would end
+ * at a sign-in form. The marker is only present in that one file; `/` and every application route are unaffected.
+ */
+const isNotFoundDocument = container.hasAttribute("data-not-found");
+const experience: "public" | "app" = isNotFoundDocument ? "public" : resolveExperience(pathname);
 
 // A prerendered public document is static HTML until this bundle runs. If this document is being used for the
 // application, drop that markup before mounting so no marketing content is painted behind the workspace. Without
@@ -51,9 +57,22 @@ if (experience === "public") {
     </React.StrictMode>
   );
 } else {
-  root.render(
-    <React.StrictMode>
-      <App />
-    </React.StrictMode>
-  );
+  /*
+   * The application is imported dynamically, and this is the whole point of the split.
+   *
+   * `App` pulls in the entire authenticated product; the public site does not. Importing it statically meant a
+   * visitor reading a marketing page downloaded that code and never ran it. With a dynamic import the bundler emits
+   * it as a separate chunk, so `/home`, `/platform`, `/security` and the rest fetch only React, the public
+   * components and the stylesheet.
+   *
+   * The application's routing, its auth provider and its behaviour are byte-for-byte what they were: this only
+   * changes *when* the module is fetched. `/` and the SSO entry are untouched and still reach the application.
+   */
+  void import("./App").then(({ App }) => {
+    root.render(
+      <React.StrictMode>
+        <App />
+      </React.StrictMode>
+    );
+  });
 }
