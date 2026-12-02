@@ -1,0 +1,1447 @@
+/* =============================================================================
+   VeritasCAT — public website design system
+
+   Scoped deliberately: every selector is namespaced under `.vc-public` so this stylesheet cannot reach the
+   authenticated application, and the application's tokens in app.css cannot reach the public site. The two
+   experiences share a repository and a build, not a cascade.
+   ========================================================================== */
+
+.vc-public {
+  /* Brand */
+  --vc-navy: #183852;
+  --vc-navy-deep: #10293d;
+  --vc-navy-ink: #0c1f2e;
+  --vc-cyan: #06beef;
+  --vc-cyan-deep: #0396c4;
+  --vc-white: #ffffff;
+
+  /* Neutral surfaces, all paired with text that meets WCAG AA */
+  --vc-surface: #ffffff;
+  --vc-surface-subtle: #f5f8fa;
+  --vc-surface-tint: #eef4f8;
+  --vc-border: #d8e2ea;
+  --vc-border-strong: #b9c9d6;
+
+  /* Text */
+  --vc-text: #10293d;
+  --vc-text-secondary: #4a6176;
+  --vc-text-muted: #6b8095;
+  --vc-text-on-dark: #f2f7fa;
+  --vc-text-on-dark-secondary: #b7cbd9;
+
+  --vc-radius-sm: 4px;
+  --vc-radius-md: 8px;
+  --vc-radius-lg: 14px;
+
+  --vc-shadow-sm: 0 1px 2px rgba(16, 41, 61, 0.06);
+  --vc-shadow-md: 0 8px 24px rgba(16, 41, 61, 0.08);
+  --vc-shadow-lg: 0 24px 60px rgba(16, 41, 61, 0.14);
+
+  --vc-max-width: 1180px;
+  --vc-gutter: 24px;
+
+  --vc-font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans Arabic", sans-serif;
+  --vc-font-display: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --vc-font-mono: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+
+  font-family: var(--vc-font-sans);
+  color: var(--vc-text);
+  background: var(--vc-surface);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+/* The public site is a page that scrolls; it must not inherit the application's fixed-height shell. */
+.vc-public,
+.vc-public *,
+.vc-public *::before,
+.vc-public *::after {
+  box-sizing: border-box;
+}
+
+.vc-public h1,
+.vc-public h2,
+.vc-public h3,
+.vc-public h4 {
+  font-family: var(--vc-font-display);
+  color: var(--vc-navy-ink);
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  margin: 0;
+  text-wrap: balance;
+}
+
+.vc-public p {
+  margin: 0;
+  line-height: 1.65;
+}
+
+.vc-public a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.vc-public img {
+  max-width: 100%;
+  display: block;
+}
+
+/* ── Focus: visible, consistent, never removed ─────────────────────────────── */
+
+.vc-public :focus-visible {
+  outline: 3px solid var(--vc-cyan-deep);
+  outline-offset: 3px;
+  border-radius: var(--vc-radius-sm);
+}
+
+.vc-public .vc-skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  z-index: 200;
+  background: var(--vc-navy);
+  color: var(--vc-white);
+  padding: 12px 20px;
+  border-radius: 0 0 var(--vc-radius-md) 0;
+  font-weight: 600;
+}
+
+.vc-public .vc-skip-link:focus {
+  left: 0;
+}
+
+/* ── Layout primitives ─────────────────────────────────────────────────────── */
+
+.vc-container {
+  width: 100%;
+  max-width: var(--vc-max-width);
+  margin: 0 auto;
+  padding: 0 var(--vc-gutter);
+}
+
+.vc-section {
+  padding: 88px 0;
+}
+
+.vc-section--tight {
+  padding: 56px 0;
+}
+
+.vc-section--subtle {
+  background: var(--vc-surface-subtle);
+  border-top: 1px solid var(--vc-border);
+  border-bottom: 1px solid var(--vc-border);
+}
+
+.vc-section--navy {
+  background: var(--vc-navy);
+  color: var(--vc-text-on-dark);
+}
+
+.vc-section--navy h2,
+.vc-section--navy h3 {
+  color: var(--vc-white);
+}
+
+.vc-section--navy p {
+  color: var(--vc-text-on-dark-secondary);
+}
+
+.vc-eyebrow {
+  display: inline-block;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--vc-cyan-deep);
+  margin-bottom: 16px;
+}
+
+.vc-section--navy .vc-eyebrow {
+  color: var(--vc-cyan);
+}
+
+.vc-heading-xl {
+  font-size: clamp(38px, 5vw, 60px);
+  font-weight: 700;
+}
+
+.vc-heading-lg {
+  font-size: clamp(30px, 3.4vw, 42px);
+  font-weight: 700;
+}
+
+.vc-heading-md {
+  font-size: clamp(22px, 2vw, 28px);
+  font-weight: 650;
+}
+
+.vc-heading-sm {
+  font-size: 18px;
+  font-weight: 650;
+}
+
+.vc-lede {
+  font-size: clamp(17px, 1.5vw, 20px);
+  line-height: 1.6;
+  color: var(--vc-text-secondary);
+  max-width: 68ch;
+}
+
+.vc-section--navy .vc-lede {
+  color: var(--vc-text-on-dark-secondary);
+}
+
+.vc-body {
+  font-size: 16px;
+  color: var(--vc-text-secondary);
+  max-width: 72ch;
+}
+
+.vc-section-head {
+  max-width: 760px;
+  margin-bottom: 48px;
+}
+
+/* ── Buttons ───────────────────────────────────────────────────────────────── */
+
+.vc-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 14px 24px;
+  border-radius: var(--vc-radius-md);
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 140ms ease;
+  text-align: center;
+}
+
+.vc-btn:active {
+  transform: translateY(1px);
+}
+
+.vc-btn--primary,
+.vc-btn--primary:link,
+.vc-btn--primary:visited {
+  background: var(--vc-navy);
+  color: var(--vc-white);
+  border-color: var(--vc-navy);
+  box-shadow: var(--vc-shadow-sm);
+}
+
+/*
+ * Anchor colour is deliberately inherited across this stylesheet, which means a `.vc-btn` that is an `<a>` inherits
+ * the surrounding body colour — dark navy on a dark navy button, invisible. Every variant therefore states its own
+ * colours, and the descendants of the anchor are forced to inherit so a nested span cannot reintroduce the problem.
+ */
+.vc-btn,
+.vc-btn:link,
+.vc-btn:visited {
+  text-decoration: none;
+}
+
+.vc-btn * {
+  color: inherit;
+}
+
+.vc-btn--primary:hover {
+  background: var(--vc-navy-deep);
+  border-color: var(--vc-navy-deep);
+}
+
+.vc-btn--accent,
+.vc-btn--accent:link,
+.vc-btn--accent:visited {
+  background: var(--vc-cyan);
+  color: var(--vc-navy-ink);
+  border-color: var(--vc-cyan);
+  font-weight: 700;
+}
+
+.vc-btn--accent:hover {
+  background: #22c9f5;
+  border-color: #22c9f5;
+}
+
+.vc-btn--secondary,
+.vc-btn--secondary:link,
+.vc-btn--secondary:visited {
+  background: transparent;
+  color: var(--vc-navy);
+  border-color: var(--vc-border-strong);
+}
+
+.vc-btn--secondary:hover {
+  background: var(--vc-surface-tint);
+  border-color: var(--vc-navy);
+}
+
+.vc-btn--on-dark,
+.vc-btn--on-dark:link,
+.vc-btn--on-dark:visited {
+  background: transparent;
+  color: var(--vc-white);
+  border-color: rgba(255, 255, 255, 0.42);
+}
+
+.vc-btn--on-dark:hover {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: var(--vc-white);
+}
+
+.vc-btn--sm {
+  padding: 10px 16px;
+  font-size: 14px;
+}
+
+.vc-btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+}
+
+.vc-link-arrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  font-size: 15px;
+  color: var(--vc-cyan-deep);
+}
+
+.vc-link-arrow:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.vc-section--navy .vc-link-arrow {
+  color: var(--vc-cyan);
+}
+
+/* ── Header / navigation ───────────────────────────────────────────────────── */
+
+.vc-header {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: saturate(180%) blur(8px);
+  border-bottom: 1px solid var(--vc-border);
+}
+
+.vc-header__inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  height: 74px;
+}
+
+.vc-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.vc-brand__logo {
+  height: 40px;
+  width: auto;
+}
+
+.vc-nav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.vc-nav__link,
+.vc-nav__trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: inherit;
+  font-size: 14.5px;
+  font-weight: 550;
+  color: var(--vc-text-secondary);
+  background: transparent;
+  border: 0;
+  padding: 9px 12px;
+  border-radius: var(--vc-radius-sm);
+  cursor: pointer;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.vc-nav__link:hover,
+.vc-nav__trigger:hover,
+.vc-nav__item--open .vc-nav__trigger {
+  color: var(--vc-navy);
+  background: var(--vc-surface-tint);
+}
+
+.vc-nav__link--active {
+  color: var(--vc-navy);
+  font-weight: 650;
+  box-shadow: inset 0 -2px 0 var(--vc-cyan);
+}
+
+.vc-nav__item {
+  position: relative;
+}
+
+.vc-nav__menu {
+  position: absolute;
+  top: calc(100% + 10px);
+  left: 0;
+  min-width: 320px;
+  background: var(--vc-white);
+  border: 1px solid var(--vc-border);
+  border-radius: var(--vc-radius-md);
+  box-shadow: var(--vc-shadow-lg);
+  padding: 8px;
+  display: grid;
+  gap: 2px;
+}
+
+.vc-nav__menu-item {
+  display: block;
+  padding: 10px 12px;
+  border-radius: var(--vc-radius-sm);
+}
+
+.vc-nav__menu-item:hover,
+.vc-nav__menu-item:focus-visible {
+  background: var(--vc-surface-tint);
+}
+
+.vc-nav__menu-label {
+  font-size: 14.5px;
+  font-weight: 650;
+  color: var(--vc-navy);
+}
+
+.vc-nav__menu-desc {
+  font-size: 13px;
+  color: var(--vc-text-muted);
+  line-height: 1.45;
+  margin-top: 2px;
+}
+
+.vc-header__actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.vc-mobile-toggle {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 42px;
+  height: 42px;
+  border: 1px solid var(--vc-border-strong);
+  border-radius: var(--vc-radius-sm);
+  background: var(--vc-white);
+  color: var(--vc-navy);
+  cursor: pointer;
+}
+
+.vc-mobile-nav {
+  display: none;
+  border-top: 1px solid var(--vc-border);
+  background: var(--vc-white);
+  max-height: calc(100vh - 74px);
+  overflow-y: auto;
+}
+
+.vc-mobile-nav--open {
+  display: block;
+}
+
+.vc-mobile-nav__group {
+  border-bottom: 1px solid var(--vc-border);
+}
+
+.vc-mobile-nav__link {
+  display: block;
+  padding: 15px 4px;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--vc-navy);
+}
+
+.vc-mobile-nav__sub {
+  padding: 0 0 12px 14px;
+  display: grid;
+  gap: 2px;
+}
+
+.vc-mobile-nav__sublink {
+  display: block;
+  padding: 9px 4px;
+  font-size: 14.5px;
+  color: var(--vc-text-secondary);
+}
+
+.vc-mobile-nav__actions {
+  display: grid;
+  gap: 10px;
+  padding: 20px 0 28px;
+}
+
+.vc-mobile-nav__actions .vc-btn {
+  width: 100%;
+}
+
+/* ── Hero ──────────────────────────────────────────────────────────────────── */
+
+.vc-hero {
+  position: relative;
+  background: var(--vc-navy);
+  color: var(--vc-text-on-dark);
+  overflow: hidden;
+}
+
+.vc-hero__geometry {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.vc-hero__inner {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr);
+  gap: 56px;
+  align-items: center;
+  /*
+   * Vertical padding only, expressed so the horizontal gutter from `.vc-container` survives. This rule used to set
+   * `padding: 84px 0 96px`, which zeroed the container's left and right padding: the hero text sat flush against the
+   * viewport edge on a phone and was out of alignment with every section below it on a desktop.
+   */
+  padding-block: 84px 96px;
+}
+
+.vc-hero h1 {
+  color: var(--vc-white);
+}
+
+.vc-hero__lede {
+  margin-top: 22px;
+  font-size: clamp(17px, 1.4vw, 19px);
+  line-height: 1.65;
+  color: var(--vc-text-on-dark-secondary);
+  max-width: 56ch;
+}
+
+.vc-hero__actions {
+  margin-top: 32px;
+}
+
+.vc-hero__meta {
+  margin-top: 34px;
+  padding-top: 22px;
+  border-top: 1px solid rgba(255, 255, 255, 0.16);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 26px;
+  font-size: 13.5px;
+  color: var(--vc-text-on-dark-secondary);
+}
+
+.vc-hero__meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+/* ── Product preview frame (synthetic data) ────────────────────────────────── */
+
+.vc-preview {
+  border-radius: var(--vc-radius-lg);
+  background: var(--vc-white);
+  box-shadow: var(--vc-shadow-lg);
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+.vc-preview__chrome {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 14px;
+  background: #f1f5f9;
+  border-bottom: 1px solid var(--vc-border);
+  /* The frame clips its corners, so anything that does not fit here is silently cut off rather than wrapped.
+     At 390px the filename, dots and badge together exceed the available width, so the filename is the one item
+     allowed to shrink and ellipsise; the badge keeps its full label. */
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
+.vc-preview__chrome .vc-preview__dots {
+  flex: none;
+}
+
+.vc-preview__chrome .vc-preview__badge {
+  flex: none;
+}
+
+.vc-preview__dots {
+  display: flex;
+  gap: 6px;
+}
+
+.vc-preview__dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #cbd5e1;
+}
+
+.vc-preview__label {
+  font-size: 11.5px;
+  color: var(--vc-text-muted);
+  font-family: var(--vc-font-mono);
+  letter-spacing: 0.01em;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vc-preview__badge {
+  margin-left: auto;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--vc-text-muted);
+  border: 1px solid var(--vc-border);
+  border-radius: 999px;
+  padding: 3px 9px;
+}
+
+.vc-preview__body {
+  padding: 16px;
+  background: var(--vc-white);
+}
+
+.vc-preview__toolbar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--vc-border);
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.vc-preview__stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vc-preview__stat-value {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--vc-navy);
+  line-height: 1.2;
+}
+
+.vc-preview__stat-label {
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--vc-text-muted);
+  font-weight: 600;
+}
+
+.vc-preview__segments {
+  display: grid;
+  gap: 8px;
+}
+
+.vc-segment {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr);
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--vc-border);
+  border-left: 3px solid var(--vc-border-strong);
+  border-radius: var(--vc-radius-sm);
+  background: var(--vc-white);
+}
+
+.vc-segment--confirmed {
+  border-left-color: #168653;
+}
+
+.vc-segment--attention {
+  border-left-color: #b7791f;
+}
+
+.vc-segment__index {
+  font-family: var(--vc-font-mono);
+  font-size: 11px;
+  color: var(--vc-text-muted);
+  padding-top: 2px;
+}
+
+.vc-segment__source {
+  font-size: 12.5px;
+  color: var(--vc-text-secondary);
+  line-height: 1.5;
+}
+
+.vc-segment__target {
+  font-size: 12.5px;
+  color: var(--vc-navy-ink);
+  line-height: 1.5;
+  margin-top: 4px;
+}
+
+.vc-segment__footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 7px;
+  flex-wrap: wrap;
+}
+
+.vc-chip {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+}
+
+.vc-chip--match {
+  background: #eaf1ff;
+  color: #1c45b0;
+  border-color: #cfe0ff;
+}
+
+.vc-chip--confirmed {
+  background: #e8f6ee;
+  color: #146c45;
+  border-color: #b6e3cb;
+}
+
+.vc-chip--attention {
+  background: #fef6e4;
+  color: #8a5a12;
+  border-color: #f3d79b;
+}
+
+.vc-chip--term {
+  background: #e6f8fd;
+  color: #046f92;
+  border-color: #b5e9f8;
+}
+
+.vc-preview__side {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--vc-border);
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.vc-side-panel {
+  border: 1px solid var(--vc-border);
+  border-radius: var(--vc-radius-sm);
+  padding: 10px;
+  background: var(--vc-surface-subtle);
+}
+
+.vc-side-panel__title {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--vc-text-muted);
+  margin-bottom: 8px;
+}
+
+.vc-side-panel__row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--vc-text-secondary);
+  padding: 3px 0;
+}
+
+.vc-side-panel__row strong {
+  color: var(--vc-navy-ink);
+  font-weight: 650;
+}
+
+.vc-synthetic-note {
+  font-size: 11.5px;
+  color: var(--vc-text-muted);
+  padding: 10px 16px 14px;
+  background: var(--vc-white);
+  border-top: 1px solid var(--vc-border);
+}
+
+/* ── Cards and grids ───────────────────────────────────────────────────────── */
+
+.vc-grid {
+  display: grid;
+  gap: 22px;
+}
+
+.vc-grid--2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.vc-grid--3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.vc-grid--4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.vc-card {
+  background: var(--vc-white);
+  border: 1px solid var(--vc-border);
+  border-radius: var(--vc-radius-md);
+  padding: 26px;
+  box-shadow: var(--vc-shadow-sm);
+  transition: border-color 140ms ease, box-shadow 140ms ease, transform 140ms ease;
+  display: flex;
+  flex-direction: column;
+}
+
+.vc-card:hover {
+  border-color: var(--vc-border-strong);
+  box-shadow: var(--vc-shadow-md);
+}
+
+.vc-card__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 42px;
+  height: 42px;
+  border-radius: var(--vc-radius-md);
+  background: var(--vc-surface-tint);
+  color: var(--vc-navy);
+  margin-bottom: 16px;
+  border: 1px solid var(--vc-border);
+}
+
+.vc-card__title {
+  font-size: 17.5px;
+  font-weight: 650;
+  color: var(--vc-navy-ink);
+  margin-bottom: 9px;
+}
+
+.vc-card__body {
+  font-size: 14.5px;
+  color: var(--vc-text-secondary);
+  line-height: 1.6;
+}
+
+.vc-card__list {
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 7px;
+}
+
+.vc-card__list li {
+  position: relative;
+  padding-left: 20px;
+  font-size: 13.5px;
+  color: var(--vc-text-secondary);
+  line-height: 1.55;
+}
+
+.vc-card__list li::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 8px;
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  background: var(--vc-cyan-deep);
+}
+
+.vc-card--link {
+  cursor: pointer;
+}
+
+.vc-card__footer {
+  margin-top: auto;
+  padding-top: 18px;
+}
+
+/* Solution pathway cards — larger, with a distinct composition */
+.vc-pathway {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 22px;
+}
+
+.vc-pathway__card {
+  position: relative;
+  border-radius: var(--vc-radius-lg);
+  padding: 34px;
+  border: 1px solid var(--vc-border);
+  background: var(--vc-white);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  min-height: 280px;
+}
+
+.vc-pathway__card--dark {
+  background: var(--vc-navy);
+  border-color: var(--vc-navy);
+  color: var(--vc-text-on-dark);
+}
+
+.vc-pathway__card--dark h3 {
+  color: var(--vc-white);
+}
+
+.vc-pathway__card--dark p {
+  color: var(--vc-text-on-dark-secondary);
+}
+
+/* ── Alternating feature blocks ────────────────────────────────────────────── */
+
+.vc-feature-block {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 56px;
+  align-items: center;
+}
+
+.vc-feature-block--reverse .vc-feature-block__media {
+  order: -1;
+}
+
+.vc-feature-block__media {
+  border-radius: var(--vc-radius-lg);
+  border: 1px solid var(--vc-border);
+  background: var(--vc-surface-subtle);
+  padding: 22px;
+  box-shadow: var(--vc-shadow-sm);
+}
+
+.vc-bullets {
+  margin: 22px 0 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 12px;
+}
+
+.vc-bullets li {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  gap: 10px;
+  font-size: 15px;
+  color: var(--vc-text-secondary);
+  line-height: 1.6;
+}
+
+.vc-bullets li svg {
+  margin-top: 3px;
+  color: var(--vc-cyan-deep);
+}
+
+/* ── Metric strip ──────────────────────────────────────────────────────────── */
+
+.vc-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--vc-border);
+  border: 1px solid var(--vc-border);
+  border-radius: var(--vc-radius-md);
+  overflow: hidden;
+}
+
+.vc-metric {
+  background: var(--vc-white);
+  padding: 24px;
+}
+
+.vc-metric__value {
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--vc-navy);
+  letter-spacing: -0.01em;
+}
+
+.vc-metric__label {
+  font-size: 13px;
+  color: var(--vc-text-muted);
+  margin-top: 5px;
+  line-height: 1.45;
+}
+
+/* ── CTA band ──────────────────────────────────────────────────────────────── */
+
+.vc-cta {
+  background: var(--vc-navy);
+  color: var(--vc-text-on-dark);
+  border-radius: var(--vc-radius-lg);
+  padding: 56px;
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) auto;
+  gap: 40px;
+  align-items: center;
+}
+
+.vc-cta h2 {
+  color: var(--vc-white);
+}
+
+.vc-cta p {
+  color: var(--vc-text-on-dark-secondary);
+  margin-top: 14px;
+}
+
+/* ── Footer ────────────────────────────────────────────────────────────────── */
+
+.vc-footer {
+  margin-top: auto;
+  background: var(--vc-navy-ink);
+  color: var(--vc-text-on-dark);
+  padding: 64px 0 32px;
+}
+
+.vc-footer__top {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) repeat(4, minmax(0, 1fr));
+  gap: 40px;
+  padding-bottom: 44px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.vc-footer__brand-text {
+  font-size: 14px;
+  color: var(--vc-text-on-dark-secondary);
+  line-height: 1.6;
+  margin-top: 18px;
+  max-width: 34ch;
+}
+
+.vc-footer__logo {
+  height: 34px;
+  width: auto;
+}
+
+.vc-footer__col-title {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--vc-white);
+  margin-bottom: 14px;
+}
+
+.vc-footer__links {
+  display: grid;
+  gap: 10px;
+}
+
+.vc-footer__link {
+  font-size: 14px;
+  color: var(--vc-text-on-dark-secondary);
+}
+
+.vc-footer__link:hover {
+  color: var(--vc-white);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.vc-footer__bottom {
+  padding-top: 26px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px 28px;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  color: var(--vc-text-on-dark-secondary);
+}
+
+.vc-footer__status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 999px;
+  padding: 6px 13px;
+  font-size: 12px;
+  color: var(--vc-text-on-dark-secondary);
+}
+
+/* ── Notice / callout ──────────────────────────────────────────────────────── */
+
+.vc-notice {
+  border: 1px solid var(--vc-border);
+  border-left: 4px solid var(--vc-cyan-deep);
+  background: var(--vc-surface-tint);
+  border-radius: var(--vc-radius-md);
+  padding: 22px 24px;
+}
+
+.vc-notice--pending {
+  border-left-color: #b7791f;
+  background: #fef9ee;
+  border-color: #f0e0bd;
+}
+
+.vc-notice__title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--vc-navy-ink);
+  margin-bottom: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.vc-notice p {
+  font-size: 14.5px;
+  color: var(--vc-text-secondary);
+}
+
+/* ── Content page scaffolding ──────────────────────────────────────────────── */
+
+.vc-page-head {
+  background: var(--vc-surface-subtle);
+  border-bottom: 1px solid var(--vc-border);
+  padding: 56px 0;
+}
+
+.vc-breadcrumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--vc-text-muted);
+  margin-bottom: 20px;
+}
+
+.vc-breadcrumbs a:hover {
+  color: var(--vc-navy);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.vc-prose {
+  max-width: 74ch;
+}
+
+.vc-prose h2 {
+  font-size: 26px;
+  margin-top: 44px;
+  margin-bottom: 14px;
+}
+
+.vc-prose h3 {
+  font-size: 19px;
+  margin-top: 30px;
+  margin-bottom: 10px;
+}
+
+.vc-prose p {
+  font-size: 16px;
+  color: var(--vc-text-secondary);
+  line-height: 1.7;
+  margin-bottom: 16px;
+}
+
+.vc-related {
+  border-top: 1px solid var(--vc-border);
+  margin-top: 56px;
+  padding-top: 32px;
+}
+
+.vc-related__grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  margin-top: 16px;
+}
+
+.vc-related__link {
+  border: 1px solid var(--vc-border);
+  border-radius: var(--vc-radius-md);
+  padding: 16px 18px;
+  font-weight: 600;
+  font-size: 14.5px;
+  color: var(--vc-navy);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--vc-white);
+}
+
+.vc-related__link:hover {
+  border-color: var(--vc-navy);
+  background: var(--vc-surface-tint);
+}
+
+/* ── Tables (format and capability matrices) ───────────────────────────────── */
+
+.vc-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--vc-border);
+  border-radius: var(--vc-radius-md);
+  background: var(--vc-white);
+}
+
+.vc-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14.5px;
+  min-width: 520px;
+}
+
+.vc-table th,
+.vc-table td {
+  text-align: left;
+  padding: 13px 18px;
+  border-bottom: 1px solid var(--vc-border);
+  vertical-align: top;
+  color: var(--vc-text-secondary);
+}
+
+.vc-table th {
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--vc-navy);
+  background: var(--vc-surface-subtle);
+  font-weight: 700;
+}
+
+.vc-table tr:last-child td {
+  border-bottom: 0;
+}
+
+/* ── 404 ───────────────────────────────────────────────────────────────────── */
+
+.vc-notfound {
+  padding: 110px 0;
+  text-align: center;
+}
+
+.vc-notfound__code {
+  font-family: var(--vc-font-mono);
+  font-size: 13px;
+  letter-spacing: 0.16em;
+  color: var(--vc-cyan-deep);
+  font-weight: 700;
+}
+
+/* ── Responsive ────────────────────────────────────────────────────────────── */
+
+@media (max-width: 1080px) {
+  .vc-nav {
+    display: none;
+  }
+
+  .vc-mobile-toggle {
+    display: inline-flex;
+  }
+
+  /*
+   * At tablet and below the header keeps exactly one call to action. Specificity matters here: `.vc-btn` is a
+   * single class and this block is inside a media query, so listing both selectors at the same weight left the
+   * "keep" rule losing and the button rendering as an invisible-but-present element.
+   */
+  .vc-header__actions a.vc-btn {
+    display: none;
+  }
+
+  .vc-header__actions a.vc-btn--mobile-keep {
+    display: inline-flex;
+  }
+
+  .vc-footer__top {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 32px;
+  }
+}
+
+@media (max-width: 900px) {
+  .vc-hero__inner {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 44px;
+    padding-block: 60px 72px;
+  }
+
+  .vc-feature-block,
+  .vc-feature-block--reverse {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 32px;
+  }
+
+  .vc-feature-block--reverse .vc-feature-block__media {
+    order: 0;
+  }
+
+  .vc-grid--3,
+  .vc-grid--4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .vc-pathway {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .vc-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .vc-cta {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 40px;
+  }
+
+  .vc-related__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  /*
+   * Measured, not guessed: at a 390px viewport the header held a 186px logo, the "Contact us" button and the 42px
+   * menu toggle, which came to 404px and produced a 14px horizontal scroll. A page that scrolls sideways on a phone
+   * is a defect, so at this width the header keeps the logo and the toggle, and the call to action moves into the
+   * menu where it is already present and reaches a full-width target.
+   */
+  .vc-public {
+    --vc-gutter: 18px;
+  }
+
+  .vc-header__actions a.vc-btn {
+    display: none;
+  }
+
+  .vc-brand__logo {
+    height: 34px;
+    width: auto;
+  }
+
+  .vc-header__inner {
+    gap: 12px;
+  }
+
+  .vc-section {
+    padding: 56px 0;
+  }
+
+  .vc-section--tight {
+    padding: 40px 0;
+  }
+
+  .vc-grid--2,
+  .vc-grid--3,
+  .vc-grid--4 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .vc-metrics {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .vc-preview__side {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .vc-footer__top {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .vc-cta {
+    padding: 30px 22px;
+  }
+
+  .vc-card {
+    padding: 20px;
+  }
+
+  .vc-pathway__card {
+    padding: 24px;
+    min-height: 0;
+  }
+
+  .vc-page-head {
+    padding: 40px 0;
+  }
+
+  .vc-btn-row .vc-btn {
+    width: 100%;
+  }
+}
+
+/* ── Reduced motion ────────────────────────────────────────────────────────── */
+
+@media (prefers-reduced-motion: reduce) {
+  .vc-public *,
+  .vc-public *::before,
+  .vc-public *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .vc-btn:active {
+    transform: none;
+  }
+}
+
+/* ── Print: a marketing page should print as a readable document ───────────── */
+
+@media print {
+  .vc-header,
+  .vc-footer,
+  .vc-mobile-nav {
+    display: none;
+  }
+
+  .vc-public {
+    background: #fff;
+  }
+
+  .vc-hero {
+    background: #fff;
+    color: #000;
+  }
+}

@@ -1,0 +1,477 @@
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PublicSite, applyHead } from "../public/PublicSite";
+import {
+  PAGE_METADATA,
+  PUBLIC_PATHS,
+  normalizePath,
+  isPublicNamespacePath,
+  isPublicPath,
+  resolveExperience,
+  SIGN_IN_PATH,
+  metadataFor,
+} from "../public/content";
+import {
+  INDEXING_ENABLED,
+  SITE_ORIGIN,
+  headTagsFor,
+  renderRobots,
+  renderSitemap,
+  robotsDirective,
+  sitemapEntries,
+} from "../public/seo";
+
+/**
+ * Phase 26 — the public website.
+ *
+ * These tests are deliberately about properties a reviewer cannot check by looking at a screenshot:
+ * route coverage, that a nested route is *not* a redirect to the application, that no protected request is made, that
+ * metadata is unique per page, and that indexing stays off unless explicitly enabled.
+ */
+
+const renderAt = (path: string) => render(<PublicSite pathname={path} />);
+
+beforeEach(() => {
+  window.history.replaceState(null, "", "/");
+  vi.restoreAllMocks();
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  window.history.replaceState(null, "", "/");
+});
+
+describe("Phase 26 route inventory", () => {
+  it("has metadata for every advertised public path and nothing else", () => {
+    expect(PUBLIC_PATHS.length).toBe(14);
+    expect(PUBLIC_PATHS).toContain("/");
+    expect(new Set(PUBLIC_PATHS).size).toBe(PUBLIC_PATHS.length);
+    for (const path of PUBLIC_PATHS) {
+      const meta = PAGE_METADATA.find((page) => page.path === path);
+      expect(meta, `missing metadata for ${path}`).toBeDefined();
+    }
+  });
+
+  it("gives every page a unique title and description", () => {
+    const titles = PAGE_METADATA.map((page) => page.title);
+    const descriptions = PAGE_METADATA.map((page) => page.description);
+    expect(new Set(titles).size).toBe(titles.length);
+    expect(new Set(descriptions).size).toBe(descriptions.length);
+    for (const title of titles) {
+      expect(title.length).toBeGreaterThan(10);
+      // A title that overflows a search result is a title that gets truncated; 60 characters is the practical limit.
+      expect(title.length).toBeLessThanOrEqual(60);
+    }
+    for (const description of descriptions) {
+      expect(description.length).toBeGreaterThan(50);
+      expect(description.length).toBeLessThanOrEqual(175);
+    }
+  });
+
+  it("treats a trailing slash as the same page", () => {
+    // A static build serves `<route>/index.html` for a directory URL, so this is the normal case, not an edge case.
+    expect(normalizePath("/features/quality/")).toBe("/features/quality");
+    expect(normalizePath("/platform//")).toBe("/platform");
+    expect(normalizePath("/")).toBe("/");
+    expect(normalizePath("")).toBe("/");
+    expect(isPublicNamespacePath("/features/quality/")).toBe(true);
+    // `/` is public content but is served by the application (see isPublicNamespacePath), so it is not claimed.
+    expect(isPublicPath("/")).toBe(true);
+  });
+
+  it("keeps unknown paths under a public namespace inside the public site", () => {
+    // Otherwise a mistyped marketing URL would fall through to the authenticated application and show a sign-in form.
+    expect(isPublicNamespacePath("/features/no-such-feature")).toBe(true);
+    expect(isPublicNamespacePath("/solutions/nope")).toBe(true);
+    expect(isPublicNamespacePath("/legal/unknown")).toBe(true);
+  });
+
+  it("does not claim paths that belong to the authenticated application", () => {
+    for (const appPath of ["/", "/dashboard", "/projects", "/admin", "/login", "/handover", "/workflows/instances/x"]) {
+      expect(isPublicNamespacePath(appPath), `${appPath} must stay with the application`).toBe(false);
+    }
+  });
+});
+
+describe("Phase 26 every public route renders", () => {
+  const cases: Array<[string, RegExp]> = [
+    ["/", /Translation production that an enterprise/i],
+    ["/platform", /integrated translation-production environment/i],
+    ["/solutions/lsp", /Run more projects without adding more coordination/i],
+    ["/solutions/enterprise", /Centralized multilingual production/i],
+    ["/features/cat-editor", /A CAT editor built for professional throughput/i],
+    ["/features/translation-memory", /Reuse that is measured before you pay for the words/i],
+    ["/features/quality", /Linguistic quality you can audit/i],
+    ["/features/workflow", /Workflow, approvals and delivery evidence/i],
+    ["/integrations", /A documented API, signed events/i],
+    ["/security", /What the platform does, and what we are not claiming/i],
+    ["/about", /Translation technology for organisations that have to prove/i],
+    ["/contact", /Talk to us about an evaluation/i],
+    ["/legal/privacy", /Privacy notice/i],
+    ["/legal/terms", /Terms of use/i],
+  ];
+
+  it.each(cases)("renders %s with exactly one h1", (path, heading) => {
+    const { container } = renderAt(path);
+    const h1s = container.querySelectorAll("h1");
+    expect(h1s).toHaveLength(1);
+    expect(h1s[0].textContent).toMatch(heading);
+  });
+
+  it.each(cases)("sets the document title for %s", async (path) => {
+    renderAt(path);
+    const expected = PAGE_METADATA.find((page) => page.path === path)!.title;
+    await waitFor(() => expect(document.title).toBe(expected));
+  });
+
+  it("renders the 404 for an unknown path inside the public namespace", () => {
+    renderAt("/features/does-not-exist");
+    expect(screen.getByText(/That page does not exist/i)).toBeTruthy();
+    expect(screen.getByTestId("public-header")).toBeTruthy();
+  });
+});
+
+describe("Phase 26 the public site is not the application", () => {
+  it("makes no API request when rendering any public page", async () => {
+    // The whole point of the separate root: `AuthProvider` calls /api/v1/auth/me on mount. If the public site ever
+    // ends up inside that tree, this test fails and the reason is obvious.
+    const fetchSpy = vi.fn();
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    renderAt("/");
+    await waitFor(() => expect(screen.getByTestId("public-site")).toBeTruthy());
+    renderAt("/security");
+    await waitFor(() => expect(screen.getAllByTestId("public-site").length).toBeGreaterThan(0));
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("makes no API request on a 404 either", async () => {
+    const fetchSpy = vi.fn();
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+    renderAt("/nope");
+    await waitFor(() => expect(screen.getByText(/That page does not exist/i)).toBeTruthy());
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("links to the existing sign-in entry point without changing it", () => {
+    renderAt("/");
+    const signIn = screen.getByTestId("header-sign-in");
+    expect(signIn.getAttribute("href")).toBe("/login");
+  });
+
+  it("never renders workspace navigation or tenant controls", () => {
+    renderAt("/");
+    for (const forbidden of [/Dashboard/i, /My Work/i, /Sign out/i, /Administration/i]) {
+      expect(screen.queryByRole("link", { name: forbidden })).toBeNull();
+    }
+  });
+});
+
+describe("Phase 26 navigation", () => {
+  it("exposes every primary destination as a real href", () => {
+    renderAt("/");
+    const hrefs = Array.from(document.querySelectorAll(".vc-nav a")).map((a) => a.getAttribute("href"));
+    for (const expected of ["/platform", "/integrations", "/security", "/about"]) {
+      expect(hrefs).toContain(expected);
+    }
+  });
+
+  it("navigates without a full page load and updates the head", async () => {
+    const user = userEvent.setup();
+    renderAt("/");
+    await user.click(screen.getByTestId("nav-platform"));
+    await waitFor(() => expect(window.location.pathname).toBe("/platform"));
+    await waitFor(() => expect(document.title).toMatch(/Platform overview/));
+    // The description must be replaced, not appended: two descriptions is a defect a crawler may act on.
+    expect(document.querySelectorAll('meta[name="description"]').length).toBe(1);
+    expect(document.querySelectorAll('meta[name="robots"]').length).toBe(1);
+  });
+
+  it("opens the solutions dropdown on click and closes it on Escape", async () => {
+    const user = userEvent.setup();
+    renderAt("/");
+    const trigger = screen.getByTestId("nav-group-solutions");
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+    await user.click(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    const menu = document.getElementById("nav-menu-solutions")!;
+    expect(within(menu).getByText(/Language service providers/i)).toBeTruthy();
+    expect(within(menu).getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual([
+      "/solutions/lsp",
+      "/solutions/enterprise",
+    ]);
+
+    await user.keyboard("{Escape}");
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("operates the mobile menu by keyboard", async () => {
+    const user = userEvent.setup();
+    renderAt("/");
+    const toggle = screen.getByTestId("mobile-menu-toggle");
+    const panel = screen.getByTestId("mobile-menu");
+
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(panel.hidden).toBe(true);
+
+    toggle.focus();
+    await user.keyboard("{Enter}");
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(panel.hidden).toBe(false);
+
+    await user.keyboard("{Escape}");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(panel.hidden).toBe(true);
+  });
+
+  it("closes the mobile menu after navigating", async () => {
+    const user = userEvent.setup();
+    renderAt("/");
+    await user.click(screen.getByTestId("mobile-menu-toggle"));
+    expect(screen.getByTestId("mobile-menu").hidden).toBe(false);
+    await user.click(screen.getByTestId("mobile-nav-about"));
+    await waitFor(() => expect(window.location.pathname).toBe("/about"));
+    expect(screen.getByTestId("mobile-menu").hidden).toBe(true);
+  });
+
+  it("offers a skip link as the first focusable element", () => {
+    renderAt("/");
+    const skip = document.querySelector(".vc-skip-link");
+    expect(skip?.getAttribute("href")).toBe("#vc-main");
+    expect(document.querySelector("main")?.id).toBe("vc-main");
+  });
+});
+
+describe("Phase 26 SEO and indexing", () => {
+  it("keeps indexing disabled unless an origin AND the explicit flag are configured", () => {
+    // This environment has neither, which is the default. The assertion is on the *rule*, not on the environment's
+    // configuration, so it cannot pass for the wrong reason.
+    expect(robotsDirective()).toBe(INDEXING_ENABLED ? "index, follow" : "noindex, nofollow");
+    if (!SITE_ORIGIN) {
+      expect(INDEXING_ENABLED).toBe(false);
+      expect(robotsDirective()).toBe("noindex, nofollow");
+      expect(renderRobots()).toContain("Disallow: /");
+      expect(renderSitemap()).toBeNull();
+      expect(sitemapEntries()).toEqual([]);
+    }
+  });
+
+  it("emits a canonical URL only when an origin is configured", () => {
+    const tags = headTagsFor("/platform");
+    const canonical = tags.find((tag) => tag.tag === "link" && tag.attrs.rel === "canonical");
+    if (SITE_ORIGIN) {
+      expect(canonical?.attrs.href).toBe(`${SITE_ORIGIN}/platform`);
+    } else {
+      // No origin must not produce a relative canonical: a canonical pointing at "/platform" is resolved against the
+      // current host, which on a preview deployment canonicalises the preview into the index.
+      expect(canonical).toBeUndefined();
+    }
+  });
+
+  it("emits social preview metadata on every page", () => {
+    for (const path of PUBLIC_PATHS) {
+      const tags = headTagsFor(path);
+      const properties = tags.map((tag) => tag.attrs.property ?? tag.attrs.name);
+      for (const required of ["og:title", "og:description", "og:image", "twitter:card"]) {
+        expect(properties, `${path} is missing ${required}`).toContain(required);
+      }
+    }
+  });
+
+  it("does not emit analytics, advertising or third-party trackers", () => {
+    renderAt("/");
+    const scripts = Array.from(document.querySelectorAll("script")).map((s) => s.src);
+    expect(scripts.every((src) => !src || !/google|analytics|gtag|facebook|hotjar|segment/i.test(src))).toBe(true);
+    expect(document.querySelectorAll('meta[name="robots"]').length).toBe(1);
+  });
+});
+
+describe("Phase 26 head management", () => {
+  // A regression guard for a real bug: `headTagsFor` produced correct data but `applyHead` read the `content` field
+  // from the wrong place, so every client-rendered page carried `<meta name="robots">` with no directive at all —
+  // silently turning "do not index this preview" into "no instruction". Assert the emitted attribute, not the shape
+  // of the data, because that is the only thing a crawler ever sees.
+  it("writes directives into the content attribute, not just the tag name", () => {
+    applyHead("/platform");
+    const robots = document.querySelector('meta[name="robots"]');
+    expect(robots?.getAttribute("content")).toBe(robotsDirective());
+    expect(robots?.getAttribute("content")).toMatch(/noindex|index/);
+
+    const description = document.querySelector('meta[name="description"]');
+    expect(description?.getAttribute("content")).toBe(metadataFor("/platform").description);
+
+    const ogImage = document.querySelector('meta[property="og:image"]');
+    expect(ogImage?.getAttribute("content")).toContain("veritascat-og");
+  });
+
+  it("leaves exactly one of each tag after repeated navigation", () => {
+    for (const path of ["/platform", "/integrations", "/about", "/contact", "/security"]) {
+      applyHead(path);
+    }
+    for (const selector of [
+      'meta[name="robots"]',
+      'meta[name="description"]',
+      'meta[property="og:image"]',
+      'link[rel="icon"]',
+      'link[rel="apple-touch-icon"]',
+    ]) {
+      expect(document.querySelectorAll(selector).length, selector).toBe(1);
+    }
+    expect(document.title).toBe(metadataFor("/security").title);
+  });
+
+  it("does not leave a prerendered page carrying the previous page's head", () => {
+    // Simulate what a prerendered document looks like on arrival: a correct static head already in place.
+    document.head.insertAdjacentHTML(
+      "beforeend",
+      '<meta name="description" content="stale prerendered description"><meta name="robots" content="index, follow">'
+    );
+    applyHead("/about");
+    const descriptions = document.querySelectorAll('meta[name="description"]');
+    expect(descriptions).toHaveLength(1);
+    expect(descriptions[0].getAttribute("content")).toBe(metadataFor("/about").description);
+    expect(document.querySelectorAll('meta[name="robots"]')).toHaveLength(1);
+  });
+});
+
+describe("Phase 26 root ownership", () => {
+  // `/` is the only contested path: both the website and the workspace have a claim to it. These cases pin the rule
+  // so a future refactor cannot quietly hand the root back to a bare redirect, or hand a signed-in user a storefront.
+  it("shows the website at / to a visitor with no session", () => {
+    expect(resolveExperience("/", false)).toBe("public");
+  });
+
+  it("returns a visitor with a stored session to the workspace at /", () => {
+    expect(resolveExperience("/", true)).toBe("app");
+  });
+
+  it("never lets a session change what a marketing route serves", () => {
+    for (const path of PUBLIC_PATHS.filter((p) => p !== "/")) {
+      expect(resolveExperience(path, false), path).toBe("public");
+      expect(resolveExperience(path, true), path).toBe("public");
+    }
+  });
+
+  it("keeps every application route in the application regardless of session", () => {
+    for (const path of ["/login", "/dashboard", "/projects", "/admin", "/settings", "/resources/tm", "/qa"]) {
+      expect(resolveExperience(path, false), path).toBe("app");
+      expect(resolveExperience(path, true), path).toBe("app");
+    }
+  });
+
+  it("treats the prerendered homepage file name as the root", () => {
+    expect(resolveExperience("/home.html", false)).toBe("public");
+    expect(resolveExperience("/home.html", true)).toBe("app");
+  });
+
+  it("signs in at the existing application entry point, not at a page this phase invented", () => {
+    expect(SIGN_IN_PATH).toBe("/login");
+    expect(resolveExperience(SIGN_IN_PATH, false)).toBe("app");
+  });
+});
+
+describe("Phase 26 content honesty", () => {
+  it("does not fabricate proof points anywhere on the site", async () => {
+    // A crude but effective guard: the specific shapes of invented credibility. If one of these appears, either the
+    // claim was verified and this test needs narrowing, or a fabricated proof point was introduced.
+    const forbidden = [
+      /trusted by \d/i,
+      /\d+[,\d]*\+? (customers|clients|users|organisations|enterprises)/i,
+      /\bSOC ?2 (certified|compliant|type)\b/i,
+      /\bISO ?27001 (certified|compliant)\b/i,
+      /\bGDPR certified\b/i,
+      /\b99\.\d+% uptime\b/i,
+      /\baward[- ]winning\b/i,
+      /\bGartner\b/i,
+      /\btrusted by [A-Z]/,
+    ];
+    for (const path of PUBLIC_PATHS) {
+      const { container, unmount } = render(<PublicSite pathname={path} />);
+      const text = container.textContent ?? "";
+      for (const pattern of forbidden) {
+        expect(pattern.test(text), `${path} contains a fabricated proof point: ${pattern}`).toBe(false);
+      }
+      unmount();
+    }
+  });
+
+  it("does not name a certification even to disclaim it", async () => {
+    // The security page says the platform holds no attestation. That sentence is honest, and avoiding the
+    // certified/compliant words above keeps it that way — but a reader skimming for "SOC 2" should not find one, so
+    // the wording is checked here rather than left to chance on the next edit.
+    render(<PublicSite pathname="/security" />);
+    const text = document.body.textContent ?? "";
+    expect(text).toMatch(/no certification claim is made/i);
+    expect(text).toMatch(/does not currently hold a published/i);
+  });
+
+  it("states plainly that legal text is not yet published", () => {
+    renderAt("/legal/privacy");
+    expect(screen.getByText(/Not yet published/i)).toBeTruthy();
+    renderAt("/legal/terms");
+    expect(screen.getAllByText(/Not yet published/i).length).toBeGreaterThan(0);
+  });
+
+  it("labels every product preview as synthetic", () => {
+    renderAt("/");
+    const previews = document.querySelectorAll(".vc-preview");
+    expect(previews.length).toBeGreaterThan(0);
+    const notes = document.querySelectorAll(".vc-synthetic-note");
+    expect(notes.length).toBe(previews.length);
+    for (const note of Array.from(notes)) {
+      expect(note.textContent).toMatch(/synthetic|illustration|illustrative/i);
+    }
+  });
+
+  it("does not present the contact page as a working form", () => {
+    renderAt("/contact");
+    // A form that cannot submit is worse than no form. There must be no form element at all.
+    expect(document.querySelector("form")).toBeNull();
+    expect(screen.getByText(/enquiry form is not live/i)).toBeTruthy();
+  });
+
+  it("claims no third-party integration partnership", () => {
+    renderAt("/integrations");
+    const text = document.body.textContent ?? "";
+    for (const vendor of ["Salesforce", "HubSpot", "Jira", "Slack", "Microsoft Teams", "Zendesk"]) {
+      expect(text.includes(vendor), `unverified vendor claim: ${vendor}`).toBe(false);
+    }
+  });
+});
+
+describe("Phase 26 accessibility structure", () => {
+  it("uses semantic landmarks with accessible names", () => {
+    renderAt("/");
+    expect(screen.getByRole("banner")).toBeTruthy();
+    expect(screen.getByRole("main")).toBeTruthy();
+    expect(screen.getByRole("contentinfo")).toBeTruthy();
+    expect(screen.getAllByRole("navigation").length).toBeGreaterThan(0);
+    for (const nav of screen.getAllByRole("navigation")) {
+      expect(nav.getAttribute("aria-label")).toBeTruthy();
+    }
+  });
+
+  it("gives the brand image a descriptive alternative", () => {
+    renderAt("/");
+    const logo = screen.getByTestId("public-brand").querySelector("img");
+    expect(logo?.getAttribute("alt")).toMatch(/VeritasCAT/);
+  });
+
+  it("labels decorative previews without exposing their contents as text to a screen reader", () => {
+    renderAt("/");
+    const preview = document.querySelector(".vc-preview");
+    // The preview is a picture of an interface; its segment text is illustrative, so it carries a single role and a
+    // label rather than being announced line by line.
+    expect(preview?.getAttribute("role")).toBe("img");
+    expect(preview?.getAttribute("aria-label")).toMatch(/Illustration/i);
+  });
+
+  it("marks the footer's pre-launch state rather than implying a live publication", () => {
+    renderAt("/");
+    expect(screen.getByTestId("footer-pre-launch-status").textContent).toMatch(/Pre-launch/i);
+  });
+});

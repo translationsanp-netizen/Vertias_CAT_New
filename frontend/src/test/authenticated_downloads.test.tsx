@@ -706,11 +706,22 @@ describe("DEF-010 Authenticated Browser Downloads & Vercel SPA Config", () => {
     expect(frontendVercelConfig.installCommand).toBe("npm ci");
     expect(frontendVercelConfig.buildCommand).toBe("npm run build");
     expect(frontendVercelConfig.outputDirectory).toBe("dist");
-    expect(frontendPackageJson.scripts.build).toBe("tsc -b && vite build");
+    // The build must still typecheck and still emit the Vite bundle. Phase 26 appends a prerender step for the
+    // public marketing pages, which must run *after* `vite build` (it reads `dist/index.html` as its shell); pinning
+    // the exact string would have meant deleting this assertion at the next change, so pin the chain instead.
+    expect(frontendPackageJson.scripts.build).toMatch(/^tsc -b && vite build( && node \S+)?$/);
+    // The authenticated application's own build stays available and unaware of the public site.
+    expect(frontendPackageJson.scripts["build:app"]).toBe("tsc -b && vite build");
 
-    expect(frontendVercelConfig.rewrites).toHaveLength(1);
-    const [spaRewrite] = frontendVercelConfig.rewrites;
-    expect(spaRewrite.destination).toBe("/index.html");
+    // Phase 26 adds a rule for the root so the prerendered homepage (`/home.html`) can be served at `/` without
+    // putting marketing markup inside `dist/index.html`, which every authenticated deep link falls back to. The
+    // application's own fallback is still there and still points at the app shell; this test pins both halves.
+    expect(frontendVercelConfig.rewrites).toHaveLength(2);
+    const homeRewrite = frontendVercelConfig.rewrites.find((r) => r.source === "/");
+    expect(homeRewrite?.destination).toBe("/home.html");
+    const spaRewrite = frontendVercelConfig.rewrites.find((r) => r.destination === "/index.html");
+    expect(spaRewrite, "no SPA fallback to /index.html").toBeDefined();
+    if (!spaRewrite) throw new Error("unreachable: asserted above");
 
     const routeRegex = new RegExp(`^${spaRewrite.source}$`);
     const spaDeepLinks = [
@@ -737,5 +748,30 @@ describe("DEF-010 Authenticated Browser Downloads & Vercel SPA Config", () => {
     expect(routeRegex.test("/assets/index-D8x91a.js")).toBe(false);
     expect(routeRegex.test("/assets/index-B7c02f.css")).toBe(false);
     expect(routeRegex.test("/favicon.ico")).toBe(false);
+
+    // Phase 26: the public marketing routes are served as prerendered directories, and a deep public route that has
+    // no prerendered file must still fall back to the application shell rather than 404ing at the edge. Trailing
+    // slashes are normalised so `/features/quality/` and `/features/quality` cannot diverge.
+    const publicDeepLinks = [
+      "/platform",
+      "/solutions/lsp",
+      "/solutions/enterprise",
+      "/features/cat-editor",
+      "/features/translation-memory",
+      "/features/quality",
+      "/features/workflow",
+      "/integrations",
+      "/security",
+      "/about",
+      "/contact",
+      "/legal/privacy",
+    ];
+    for (const path of publicDeepLinks) {
+      expect(routeRegex.test(path), `missing SPA fallback for ${path}`).toBe(true);
+    }
+    expect(frontendVercelConfig.trailingSlash).toBe(false);
+    // The static homepage document and the app shell must both be reachable without being rewritten onto each other.
+    expect(routeRegex.test("/home.html")).toBe(false);
+    expect(routeRegex.test("/index.html")).toBe(false);
   });
 });
