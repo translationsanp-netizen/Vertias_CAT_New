@@ -4616,3 +4616,339 @@ class ScimGroupMember(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Phase 25 — Enterprise API platform: credentials, rate limits, webhooks
+# ══════════════════════════════════════════════════════════════════════════════
+
+#: The complete set of scopes an API credential may hold. A closed vocabulary, enforced both here (so a typo is
+#: caught at write time) and by a CHECK constraint in the migration (so it is caught even if a future code path
+#: forgets to validate). There is deliberately no wildcard: `*` would silently grant future scopes to existing
+#: credentials, which is the opposite of least privilege.
+API_CREDENTIAL_SCOPES: frozenset[str] = frozenset(
+    {
+        "projects:read",
+        "projects:write",
+        "documents:read",
+        "documents:write",
+        "tm:read",
+        "tm:write",
+        "glossary:read",
+        "glossary:write",
+        "quality:read",
+        "reports:read",
+        "webhooks:read",
+        "webhooks:write",
+    }
+)
+
+#: Ordered vocabulary — the order `serialise_scopes` writes in, so two equal scope sets store identically.
+API_CREDENTIAL_SCOPE_ORDER: tuple[str, ...] = (
+    "projects:read",
+    "projects:write",
+    "documents:read",
+    "documents:write",
+    "tm:read",
+    "tm:write",
+    "glossary:read",
+    "glossary:write",
+    "quality:read",
+    "reports:read",
+    "webhooks:read",
+    "webhooks:write",
+)
+
+
+def api_credential_scope_check() -> str:
+    """The closed-vocabulary CHECK expression for ``api_credentials.scopes``.
+
+    Built here rather than inlined so the ORM metadata (used by the unit-test ``create_all`` fixtures) and the
+    Alembic migration (``0039_api_platform``) can share one construction — and a test asserts both equal
+    ``app.api_platform.scopes.API_CREDENTIAL_SCOPES``, so a scope added to one place cannot be forgotten in
+    another.
+
+    The expression is portable between PostgreSQL and SQLite: it uses only ``length``, ``substr`` and
+    ``replace``. ``instr`` is deliberately avoided — SQLite has it, PostgreSQL does not.
+
+    It strips every occurrence of every vocabulary token from a space-padded copy of the value, then strips the
+    spaces; anything left over means a non-vocabulary token is present. Combined with rejecting leading,
+    trailing and doubled spaces, the only accepted shapes are ``token`` and ``token token …``.
+    """
+    stripped = "' ' || scopes || ' '"
+    for scope in API_CREDENTIAL_SCOPE_ORDER:
+        stripped = f"replace({stripped}, '{scope}', '')"
+    return (
+        "length(scopes) > 0 "
+        "AND substr(scopes, 1, 1) <> ' ' "
+        "AND substr(scopes, length(scopes), 1) <> ' ' "
+        "AND replace(scopes, '  ', '') = scopes "
+        f"AND replace({stripped}, ' ', '') = ''"
+    )
+
+
+class ApiCredential(Base):
+    """An organisation-scoped bearer credential for the public API.
+
+    Stored as a **hash only**, exactly like `scim_provisioning_tokens` and session tokens, but domain-separated
+    from both so a leaked row from one credential class can never be replayed as another. `token_prefix` is a
+    short non-secret fragment so an administrator can tell two credentials apart without either being readable.
+
+    Rotation is "create a new credential, then revoke the old one", never "mutate the hash in place": replacing
+    the hash silently would strand every client still holding the old value with no record of why its requests
+    began failing. Revocation is **terminal** — `status='revoked'` requires `revoked_at`, so a credential can
+    never be quietly reactivated by updating a status column.
+    """
+
+    __tablename__ = "api_credentials"
+    __table_args__ = (
+        CheckConstraint("status IN ('active','revoked')", name="ck_api_credential_status"),
+        CheckConstraint(
+            "status != 'revoked' OR revoked_at IS NOT NULL", name="ck_api_credential_revoked_at"
+        ),
+        CheckConstraint("length(token_hash) = 64", name="ck_api_credential_hash_len"),
+        CheckConstraint("length(scopes) <= 512", name="ck_api_credential_scopes_len"),
+        # The closed scope vocabulary, enforced in the database as well as in `app.api_platform.scopes`. The
+        # expression is built by `api_credential_scope_check()` so the ORM, the migration and the application
+        # vocabulary cannot drift apart.
+        CheckConstraint(api_credential_scope_check(), name="ck_api_credential_scopes"),
+        Index("ix_api_credentials_org_status", "organisation_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    label: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    #: ``tmucat_ak_`` + an 8-character display fragment.
+    token_prefix: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    #: The generation of ``TMU_CAT_API_CREDENTIAL_HASH_KEYS`` that produced ``token_hash``.
+    #:
+    #: Stored with the hash, not assumed at verification time. That single column is what makes key rotation
+    #: non-disruptive: adding a generation and pointing the active version at it leaves every existing credential
+    #: verifying against the generation that hashed it, so an operator rotating credential key material does not
+    #: lock out every integrator on the estate. Without it, rotation could only mean invalidation.
+    hash_key_version: Mapped[str] = mapped_column(String(32), nullable=False, default="v1")
+    #: Space-joined closed-vocabulary scopes. A separate row per scope would be more relational, but a credential
+    #: is always read as a whole and never queried by scope, so this stays one column and one CHECK.
+    scopes: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    revoked_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_reason: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class ApiRateLimitBucket(Base):
+    """Database-backed atomic request-rate state for API credentials.
+
+    Deliberately the same shape as `login_rate_limit_buckets` — HMAC-keyed, bounded, cleaned up on a schedule —
+    because the platform already has one proven pattern for this and a second one would be a second thing to get
+    wrong. Keyed by a domain-separated digest so a raw credential id or organisation id is never the lookup key.
+    """
+
+    __tablename__ = "api_rate_limit_buckets"
+    __table_args__ = (
+        UniqueConstraint("scope", "bucket_key", "window_key", name="uq_api_rl_bucket"),
+        CheckConstraint(
+            "scope IN ('credential','organisation')", name="ck_api_rl_bucket_scope"
+        ),
+        CheckConstraint("length(bucket_key) = 64", name="ck_api_rl_bucket_key_len"),
+        CheckConstraint("request_count >= 0", name="ck_api_rl_bucket_non_negative"),
+        Index("ix_api_rl_buckets_expires_at", "expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    scope: Mapped[str] = mapped_column(String(16), nullable=False)
+    bucket_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    #: The fixed window this row counts within, as an epoch-second bucket index. Fixed windows are chosen over a
+    #: sliding log because the row is then a single atomic upsert rather than an unbounded set of timestamps.
+    window_key: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    request_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    window_started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class ApiIdempotencyRecord(Base):
+    """The stored outcome of one idempotency key, so a replay returns the original result.
+
+    Scoped to `(organisation_id, credential_id, key)` rather than to the credential alone: two credentials of the
+    same organisation must not be able to occupy each other's keys, and a replayed key from *another* tenant must
+    not be able to observe this tenant's response.
+
+    **Expiry is explicit, not implied.** A key older than `expires_at` is treated as absent, so a long-delayed
+    replay produces a new side effect. That is documented behaviour, not an oversight: an idempotency guarantee
+    that never expires would require unbounded storage.
+    """
+
+    __tablename__ = "api_idempotency_records"
+    __table_args__ = (
+        UniqueConstraint(
+            "organisation_id", "credential_id", "idempotency_key", name="uq_api_idempotency_key"
+        ),
+        CheckConstraint("length(idempotency_key) BETWEEN 1 AND 128", name="ck_api_idem_key_len"),
+        Index("ix_api_idempotency_expires_at", "expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    credential_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("api_credentials.id", ondelete="CASCADE"), nullable=False
+    )
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    #: A digest of the request the key was first used for. A replay with a *different* body is a client error
+    #: rather than a silent early return, because returning the first response for a different request would be
+    #: a correctness bug dressed up as idempotency.
+    request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    response_status: Mapped[int] = mapped_column(Integer, nullable=False)
+    response_body: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class WebhookEndpoint(Base):
+    """An organisation's registered webhook receiver.
+
+    The signing secret is stored **encrypted** with the platform's existing AES-GCM keyring (the same one that
+    protects provider client secrets), not hashed: unlike a bearer credential the platform must be able to read
+    it back to sign each delivery. It is never returned by any endpoint after creation.
+    """
+
+    __tablename__ = "webhook_endpoints"
+    __table_args__ = (
+        CheckConstraint("status IN ('active','disabled')", name="ck_webhook_endpoint_status"),
+        CheckConstraint("length(url) <= 2048", name="ck_webhook_endpoint_url_len"),
+        CheckConstraint(
+            "(status = 'disabled' AND disabled_at IS NOT NULL) "
+            "OR (status = 'active' AND disabled_at IS NULL)",
+            name="ck_webhook_endpoint_disabled_at",
+        ),
+        CheckConstraint("url LIKE 'https://%'", name="ck_webhook_endpoint_https"),
+        CheckConstraint("length(secret_nonce) = 12", name="ck_webhook_endpoint_nonce_len"),
+        UniqueConstraint("organisation_id", "url", name="uq_webhook_endpoint_org_url"),
+        Index("ix_webhook_endpoints_org_status", "organisation_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    description: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    #: Space-joined closed vocabulary of subscribed event types; empty means "none", never "all".
+    event_types: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    secret_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    secret_nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    secret_key_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    secret_prefix: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    created_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class WebhookDelivery(Base):
+    """One webhook event destined for one endpoint — the durable outbox row.
+
+    Mirrors `notification_deliveries`: a row per (event, endpoint) with a status, an attempt counter, a next
+    attempt time and a terminal state. Delivery is **at-least-once** and the API documents that; ordering across
+    deliveries is explicitly **not** guaranteed.
+    """
+
+    __tablename__ = "webhook_deliveries"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending','delivering','delivered','retryable_failed','dead_letter')",
+            name="ck_webhook_delivery_status",
+        ),
+        CheckConstraint("attempt_count >= 0", name="ck_webhook_delivery_attempt_count"),
+        CheckConstraint(
+            "status != 'delivered' OR delivered_at IS NOT NULL", name="ck_webhook_delivery_delivered_at"
+        ),
+        CheckConstraint(
+            "status NOT IN ('retryable_failed','dead_letter') OR last_error <> ''",
+            name="ck_webhook_delivery_error_present",
+        ),
+        UniqueConstraint("endpoint_id", "event_id", name="uq_webhook_delivery_event"),
+        Index("ix_webhook_deliveries_due", "status", "next_attempt_at"),
+        Index("ix_webhook_deliveries_org", "organisation_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    endpoint_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("webhook_endpoints.id", ondelete="CASCADE"), nullable=False
+    )
+    event_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_error: Mapped[str] = mapped_column(String(500), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class WebhookDeliveryAttempt(Base):
+    """Immutable, append-only record of one delivery attempt.
+
+    `(delivery_id, attempt_number)` is unique, so a replayed or duplicated attempt cannot be double counted —
+    the same guarantee `notification_delivery_attempts` makes. No secret, signature or payload body is stored
+    here: only the sanatised outcome and a status code.
+    """
+
+    __tablename__ = "webhook_delivery_attempts"
+    __table_args__ = (
+        UniqueConstraint("delivery_id", "attempt_number", name="uq_webhook_attempt_number"),
+        CheckConstraint("attempt_number >= 1", name="ck_webhook_attempt_number"),
+        CheckConstraint(
+            "outcome IN ('delivered','retryable_failure','terminal_failure')",
+            name="ck_webhook_attempt_outcome",
+        ),
+        Index("ix_webhook_attempts_delivery", "delivery_id", "attempt_number"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    delivery_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("webhook_deliveries.id", ondelete="CASCADE"), nullable=False
+    )
+    organisation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organisations.id", ondelete="CASCADE"), nullable=False
+    )
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    outcome: Mapped[str] = mapped_column(String(24), nullable=False)
+    response_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error: Mapped[str] = mapped_column(String(500), nullable=False, default="")
+    attempted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )

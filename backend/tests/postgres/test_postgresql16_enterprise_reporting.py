@@ -36,6 +36,7 @@ from alembic.config import Config as AlembicConfig
 from app.db.models import Organisation, Project, ReportSnapshot, User, utcnow
 from app.services.reporting_service import content_sha256
 from app.security.auth import hash_password
+from _migration_head import assert_schema_matches_metadata, resolved_head
 from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
@@ -44,11 +45,10 @@ from sqlalchemy.orm import Session
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 #: The revision this phase introduced. Later phases add tables on top of it, so a test asserting what
 #: *this* migration adds must upgrade to this revision, not to the moving global ``head``.
-HEAD = "0038_identity_federation"
+HEAD = resolved_head()
 PHASE_REVISION = "0036_report_snapshots"
 BASE_OF_PHASE = "0035_quality_adjudication_pair"
 ORG_ID = "00000000-0000-4000-8000-000000000001"
-TABLES_AT_HEAD = 95
 TABLES_AT_BASE = 84
 SNAPSHOT_INDEXES = {
     "ix_report_snapshot_org_created",
@@ -322,8 +322,7 @@ def test_pg16_report_snapshot_migration_chain_from_phase21_head_applies_cleanly(
         with engine.connect() as conn:
             assert "PostgreSQL 16" in str(conn.execute(text("SELECT version()")).scalar_one())
             assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
-            tables = set(inspect(conn).get_table_names()) - {"alembic_version"}
-            assert len(tables) == TABLES_AT_HEAD
+            tables = assert_schema_matches_metadata(conn)
             # The Phase 21 evidence tables are still there: 0036 is additive, not a rewrite.
             assert {
                 "quality_evaluations",

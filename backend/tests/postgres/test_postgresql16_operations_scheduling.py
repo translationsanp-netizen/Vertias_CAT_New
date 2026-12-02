@@ -50,16 +50,16 @@ from app.domain import scheduling
 from app.security.auth import hash_password
 from app.services import operational_cycle, schedule_service
 from app.services.email_transport import InMemoryEmailTransport
+from _migration_head import assert_schema_matches_metadata, resolved_head
 from sqlalchemy import create_engine, func, inspect, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
-HEAD = "0038_identity_federation"
+HEAD = resolved_head()
 BASE_OF_PHASE = "0032_notification_delivery"
 ORG_ID = "00000000-0000-4000-8000-000000000001"
-TABLES_AT_HEAD = 95
 TABLES_AT_BASE = 70
 
 
@@ -217,8 +217,7 @@ def test_pg16_scheduling_migration_and_fail_closed_downgrade(
         with engine.connect() as conn:
             assert "PostgreSQL 16" in str(conn.execute(text("SELECT version()")).scalar_one())
             assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
-            tables = set(inspect(conn).get_table_names()) - {"alembic_version"}
-            assert len(tables) == TABLES_AT_HEAD
+            tables = assert_schema_matches_metadata(conn)
             assert {
                 "operations_schedules",
                 "schedule_executions",
@@ -314,7 +313,7 @@ def test_pg16_migration_chain_from_phase19_head_applies_cleanly(
         with engine.connect() as conn:
             assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
             # Additive only: no existing table gained or lost a column.
-            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == TABLES_AT_HEAD
+            assert_schema_matches_metadata(conn)
         with Session(engine) as session:
             assert session.scalar(select(User).where(User.email == "pre-existing@pg16.local"))
             # No fabricated schedule or execution appeared alongside the new tables.

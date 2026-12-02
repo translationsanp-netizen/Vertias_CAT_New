@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -292,6 +293,52 @@ def test_a_replay_and_a_second_browser_are_both_refused_by_the_real_api(real_app
 # ══════════════════════════════════════════════════════════════════════════════
 
 
+#: The object-property form, unminified: `{credentials: "include"}` (spacing as esbuild left it).
+_CREDENTIALS_PROPERTY = re.compile(r"credentials\s*:\s*\"include\"")
+#: A standalone binding of the literal, e.g. `pp="include"`. The negative lookbehind excludes *member*
+#: assignments such as React's internal `r.credentials="include"`, which must never be touched.
+_CREDENTIALS_BINDING = re.compile(r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*=\s*\"include\"")
+
+
+def _mutate_sso_credentials(original: str) -> tuple[str, str]:
+    """Rewrite the compiled `include` credential mode to `same-origin`, reporting how it matched.
+
+    Why this is not a literal substitution
+    --------------------------------------
+    This used to try `credentials:"include"` and then fall back to a **hardcoded minified identifier**,
+    `hp="include"`. Minified names are assigned by esbuild's scope analysis, so they depend on how many names are
+    already taken — adding an unrelated module that lands in the same chunk is enough to rename the constant. When
+    Phase 25 added one, the identifier became `pp` and this mutation silently stopped matching.
+
+    Why the identifier is *derived*, not guessed
+    -------------------------------------------
+    Accepting any `<identifier>="include"` binding was the first fix, and it was too broad: React's own code
+    contains `r.credentials="include"`, a **member** assignment. Rewriting that would mutate the bundled framework
+    rather than the product, which contradicts this test's whole claim ("the only edit is that one string"). So a
+    candidate binding is mutated only when the same chunk also passes that identifier as `credentials: <id>` — that
+    is what `SSO_CREDENTIALS` compiles to, and React's member assignment can never satisfy it.
+
+    Only the string literal is rewritten; the identifier and all surrounding code are left byte-identical.
+    """
+    replacements: list[tuple[int, int]] = [
+        (m.start(), m.end()) for m in _CREDENTIALS_PROPERTY.finditer(original)
+    ]
+    for binding in _CREDENTIALS_BINDING.finditer(original):
+        identifier = binding.group(1)
+        # The identifier must be consumed as a credential mode somewhere in this chunk, which is exactly what the
+        # client does with SSO_CREDENTIALS — and is not true of a framework's `x.credentials = "include"`.
+        if re.search(rf"credentials\s*:\s*{re.escape(identifier)}\b", original):
+            replacements.append((binding.start(), binding.end()))
+
+    if not replacements:
+        return original, "no match"
+
+    mutated = original
+    for start, end in sorted(replacements, reverse=True):
+        mutated = mutated[:start] + mutated[start:end].replace('"include"', '"same-origin"') + mutated[end:]
+    return mutated, f"rewrote {len(replacements)} compiled credential binding(s)"
+
+
 def test_removing_credentials_include_from_the_real_bundle_breaks_the_journey(real_app, tmp_path):
     """Serve the same shipped bundle with `credentials: "include"` rewritten to the default, and watch it fail.
 
@@ -305,12 +352,13 @@ def test_removing_credentials_include_from_the_real_bundle_breaks_the_journey(re
     chunk = next(p for p in (bundle / "assets").glob("*.js") if "sso/default/start" in p.read_text())
     original = chunk.read_text()
 
-    # Minified builds may inline the constant, so the mutation targets the compiled *value* of `SSO_CREDENTIALS`
-    # wherever it appears, and asserts that it actually changed something.
-    mutated = original.replace('credentials:"include"', 'credentials:"same-origin"')
-    if mutated == original:
-        mutated = original.replace('hp="include"', 'hp="same-origin"')
-    assert mutated != original, "the mutation did not match the built bundle"
+    mutated, how = _mutate_sso_credentials(original)
+    assert mutated != original, (
+        "the mutation did not match the built bundle — neither `credentials:\"include\"` nor any minified "
+        "binding of the SSO credentials constant was found. Either `SSO_CREDENTIALS` stopped being a named "
+        "constant in frontend/src/api/client.ts, or its value is no longer the literal `include`; the mutation "
+        "would then be vacuous and this test would prove nothing."
+    )
 
     # Serve the mutated chunk in place of the original — the rest of the bundle is untouched.
     # The runtime requests the chunk by the absolute path it appears in `index.html`, so the key must match it

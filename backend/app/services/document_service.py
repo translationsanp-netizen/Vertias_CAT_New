@@ -50,6 +50,7 @@ from app.filters.docx.parser import parse_docx_package
 from app.filters.registry import parse_document_package, reconstruct_document_package
 from app.interchange.xliff import export_document_xliff12
 from app.qa.engine import evaluate_document_inconsistencies, evaluate_segment_qa, normalize_qa_profile
+from app.api_platform.events import publish_document_created, publish_document_exported
 from app.security.auth import (
     ActorContext,
     ensure_sqlite_immediate_write_tx,
@@ -526,6 +527,17 @@ def ingest_document_into_project(
                 "version_number": next_version_no,
                 "carried_over_segments": carried_over_count,
             },
+        )
+        # Phase 25 — the webhook event is queued in *this* transaction, before the commit that makes the document
+        # real. A committed document therefore always has its deliveries, and a rollback takes them with it.
+        publish_document_created(
+            session,
+            organisation_id=actor.organisation_id,
+            document_id=doc_model.id,
+            project_id=project.id,
+            filename=safe_filename,
+            version_number=next_version_no,
+            segment_count=int(parsed.stats["total_segments"]),
         )
         session.commit()
         return get_document_details(session, doc_model.id, actor)
@@ -1418,6 +1430,17 @@ def export_document_native(
         entity_id=export_artifact.id,
         summary=f"Exported validated deliverable '{export_filename}'.",
         metadata=report_meta,
+    )
+    # Phase 25 — queued in the same transaction as the artefact, so a receiver is never told about an export that
+    # did not commit.
+    publish_document_exported(
+        session,
+        organisation_id=actor.organisation_id,
+        document_id=document_id,
+        project_id=sfv.project_id,
+        artifact_id=export_artifact.id,
+        filename=export_filename,
+        sha256=export_artifact.sha256,
     )
     session.commit()
     return export_artifact, summary.output_bytes, report_meta

@@ -123,6 +123,25 @@ DEFAULT_REQUIRED = (
     # Review round 2: the approved deployment serves the application and the API from two different origins, so
     # the callback URL must come from the API's origin and no single setting may stand in for both.
     "test_pg16_the_public_origins_are_validated_by_the_server_deployment_settings",
+    # Phase 25: the API platform. Only a server proves the additive 0039 migration (six tables, nothing retyped),
+    # both fail-closed downgrade guards live and inert, the closed scope vocabulary enforced by a CHECK the
+    # application can never bypass, an increment that is atomic under real concurrent connections (a
+    # read-modify-write was measured losing updates and allowing every request against a limit of five), the
+    # `SKIP LOCKED` bidding that makes concurrent webhook runners take disjoint batches, and structural tenancy.
+    "test_pg16_the_0039_api_platform_migration_is_additive_and_fails_closed",
+    "test_pg16_an_inert_endpoint_does_not_block_a_downgrade",
+    "test_pg16_the_scope_vocabulary_is_closed_in_the_database",
+    "test_pg16_concurrent_rate_limit_increments_lose_no_counts",
+    "test_pg16_concurrent_webhook_claims_are_disjoint",
+    "test_pg16_api_tenancy_is_structural_in_sql",
+    "test_pg16_the_idempotency_key_is_unique_per_credential",
+    # Phase 25 remediation: the event publisher is only correct if a real server enforces the fan-out constraint.
+    # Two concurrent transactions publishing one business fact must produce one delivery (the duplicate is absorbed
+    # through a savepoint), tenancy must be structural in the query, and the credential key *generation* must be a
+    # real column that keeps a live credential verifiable across a rotation.
+    "test_pg16_concurrent_publishes_of_one_event_create_one_delivery_per_endpoint",
+    "test_pg16_publishing_is_tenant_scoped_in_sql",
+    "test_pg16_the_key_generation_is_stored_and_survives_a_rotation",
 )
 
 

@@ -70,6 +70,7 @@ from app.domain.lifecycle import (
     compute_document_content_sha256,
     derive_document_lifecycle_summary,
 )
+from app.api_platform.events import publish_delivery_published
 from app.security.auth import ActorContext, require_roles
 from app.security.permissions import (
     ELIGIBLE_DELIVERY_RECIPIENT_ROLES,
@@ -1462,6 +1463,27 @@ def update_delivery_package_metadata(
     return get_delivery_package_detail(session, package_id=pkg.id, actor=actor)
 
 
+def _delivered_transition_count(session: Session, *, package_id: str) -> int:
+    """How many times this package has become ``delivered``, counting the transition in progress.
+
+    The count is read from the append-only lifecycle ledger, not from a mutable counter, so it is reproducible after
+    a restart and cannot drift. It is used as the webhook event's version component: the first delivery is ``1``,
+    a re-delivery after a revision is ``2``, and replaying the same transition cannot fabricate a third because the
+    state machine refuses to transition out of ``delivered`` back into it.
+    """
+    existing = session.scalar(
+        select(func.count())
+        .select_from(DeliveryLifecycleEvent)
+        .where(
+            DeliveryLifecycleEvent.package_id == package_id,
+            # The lifecycle ledger names the transition `package.<target>`, so the delivered transitions are exactly
+            # these rows.
+            DeliveryLifecycleEvent.event_type == "package.delivered",
+        )
+    )
+    return int(existing or 0) + 1
+
+
 def transition_delivery_package(
     session: Session,
     *,
@@ -1719,6 +1741,22 @@ def transition_delivery_package(
         summary=f"Transitioned {pkg.delivery_ref} ({prev_status} → {clean_target}).",
         metadata={"delivery_ref": pkg.delivery_ref, "from": prev_status, "to": clean_target},
     )
+    if clean_target == "delivered":
+        # Phase 25 — `delivery.published`. Only the transition to `delivered` is a publication; `ready` is an
+        # internal staging step the client portal does not see, and firing on it would tell receivers about a
+        # package that may still be revised.
+        #
+        # The version is derived from the lifecycle history rather than invented: the number of `delivered`
+        # transitions this package has had. Re-delivery of a revised package therefore produces a *new* event
+        # (a genuinely new delivery) while re-running the same transition cannot, because the backend refuses the
+        # transition and this line is never reached.
+        publish_delivery_published(
+            session,
+            organisation_id=actor.organisation_id,
+            package_id=pkg.id,
+            project_id=pkg.project_id,
+            version_number=_delivered_transition_count(session, package_id=pkg.id),
+        )
     session.commit()
     session.expire(pkg, ["items", "events"])
     return get_delivery_package_detail(session, package_id=pkg.id, actor=actor)

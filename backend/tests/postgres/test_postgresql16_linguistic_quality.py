@@ -53,6 +53,7 @@ from app.db.models import (
 )
 from app.mqm import scoring as scoring_math
 from app.security.auth import hash_password
+from _migration_head import assert_schema_matches_metadata, resolved_head
 from sqlalchemy import create_engine, func, inspect, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
@@ -62,10 +63,9 @@ BACKEND_DIR = Path(__file__).resolve().parents[2]
 #: The Phase 21 head after the review corrections. ``0035`` adds **no table** — it canonicalises the
 #: adjudication pair, gives "merged" somewhere real to live and widens one CHECK — so the table counts stay
 #: the Phase 21 numbers.
-HEAD = "0038_identity_federation"
+HEAD = resolved_head()
 BASE_OF_PHASE = "0033_operations_scheduling"
 ORG_ID = "00000000-0000-4000-8000-000000000001"
-TABLES_AT_HEAD = 95
 TABLES_AT_BASE = 74
 #: Table count at ``0034_linguistic_quality_mqm`` — the revision this suite's rollback lands on.
 TABLES_AT_0034 = 84
@@ -410,8 +410,7 @@ def test_pg16_quality_migration_and_fail_closed_downgrade(
         with engine.connect() as conn:
             assert "PostgreSQL 16" in str(conn.execute(text("SELECT version()")).scalar_one())
             assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
-            tables = set(inspect(conn).get_table_names()) - {"alembic_version"}
-            assert len(tables) == TABLES_AT_HEAD
+            tables = assert_schema_matches_metadata(conn)
             assert QUALITY_TABLES.issubset(tables)
             columns = {column["name"] for column in inspect(conn).get_columns("projects")}
             assert "quality_settings_json" in columns
@@ -513,7 +512,7 @@ def test_pg16_migration_chain_from_phase20_head_applies_cleanly(
         command.upgrade(cfg, "head")
         with engine.connect() as conn:
             assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
-            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == TABLES_AT_HEAD
+            assert_schema_matches_metadata(conn)
         with Session(engine) as session:
             # Additive only: pre-existing rows survive and no fabricated quality record appears.
             assert session.scalar(select(User).where(User.email == "pre-existing-p21@pg16.local"))
@@ -629,7 +628,7 @@ def test_pg16_adjudication_pair_migration_is_additive_and_fails_closed(
                 column["name"] for column in inspect(conn).get_columns("quality_findings")
             }
             # No table was created: the correction is a constraint change, not new storage.
-            assert len(set(inspect(conn).get_table_names()) - {"alembic_version"}) == TABLES_AT_HEAD
+            assert_schema_matches_metadata(conn)
 
         # The reversed duplicate is now impossible at the *database* level, not just in the service.
         with Session(engine) as session:

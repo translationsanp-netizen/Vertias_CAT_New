@@ -58,6 +58,7 @@ from app.domain.diagnostics import CatDomainError, DiagnosticErrorCode
 from app.mqm import agreement as agreement_math
 from app.mqm import framework as framework_def
 from app.mqm import scoring as scoring_math
+from app.api_platform.events import publish_quality_evaluation_completed
 from app.security.auth import ActorContext, ensure_sqlite_immediate_write_tx
 from app.security.permissions import (
     INTERNAL_WORKSPACE_ROLES,
@@ -1546,6 +1547,21 @@ def submit_evaluation(
             f"({row.outcome})."
         ),
         metadata={"document_id": row.document_id, "outcome": row.outcome},
+    )
+    # Phase 25 — `quality.evaluation_completed`, queued in the caller's transaction (the route commits after the
+    # service returns, so a committed submission always has its deliveries and a rollback takes them with it).
+    publish_quality_evaluation_completed(
+        session,
+        organisation_id=actor.organisation_id,
+        evaluation_id=row.id,
+        document_id=row.document_id,
+        project_id=row.project_id,
+        # Published in the same milli-precision the API reports, so a receiver's number matches the UI's.
+        score=(
+            row.normalised_score_milli / 1000.0
+            if row.normalised_score_milli is not None
+            else None
+        ),
     )
     return _evaluation_payload(session, evaluation=row, actor=actor)
 

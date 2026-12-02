@@ -21,6 +21,9 @@ from starlette.background import BackgroundTask
 
 from app import site_scope
 from app.api.enterprise_routes import build_enterprise_router, parse_iso_datetime
+from app.api.api_platform_admin_routes import build_api_platform_admin_router
+from app.api_platform.events import publish_glossary_updated, publish_project_created
+from app.api.api_platform_routes import build_api_platform_router
 from app.api.identity_admin_routes import build_identity_admin_router
 from app.api.identity_sso_routes import build_identity_sso_router
 from app.api.mt_routes import build_mt_router
@@ -645,6 +648,16 @@ def create_app(
             entity_type="project",
             entity_id=proj.id,
             summary=f"Created project '{proj.name}' ({src_loc} -> {tgt_loc}).",
+        )
+        # Phase 25 — a webhook event is queued in the same transaction as the project (§`app.api_platform.events`).
+        publish_project_created(
+            session,
+            organisation_id=actor.organisation_id,
+            project_id=proj.id,
+            name=proj.name,
+            source_locale=src_loc,
+            target_locale=tgt_loc,
+            created_by_id=actor.user_id,
         )
         session.commit()
         return get_project_detail(proj.id, session=session, actor=actor)
@@ -1621,6 +1634,14 @@ def create_app(
             entity_id=concept.id,
             summary=f"Added terminology concept to '{tb.name}'.",
         )
+        # Phase 25 — `glossary.updated`, same transaction as the concept (see `app.api_platform.events`).
+        publish_glossary_updated(
+            session,
+            organisation_id=actor.organisation_id,
+            termbase_id=tb.id,
+            concept_id=concept.id,
+            termbase_name=tb.name,
+        )
         session.commit()
         return {"concept_id": concept.id, "items": list_termbase_concepts(session, tb.id)}
 
@@ -1856,6 +1877,24 @@ def create_app(
             get_settings=lambda: settings,
         )
     )
+
+    # Phase 25 — enterprise API platform. Two routers, deliberately separate: the admin surface authenticates
+    # with a *session* (`get_actor`), the public surface authenticates with an *API credential*. Registering them
+    # together would be a standing invitation to wire the wrong dependency into a handler.
+    if settings.api_platform_enabled:
+        app.include_router(
+            build_api_platform_admin_router(
+                get_db=get_db,
+                get_actor=get_actor,
+                get_settings=lambda: settings,
+            )
+        )
+        app.include_router(
+            build_api_platform_router(
+                get_db=get_db,
+                get_settings=lambda: settings,
+            )
+        )
 
     # Optionally serve built frontend static bundle with SPA deep-link fallback in single-port production mode
     # (On Vercel Multi-Services, `frontend` is served by its own Vite static service.)
