@@ -58,6 +58,17 @@ export function renderAll() {
   }));
 }
 
+/**
+ * The site's own "not found" document. Rendered from the same component the client uses, so the static file and the
+ * live route cannot disagree, and given a pathname that is deliberately not in the route inventory.
+ */
+export function renderNotFound(pathname) {
+  return {
+    html: renderToStaticMarkup(React.createElement(PublicSite, { pathname })),
+    head: renderHeadTags(pathname),
+  };
+}
+
 export function sitemap() { return renderSitemap(); }
 export function robots() { return renderRobots(); }
 `;
@@ -98,6 +109,19 @@ try {
    */
   const inject = (html, head, body) => {
     let out = html
+      /*
+       * Drop the application's `modulepreload`.
+       *
+       * `index.html` preloads the application chunk so a signed-in visitor does not pay an extra round trip for it
+       * (see the `tmu-preload-application-chunk` plugin). Every public document is built from that shell, so without
+       * this line each marketing page would preload ~785 kB it will never execute - silently undoing the phase's main
+       * result while still passing a naive byte-count check, because a preload is not a `<script>`.
+       *
+       * The attribute is a marker the build adds for exactly this purpose, so this removes one known tag rather than
+       * pattern-matching a hashed filename.
+       */
+      .replace(/\s*<link rel="modulepreload"[^>]*data-application-preload=""><\/link>\n?/g, "")
+      .replace(/\s*<link rel="modulepreload"[^>]*data-application-preload="">\n?/g, "")
       .replace(/<title>[\s\S]*?<\/title>/i, "")
       .replace(/<meta\s+name="description"[^>]*>/i, "")
       // Drop the application shell's icon before adding the public site's own, so a prerendered page carries exactly
@@ -133,6 +157,20 @@ try {
     await writeFile(target, inject(shell, page.head, page.html), "utf8");
     written += 1;
   }
+
+  /*
+   * `404.html` is the document a static host serves when nothing matches. Without it, a host either returns its own
+   * unbranded error page or - worse - a rewrite rule sends the visitor to the application shell, which redirects an
+   * unauthenticated visitor to a sign-in form that has nothing to do with the link they followed. Netlify,
+   * Cloudflare Pages and GitHub Pages all pick up `404.html` automatically, which is what makes a real 404 status
+   * possible on a static host.
+   */
+  const notFound = mod.renderNotFound("/404");
+  const notFoundShell = inject(shell, notFound.head, notFound.html).replace(
+    '<div id="root" data-prerendered="public">',
+    '<div id="root" data-prerendered="public" data-not-found="">'
+  );
+  await writeFile(path.join(DIST, "404.html"), notFoundShell, "utf8");
 
   // Sitemap and robots are generated from the same route inventory, so a new page cannot be forgotten in one and
   // remembered in the other.

@@ -13,7 +13,7 @@ import {
   Webhook,
 } from "lucide-react";
 import { PLATFORM_CAPABILITIES, SIGN_IN_LABEL, SIGN_IN_PATH } from "../content";
-import { CatEditorPreview, WorkflowPreview } from "../ProductPreview";
+import { CatEditorPreview, PreviewFrame, WorkflowPreview } from "../ProductPreview";
 import { PublicLink, Section, SectionHead } from "../PublicShell";
 
 const CAPABILITY_ICONS: Record<string, React.ReactNode> = {
@@ -31,7 +31,7 @@ export const HomePage: React.FC<{ onNavigate: (to: string) => void }> = ({ onNav
   return (
     <>
       {/* ── Hero ─────────────────────────────────────────────────────────────── */}
-      <section className="vc-hero">
+      <section className="vc-hero" data-surface="dark">
         <div className="vc-hero__geometry" aria-hidden="true">
           <svg width="100%" height="100%" viewBox="0 0 1440 700" preserveAspectRatio="xMaxYMid slice">
             <polygon points="1440,0 1440,420 1080,0" fill="#153147" />
@@ -182,7 +182,7 @@ export const HomePage: React.FC<{ onNavigate: (to: string) => void }> = ({ onNav
               </PublicLink>
             </div>
           </div>
-          <div className="vc-pathway__card vc-pathway__card--dark">
+          <div className="vc-pathway__card vc-pathway__card--dark" data-surface="dark">
             <span className="vc-eyebrow">Enterprise localization</span>
             <h3 className="vc-heading-md" style={{ marginBottom: 12 }}>
               Centralized production with governed access
@@ -340,15 +340,11 @@ export const HomePage: React.FC<{ onNavigate: (to: string) => void }> = ({ onNav
             </div>
           </div>
           <div className="vc-feature-block__media" style={{ background: "rgba(255,255,255,0.04)", borderColor: "rgba(255,255,255,0.14)" }}>
-            <div className="vc-preview" style={{ boxShadow: "none" }}>
-              <div className="vc-preview__chrome">
-                <div className="vc-preview__dots" aria-hidden="true">
-                  <span className="vc-preview__dot" />
-                  <span className="vc-preview__dot" />
-                  <span className="vc-preview__dot" />
-                </div>
-                <span className="vc-preview__label">access policy · illustration</span>
-              </div>
+            <PreviewFrame
+              label="access policy · illustration"
+              note="Illustrative policy summary. Not a customer configuration."
+              style={{ boxShadow: "none" }}
+            >
               <div className="vc-preview__body">
                 <div className="vc-side-panel" style={{ background: "#f8fafc" }}>
                   <div className="vc-side-panel__title">Role</div>
@@ -381,15 +377,14 @@ export const HomePage: React.FC<{ onNavigate: (to: string) => void }> = ({ onNav
                   </div>
                 </div>
               </div>
-              <SyntheticLabel />
-            </div>
+            </PreviewFrame>
           </div>
         </div>
       </Section>
 
       {/* ── CTA ──────────────────────────────────────────────────────────────── */}
       <Section>
-        <div className="vc-cta">
+        <div className="vc-cta" data-surface="dark">
           <div>
             <h2 className="vc-heading-lg">Evaluating translation technology?</h2>
             <p className="vc-body" style={{ color: "inherit" }}>
@@ -411,6 +406,3 @@ export const HomePage: React.FC<{ onNavigate: (to: string) => void }> = ({ onNav
   );
 };
 
-const SyntheticLabel: React.FC = () => (
-  <div className="vc-synthetic-note">Illustrative policy summary. Not a customer configuration.</div>
-);

@@ -15,12 +15,29 @@ const SyntheticNote: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   <div className="vc-synthetic-note">{children}</div>
 );
 
-const Frame: React.FC<{
+/**
+ * The frame every synthetic preview is drawn in.
+ *
+ * Exported so a page that needs a bespoke panel still gets the same `role="img"` labelling, the same
+ * `data-surface="light"` boundary and the same visible synthetic-data note, rather than hand-building the wrapper
+ * and losing one of the three. A hand-built copy is what produced dark-on-light text on the homepage before this
+ * was exported.
+ */
+export const PreviewFrame: React.FC<{
   label: string;
   children: React.ReactNode;
   note?: string;
-}> = ({ label, children, note }) => (
-  <div className="vc-preview" role="img" aria-label={`Illustration of the VeritasCAT interface: ${label}`}>
+  style?: React.CSSProperties;
+}> = ({ label, children, note, style }) => (
+  // `data-surface="light"` bounds the dark-surface text rules: this panel paints its own white/slate background even
+  // when it sits inside a navy hero, so it must not inherit light-on-dark text.
+  <div
+    className="vc-preview"
+    role="img"
+    data-surface="light"
+    style={style}
+    aria-label={`Illustration of the VeritasCAT interface: ${label}`}
+  >
     <div className="vc-preview__chrome">
       <div className="vc-preview__dots" aria-hidden="true">
         <span className="vc-preview__dot" />
@@ -93,7 +110,7 @@ const Segment: React.FC<SegmentSpec> = ({ index, source, target, status, match, 
 
 /** The CAT editor preview used on the homepage and the editor page. */
 export const CatEditorPreview: React.FC<{ note?: string }> = ({ note }) => (
-  <Frame label="manual_pump_v4.docx · fr-FR · segment view" note={note}>
+  <PreviewFrame label="manual_pump_v4.docx · fr-FR · segment view" note={note}>
     <div className="vc-preview__body">
       <div className="vc-preview__toolbar">
         <div className="vc-preview__stat">
@@ -151,12 +168,12 @@ export const CatEditorPreview: React.FC<{ note?: string }> = ({ note }) => (
         </div>
       </div>
     </div>
-  </Frame>
+  </PreviewFrame>
 );
 
 /** Quality evaluation preview. */
 export const QualityPreview: React.FC = () => (
-  <Frame label="Quality evaluation · MQM profile v3 · de-DE" note="Synthetic scores for illustration.">
+  <PreviewFrame label="Quality evaluation · MQM profile v3 · de-DE" note="Synthetic scores for illustration.">
     <div className="vc-preview__body">
       <div className="vc-preview__toolbar">
         <div className="vc-preview__stat">
@@ -216,7 +233,7 @@ export const QualityPreview: React.FC = () => (
         </div>
       </div>
     </div>
-  </Frame>
+  </PreviewFrame>
 );
 
 /** Workflow / delivery preview. */
@@ -229,7 +246,7 @@ export const WorkflowPreview: React.FC = () => {
     { name: "Delivery", state: "pending" },
   ];
   return (
-    <Frame label="Project workflow · instance #214" note="Synthetic workflow state for illustration.">
+    <PreviewFrame label="Project workflow · instance #214" note="Synthetic workflow state for illustration.">
       <div className="vc-preview__body">
         <div style={{ display: "flex", gap: 6, marginBottom: 16, flexWrap: "wrap" }}>
           {stages.map((stage) => (
@@ -281,13 +298,13 @@ export const WorkflowPreview: React.FC = () => {
           </div>
         </div>
       </div>
-    </Frame>
+    </PreviewFrame>
   );
 };
 
 /** Integration preview: a signed webhook delivery. */
 export const IntegrationPreview: React.FC = () => (
-  <Frame label="Webhook delivery · document.approved" note="Synthetic payload for illustration.">
+  <PreviewFrame label="Webhook delivery · document.approved" note="Synthetic payload for illustration.">
     <div className="vc-preview__body">
       <pre
         style={{
@@ -321,5 +338,5 @@ X-Vertias-Delivery-Id: 2c9a…
         <span className="vc-chip vc-chip--match">At-least-once</span>
       </div>
     </div>
-  </Frame>
+  </PreviewFrame>
 );
