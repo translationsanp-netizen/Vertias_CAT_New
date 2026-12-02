@@ -200,6 +200,9 @@ export function ApiPlatformView({ currentRole }: { currentRole: string }) {
   const [deliveries, setDeliveries] = useState<WebhookDeliveryDto[]>([]);
   const [selectedDelivery, setSelectedDelivery] = useState<string | null>(null);
   const [attempts, setAttempts] = useState<WebhookDeliveryAttemptDto[]>([]);
+  // Distinguishing "not loaded yet" from "loaded, and genuinely empty" matters: the empty state below asserts
+  // that no attempt was ever recorded, which is evidence an operator may act on.
+  const [attemptsLoading, setAttemptsLoading] = useState(false);
 
   const [issuedCredential, setIssuedCredential] = useState<ApiCredentialIssuedDto | null>(null);
   const [issuedSecret, setIssuedSecret] = useState<WebhookSecretIssuedDto | null>(null);
@@ -354,11 +357,14 @@ export function ApiPlatformView({ currentRole }: { currentRole: string }) {
   const openAttempts = async (delivery: WebhookDeliveryDto) => {
     setSelectedDelivery(delivery.id);
     setAttempts([]);
+    setAttemptsLoading(true);
     try {
       const response = await api.listWebhookDeliveryAttempts(delivery.id);
       setAttempts(response.attempts);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Could not load the attempt history.");
+    } finally {
+      setAttemptsLoading(false);
     }
   };
 
@@ -531,63 +537,69 @@ export function ApiPlatformView({ currentRole }: { currentRole: string }) {
           <Webhook size={18} /> <strong>Webhook endpoints</strong>
         </div>
         <div className="card-body" style={{ display: "grid", gap: 16 }}>
-          <table className="table" data-testid="endpoint-table">
-            <thead>
-              <tr>
-                <th>URL</th>
-                <th>Events</th>
-                <th>Status</th>
-                <th>Secret</th>
-                <th>Deliveries</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {endpoints.length === 0 && (
-                <tr>
-                  <td colSpan={6}>No endpoints. Events are not sent anywhere until you add one.</td>
-                </tr>
-              )}
-              {endpoints.map((endpoint) => (
-                <tr key={endpoint.id}>
-                  <td style={{ wordBreak: "break-all" }}>{endpoint.url}</td>
-                  <td>{endpoint.event_types.join(", ") || "—"}</td>
-                  <td>
-                    <span className="badge">{endpoint.status}</span>
-                  </td>
-                  <td>
-                    <code>{endpoint.secret_prefix}…</code>
-                  </td>
-                  <td style={{ fontSize: 12 }}>
-                    {endpoint.delivery_counts
-                      ? Object.entries(endpoint.delivery_counts)
-                          .filter(([, count]) => count > 0)
-                          .map(([status, count]) => `${status}: ${count}`)
-                          .join(" · ") || "none"
-                      : "—"}
-                  </td>
-                  <td style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      disabled={busy}
-                      onClick={() => void rotateSecret(endpoint)}
-                    >
-                      <RotateCcw size={14} /> Rotate secret
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      disabled={busy}
-                      onClick={() => void toggleEndpoint(endpoint)}
-                    >
-                      {endpoint.status === "active" ? "Disable" : "Enable"}
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          {loading ? (
+            <p style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <Loader2 size={16} className="spin" /> Loading…
+            </p>
+          ) : (
+              <table className="table" data-testid="endpoint-table">
+                <thead>
+                  <tr>
+                    <th>URL</th>
+                    <th>Events</th>
+                    <th>Status</th>
+                    <th>Secret</th>
+                    <th>Deliveries</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {endpoints.length === 0 && (
+                    <tr>
+                      <td colSpan={6}>No endpoints. Events are not sent anywhere until you add one.</td>
+                    </tr>
+                  )}
+                  {endpoints.map((endpoint) => (
+                    <tr key={endpoint.id}>
+                      <td style={{ wordBreak: "break-all" }}>{endpoint.url}</td>
+                      <td>{endpoint.event_types.join(", ") || "—"}</td>
+                      <td>
+                        <span className="badge">{endpoint.status}</span>
+                      </td>
+                      <td>
+                        <code>{endpoint.secret_prefix}…</code>
+                      </td>
+                      <td style={{ fontSize: 12 }}>
+                        {endpoint.delivery_counts
+                          ? Object.entries(endpoint.delivery_counts)
+                              .filter(([, count]) => count > 0)
+                              .map(([status, count]) => `${status}: ${count}`)
+                              .join(" · ") || "none"
+                          : "—"}
+                      </td>
+                      <td style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={busy}
+                          onClick={() => void rotateSecret(endpoint)}
+                        >
+                          <RotateCcw size={14} /> Rotate secret
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={busy}
+                          onClick={() => void toggleEndpoint(endpoint)}
+                        >
+                          {endpoint.status === "active" ? "Disable" : "Enable"}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+          )}
 
           <div style={{ display: "grid", gap: 10, borderTop: "1px solid var(--color-border, #e5e7eb)", paddingTop: 12 }}>
             <strong>Add an endpoint</strong>
@@ -656,47 +668,53 @@ export function ApiPlatformView({ currentRole }: { currentRole: string }) {
           <strong>Recent deliveries</strong>
         </div>
         <div className="card-body">
-          <table className="table" data-testid="delivery-table">
-            <thead>
-              <tr>
-                <th>Event</th>
-                <th>Status</th>
-                <th>Attempts</th>
-                <th>Next attempt</th>
-                <th>Last error</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {deliveries.length === 0 && (
-                <tr>
-                  <td colSpan={6}>No deliveries yet.</td>
-                </tr>
-              )}
-              {deliveries.map((delivery) => (
-                <tr key={delivery.id}>
-                  <td>{delivery.event_type}</td>
-                  <td>
-                    <span className={deliveryStatusBadgeClass(delivery.status)}>
-                      {deliveryStatusLabel(delivery.status)}
-                    </span>
-                  </td>
-                  <td>{delivery.attempt_count}</td>
-                  <td>{formatTimestamp(delivery.next_attempt_at)}</td>
-                  <td style={{ fontSize: 12, wordBreak: "break-word" }}>{delivery.last_error || "—"}</td>
-                  <td>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={() => void openAttempts(delivery)}
-                    >
-                      History
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          {loading ? (
+            <p style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <Loader2 size={16} className="spin" /> Loading…
+            </p>
+          ) : (
+              <table className="table" data-testid="delivery-table">
+                <thead>
+                  <tr>
+                    <th>Event</th>
+                    <th>Status</th>
+                    <th>Attempts</th>
+                    <th>Next attempt</th>
+                    <th>Last error</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {deliveries.length === 0 && (
+                    <tr>
+                      <td colSpan={6}>No deliveries yet.</td>
+                    </tr>
+                  )}
+                  {deliveries.map((delivery) => (
+                    <tr key={delivery.id}>
+                      <td>{delivery.event_type}</td>
+                      <td>
+                        <span className={deliveryStatusBadgeClass(delivery.status)}>
+                          {deliveryStatusLabel(delivery.status)}
+                        </span>
+                      </td>
+                      <td>{delivery.attempt_count}</td>
+                      <td>{formatTimestamp(delivery.next_attempt_at)}</td>
+                      <td style={{ fontSize: 12, wordBreak: "break-word" }}>{delivery.last_error || "—"}</td>
+                      <td>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => void openAttempts(delivery)}
+                        >
+                          History
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+          )}
 
           {selectedDelivery && (
             <div style={{ marginTop: 12 }} data-testid="attempt-history">
@@ -716,7 +734,12 @@ export function ApiPlatformView({ currentRole }: { currentRole: string }) {
                   </tr>
                 </thead>
                 <tbody>
-                  {attempts.length === 0 && (
+                  {attemptsLoading && (
+                    <tr>
+                      <td colSpan={5}>Loading attempt history…</td>
+                    </tr>
+                  )}
+                  {!attemptsLoading && attempts.length === 0 && (
                     <tr>
                       <td colSpan={5}>No attempts recorded for this delivery yet.</td>
                     </tr>

@@ -485,6 +485,38 @@ the name, so a client's string comparison is stable; codes are added, never repu
   generic 401 like every other authentication failure (§5.1), because distinguishing it would tell a token holder
   that the token was once valid.
 
+## 7a. What CI found that local runs did not
+
+Two frontend tests passed locally and failed on the runner. Both were **real**, and neither was a flake to be
+retried away.
+
+**The product bug.** `ApiPlatformView` guarded the credentials table with a loading state but rendered the
+endpoint and delivery tables unconditionally. During the in-flight window the screen said *"No endpoints. Events
+are not sent anywhere until you add one."* and *"No deliveries yet."* — asserting that a tenant has no webhooks
+while the request that would have shown them was still outstanding. The same shape appeared in the per-delivery
+attempt history ("No attempts recorded for this delivery yet." while fetching). That is a lie to an operator
+reading the page, and it is also why the tests were order-dependent: `findByTestId("delivery-table")` resolved on
+the *first* render, so a click on "History" raced the load. All three panels now render a loading state and their
+honest empty state only afterwards.
+
+**The test bug.** A Phase 23 assertion waited for a testid that exists before health loads, then read the text
+synchronously; the pre-load value is `deliveryStateLabel(undefined)` = "Never executed", so on a slow runner it
+read the pre-load text and failed with `Expected "Deferred", received "Email channel: Never executed"`. Both
+assertions now `waitFor` the payload rather than the container.
+
+**How these were proved rather than assumed.** Each was reproduced on demand by delaying only the mocked
+response — the CI error appeared verbatim at 250–300 ms, and the corrected tests pass at the same delay. A new
+test (`never claims an empty platform while the load is still in flight`) pins the product bug: restoring the old
+unguarded table makes it fail with the exact `to be null` assertion. All 27 Phase 25 UI tests and all 22 Phase 23
+UI tests now pass with every stub delayed by 250–300 ms, not just at full speed.
+
+**The performance test.** `test_1200_segment_docx_ingestion_windowed_query_tm_lookup_and_export` failed once on
+the runner with a 2.50s windowed query against a 1.0s limit. The measured route is untouched by this branch (the
+diff adds a publish call to write paths only), the query measures ~0.03s locally and ~0.12s with the machine
+deliberately saturated 8× — a single wall-clock sample on a shared runner measured the runner. The limit is
+unchanged, but it is now applied to the **median of three** identical queries after a warm-up. Proved still
+sensitive: injecting a 1.3s per-request delay fails it with `median windowed query took 1.33s`.
+
 ---
 
 ## 8. Verification performed
@@ -492,6 +524,7 @@ the name, so a client's string comparison is stable; codes are added, never repu
 | Suite | Command | Result |
 | --- | --- | --- |
 | Phase 25 unit | `pytest tests/unit/test_phase25_*.py` | 207 passed (72 API platform + 59 webhooks + 15 OpenAPI + 33 SSRF + 2 TLS pinning + 26 publishers) |
+| Phase 25 UI | `npx vitest run src/test/phase25_api_platform_ui.test.tsx` | 28 passed (also green with every API stub delayed 250 ms) |
 | Phase 25 PostgreSQL 16 | `pytest tests/postgres/test_postgresql16_api_platform.py` | 33 passed |
 | PostgreSQL 16, whole chain | `pytest tests/postgres` | 126 passed |
 | `verify_pg16_migrations.py` on that JUnit report | `python3 scripts/verify_pg16_migrations.py` | 126 tests, 0 failed, 0 skipped, required evidence present |

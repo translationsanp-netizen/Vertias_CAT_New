@@ -442,8 +442,10 @@ describe("Phase 23 subscriptions workspace", () => {
     stubWorkspace();
     renderView();
 
+    // The testid is present on the first render, before health has loaded, and the pre-load text is
+    // "Never executed" — so finding the element does not mean the payload arrived. Wait for the payload.
     const line = await screen.findByTestId("subscriptions-email-state");
-    expect(line).toHaveTextContent("Deferred");
+    await waitFor(() => expect(line).toHaveTextContent("Deferred"));
     expect(line).toHaveTextContent("no transport is configured");
     expect(line).not.toHaveTextContent("Delivered");
   });
@@ -458,8 +460,10 @@ describe("Phase 23 subscriptions workspace", () => {
     });
     renderView();
 
+    // Same lesson as the test above: the testid exists before health loads, and the pre-load text is
+    // "Never executed" — so waiting for the element is not waiting for the payload.
     const line = await screen.findByTestId("subscriptions-email-state");
-    expect(line).toHaveTextContent("Deferred");
+    await waitFor(() => expect(line).toHaveTextContent("Deferred"));
     expect(line).not.toHaveTextContent("Queued");
     expect(line).toHaveTextContent("no transport is configured");
   });

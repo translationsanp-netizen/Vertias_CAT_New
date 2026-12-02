@@ -245,6 +245,31 @@ describe("ApiPlatformView", () => {
     expect(within(table).getByText(/receiver_error_500/)).toBeTruthy();
   });
 
+  it("never claims an empty platform while the load is still in flight", async () => {
+    // A real defect, found by CI rather than locally: the endpoint and delivery tables rendered their *empty*
+    // states ("No endpoints…", "No deliveries yet.") while the request was outstanding. On screen that tells an
+    // operator nothing is configured; in tests it made every "wait for the table, then look for a row" assertion
+    // a race that passed on a fast runner and failed on a slow one. Delaying the mocks is what makes that visible.
+    const slow = <T,>(value: T) => new Promise<T>((r) => setTimeout(() => r(value), 50));
+    vi.spyOn(apiClient.api, "listApiCredentials").mockImplementation(() => slow({ credentials: [], available_scopes: [] }) as never);
+    vi.spyOn(apiClient.api, "listWebhookEndpoints").mockImplementation(
+      () => slow({ endpoints: [], available_event_types: AVAILABLE_EVENTS }) as never,
+    );
+    vi.spyOn(apiClient.api, "listWebhookDeliveries").mockImplementation(
+      () => slow({ deliveries: [], statuses: [] }) as never,
+    );
+    render(<ApiPlatformView currentRole="admin" />);
+
+    expect(screen.queryByText(/No endpoints\. Events are not sent anywhere/)).toBeNull();
+    expect(screen.queryByText("No deliveries yet.")).toBeNull();
+
+    await screen.findByTestId("endpoint-table");
+    await screen.findByTestId("delivery-table");
+    // Once loaded, the honest empty states are exactly what is shown.
+    expect(screen.getByText(/No endpoints\. Events are not sent anywhere/)).toBeTruthy();
+    expect(screen.getByText("No deliveries yet.")).toBeTruthy();
+  });
+
   it("renders the append-only attempt history", async () => {
     stubApi({
       deliveries: [delivery({ status: "dead_letter" })],
@@ -255,10 +280,12 @@ describe("ApiPlatformView", () => {
     });
     const user = userEvent.setup();
     render(<ApiPlatformView currentRole="admin" />);
-    await screen.findByTestId("delivery-table");
-    await user.click(screen.getByRole("button", { name: /History/i }));
+    // Wait for the *row*, not the table, and then for the button itself. Querying synchronously after a container
+    // that renders before the load made this pass locally and fail on a slower runner.
+    await user.click(await screen.findByRole("button", { name: /History/i }));
     const history = await screen.findByTestId("attempt-history");
-    expect(within(history).getByText("retryable_failure")).toBeTruthy();
+    // The panel exists before its request settles (and says so), so wait for the content the test is about.
+    await waitFor(() => expect(within(history).getByText("retryable_failure")).toBeTruthy());
     expect(within(history).getByText("terminal_failure")).toBeTruthy();
     expect(within(history).getByText(/Append-only/i)).toBeTruthy();
   });
