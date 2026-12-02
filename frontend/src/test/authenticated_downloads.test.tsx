@@ -706,10 +706,19 @@ describe("DEF-010 Authenticated Browser Downloads & Vercel SPA Config", () => {
     expect(frontendVercelConfig.installCommand).toBe("npm ci");
     expect(frontendVercelConfig.buildCommand).toBe("npm run build");
     expect(frontendVercelConfig.outputDirectory).toBe("dist");
-    expect(frontendPackageJson.scripts.build).toBe("tsc -b && vite build");
+    // The build must still typecheck and still emit the Vite bundle. Phase 26 appends a prerender step for the
+    // public marketing pages, which must run *after* `vite build` (it reads `dist/index.html` as its shell); pinning
+    // the exact string would have meant deleting this assertion at the next change, so pin the chain instead.
+    expect(frontendPackageJson.scripts.build).toMatch(/^tsc -b && vite build( && node \S+)?$/);
+    // The authenticated application's own build stays available and unaware of the public site.
+    expect(frontendPackageJson.scripts["build:app"]).toBe("tsc -b && vite build");
 
+    // Phase 26 must not add a rewrite for `/`: the bare root still belongs to the application, which redirects an
+    // unauthenticated visitor to `/login`. The website's home page is `/home`, prerendered to `home.html`, and it is
+    // reached through the ordinary SPA fallback like any other deep link.
     expect(frontendVercelConfig.rewrites).toHaveLength(1);
-    const [spaRewrite] = frontendVercelConfig.rewrites;
+    expect(frontendVercelConfig.rewrites.some((r) => r.source === "/")).toBe(false);
+    const spaRewrite = frontendVercelConfig.rewrites[0];
     expect(spaRewrite.destination).toBe("/index.html");
 
     const routeRegex = new RegExp(`^${spaRewrite.source}$`);
@@ -737,5 +746,31 @@ describe("DEF-010 Authenticated Browser Downloads & Vercel SPA Config", () => {
     expect(routeRegex.test("/assets/index-D8x91a.js")).toBe(false);
     expect(routeRegex.test("/assets/index-B7c02f.css")).toBe(false);
     expect(routeRegex.test("/favicon.ico")).toBe(false);
+
+    // Phase 26: the public marketing routes are served as prerendered directories, and a deep public route that has
+    // no prerendered file must still fall back to the application shell rather than 404ing at the edge. Trailing
+    // slashes are normalised so `/features/quality/` and `/features/quality` cannot diverge.
+    const publicDeepLinks = [
+      "/home",
+      "/platform",
+      "/solutions/lsp",
+      "/solutions/enterprise",
+      "/features/cat-editor",
+      "/features/translation-memory",
+      "/features/quality",
+      "/features/workflow",
+      "/integrations",
+      "/security",
+      "/about",
+      "/contact",
+      "/legal/privacy",
+    ];
+    for (const path of publicDeepLinks) {
+      expect(routeRegex.test(path), `missing SPA fallback for ${path}`).toBe(true);
+    }
+    expect(frontendVercelConfig.trailingSlash).toBe(false);
+    // The static homepage document and the app shell must both be reachable without being rewritten onto each other.
+    expect(routeRegex.test("/home.html")).toBe(false);
+    expect(routeRegex.test("/index.html")).toBe(false);
   });
 });

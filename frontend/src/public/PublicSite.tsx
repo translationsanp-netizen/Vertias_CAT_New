@@ -1,0 +1,172 @@
+import React, { useCallback, useEffect, useState } from "react";
+import { isPublicNamespacePath, normalizePath } from "./content";
+import { headTagsFor } from "./seo";
+import { PublicFooter, PublicHeader } from "./PublicShell";
+import { HomePage } from "./pages/HomePage";
+import {
+  FeaturePage,
+  PlatformPage,
+  SolutionPage,
+  featureContentFor,
+  solutionContentFor,
+} from "./pages/ContentPages";
+import {
+  AboutPage,
+  ContactPage,
+  IntegrationsPage,
+  LegalPage,
+  NotFoundPage,
+  SecurityPage,
+} from "./pages/TrustPages";
+import "./public.css";
+
+/**
+ * The public site's router.
+ *
+ * It is intentionally a small hand-written switch rather than a router dependency: the existing application already
+ * resolves paths itself (`src/router.tsx`), adding a second routing library to the bundle would be a new dependency
+ * for eleven static pages, and every public page is a pure function of the pathname.
+ *
+ * Unknown paths *under a public namespace* render the 404. Paths outside the public namespaces never reach this
+ * component at all — `main.tsx` gives them to the authenticated application.
+ */
+
+/** Minimal history typing: `window.history.state` is `any` and used as a fallback index holder. */
+interface HistoryState {
+  vcIndex?: number;
+}
+
+function currentIndex(): number {
+  const state = window.history.state as HistoryState | null;
+  return typeof state?.vcIndex === "number" ? state.vcIndex : 0;
+}
+
+export const PublicSite: React.FC<{ pathname: string }> = ({ pathname: initialPathname }) => {
+  const [pathname, setPathname] = useState(() => normalizePath(initialPathname));
+
+  const navigate = useCallback((to: string) => {
+    const target = to.startsWith("/") ? to : `/${to}`;
+    if (target === window.location.pathname) {
+      window.scrollTo({ top: 0 });
+      return;
+    }
+    const index = currentIndex() + 1;
+    window.history.pushState({ vcIndex: index } satisfies HistoryState, "", target);
+    setPathname(target);
+    window.scrollTo({ top: 0 });
+  }, []);
+
+  useEffect(() => {
+    // Seed an index so a later `popstate` can decide whether it is going back or forward.
+    window.history.replaceState(
+      { vcIndex: currentIndex() } satisfies HistoryState,
+      "",
+      window.location.href
+    );
+
+    const onPopState = () => {
+      const next = normalizePath(window.location.pathname || "/");
+      // If the browser navigated to a non-public path (for example the sign-in link, if it was opened as a
+      // same-tab history entry), hand control back to the full application rather than rendering a public 404.
+      if (!isPublicNamespacePath(next)) {
+        // Give the document to the authenticated application rather than rendering a public 404 over a workspace URL.
+        window.location.assign(next || "/");
+        return;
+      }
+      setPathname(next);
+      window.scrollTo({ top: 0 });
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  useEffect(() => {
+    applyHead(pathname);
+  }, [pathname]);
+
+  const page = renderPage(pathname, navigate);
+
+  return (
+    <div className="vc-public" data-testid="public-site">
+      <a className="vc-skip-link" href="#vc-main">
+        Skip to main content
+      </a>
+      <PublicHeader pathname={pathname} onNavigate={navigate} />
+      <main id="vc-main" tabIndex={-1} data-testid="public-main">
+        {page}
+      </main>
+      <PublicFooter onNavigate={navigate} />
+    </div>
+  );
+};
+
+function renderPage(pathname: string, onNavigate: (to: string) => void): React.ReactNode {
+  if (pathname === "/home") return <HomePage onNavigate={onNavigate} />;
+  if (pathname === "/platform") return <PlatformPage onNavigate={onNavigate} />;
+  if (pathname === "/integrations") return <IntegrationsPage onNavigate={onNavigate} />;
+  if (pathname === "/security") return <SecurityPage onNavigate={onNavigate} />;
+  if (pathname === "/about") return <AboutPage onNavigate={onNavigate} />;
+  if (pathname === "/contact") return <ContactPage onNavigate={onNavigate} />;
+  if (pathname === "/legal/privacy") return <LegalPage kind="privacy" onNavigate={onNavigate} />;
+  if (pathname === "/legal/terms") return <LegalPage kind="terms" onNavigate={onNavigate} />;
+
+  const solution = solutionContentFor(pathname);
+  if (solution) return <SolutionPage content={solution} onNavigate={onNavigate} />;
+
+  const feature = featureContentFor(pathname);
+  if (feature) return <FeaturePage content={feature} onNavigate={onNavigate} />;
+
+  return <NotFoundPage onNavigate={onNavigate} />;
+}
+
+/**
+ * Writes the page head.
+ *
+ * The prerender step (`scripts/prerender-public.mjs`) bakes the same tags into static HTML so a crawler and a social
+ * scraper see them without running JavaScript. This client-side pass keeps the document correct after a
+ * client-side navigation, which a prerendered file cannot anticipate.
+ */
+export function applyHead(pathname: string): void {
+  const tags = headTagsFor(pathname);
+  const titleTag = tags.find((tag) => tag.tag === "title");
+  if (titleTag) document.title = titleTag.content ?? "";
+
+  /*
+   * This function owns the whole public head, so it clears the whole public head before writing it.
+   *
+   * The untagged tags matter as much as the tagged ones: a prerendered page arrives with a correct static head, and
+   * that head is exactly what this function is about to write again. Removing only what was added at runtime left
+   * every prerendered document with two descriptions, two robots directives and two favicons, which is worse than
+   * either alone.
+   */
+  document
+    .querySelectorAll(
+      [
+        "[data-vc-head]",
+        'meta[name="description"]',
+        'meta[name="robots"]',
+        'meta[property^="og:"]',
+        'meta[name^="twitter:"]',
+        'meta[name="veritascat:jsonld"]',
+        'link[rel="canonical"]',
+        'link[rel="icon"]',
+        'link[rel="apple-touch-icon"]',
+      ].join(", ")
+    )
+    .forEach((node) => node.remove());
+
+  const head = document.head;
+  for (const tag of tags) {
+    if (tag.tag === "title") continue;
+    const element = document.createElement(tag.tag);
+    element.setAttribute("data-vc-head", "");
+    for (const [key, value] of Object.entries(tag.attrs)) element.setAttribute(key, value);
+    if (tag.tag === "meta" && tag.content !== undefined) element.setAttribute("content", tag.content);
+    head.appendChild(element);
+  }
+}
+
+/** Rendered standalone by the prerender script. Kept here so the markup cannot drift from the client. */
+export const PublicSiteForPath: React.FC<{ pathname: string }> = ({ pathname }) => (
+  <PublicSite pathname={pathname} />
+);

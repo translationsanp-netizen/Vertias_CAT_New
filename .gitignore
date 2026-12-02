@@ -43,3 +43,6 @@ cloudflare/wrangler.toml
 .DS_Store
 *.log
 Unselected files/
+
+# esbuild intermediates written by scripts/prerender-public.mjs
+frontend/scripts/.prerender-bundle.*
