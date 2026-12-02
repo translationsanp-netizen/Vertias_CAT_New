@@ -189,16 +189,23 @@ describe("Phase 27 bundle split", () => {
   });
 
   it("preloads the application chunk from the application document only", () => {
-    // Lazy-loading `App` means the application's chunk is discovered only after the entry module parses, so a
-    // signed-in visitor pays a second round trip. `prerender-public.mjs` declares it in `index.html` — the
-    // application's own document — which restores the parallel fetch. It must not leak onto a public page, where
-    // it would undo the entire split.
+    // Lazy-loading `App` means the application chunk is discovered only after the entry module parses, so a
+    // signed-in visitor pays a second round trip. A build plugin declares it in `index.html` — the application's own
+    // document — which restores the parallel fetch. It must not reach a public page, where it would re-download
+    // ~785 kB that page will never execute, silently undoing the split while passing a naive `<script>` byte count,
+    // because a preload is not a `<script>`.
+    const config = read("vite.config.ts");
     const prerender = read("scripts/prerender-public.mjs");
-    expect(prerender).toContain("modulepreload");
-    expect(prerender).toContain("isDynamicEntry");
-    // The manifest is what supplies the hashed filename; a glob could preload a stale chunk.
-    expect(read("vite.config.ts")).toMatch(/manifest:\s*true/);
-    expect(prerender).toContain('path.join(DIST, "index.html")');
+
+    // Declared in the build, not in a post-build script: the Phase 24 suite builds with a bare `vite build`, and a
+    // mechanism that only ran under `npm run build` left that build without the link.
+    expect(config).toContain("modulepreload");
+    expect(config).toContain("isDynamicEntry");
+    expect(config).toMatch(/enforce:\s*"post"/);
+
+    // Removed from every public document, by a marker rather than by matching a hashed filename.
+    expect(config).toContain("data-application-preload");
+    expect(prerender).toContain("data-application-preload");
   });
 
   it("does not lazy-load the public site behind a chunk that a crawler cannot see", () => {

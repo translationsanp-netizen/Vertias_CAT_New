@@ -110,28 +110,46 @@ sitemap contains exactly the 14 real routes and never the 404.
 ### F8 — HIGH: lazy-loading the application put it behind an extra round trip
 
 **Found by:** CI. The Phase 24 browser suite failed with 25 of 26 passing, and the one failure was not a sign-in
-defect — it was this rig's own guard:
+defect — it was that rig's own guard:
 
 > ```
 > assert "/assets/" + chunk.name in index
 > ```
 
-The suite fetches the shipped `index.html` and serves a mutated copy of the chunk that contains the API client, so it
-can prove that removing `credentials: "include"` really breaks the journey. Once `App` became a dynamic import, that
-chunk was no longer reachable from `index.html`, so the mutation would have had nothing to mutate — the guard was
-right to fail, and the assertion would have become vacuous if it had been relaxed.
+The suite fetches the shipped `index.html` and serves a mutated copy of the chunk containing the API client, to prove
+that removing `credentials: "include"` really breaks the journey. Once `App` became a dynamic import, that chunk was no
+longer reachable from `index.html`, so the mutation would have had nothing to mutate. The guard was right to fail —
+relaxing it would have made the assertion vacuous, which is the one thing this phase forbids.
 
-The same fact is a real cost, not just a test problem: a signed-in visitor's browser could not start fetching the
-application until it had parsed the entry module, adding a round trip to every workspace load.
+The same fact is a real cost, not only a test problem: a signed-in visitor's browser could not start fetching the
+application until it had parsed the entry module, adding a round trip to every workspace load. The split traded a
+public visitor's 790 kB for a signed-in user's latency, which is a bad trade if it is left unpriced.
 
-**Fixed** by having the prerender step declare the application chunk in `index.html` — and only there — using the
-hashed filename from Vite's build manifest. The application document gets its parallel fetch back; the public
-documents keep the split. Verified: `dist/index.html` names the chunk once, `home.html`, every route page and
-`404.html` name it zero times, and per-route measurement is unchanged at 231 kB with `appChunkLoaded: false`.
+**First attempt, and why it was wrong.** The preload was added by `scripts/prerender-public.mjs`, using Vite's manifest
+for the hashed filename. That still failed, for a reason worth recording: the Phase 24 rig builds the bundle with a
+**bare `vite build`**, deliberately, so that it tests the artefact a deployment ships rather than the output of a
+custom script. A step that only runs under `npm run build` therefore did not exist in the build under test. The
+mechanism was in the wrong place, not the wrong idea.
 
-The lookup is deliberately from the manifest rather than a glob: a glob can pick up a leftover chunk from an earlier
-build and preload a file nothing references. If the manifest ever stops reporting a dynamic entry, the prerender step
-says so, because that would mean the split had been undone.
+**Final fix.** A Vite plugin, `tmu-preload-application-chunk`, declares the application chunk in `index.html` during
+the build itself — so it holds for any production build. It runs with `enforce: "post"`, because Vite's HTML plugin
+emits `index.html` late and the document is not in the bundle before that. The chunk is located in the finished bundle
+(`isDynamicEntry` plus its facade module), never guessed from a glob, so the hashed name is always the one just
+written.
+
+**Second-order defect caught while verifying.** Public documents are generated *from* `index.html`, so they inherited
+the preload — every marketing page would have preloaded ~785 kB it never executes. That would have passed a naive
+check, because a `modulepreload` is not a `<script>`, and the per-route byte count only notices scripts that run. The
+build now tags its link with `data-application-preload` and the prerenderer strips that exact tag, so a public document
+cannot carry it by construction.
+
+Verified across all 16 emitted documents: `index.html` references the application chunk once; `home.html`, all 14
+route pages and `404.html` reference it zero times:
+
+| Document | References to the app chunk |
+|---|---|
+| `index.html` (application) | **1** |
+| `home.html`, 14 route pages, `404.html` (public) | **0** |
 
 ### F9 — LOW: the bundle warning threshold did not describe the bundle
 
@@ -267,7 +285,7 @@ honest disclaimer on `/security`, which states that no certification is claimed.
 | 5 | Medium | Explicit two-tone focus ring | Ring inspected on light and dark surfaces |
 | 6 | Medium | Export `PreviewFrame`; use it for the inline preview | All previews carry `role`, `aria-label`, synthetic note |
 | 7 | High | 404 stays `noindex` and uncanonicalised once indexing is enabled | Both build modes checked; sitemap has 14 entries |
-| 8 | High | Preload the application chunk from `index.html` only | Phase 24 suite passes; public pages unchanged at 231 kB |
+| 8 | High | Build plugin preloads the app chunk in `index.html`; public documents strip it | 1 reference in `index.html`, 0 in all 15 public documents |
 | 9 | Low | Raise the chunk warning threshold with a comment | Build is warning-free |
 
 ---

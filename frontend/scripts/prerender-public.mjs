@@ -109,6 +109,19 @@ try {
    */
   const inject = (html, head, body) => {
     let out = html
+      /*
+       * Drop the application's `modulepreload`.
+       *
+       * `index.html` preloads the application chunk so a signed-in visitor does not pay an extra round trip for it
+       * (see the `tmu-preload-application-chunk` plugin). Every public document is built from that shell, so without
+       * this line each marketing page would preload ~785 kB it will never execute - silently undoing the phase's main
+       * result while still passing a naive byte-count check, because a preload is not a `<script>`.
+       *
+       * The attribute is a marker the build adds for exactly this purpose, so this removes one known tag rather than
+       * pattern-matching a hashed filename.
+       */
+      .replace(/\s*<link rel="modulepreload"[^>]*data-application-preload=""><\/link>\n?/g, "")
+      .replace(/\s*<link rel="modulepreload"[^>]*data-application-preload="">\n?/g, "")
       .replace(/<title>[\s\S]*?<\/title>/i, "")
       .replace(/<meta\s+name="description"[^>]*>/i, "")
       // Drop the application shell's icon before adding the public site's own, so a prerendered page carries exactly
@@ -143,46 +156,6 @@ try {
     await mkdir(path.dirname(target), { recursive: true });
     await writeFile(target, inject(shell, page.head, page.html), "utf8");
     written += 1;
-  }
-
-  /*
-   * `dist/index.html` is the application's own document, and it must stay that way: nothing above is written into it.
-   *
-   * The application now loads lazily (`main.tsx` imports `./App` dynamically), which is what keeps ~785 kB off every
-   * public page. The cost is that the application's chunk is only discovered after the entry module parses, so a
-   * signed-in user pays a second round trip. Declaring it here restores the parallel fetch without putting it back on
-   * the public pages, which is the whole point: this is the *only* document that preloads it.
-   *
-   * The filenames come from Vite's manifest, not from a glob. A glob could pick up a stale chunk from an earlier
-   * build and preload a file that is no longer referenced by anything.
-   */
-  const manifestPath = path.join(DIST, ".vite/manifest.json");
-  if (existsSync(manifestPath)) {
-    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-    // Vite keys the HTML entry by its source file (`index.html`), not by the module it imports.
-    const entry = manifest["index.html"] ?? Object.values(manifest).find((chunk) => chunk.isEntry);
-    const appChunk = entry?.dynamicImports
-      ?.map((key) => manifest[key])
-      .find((chunk) => chunk && chunk.isDynamicEntry);
-    if (appChunk?.file) {
-      const appDocument = await readFile(path.join(DIST, "index.html"), "utf8");
-      if (!appDocument.includes(appChunk.file)) {
-        await writeFile(
-          path.join(DIST, "index.html"),
-          appDocument.replace(
-            "</head>",
-            `    <link rel="modulepreload" crossorigin href="/${appChunk.file}">\n  </head>`
-          ),
-          "utf8"
-        );
-      }
-      console.log(`prerender-public: index.html preloads the application chunk (${path.basename(appChunk.file)}).`);
-    } else {
-      console.error(
-        "prerender-public: the manifest names no dynamic entry for the application. If the application stopped being " +
-          "imported dynamically, the bundle split has been undone and the public pages are carrying it again."
-      );
-    }
   }
 
   /*
