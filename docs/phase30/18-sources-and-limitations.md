@@ -50,6 +50,10 @@ closest analogue to `/platform`: a single product family presented as multiple p
 | 29.1 | `phase29-1-tender-validation` | `3fab9ca` | #72 | Procurement expectations (revision, QA, CVs), service-line evidence |
 | 29.2 | `phase29-2-business-model` | `0120674` | #73 | Business model, unresolved owner decisions D1–D3 |
 
+**This set lives in PR #70**, branch `arena/647d5234-vertias-cat-new`. The session that authored it is bound
+to a single branch, so the Phase 30 documentation lands on the same branch as the (now empty) Phase 29
+separation commit rather than in a new PR. #71–#73 are unaffected.
+
 **Status: all three are open and unmerged.** Their conclusions are used as *inputs*, clearly attributed, and
 their branches were not modified.
 
