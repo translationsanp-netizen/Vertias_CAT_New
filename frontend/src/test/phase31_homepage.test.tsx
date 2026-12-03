@@ -54,7 +54,7 @@ describe("Phase 31 homepage contract", () => {
     render(<PublicSite pathname="/home" />);
     await user.click(screen.getByTestId("mobile-menu-toggle"));
     const link = screen.getByTestId("mobile-nav-professional services");
-    expect(link.getAttribute("href")).toBe("/home#managed-services");
+    expect(link.getAttribute("href")).toBe("/services");
   });
 
   it("prerenders meaningful text and labelled illustrative interface without JavaScript", () => {

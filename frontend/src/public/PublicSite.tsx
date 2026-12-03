@@ -4,6 +4,8 @@ import { headTagsFor } from "./seo";
 import { PublicFooter, PublicHeader } from "./PublicShell";
 import { HomePage } from "./pages/HomePage";
 import { PlatformShowcase } from "./pages/PlatformShowcase";
+import { EnterpriseSolutions, IndustriesOverview, IndustryPage, InquiryPage, ProcessPage, ServicePage, ServicesOverview } from "./pages/ServicesPages";
+import { INDUSTRIES, SERVICES } from "./phase33content";
 import {
   FeaturePage,
   SolutionPage,
@@ -21,6 +23,7 @@ import {
 import "./public.css";
 import "./phase31.css";
 import "./phase32.css";
+import "./phase33.css";
 
 /**
  * The public site's router.
@@ -113,6 +116,16 @@ export const PublicSite: React.FC<{ pathname: string }> = ({ pathname: initialPa
 
 function renderPage(pathname: string, onNavigate: (to: string) => void): React.ReactNode {
   if (pathname === "/home") return <HomePage onNavigate={onNavigate} />;
+  if (pathname === "/services") return <ServicesOverview onNavigate={onNavigate} />;
+  if (pathname === "/services/process") return <ProcessPage onNavigate={onNavigate} />;
+  if (pathname === "/services/inquiry") return <InquiryPage onNavigate={onNavigate} />;
+  if (pathname === "/industries") return <IndustriesOverview onNavigate={onNavigate} />;
+  if (pathname === "/enterprise-solutions") return <EnterpriseSolutions onNavigate={onNavigate} />;
+  const service = SERVICES.find((item) => pathname === `/services/${item.slug}`);
+  if (service) return <ServicePage item={service} onNavigate={onNavigate} />;
+  const industry = INDUSTRIES.find((item) => pathname === `/industries/${item.slug}`);
+  if (industry) return <IndustryPage item={industry} onNavigate={onNavigate} />;
+
   if (pathname === "/platform") return <PlatformShowcase onNavigate={onNavigate} />;
   if (pathname === "/integrations") return <IntegrationsPage onNavigate={onNavigate} />;
   if (pathname === "/security") return <SecurityPage onNavigate={onNavigate} />;

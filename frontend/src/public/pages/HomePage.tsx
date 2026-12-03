@@ -19,7 +19,7 @@ export const HomePage: React.FC<Props> = ({ onNavigate }) => (
           <p className="p31-hero__lede">VeritasCAT is a CAT and translation management platform, bringing workflow technology together with access to TMU-managed professional language services.</p>
           <div className="vc-btn-row p31-hero__actions">
             <PublicLink to="/platform" onNavigate={onNavigate} className="vc-btn vc-btn--accent">Explore the platform <Arrow /></PublicLink>
-            <PublicLink to="/home#managed-services" onNavigate={onNavigate} className="vc-btn vc-btn--on-dark">Explore professional services <Arrow /></PublicLink>
+            <PublicLink to="/services" onNavigate={onNavigate} className="vc-btn vc-btn--on-dark">Explore professional services <Arrow /></PublicLink>
           </div>
           <a className="p31-inline-link" href="/home#integrated">Discover integrated solutions <ArrowDownRight size={16} aria-hidden="true" /></a>
         </div>
@@ -46,7 +46,7 @@ export const HomePage: React.FC<Props> = ({ onNavigate }) => (
         <article className="p31-offering p31-offering--tint">
           <div className="p31-offering__top"><span>02 / SERVICES</span><Globe2 size={24} aria-hidden="true" /></div>
           <h3>Professional<br />Services</h3><p>Human translation and language projects coordinated by TMU through its professional network.</p>
-          <a href="/home#managed-services" className="p31-card-link">Explore services <Arrow /></a>
+          <PublicLink to="/services" onNavigate={onNavigate} className="p31-card-link">Explore services <Arrow /></PublicLink>
         </article>
         <article className="p31-offering p31-offering--navy" data-surface="dark">
           <div className="p31-offering__top"><span>03 / TOGETHER</span><Boxes size={24} aria-hidden="true" /></div>
@@ -83,7 +83,7 @@ export const HomePage: React.FC<Props> = ({ onNavigate }) => (
     <Section id="managed-services" className="p31-services">
       <div className="p31-services__layout">
         <div><span className="vc-eyebrow">TMU professional services</span><h2 className="p31-heading">Language expertise,<br /><em>thoughtfully managed.</em></h2></div>
-        <div className="p31-services__copy"><p>TMU coordinates human translation projects through a professional network of linguists, subject-matter specialists, proofreaders and quality professionals.</p><p>Each engagement starts with understanding the scope. The applicable service and quotation are determined for the project; they are separate from platform subscription pricing.</p><span className="p31-service-note">Service enquiries are not yet available through this website.</span></div>
+        <div className="p31-services__copy"><p>TMU coordinates human translation projects through a professional network of linguists, subject-matter specialists, proofreaders and quality professionals.</p><p>Each engagement starts with understanding the scope. The applicable service and quotation are determined for the project; they are separate from platform subscription pricing.</p><span className="p31-service-note">Service enquiries are not yet available through this website.</span><PublicLink to="/services" onNavigate={onNavigate} className="p31-card-link">Explore professional services <Arrow /></PublicLink></div>
       </div>
       <div className="p31-journey" aria-label="Illustrative managed-services journey">
         {[
@@ -93,19 +93,19 @@ export const HomePage: React.FC<Props> = ({ onNavigate }) => (
     </Section>
 
     <Section variant="navy" id="integrated" className="p31-integrated">
-      <div className="p31-integrated__layout"><div><span className="vc-eyebrow">Integrated enterprise solutions</span><h2 className="p31-heading">Technology and expertise,<br /><em>working together.</em></h2><p>For organisations needing both software and managed language support, VeritasCAT technology and TMU professional services can be considered together. The scope and commercial structure remain subject to agreement.</p><div className="vc-btn-row"><PublicLink to="/solutions/enterprise" onNavigate={onNavigate} className="vc-btn vc-btn--accent">Explore enterprise platform <Arrow /></PublicLink><a className="vc-btn vc-btn--on-dark" href="/home#managed-services">Explore services <Arrow /></a></div></div>
+      <div className="p31-integrated__layout"><div><span className="vc-eyebrow">Integrated enterprise solutions</span><h2 className="p31-heading">Technology and expertise,<br /><em>working together.</em></h2><p>For organisations needing both software and managed language support, VeritasCAT technology and TMU professional services can be considered together. The scope and commercial structure remain subject to agreement.</p><div className="vc-btn-row"><PublicLink to="/solutions/enterprise" onNavigate={onNavigate} className="vc-btn vc-btn--accent">Explore enterprise platform <Arrow /></PublicLink><PublicLink to="/enterprise-solutions" onNavigate={onNavigate} className="vc-btn vc-btn--on-dark">Explore integrated solutions <Arrow /></PublicLink></div></div>
         <div className="p31-integrated__graphic" aria-hidden="true"><div className="p31-integrated__orbit p31-integrated__orbit--one"><Layers3 size={27} /><span>PLATFORM</span></div><div className="p31-integrated__orbit p31-integrated__orbit--two"><Globe2 size={27} /><span>SERVICES</span></div><div className="p31-integrated__center">VC</div><span className="p31-integrated__caption">CONNECTED BY PURPOSE</span></div>
       </div>
     </Section>
 
     <Section id="industries" className="p31-quality">
-      <div className="p31-quality__layout"><div className="p31-quality__visual"><QualityPreview /></div><div><span className="vc-eyebrow">Industries & teams</span><h2 className="p31-heading">Clarity at every<br /><em>stage of work.</em></h2><p>Translation teams, agencies and institutional organisations have different needs. VeritasCAT supports structured review and quality evaluation, with a record of work that teams can consult.</p><div className="p31-quality__points"><span><ShieldCheck size={20} aria-hidden="true" /> Role-based access</span><span><Workflow size={20} aria-hidden="true" /> Workflow stages</span><span><BookOpen size={20} aria-hidden="true" /> Quality evaluation</span></div><PublicLink to="/features/quality" onNavigate={onNavigate} className="p31-card-link">Explore quality management <Arrow /></PublicLink></div></div>
+      <div className="p31-quality__layout"><div className="p31-quality__visual"><QualityPreview /></div><div><span className="vc-eyebrow">Industries & teams</span><h2 className="p31-heading">Clarity at every<br /><em>stage of work.</em></h2><p>Translation teams, agencies and institutional organisations have different needs. VeritasCAT supports structured review and quality evaluation, with a record of work that teams can consult.</p><div className="p31-quality__points"><span><ShieldCheck size={20} aria-hidden="true" /> Role-based access</span><span><Workflow size={20} aria-hidden="true" /> Workflow stages</span><span><BookOpen size={20} aria-hidden="true" /> Quality evaluation</span></div><PublicLink to="/features/quality" onNavigate={onNavigate} className="p31-card-link">Explore quality management <Arrow /></PublicLink><PublicLink to="/industries" onNavigate={onNavigate} className="p31-card-link p33-home-industry-link">Explore industries <Arrow /></PublicLink></div></div>
     </Section>
 
     <Section className="p31-foundation">
       <div className="p31-foundation__layout"><div><span className="vc-eyebrow">Our foundation</span><h2 className="p31-heading">Grounded in language.<br /><em>Built for what's next.</em></h2></div><div><p>VeritasCAT is the technology platform developed by the Translation Management Unit of Afghan Notary Public. ANP is the institutional foundation; TMU is the operating language-services unit.</p><p>TMU's professional network supports managed-services delivery — it is not a count of VeritasCAT users.</p><PublicLink to="/about" onNavigate={onNavigate} className="p31-card-link">About VeritasCAT <Arrow /></PublicLink></div></div>
     </Section>
 
-    <Section className="p31-close"><div className="vc-cta p31-close__box" data-surface="dark"><div><span className="vc-eyebrow">Start with what you need</span><h2 className="p31-heading">A more considered way<br /><em>to work with language.</em></h2><p>Explore the platform or learn how TMU's professional services are structured.</p></div><div className="p31-close__actions"><PublicLink to="/platform" onNavigate={onNavigate} className="vc-btn vc-btn--accent">Explore the platform <Arrow /></PublicLink><a className="vc-btn vc-btn--on-dark" href="/home#managed-services">Explore services <Arrow /></a></div></div></Section>
+    <Section className="p31-close"><div className="vc-cta p31-close__box" data-surface="dark"><div><span className="vc-eyebrow">Start with what you need</span><h2 className="p31-heading">A more considered way<br /><em>to work with language.</em></h2><p>Explore the platform or learn how TMU's professional services are structured.</p></div><div className="p31-close__actions"><PublicLink to="/platform" onNavigate={onNavigate} className="vc-btn vc-btn--accent">Explore the platform <Arrow /></PublicLink><PublicLink to="/services" onNavigate={onNavigate} className="vc-btn vc-btn--on-dark">Explore services <Arrow /></PublicLink></div></div></Section>
   </>
 );

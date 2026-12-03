@@ -1,3 +1,5 @@
+import { P33_METADATA } from "./phase33content";
+
 /**
  * Public website content and route inventory.
  *
@@ -32,10 +34,11 @@ export const PRIMARY_NAV: NavItem[] = [
     label: "Solutions", to: "/solutions/lsp", children: [
       { label: "Language service providers", to: "/solutions/lsp", description: "Tools for language service teams." },
       { label: "Enterprise localization", to: "/solutions/enterprise", description: "Platform capabilities for organisations." },
+      { label: "Integrated enterprise solutions", to: "/enterprise-solutions", description: "Technology and managed services together." },
     ],
   },
-  { label: "Professional Services", to: "/home#managed-services" },
-  { label: "Industries", to: "/home#industries" },
+  { label: "Professional Services", to: "/services" },
+  { label: "Industries", to: "/industries" },
   {
     label: "Resources", to: "/features/cat-editor", children: [
       { label: "CAT editor", to: "/features/cat-editor" },
@@ -69,7 +72,10 @@ export const FOOTER_COLUMNS: Array<{ title: string; items: NavItem[] }> = [
     items: [
       { label: "Language service providers", to: "/solutions/lsp" },
       { label: "Enterprise localization", to: "/solutions/enterprise" },
-      { label: "Professional services", to: "/home#managed-services" },
+      { label: "Professional services", to: "/services" },
+      { label: "Managed project delivery", to: "/services/process" },
+      { label: "Integrated enterprise solutions", to: "/enterprise-solutions" },
+      { label: "Industries", to: "/industries" },
       { label: "Integrations", to: "/integrations" },
     ],
   },
@@ -494,6 +500,7 @@ export interface PageMeta {
 }
 
 export const PAGE_METADATA: PageMeta[] = [
+  ...P33_METADATA,
   {
     path: "/home",
     title: "VeritasCAT — Enterprise translation management",
@@ -597,6 +604,9 @@ export const PAGE_METADATA: PageMeta[] = [
  */
 export const PUBLIC_NAMESPACES = [
   "/platform",
+  "/services",
+  "/industries",
+  "/enterprise-solutions",
   "/solutions",
   "/features",
   "/integrations",

@@ -45,7 +45,7 @@ afterEach(() => {
 
 describe("Phase 26 route inventory", () => {
   it("has metadata for every advertised public path and nothing else", () => {
-    expect(PUBLIC_PATHS.length).toBe(16);
+    expect(PUBLIC_PATHS.length).toBe(35);
     expect(PUBLIC_PATHS).toContain("/home");
     expect(new Set(PUBLIC_PATHS).size).toBe(PUBLIC_PATHS.length);
     for (const path of PUBLIC_PATHS) {
@@ -176,7 +176,7 @@ describe("Phase 26 navigation", () => {
   it("exposes every primary destination as a real href", () => {
     renderAt("/home");
     const hrefs = Array.from(document.querySelectorAll(".vc-nav a")).map((a) => a.getAttribute("href"));
-    for (const expected of ["/platform", "/home#managed-services", "/home#industries", "/about"]) {
+    for (const expected of ["/platform", "/services", "/industries", "/about"]) {
       expect(hrefs).toContain(expected);
     }
   });
@@ -205,6 +205,7 @@ describe("Phase 26 navigation", () => {
     expect(within(menu).getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual([
       "/solutions/lsp",
       "/solutions/enterprise",
+      "/enterprise-solutions",
     ]);
 
     await user.keyboard("{Escape}");
