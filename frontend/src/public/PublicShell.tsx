@@ -6,6 +6,7 @@ import {
   SIGN_IN_LABEL,
   SIGN_IN_PATH,
   SITE_TAGLINE,
+  isPublicNamespacePath,
 } from "./content";
 
 /**
@@ -53,6 +54,9 @@ export const PublicLink: React.FC<LinkProps> = ({
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
       return;
     }
+    // Fragment links and application routes retain native navigation: fragments work without JS,
+    // while /login must load the authenticated root rather than the public site's 404.
+    if (to.includes("#") || !isPublicNamespacePath(to)) return;
     event.preventDefault();
     onNavigate(to);
   };
@@ -92,6 +96,7 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
   const [mobileOpen, setMobileOpen] = useState(false);
   const groupRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const mobileId = useId();
+  const mobileToggleRef = useRef<HTMLButtonElement>(null);
 
   const closeAll = useCallback(() => {
     setOpenGroup(null);
@@ -106,7 +111,11 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") closeAll();
+      if (event.key === "Escape") {
+        if (mobileOpen) mobileToggleRef.current?.focus();
+        else if (openGroup) groupRefs.current[openGroup]?.querySelector("button")?.focus();
+        closeAll();
+      }
     };
     const onPointerDown = (event: MouseEvent) => {
       const target = event.target as Node | null;
@@ -120,7 +129,7 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
       document.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("mousedown", onPointerDown);
     };
-  }, [closeAll]);
+  }, [closeAll, mobileOpen, openGroup]);
 
   const navigate = (to: string) => {
     closeAll();
@@ -156,6 +165,9 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
                 className={`vc-nav__item${open ? " vc-nav__item--open" : ""}`}
                 ref={(el) => {
                   groupRefs.current[item.label] = el;
+                }}
+                onBlur={(event) => {
+                  if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setOpenGroup(null);
                 }}
               >
                 <button
@@ -201,12 +213,14 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
           >
             {SIGN_IN_LABEL}
           </PublicLink>
-          <PublicLink to="/contact" onNavigate={navigate} className="vc-btn vc-btn--primary vc-btn--sm vc-btn--mobile-keep">
-            Contact us
+          <PublicLink to="/platform" onNavigate={navigate} className="vc-btn vc-btn--primary vc-btn--sm vc-btn--mobile-keep">
+            Explore platform
           </PublicLink>
+          <a href="/home#managed-services" className="vc-header__services">Services <span aria-hidden="true">↗</span></a>
           <button
             type="button"
             className="vc-mobile-toggle"
+            ref={mobileToggleRef}
             aria-expanded={mobileOpen}
             aria-controls={mobileId}
             aria-label={mobileOpen ? "Close menu" : "Open menu"}
@@ -223,6 +237,9 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
         className={`vc-mobile-nav${mobileOpen ? " vc-mobile-nav--open" : ""}`}
         data-testid="mobile-menu"
         hidden={!mobileOpen}
+        onClick={(event) => {
+          if ((event.target as HTMLElement).closest('a[href*="#"]')) closeAll();
+        }}
       >
         <div className="vc-container">
           {PRIMARY_NAV.map((item) => (
@@ -252,15 +269,19 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
             </div>
           ))}
           <div className="vc-mobile-nav__actions">
-            <PublicLink to="/contact" onNavigate={navigate} className="vc-btn vc-btn--primary">
-              Contact us
+            <PublicLink to="/platform" onNavigate={navigate} className="vc-btn vc-btn--primary">
+              Explore platform
             </PublicLink>
+            <a href="/home#managed-services" className="vc-btn vc-btn--secondary">Explore services</a>
             <PublicLink to={SIGN_IN_PATH} onNavigate={onNavigate} className="vc-btn vc-btn--secondary">
               {SIGN_IN_LABEL}
             </PublicLink>
           </div>
         </div>
       </div>
+      <noscript><style>{`.vc-public .vc-nav, .vc-public .vc-mobile-toggle { display: none !important; }`}</style><nav className="p31-nojs-nav vc-container" aria-label="Primary navigation without JavaScript">
+        <a href="/platform">Platform</a><a href="/solutions/lsp">Solutions</a><a href="/home#managed-services">Professional Services</a><a href="/home#industries">Industries</a><a href="/features/cat-editor">Resources</a><a href="/about">About</a><a href="/login">Sign in</a>
+      </nav></noscript>
     </header>
   );
 };
@@ -281,8 +302,7 @@ export const PublicFooter: React.FC<{ onNavigate: (to: string) => void }> = ({ o
               style={{ filter: "brightness(0) invert(1)" }}
             />
             <p className="vc-footer__brand-text">
-              Enterprise translation management and computer-assisted translation for language service providers
-              and in-house localization teams.
+              Translation technology by the Translation Management Unit of Afghan Notary Public, alongside TMU-managed professional services.
             </p>
           </div>
           {FOOTER_COLUMNS.map((column) => (

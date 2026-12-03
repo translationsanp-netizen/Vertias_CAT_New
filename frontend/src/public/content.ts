@@ -29,49 +29,23 @@ export const SIGN_IN_LABEL = "Sign in";
 export const PRIMARY_NAV: NavItem[] = [
   { label: "Platform", to: "/platform" },
   {
-    label: "Solutions",
-    to: "/solutions/lsp",
-    children: [
-      {
-        label: "Language service providers",
-        to: "/solutions/lsp",
-        description: "Project operations, linguist collaboration, quality and delivery.",
-      },
-      {
-        label: "Enterprise localization",
-        to: "/solutions/enterprise",
-        description: "Centralized multilingual production with governed access.",
-      },
+    label: "Solutions", to: "/solutions/lsp", children: [
+      { label: "Language service providers", to: "/solutions/lsp", description: "Tools for language service teams." },
+      { label: "Enterprise localization", to: "/solutions/enterprise", description: "Platform capabilities for organisations." },
     ],
   },
+  { label: "Professional Services", to: "/home#managed-services" },
+  { label: "Industries", to: "/home#industries" },
   {
-    label: "Capabilities",
-    to: "/features/cat-editor",
-    children: [
-      {
-        label: "CAT editor",
-        to: "/features/cat-editor",
-        description: "Segment-level translation with tags, revisions and review.",
-      },
-      {
-        label: "Translation memory",
-        to: "/features/translation-memory",
-        description: "Reuse, leverage analysis and terminology control.",
-      },
-      {
-        label: "Linguistic quality",
-        to: "/features/quality",
-        description: "Scoring frameworks, review decisions and adjudication.",
-      },
-      {
-        label: "Workflow and delivery",
-        to: "/features/workflow",
-        description: "Staged handoffs, approvals and delivery evidence.",
-      },
+    label: "Resources", to: "/features/cat-editor", children: [
+      { label: "CAT editor", to: "/features/cat-editor" },
+      { label: "Translation memory", to: "/features/translation-memory" },
+      { label: "Linguistic quality", to: "/features/quality" },
+      { label: "Workflow and delivery", to: "/features/workflow" },
+      { label: "Integrations", to: "/integrations" },
+      { label: "Security", to: "/security" },
     ],
   },
-  { label: "Integrations", to: "/integrations" },
-  { label: "Security", to: "/security" },
   { label: "About", to: "/about" },
 ];
 
@@ -91,6 +65,7 @@ export const FOOTER_COLUMNS: Array<{ title: string; items: NavItem[] }> = [
     items: [
       { label: "Language service providers", to: "/solutions/lsp" },
       { label: "Enterprise localization", to: "/solutions/enterprise" },
+      { label: "Professional services", to: "/home#managed-services" },
       { label: "Integrations", to: "/integrations" },
     ],
   },
@@ -495,7 +470,7 @@ export const PAGE_METADATA: PageMeta[] = [
     path: "/home",
     title: "VeritasCAT — Enterprise translation management",
     description:
-      "Enterprise translation management and CAT: production, translation memory, linguistic quality, workflow, delivery governance, reporting and a scoped API.",
+      "Explore VeritasCAT translation workflow technology, TMU-managed professional translation services and integrated enterprise solutions.",
   },
   {
     path: "/platform",

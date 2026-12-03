@@ -119,6 +119,23 @@ describe("Enterprise Authentication, Route Guard, RBAC & Upload Bearer Security"
     vi.restoreAllMocks();
   });
 
+  it("preserves the existing authenticated app fallback for an unmatched workspace URL", async () => {
+    window.history.replaceState(null, "", "/unknown-workspace-page");
+    setStoredSessionToken("test_app_fallback", "2099-12-31T23:59:59+00:00");
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/me")) return jsonResponse(makeAuthMe("translator"));
+      if (url.endsWith("/api/v1/dashboard")) return jsonResponse(EMPTY_DASHBOARD);
+      if (url.endsWith("/api/v1/actors")) return jsonResponse({ dev_quick_switch_enabled: false, items: [] });
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    render(<App />);
+    await screen.findByRole("heading", { name: /Localization Operations Dashboard/i });
+    expect(window.location.pathname).toBe("/unknown-workspace-page");
+    expect(screen.queryByText("That page does not exist")).not.toBeInTheDocument();
+  });
+
   it("1. redirects unauthenticated visitors opening / or /dashboard to /login without flashing dashboard content", async () => {
     const requestedPaths: string[] = [];
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {

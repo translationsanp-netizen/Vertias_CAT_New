@@ -19,6 +19,7 @@ import {
   SecurityPage,
 } from "./pages/TrustPages";
 import "./public.css";
+import "./phase31.css";
 
 /**
  * The public site's router.
@@ -82,6 +83,15 @@ export const PublicSite: React.FC<{ pathname: string }> = ({ pathname: initialPa
 
   useEffect(() => {
     applyHead(pathname);
+    // React mounts over the prerendered HTML, so restore a direct fragment landing after the mount.
+    if (window.location.hash && normalizePath(window.location.pathname) === pathname) {
+      try {
+        const target = document.getElementById(decodeURIComponent(window.location.hash.slice(1)));
+        target?.scrollIntoView?.();
+      } catch {
+        // A malformed fragment must not break the public page.
+      }
+    }
   }, [pathname]);
 
   const page = renderPage(pathname, navigate);
