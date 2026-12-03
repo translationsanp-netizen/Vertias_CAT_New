@@ -40,6 +40,8 @@ export const PRIMARY_NAV: NavItem[] = [
     label: "Resources", to: "/features/cat-editor", children: [
       { label: "CAT editor", to: "/features/cat-editor" },
       { label: "Translation memory", to: "/features/translation-memory" },
+      { label: "Terminology", to: "/features/terminology" },
+      { label: "Delivery & reporting", to: "/features/delivery-reporting" },
       { label: "Linguistic quality", to: "/features/quality" },
       { label: "Workflow and delivery", to: "/features/workflow" },
       { label: "Integrations", to: "/integrations" },
@@ -56,6 +58,8 @@ export const FOOTER_COLUMNS: Array<{ title: string; items: NavItem[] }> = [
       { label: "Overview", to: "/platform" },
       { label: "CAT editor", to: "/features/cat-editor" },
       { label: "Translation memory", to: "/features/translation-memory" },
+      { label: "Terminology", to: "/features/terminology" },
+      { label: "Delivery & reporting", to: "/features/delivery-reporting" },
       { label: "Linguistic quality", to: "/features/quality" },
       { label: "Workflow and delivery", to: "/features/workflow" },
     ],
@@ -207,6 +211,30 @@ export interface FeaturePageContent {
 }
 
 export const FEATURE_PAGES: FeaturePageContent[] = [
+  {
+    path: "/features/terminology",
+    eyebrow: "Terminology management",
+    title: "Terminology that stays connected to the work",
+    lede: "Manage multilingual terminology as concepts, bring recognised terms into the editor and use quality checks to identify terminology issues for review.",
+    sections: [
+      { heading: "Build a shared terminology resource", body: ["Termbases organise concepts and their terms by locale. Teams can create and curate resources, and exchange terminology using TBX and CSV."], points: ["Concept-oriented termbases", "Terms associated with individual locales", "TBX and CSV import and export"] },
+      { heading: "Put terminology in context", body: ["The editor surfaces recognised terminology alongside the segment, so translators can consult relevant terms while working. Preferred, admitted and forbidden terms can be used in terminology QA."], points: ["Recognised terms in the editor", "Preferred, admitted and forbidden term designations", "Terminology checks for reviewer attention"] },
+      { heading: "A reviewable process", body: ["Terminology checks support consistency; they do not replace a linguist's judgement. Access and available actions depend on role and project assignments."] },
+    ],
+    related: [{ label: "Translation memory", to: "/features/translation-memory" }, { label: "Linguistic quality", to: "/features/quality" }, { label: "Platform overview", to: "/platform" }],
+  },
+  {
+    path: "/features/delivery-reporting",
+    eyebrow: "Delivery and reporting",
+    title: "Delivery evidence and operational visibility",
+    lede: "Bring deliverables, verification evidence and reporting together so project teams and authorised clients can follow the work through handover.",
+    sections: [
+      { heading: "A recorded handover", body: ["Delivery packages record their contents and associated evidence. The client handover view exposes authorised deliverables and verification information without opening production workspaces."], points: ["Recorded package contents and delivery history", "Client-scoped handover and acknowledgement", "Export validation evidence, with unavailable or skipped checks identified"] },
+      { heading: "Verification with context", body: ["Eligible packages can carry signed attestations that support independent verification using the public key. A signature is not a certification or a promise that every possible quality check was performed."], points: ["Signed package attestations where configured", "Independent verification of signed package evidence"] },
+      { heading: "See operational state", body: ["Reporting supports stored snapshots and quality analytics. Scheduled report execution requires an externally configured scheduler; the platform does not run one automatically."], points: ["Report definitions and stored snapshots", "Quality and review reporting", "Scheduled execution requires external configuration"] },
+    ],
+    related: [{ label: "Workflow and delivery", to: "/features/workflow" }, { label: "Linguistic quality", to: "/features/quality" }, { label: "Platform overview", to: "/platform" }],
+  },
   {
     path: "/features/cat-editor",
     eyebrow: "Capability",
@@ -501,6 +529,16 @@ export const PAGE_METADATA: PageMeta[] = [
     title: "Translation memory and terminology — VeritasCAT",
     description:
       "Measure leverage before translation begins, reuse organisation-scoped translation memory during editing, and hold terminology consistent with per-locale termbase concepts.",
+  },
+  {
+    path: "/features/terminology",
+    title: "Terminology management — VeritasCAT",
+    description: "Manage multilingual terminology concepts, recognise terms in the editor and support terminology quality review.",
+  },
+  {
+    path: "/features/delivery-reporting",
+    title: "Delivery evidence and reporting — VeritasCAT",
+    description: "Explore client handover, delivery verification evidence, signed attestations and operational reporting.",
   },
   {
     path: "/features/quality",

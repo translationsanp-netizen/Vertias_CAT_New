@@ -259,6 +259,8 @@ export const SolutionPage: React.FC<{ content: SolutionContent; onNavigate: Nav 
 const FEATURE_VISUALS: Record<string, React.ReactNode> = {
   "/features/cat-editor": <CatEditorPreview />,
   "/features/translation-memory": <CatEditorPreview note="Synthetic leverage data for illustration." />,
+  "/features/terminology": <CatEditorPreview note="Illustrative terminology with synthetic data." />,
+  "/features/delivery-reporting": <WorkflowPreview />,
   "/features/quality": <QualityPreview />,
   "/features/workflow": <WorkflowPreview />,
 };
