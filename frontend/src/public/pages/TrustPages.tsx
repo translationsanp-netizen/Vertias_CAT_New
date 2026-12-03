@@ -15,7 +15,7 @@ const PageHead: React.FC<{
 }> = ({ eyebrow, title, lede, crumb, onNavigate }) => (
   <div className="vc-page-head">
     <div className="vc-container">
-      <Breadcrumbs trail={[{ label: "Home", to: "/" }, { label: crumb }]} onNavigate={onNavigate} />
+      <Breadcrumbs trail={[{ label: "Home", to: "/home" }, { label: crumb }]} onNavigate={onNavigate} />
       <span className="vc-eyebrow">{eyebrow}</span>
       <h1 className="vc-heading-lg" style={{ maxWidth: 880 }}>
         {title}

@@ -103,14 +103,14 @@ describe("Phase 27 dark-surface text cascade", () => {
       if (c.includes("vc-hero")) return "hero";
       if (c.includes("vc-cta")) return "cta";
       if (c.includes("vc-section--navy")) return "section";
-      if (c.includes("--dark")) return "pathway-card";
+      if (c.includes("p31-offering--navy")) return "offering-card";
       return `unknown:${c}`;
     });
-    expect(roles.sort()).toEqual(["cta", "hero", "pathway-card", "section"]);
+    expect(roles.sort()).toEqual(["cta", "hero", "offering-card", "section"]);
     for (const node of dark) {
       const cls = node.className || "";
       const isNavy =
-        cls.includes("vc-hero") || cls.includes("vc-cta") || cls.includes("vc-section--navy") || cls.includes("--dark");
+        cls.includes("vc-hero") || cls.includes("vc-cta") || cls.includes("vc-section--navy") || cls.includes("p31-offering--navy");
       expect(isNavy, `unexpected dark surface "${cls}"`).toBe(true);
     }
     unmount();

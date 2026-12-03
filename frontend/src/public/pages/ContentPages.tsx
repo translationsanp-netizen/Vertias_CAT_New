@@ -60,7 +60,7 @@ export const PlatformPage: React.FC<{ onNavigate: Nav }> = ({ onNavigate }) => (
       eyebrow="Platform"
       title="An integrated translation-production environment"
       lede="VeritasCAT covers the path a piece of content takes from ingestion to delivered evidence. The capabilities are parts of one system, which is why the state of a job, the quality of the work and the record of its delivery are the same record."
-      trail={[{ label: "Home", to: "/" }, { label: "Platform" }]}
+      trail={[{ label: "Home", to: "/home" }, { label: "Platform" }]}
       onNavigate={onNavigate}
     />
 
@@ -204,7 +204,7 @@ export const SolutionPage: React.FC<{ content: SolutionContent; onNavigate: Nav 
         title={content.title}
         lede={content.lede}
         trail={[
-          { label: "Home", to: "/" },
+          { label: "Home", to: "/home" },
           { label: "Solutions", to: isLsp ? "/solutions/enterprise" : "/solutions/lsp" },
           { label: isLsp ? "Language service providers" : "Enterprise localization" },
         ]}
@@ -273,7 +273,7 @@ export const FeaturePage: React.FC<{ content: FeaturePageContent; onNavigate: Na
       title={content.title}
       lede={content.lede}
       trail={[
-        { label: "Home", to: "/" },
+        { label: "Home", to: "/home" },
         { label: "Capabilities", to: "/platform" },
         { label: content.title },
       ]}

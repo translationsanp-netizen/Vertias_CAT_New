@@ -1,0 +1,73 @@
+import { cleanup, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { renderToStaticMarkup } from "react-dom/server";
+import { readFileSync } from "node:fs";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { PublicSite } from "../public/PublicSite";
+import { PublicLink } from "../public/PublicShell";
+import { isPublicPath, resolveExperience } from "../public/content";
+
+afterEach(() => { cleanup(); window.history.replaceState(null, "", "/"); });
+
+describe("Phase 31 homepage contract", () => {
+  it("presents three distinct offerings and the institutional relationship without the unverified figure", () => {
+    const { container } = render(<PublicSite pathname="/home" />);
+    const offerings = container.querySelector("#offerings")!;
+    expect(within(offerings as HTMLElement).getByRole("heading", { name: /VeritasCAT.*Platform/i })).toBeTruthy();
+    expect(within(offerings as HTMLElement).getByRole("heading", { name: /Professional.*Services/i })).toBeTruthy();
+    expect(within(offerings as HTMLElement).getByRole("heading", { name: /Integrated.*Solutions/i })).toBeTruthy();
+    expect(container.textContent).toContain("Afghan Notary Public");
+    expect(container.textContent).toContain("not a count of VeritasCAT users");
+    expect(container.textContent).not.toMatch(/2,000\+/);
+    expect(screen.getByText(/Service enquiries are not yet available/i)).toBeTruthy();
+    expect(container.querySelector("form")).toBeNull();
+  });
+
+  it("uses existing routes and real homepage fragment targets for navigation", () => {
+    const { container } = render(<PublicSite pathname="/home" />);
+    for (const link of Array.from(container.querySelectorAll<HTMLAnchorElement>('a[href^="/"]'))) {
+      const href = link.getAttribute("href")!;
+      const [route, fragment] = href.split("#");
+      expect(isPublicPath(route) || route === "/login", href).toBe(true);
+      if (fragment) {
+        expect(route).toBe("/home");
+        expect(container.querySelector(`[id="${fragment}"]`), href).not.toBeNull();
+      }
+    }
+    expect(resolveExperience("/")).toBe("app");
+    expect(resolveExperience("/login")).toBe("app");
+  });
+
+  it("does not intercept native navigation to application routes or fragments", () => {
+    const navigate = vi.fn();
+    const { container } = render(<><PublicLink to="/login" onNavigate={navigate}>Sign in</PublicLink><PublicLink to="/home#managed-services" onNavigate={navigate}>Services</PublicLink></>);
+    for (const link of Array.from(container.querySelectorAll("a"))) {
+      // Suppress jsdom's default navigation after checking that the React handler has not cancelled it.
+      document.addEventListener("click", (event) => { expect(event.defaultPrevented).toBe(false); event.preventDefault(); }, { once: true });
+      link.click();
+    }
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("keeps the service link operable in the mobile menu", async () => {
+    const user = userEvent.setup();
+    render(<PublicSite pathname="/home" />);
+    await user.click(screen.getByTestId("mobile-menu-toggle"));
+    const link = screen.getByTestId("mobile-nav-professional services");
+    expect(link.getAttribute("href")).toBe("/home#managed-services");
+  });
+
+  it("prerenders meaningful text and labelled illustrative interface without JavaScript", () => {
+    const html = renderToStaticMarkup(<PublicSite pathname="/home" />);
+    expect(html).toContain("Translation technology.");
+    expect(html).toContain('id="managed-services"');
+    expect(html).toContain("Synthetic data for illustration");
+    expect(html).toContain("Primary navigation without JavaScript");
+  });
+
+  it("includes reduced-motion rules without opacity-zero content reveals", () => {
+    const css = readFileSync("src/public/phase31.css", "utf8");
+    expect(css).toContain("prefers-reduced-motion: reduce");
+    expect(css).not.toMatch(/opacity\s*:\s*0(?:\s|;|})/);
+  });
+});

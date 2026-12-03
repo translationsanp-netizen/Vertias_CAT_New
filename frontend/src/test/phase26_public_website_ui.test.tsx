@@ -99,7 +99,7 @@ describe("Phase 26 route inventory", () => {
 
 describe("Phase 26 every public route renders", () => {
   const cases: Array<[string, RegExp]> = [
-    ["/home", /Translation production that an enterprise/i],
+    ["/home", /Translation technology.*Human expertise.*Complete solutions/i],
     ["/platform", /integrated translation-production environment/i],
     ["/solutions/lsp", /Run more projects without adding more coordination/i],
     ["/solutions/enterprise", /Centralized multilingual production/i],
@@ -176,7 +176,7 @@ describe("Phase 26 navigation", () => {
   it("exposes every primary destination as a real href", () => {
     renderAt("/home");
     const hrefs = Array.from(document.querySelectorAll(".vc-nav a")).map((a) => a.getAttribute("href"));
-    for (const expected of ["/platform", "/integrations", "/security", "/about"]) {
+    for (const expected of ["/platform", "/home#managed-services", "/home#industries", "/about"]) {
       expect(hrefs).toContain(expected);
     }
   });
