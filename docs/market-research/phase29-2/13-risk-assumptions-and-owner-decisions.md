@@ -98,3 +98,42 @@ For clarity, and to avoid alarm:
 3. **Actual delivery data from TMU** (projects, pairs, volumes, outcomes) would replace assumption A1
    with evidence and make the services roadmap empirical.
 4. **A decision on D1** would let the website, roadmap and pricing converge instead of hedging.
+
+## 9. Status of the three blocking decisions — unresolved, and deliberately so
+
+Recorded explicitly because a reader may otherwise assume this package resolved them. **It did not, and
+it must not be read as having done so.**
+
+| Decision | Question | Status | Analyst position |
+|---|---|---|---|
+| **D1** | Which line is the business optimising for — services-led, software-led, or balanced? | **UNRESOLVED** | Input offered in §2 (evidence favours services-led *sequencing*). **No decision made.** |
+| **D2** | What is the channel-conflict position — open disclosure, segment separation, or integrated preference? | **UNRESOLVED** | Three options set out in §3. **No recommendation of one.** |
+| **D3** | Which entity contracts what — SaaS licensor, service provider, and how Line C is papered? | **UNRESOLVED** | Requires legal advice (§4). **No answer offered.** |
+
+**These are business-owner decisions, not research findings.** They depend on facts this research cannot
+observe: the owner's appetite for channel conflict, the legal structure of ANP, and the capital available
+to fund each line. Nothing in this package should be presented to a customer, an investor, or an employee
+as though one of these had been settled.
+
+**Consequence of leaving them open, stated honestly:** the website architecture in `08`, the pricing
+architecture in `09`, and the roadmap in `14` are all written to remain valid under any of the three D1
+answers. That is deliberate hedging, and it costs precision — a business that has chosen its revenue mix
+can make sharper website, pricing and sequencing decisions than one that has not.
+
+## 10. Baseline preservation statement
+
+This file is part of the **Phase 29.2 strategic baseline**. The following are treated as settled
+organizational facts and must not be re-opened or diluted by later research without owner direction:
+
+1. VeritasCAT is **internally used and externally commercialised** as subscription SaaS.
+2. **TMU sells and delivers managed human translation services** on a project basis.
+3. Customers may purchase **SaaS, managed services, or an integrated enterprise combination**.
+4. **ANP** is the institutional foundation.
+5. **TMU** is the operating language-services unit.
+6. **VeritasCAT** is the technology platform.
+7. The **professional network is delivery capacity, not platform users**.
+8. SaaS subscriptions and translation-service contracts require **separate customer journeys and
+   separate commercial structures**.
+
+The channel-conflict analysis (§1 R1, §3) and decisions **D1–D3** (§3, §4, §9) are part of that baseline.
+Later research may add evidence about them; it may not silently drop them.
