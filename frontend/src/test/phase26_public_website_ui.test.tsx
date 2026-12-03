@@ -45,7 +45,7 @@ afterEach(() => {
 
 describe("Phase 26 route inventory", () => {
   it("has metadata for every advertised public path and nothing else", () => {
-    expect(PUBLIC_PATHS.length).toBe(14);
+    expect(PUBLIC_PATHS.length).toBe(16);
     expect(PUBLIC_PATHS).toContain("/home");
     expect(new Set(PUBLIC_PATHS).size).toBe(PUBLIC_PATHS.length);
     for (const path of PUBLIC_PATHS) {

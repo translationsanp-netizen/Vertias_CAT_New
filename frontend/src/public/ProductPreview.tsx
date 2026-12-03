@@ -264,7 +264,7 @@ export const WorkflowPreview: React.FC = () => {
                   stage.state === "done" ? "#b6e3cb" : stage.state === "active" ? "#b5e9f8" : "#d8e2ea",
                 background:
                   stage.state === "done" ? "#e8f6ee" : stage.state === "active" ? "#e6f8fd" : "#f8fafc",
-                color: stage.state === "pending" ? "#6b8095" : "#10293d",
+                color: stage.state === "pending" ? "#526b7f" : "#10293d",
               }}
             >
               {stage.name}

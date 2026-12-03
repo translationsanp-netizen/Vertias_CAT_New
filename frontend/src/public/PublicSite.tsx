@@ -3,9 +3,9 @@ import { isPublicNamespacePath, normalizePath } from "./content";
 import { headTagsFor } from "./seo";
 import { PublicFooter, PublicHeader } from "./PublicShell";
 import { HomePage } from "./pages/HomePage";
+import { PlatformShowcase } from "./pages/PlatformShowcase";
 import {
   FeaturePage,
-  PlatformPage,
   SolutionPage,
   featureContentFor,
   solutionContentFor,
@@ -20,6 +20,7 @@ import {
 } from "./pages/TrustPages";
 import "./public.css";
 import "./phase31.css";
+import "./phase32.css";
 
 /**
  * The public site's router.
@@ -112,7 +113,7 @@ export const PublicSite: React.FC<{ pathname: string }> = ({ pathname: initialPa
 
 function renderPage(pathname: string, onNavigate: (to: string) => void): React.ReactNode {
   if (pathname === "/home") return <HomePage onNavigate={onNavigate} />;
-  if (pathname === "/platform") return <PlatformPage onNavigate={onNavigate} />;
+  if (pathname === "/platform") return <PlatformShowcase onNavigate={onNavigate} />;
   if (pathname === "/integrations") return <IntegrationsPage onNavigate={onNavigate} />;
   if (pathname === "/security") return <SecurityPage onNavigate={onNavigate} />;
   if (pathname === "/about") return <AboutPage onNavigate={onNavigate} />;
