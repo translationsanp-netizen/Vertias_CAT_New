@@ -1,0 +1,881 @@
+tender_id,buyer,buyer_group,reference,date,evidence_class,is_current,requirement_id,dimension,requirement,status
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,A1,A,Named individual linguists must be identified in the tender,strong
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,A2,A,CVs of proposed linguists required,strong
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,A3,A,University degree in translation required (or equivalent pathway),not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,A4,A,Minimum years of experience specified numerically,strong
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,A5,A,"Separate, distinct qualification standard for revisers",strong
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,A6,A,"Documented proof of qualification (diploma copies, certificates) required, not just a CV",not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,A7,A,Subject-matter / domain expertise required,weak
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,A8,A,Client references required as evidence of capability,strong
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,A9,A,"Buyer will independently verify linguist claims (contact references, background checks)",strong
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,A10,A,Subcontractor / replacement linguists must be evidenced and approved,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,A11,A,"Competence must be maintained/valid during the contract term, not only at bid",weak
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,A12,A,Formal certification (ISO 17100 / ISO 9001 / equivalent) as eligibility or scored,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,B1,B,Revision required before delivery,strong
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,B2,B,Reviser must be a different person from the translator,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,B3,B,Provider must ensure quality prior to delivery (no buyer-side fixing),strong
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,B4,B,Explicit statement that one person may perform all stages,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,B5,B,Machine translation use governed or disclosed,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,B6,B,Terminology resource mandated (UNTERM / ESTER / government glossary),strong
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,B7,B,Escalation / query path defined during delivery,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,C1,C,Provider must describe its QA/QC procedure in the bid,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,C2,C,Named error categories specified by the buyer,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,C3,C,Quantitative quality threshold / error tolerance specified,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,C4,C,Sampling rate for quality checking specified,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,C5,C,Corrective action / rework obligation defined,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,C6,C,Buyer evaluates delivered quality itself (not provider self-certification),weak
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,C7,C,Test translation / competency test as part of award,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,C8,C,Quality weighted above price in award,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,D1,D,Named-linguist identity recorded per assignment / deliverable,weak
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,D2,D,Proof of qualifications retained and auditable by buyer,weak
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,D3,D,Revision / QC records retained or producible,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,D4,D,Terminology / glossary decisions recorded,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,D5,D,Change history / version tracking required,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,D6,D,Complaints / error reports logged and traceable,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,D7,D,Retention period for records specified,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,D8,D,Buyer has audit / inspection right over provider records,weak
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,E1,E,"Deliverable must be usable as delivered, without buyer correction",strong
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,E2,E,Buyer may reject and require correction within a defined period,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,E3,E,Price deduction / penalty for poor quality,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,E4,E,Service credits / performance regime,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,E5,E,Buyer-side independent inspection / sampling of deliverables,weak
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,E6,E,Acceptance formally recorded (sign-off artefact),not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,E7,E,Cryptographic / hash-based integrity verification of delivery,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,E8,E,Digital signature of deliverable or manifest,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,F1,F,Confidentiality / NDA obligation,weak
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,F2,F,Data-protection / GDPR-type obligation,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,F3,F,Secure transmission or storage specified,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,F4,F,Data residency / hosting location required,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,F5,F,Named software platform / tool mandated,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,F6,F,Security certification required (ISO 27001 etc.),not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,G1,G,Turnaround time / SLA specified,weak
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,G2,G,Capacity / volume commitment evidenced,strong
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,G3,G,Ranking / cascade among awarded suppliers,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,G4,G,Vendor performance monitoring by buyer,weak
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,G5,G,Business continuity / disaster recovery required,not_specified
+T01,United Nations Procurement Division,International organisation,EOIUNPD23989,2025-11-25,B,yes,G6,G,Named project manager / single point of contact,not_specified
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,A1,A,Named individual linguists must be identified in the tender,strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,A2,A,CVs of proposed linguists required,strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,A3,A,University degree in translation required (or equivalent pathway),strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,A4,A,Minimum years of experience specified numerically,strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,A5,A,"Separate, distinct qualification standard for revisers",strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,A6,A,"Documented proof of qualification (diploma copies, certificates) required, not just a CV",strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,A7,A,Subject-matter / domain expertise required,strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,A8,A,Client references required as evidence of capability,strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,A9,A,"Buyer will independently verify linguist claims (contact references, background checks)",weak
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,A10,A,Subcontractor / replacement linguists must be evidenced and approved,strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,A11,A,"Competence must be maintained/valid during the contract term, not only at bid",strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,A12,A,Formal certification (ISO 17100 / ISO 9001 / equivalent) as eligibility or scored,weak
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,B1,B,Revision required before delivery,strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,B2,B,Reviser must be a different person from the translator,strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,B3,B,Provider must ensure quality prior to delivery (no buyer-side fixing),strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,B4,B,Explicit statement that one person may perform all stages,not_specified
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,B5,B,Machine translation use governed or disclosed,not_specified
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,B6,B,Terminology resource mandated (UNTERM / ESTER / government glossary),weak
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,B7,B,Escalation / query path defined during delivery,weak
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,C1,C,Provider must describe its QA/QC procedure in the bid,strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,C2,C,Named error categories specified by the buyer,weak
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,C3,C,Quantitative quality threshold / error tolerance specified,weak
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,C4,C,Sampling rate for quality checking specified,not_specified
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,C5,C,Corrective action / rework obligation defined,strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,C6,C,Buyer evaluates delivered quality itself (not provider self-certification),strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,C7,C,Test translation / competency test as part of award,weak
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,C8,C,Quality weighted above price in award,strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,D1,D,Named-linguist identity recorded per assignment / deliverable,weak
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,D2,D,Proof of qualifications retained and auditable by buyer,strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,D3,D,Revision / QC records retained or producible,weak
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,D4,D,Terminology / glossary decisions recorded,weak
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,D5,D,Change history / version tracking required,not_specified
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,D6,D,Complaints / error reports logged and traceable,weak
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,D7,D,Retention period for records specified,weak
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,D8,D,Buyer has audit / inspection right over provider records,strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,E1,E,"Deliverable must be usable as delivered, without buyer correction",strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,E2,E,Buyer may reject and require correction within a defined period,strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,E3,E,Price deduction / penalty for poor quality,weak
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,E4,E,Service credits / performance regime,not_specified
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,E5,E,Buyer-side independent inspection / sampling of deliverables,strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,E6,E,Acceptance formally recorded (sign-off artefact),weak
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,E7,E,Cryptographic / hash-based integrity verification of delivery,not_specified
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,E8,E,Digital signature of deliverable or manifest,not_specified
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,F1,F,Confidentiality / NDA obligation,strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,F2,F,Data-protection / GDPR-type obligation,strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,F3,F,Secure transmission or storage specified,weak
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,F4,F,Data residency / hosting location required,not_specified
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,F5,F,Named software platform / tool mandated,weak
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,F6,F,Security certification required (ISO 27001 etc.),not_specified
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,G1,G,Turnaround time / SLA specified,strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,G2,G,Capacity / volume commitment evidenced,strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,G3,G,Ranking / cascade among awarded suppliers,weak
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,G4,G,Vendor performance monitoring by buyer,strong
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,G5,G,Business continuity / disaster recovery required,weak
+T02,Council of Europe,International organisation,2023/AO/01,2023-02,A,yes,G6,G,Named project manager / single point of contact,weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,A1,A,Named individual linguists must be identified in the tender,weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,A2,A,CVs of proposed linguists required,not_specified
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,A3,A,University degree in translation required (or equivalent pathway),strong
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,A4,A,Minimum years of experience specified numerically,strong
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,A5,A,"Separate, distinct qualification standard for revisers",weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,A6,A,"Documented proof of qualification (diploma copies, certificates) required, not just a CV",not_specified
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,A7,A,Subject-matter / domain expertise required,strong
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,A8,A,Client references required as evidence of capability,not_specified
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,A9,A,"Buyer will independently verify linguist claims (contact references, background checks)",not_specified
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,A10,A,Subcontractor / replacement linguists must be evidenced and approved,weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,A11,A,"Competence must be maintained/valid during the contract term, not only at bid",weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,A12,A,Formal certification (ISO 17100 / ISO 9001 / equivalent) as eligibility or scored,weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,B1,B,Revision required before delivery,strong
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,B2,B,Reviser must be a different person from the translator,weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,B3,B,Provider must ensure quality prior to delivery (no buyer-side fixing),strong
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,B4,B,Explicit statement that one person may perform all stages,not_specified
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,B5,B,Machine translation use governed or disclosed,weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,B6,B,Terminology resource mandated (UNTERM / ESTER / government glossary),weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,B7,B,Escalation / query path defined during delivery,weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,C1,C,Provider must describe its QA/QC procedure in the bid,strong
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,C2,C,Named error categories specified by the buyer,strong
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,C3,C,Quantitative quality threshold / error tolerance specified,strong
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,C4,C,Sampling rate for quality checking specified,weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,C5,C,Corrective action / rework obligation defined,strong
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,C6,C,Buyer evaluates delivered quality itself (not provider self-certification),strong
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,C7,C,Test translation / competency test as part of award,weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,C8,C,Quality weighted above price in award,weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,D1,D,Named-linguist identity recorded per assignment / deliverable,not_specified
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,D2,D,Proof of qualifications retained and auditable by buyer,not_specified
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,D3,D,Revision / QC records retained or producible,weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,D4,D,Terminology / glossary decisions recorded,weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,D5,D,Change history / version tracking required,not_specified
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,D6,D,Complaints / error reports logged and traceable,weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,D7,D,Retention period for records specified,not_specified
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,D8,D,Buyer has audit / inspection right over provider records,weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,E1,E,"Deliverable must be usable as delivered, without buyer correction",strong
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,E2,E,Buyer may reject and require correction within a defined period,strong
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,E3,E,Price deduction / penalty for poor quality,strong
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,E4,E,Service credits / performance regime,weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,E5,E,Buyer-side independent inspection / sampling of deliverables,strong
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,E6,E,Acceptance formally recorded (sign-off artefact),weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,E7,E,Cryptographic / hash-based integrity verification of delivery,not_specified
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,E8,E,Digital signature of deliverable or manifest,not_specified
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,F1,F,Confidentiality / NDA obligation,strong
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,F2,F,Data-protection / GDPR-type obligation,strong
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,F3,F,Secure transmission or storage specified,weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,F4,F,Data residency / hosting location required,not_specified
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,F5,F,Named software platform / tool mandated,weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,F6,F,Security certification required (ISO 27001 etc.),not_specified
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,G1,G,Turnaround time / SLA specified,strong
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,G2,G,Capacity / volume commitment evidenced,strong
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,G3,G,Ranking / cascade among awarded suppliers,weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,G4,G,Vendor performance monitoring by buyer,strong
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,G5,G,Business continuity / disaster recovery required,weak
+T03,European Commission (DGT),EU institution,CASC17,2017,A,no,G6,G,Named project manager / single point of contact,weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,A1,A,Named individual linguists must be identified in the tender,strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,A2,A,CVs of proposed linguists required,strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,A3,A,University degree in translation required (or equivalent pathway),strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,A4,A,Minimum years of experience specified numerically,strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,A5,A,"Separate, distinct qualification standard for revisers",strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,A6,A,"Documented proof of qualification (diploma copies, certificates) required, not just a CV",strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,A7,A,Subject-matter / domain expertise required,strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,A8,A,Client references required as evidence of capability,weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,A9,A,"Buyer will independently verify linguist claims (contact references, background checks)",weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,A10,A,Subcontractor / replacement linguists must be evidenced and approved,weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,A11,A,"Competence must be maintained/valid during the contract term, not only at bid",weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,A12,A,Formal certification (ISO 17100 / ISO 9001 / equivalent) as eligibility or scored,not_specified
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,B1,B,Revision required before delivery,strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,B2,B,Reviser must be a different person from the translator,strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,B3,B,Provider must ensure quality prior to delivery (no buyer-side fixing),weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,B4,B,Explicit statement that one person may perform all stages,not_specified
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,B5,B,Machine translation use governed or disclosed,not_specified
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,B6,B,Terminology resource mandated (UNTERM / ESTER / government glossary),weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,B7,B,Escalation / query path defined during delivery,weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,C1,C,Provider must describe its QA/QC procedure in the bid,strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,C2,C,Named error categories specified by the buyer,strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,C3,C,Quantitative quality threshold / error tolerance specified,weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,C4,C,Sampling rate for quality checking specified,strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,C5,C,Corrective action / rework obligation defined,weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,C6,C,Buyer evaluates delivered quality itself (not provider self-certification),strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,C7,C,Test translation / competency test as part of award,strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,C8,C,Quality weighted above price in award,strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,D1,D,Named-linguist identity recorded per assignment / deliverable,strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,D2,D,Proof of qualifications retained and auditable by buyer,strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,D3,D,Revision / QC records retained or producible,strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,D4,D,Terminology / glossary decisions recorded,strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,D5,D,Change history / version tracking required,weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,D6,D,Complaints / error reports logged and traceable,weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,D7,D,Retention period for records specified,not_specified
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,D8,D,Buyer has audit / inspection right over provider records,weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,E1,E,"Deliverable must be usable as delivered, without buyer correction",weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,E2,E,Buyer may reject and require correction within a defined period,weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,E3,E,Price deduction / penalty for poor quality,weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,E4,E,Service credits / performance regime,weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,E5,E,Buyer-side independent inspection / sampling of deliverables,strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,E6,E,Acceptance formally recorded (sign-off artefact),weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,E7,E,Cryptographic / hash-based integrity verification of delivery,not_specified
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,E8,E,Digital signature of deliverable or manifest,not_specified
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,F1,F,Confidentiality / NDA obligation,weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,F2,F,Data-protection / GDPR-type obligation,weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,F3,F,Secure transmission or storage specified,not_specified
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,F4,F,Data residency / hosting location required,not_specified
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,F5,F,Named software platform / tool mandated,not_specified
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,F6,F,Security certification required (ISO 27001 etc.),not_specified
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,G1,G,Turnaround time / SLA specified,strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,G2,G,Capacity / volume commitment evidenced,strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,G3,G,Ranking / cascade among awarded suppliers,strong
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,G4,G,Vendor performance monitoring by buyer,weak
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,G5,G,Business continuity / disaster recovery required,not_specified
+T04,RB Rail AS (Rail Baltica),Public undertaking,RBR 2017/7,2017,A,no,G6,G,Named project manager / single point of contact,weak
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,A1,A,Named individual linguists must be identified in the tender,weak
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,A2,A,CVs of proposed linguists required,weak
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,A3,A,University degree in translation required (or equivalent pathway),not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,A4,A,Minimum years of experience specified numerically,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,A5,A,"Separate, distinct qualification standard for revisers",weak
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,A6,A,"Documented proof of qualification (diploma copies, certificates) required, not just a CV",not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,A7,A,Subject-matter / domain expertise required,weak
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,A8,A,Client references required as evidence of capability,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,A9,A,"Buyer will independently verify linguist claims (contact references, background checks)",not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,A10,A,Subcontractor / replacement linguists must be evidenced and approved,weak
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,A11,A,"Competence must be maintained/valid during the contract term, not only at bid",not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,A12,A,Formal certification (ISO 17100 / ISO 9001 / equivalent) as eligibility or scored,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,B1,B,Revision required before delivery,strong
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,B2,B,Reviser must be a different person from the translator,strong
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,B3,B,Provider must ensure quality prior to delivery (no buyer-side fixing),not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,B4,B,Explicit statement that one person may perform all stages,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,B5,B,Machine translation use governed or disclosed,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,B6,B,Terminology resource mandated (UNTERM / ESTER / government glossary),not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,B7,B,Escalation / query path defined during delivery,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,C1,C,Provider must describe its QA/QC procedure in the bid,strong
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,C2,C,Named error categories specified by the buyer,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,C3,C,Quantitative quality threshold / error tolerance specified,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,C4,C,Sampling rate for quality checking specified,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,C5,C,Corrective action / rework obligation defined,weak
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,C6,C,Buyer evaluates delivered quality itself (not provider self-certification),weak
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,C7,C,Test translation / competency test as part of award,strong
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,C8,C,Quality weighted above price in award,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,D1,D,Named-linguist identity recorded per assignment / deliverable,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,D2,D,Proof of qualifications retained and auditable by buyer,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,D3,D,Revision / QC records retained or producible,weak
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,D4,D,Terminology / glossary decisions recorded,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,D5,D,Change history / version tracking required,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,D6,D,Complaints / error reports logged and traceable,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,D7,D,Retention period for records specified,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,D8,D,Buyer has audit / inspection right over provider records,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,E1,E,"Deliverable must be usable as delivered, without buyer correction",not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,E2,E,Buyer may reject and require correction within a defined period,weak
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,E3,E,Price deduction / penalty for poor quality,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,E4,E,Service credits / performance regime,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,E5,E,Buyer-side independent inspection / sampling of deliverables,weak
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,E6,E,Acceptance formally recorded (sign-off artefact),not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,E7,E,Cryptographic / hash-based integrity verification of delivery,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,E8,E,Digital signature of deliverable or manifest,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,F1,F,Confidentiality / NDA obligation,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,F2,F,Data-protection / GDPR-type obligation,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,F3,F,Secure transmission or storage specified,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,F4,F,Data residency / hosting location required,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,F5,F,Named software platform / tool mandated,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,F6,F,Security certification required (ISO 27001 etc.),not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,G1,G,Turnaround time / SLA specified,weak
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,G2,G,Capacity / volume commitment evidenced,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,G3,G,Ranking / cascade among awarded suppliers,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,G4,G,Vendor performance monitoring by buyer,weak
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,G5,G,Business continuity / disaster recovery required,not_specified
+T05,International IDEA,International organisation,2021-05-002,2021,B,no,G6,G,Named project manager / single point of contact,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,A1,A,Named individual linguists must be identified in the tender,strong
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,A2,A,CVs of proposed linguists required,strong
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,A3,A,University degree in translation required (or equivalent pathway),strong
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,A4,A,Minimum years of experience specified numerically,strong
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,A5,A,"Separate, distinct qualification standard for revisers",strong
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,A6,A,"Documented proof of qualification (diploma copies, certificates) required, not just a CV",weak
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,A7,A,Subject-matter / domain expertise required,strong
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,A8,A,Client references required as evidence of capability,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,A9,A,"Buyer will independently verify linguist claims (contact references, background checks)",weak
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,A10,A,Subcontractor / replacement linguists must be evidenced and approved,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,A11,A,"Competence must be maintained/valid during the contract term, not only at bid",weak
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,A12,A,Formal certification (ISO 17100 / ISO 9001 / equivalent) as eligibility or scored,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,B1,B,Revision required before delivery,strong
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,B2,B,Reviser must be a different person from the translator,strong
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,B3,B,Provider must ensure quality prior to delivery (no buyer-side fixing),weak
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,B4,B,Explicit statement that one person may perform all stages,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,B5,B,Machine translation use governed or disclosed,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,B6,B,Terminology resource mandated (UNTERM / ESTER / government glossary),not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,B7,B,Escalation / query path defined during delivery,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,C1,C,Provider must describe its QA/QC procedure in the bid,weak
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,C2,C,Named error categories specified by the buyer,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,C3,C,Quantitative quality threshold / error tolerance specified,weak
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,C4,C,Sampling rate for quality checking specified,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,C5,C,Corrective action / rework obligation defined,weak
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,C6,C,Buyer evaluates delivered quality itself (not provider self-certification),strong
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,C7,C,Test translation / competency test as part of award,strong
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,C8,C,Quality weighted above price in award,weak
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,D1,D,Named-linguist identity recorded per assignment / deliverable,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,D2,D,Proof of qualifications retained and auditable by buyer,weak
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,D3,D,Revision / QC records retained or producible,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,D4,D,Terminology / glossary decisions recorded,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,D5,D,Change history / version tracking required,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,D6,D,Complaints / error reports logged and traceable,weak
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,D7,D,Retention period for records specified,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,D8,D,Buyer has audit / inspection right over provider records,weak
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,E1,E,"Deliverable must be usable as delivered, without buyer correction",weak
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,E2,E,Buyer may reject and require correction within a defined period,weak
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,E3,E,Price deduction / penalty for poor quality,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,E4,E,Service credits / performance regime,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,E5,E,Buyer-side independent inspection / sampling of deliverables,strong
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,E6,E,Acceptance formally recorded (sign-off artefact),not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,E7,E,Cryptographic / hash-based integrity verification of delivery,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,E8,E,Digital signature of deliverable or manifest,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,F1,F,Confidentiality / NDA obligation,weak
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,F2,F,Data-protection / GDPR-type obligation,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,F3,F,Secure transmission or storage specified,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,F4,F,Data residency / hosting location required,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,F5,F,Named software platform / tool mandated,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,F6,F,Security certification required (ISO 27001 etc.),not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,G1,G,Turnaround time / SLA specified,weak
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,G2,G,Capacity / volume commitment evidenced,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,G3,G,Ranking / cascade among awarded suppliers,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,G4,G,Vendor performance monitoring by buyer,weak
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,G5,G,Business continuity / disaster recovery required,not_specified
+T06,Pacific Community (SPC),International organisation,EOI21-008,2021-02,B,no,G6,G,Named project manager / single point of contact,not_specified
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,A1,A,Named individual linguists must be identified in the tender,strong
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,A2,A,CVs of proposed linguists required,strong
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,A3,A,University degree in translation required (or equivalent pathway),weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,A4,A,Minimum years of experience specified numerically,strong
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,A5,A,"Separate, distinct qualification standard for revisers",strong
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,A6,A,"Documented proof of qualification (diploma copies, certificates) required, not just a CV",strong
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,A7,A,Subject-matter / domain expertise required,strong
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,A8,A,Client references required as evidence of capability,strong
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,A9,A,"Buyer will independently verify linguist claims (contact references, background checks)",strong
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,A10,A,Subcontractor / replacement linguists must be evidenced and approved,strong
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,A11,A,"Competence must be maintained/valid during the contract term, not only at bid",weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,A12,A,Formal certification (ISO 17100 / ISO 9001 / equivalent) as eligibility or scored,not_specified
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,B1,B,Revision required before delivery,weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,B2,B,Reviser must be a different person from the translator,weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,B3,B,Provider must ensure quality prior to delivery (no buyer-side fixing),weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,B4,B,Explicit statement that one person may perform all stages,not_specified
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,B5,B,Machine translation use governed or disclosed,not_specified
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,B6,B,Terminology resource mandated (UNTERM / ESTER / government glossary),not_specified
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,B7,B,Escalation / query path defined during delivery,weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,C1,C,Provider must describe its QA/QC procedure in the bid,weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,C2,C,Named error categories specified by the buyer,not_specified
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,C3,C,Quantitative quality threshold / error tolerance specified,not_specified
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,C4,C,Sampling rate for quality checking specified,not_specified
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,C5,C,Corrective action / rework obligation defined,weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,C6,C,Buyer evaluates delivered quality itself (not provider self-certification),weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,C7,C,Test translation / competency test as part of award,not_specified
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,C8,C,Quality weighted above price in award,not_specified
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,D1,D,Named-linguist identity recorded per assignment / deliverable,strong
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,D2,D,Proof of qualifications retained and auditable by buyer,strong
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,D3,D,Revision / QC records retained or producible,weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,D4,D,Terminology / glossary decisions recorded,not_specified
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,D5,D,Change history / version tracking required,not_specified
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,D6,D,Complaints / error reports logged and traceable,weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,D7,D,Retention period for records specified,not_specified
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,D8,D,Buyer has audit / inspection right over provider records,strong
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,E1,E,"Deliverable must be usable as delivered, without buyer correction",weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,E2,E,Buyer may reject and require correction within a defined period,weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,E3,E,Price deduction / penalty for poor quality,not_specified
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,E4,E,Service credits / performance regime,weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,E5,E,Buyer-side independent inspection / sampling of deliverables,weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,E6,E,Acceptance formally recorded (sign-off artefact),weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,E7,E,Cryptographic / hash-based integrity verification of delivery,not_specified
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,E8,E,Digital signature of deliverable or manifest,not_specified
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,F1,F,Confidentiality / NDA obligation,weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,F2,F,Data-protection / GDPR-type obligation,weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,F3,F,Secure transmission or storage specified,weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,F4,F,Data residency / hosting location required,not_specified
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,F5,F,Named software platform / tool mandated,not_specified
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,F6,F,Security certification required (ISO 27001 etc.),not_specified
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,G1,G,Turnaround time / SLA specified,weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,G2,G,Capacity / volume commitment evidenced,weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,G3,G,Ranking / cascade among awarded suppliers,not_specified
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,G4,G,Vendor performance monitoring by buyer,weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,G5,G,Business continuity / disaster recovery required,weak
+T07,UNOPS,International organisation,RFP/2022/40516,2022,B,no,G6,G,Named project manager / single point of contact,weak
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,A1,A,Named individual linguists must be identified in the tender,strong
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,A2,A,CVs of proposed linguists required,strong
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,A3,A,University degree in translation required (or equivalent pathway),strong
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,A4,A,Minimum years of experience specified numerically,strong
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,A5,A,"Separate, distinct qualification standard for revisers",weak
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,A6,A,"Documented proof of qualification (diploma copies, certificates) required, not just a CV",weak
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,A7,A,Subject-matter / domain expertise required,weak
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,A8,A,Client references required as evidence of capability,weak
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,A9,A,"Buyer will independently verify linguist claims (contact references, background checks)",not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,A10,A,Subcontractor / replacement linguists must be evidenced and approved,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,A11,A,"Competence must be maintained/valid during the contract term, not only at bid",not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,A12,A,Formal certification (ISO 17100 / ISO 9001 / equivalent) as eligibility or scored,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,B1,B,Revision required before delivery,weak
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,B2,B,Reviser must be a different person from the translator,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,B3,B,Provider must ensure quality prior to delivery (no buyer-side fixing),not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,B4,B,Explicit statement that one person may perform all stages,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,B5,B,Machine translation use governed or disclosed,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,B6,B,Terminology resource mandated (UNTERM / ESTER / government glossary),not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,B7,B,Escalation / query path defined during delivery,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,C1,C,Provider must describe its QA/QC procedure in the bid,weak
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,C2,C,Named error categories specified by the buyer,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,C3,C,Quantitative quality threshold / error tolerance specified,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,C4,C,Sampling rate for quality checking specified,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,C5,C,Corrective action / rework obligation defined,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,C6,C,Buyer evaluates delivered quality itself (not provider self-certification),not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,C7,C,Test translation / competency test as part of award,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,C8,C,Quality weighted above price in award,weak
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,D1,D,Named-linguist identity recorded per assignment / deliverable,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,D2,D,Proof of qualifications retained and auditable by buyer,weak
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,D3,D,Revision / QC records retained or producible,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,D4,D,Terminology / glossary decisions recorded,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,D5,D,Change history / version tracking required,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,D6,D,Complaints / error reports logged and traceable,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,D7,D,Retention period for records specified,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,D8,D,Buyer has audit / inspection right over provider records,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,E1,E,"Deliverable must be usable as delivered, without buyer correction",not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,E2,E,Buyer may reject and require correction within a defined period,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,E3,E,Price deduction / penalty for poor quality,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,E4,E,Service credits / performance regime,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,E5,E,Buyer-side independent inspection / sampling of deliverables,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,E6,E,Acceptance formally recorded (sign-off artefact),not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,E7,E,Cryptographic / hash-based integrity verification of delivery,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,E8,E,Digital signature of deliverable or manifest,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,F1,F,Confidentiality / NDA obligation,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,F2,F,Data-protection / GDPR-type obligation,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,F3,F,Secure transmission or storage specified,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,F4,F,Data residency / hosting location required,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,F5,F,Named software platform / tool mandated,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,F6,F,Security certification required (ISO 27001 etc.),not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,G1,G,Turnaround time / SLA specified,weak
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,G2,G,Capacity / volume commitment evidenced,weak
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,G3,G,Ranking / cascade among awarded suppliers,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,G4,G,Vendor performance monitoring by buyer,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,G5,G,Business continuity / disaster recovery required,not_specified
+T08,UNFPA Asia-Pacific,International organisation,RFQ-25-002,2025,A,yes,G6,G,Named project manager / single point of contact,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,A1,A,Named individual linguists must be identified in the tender,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,A2,A,CVs of proposed linguists required,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,A3,A,University degree in translation required (or equivalent pathway),not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,A4,A,Minimum years of experience specified numerically,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,A5,A,"Separate, distinct qualification standard for revisers",not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,A6,A,"Documented proof of qualification (diploma copies, certificates) required, not just a CV",not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,A7,A,Subject-matter / domain expertise required,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,A8,A,Client references required as evidence of capability,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,A9,A,"Buyer will independently verify linguist claims (contact references, background checks)",not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,A10,A,Subcontractor / replacement linguists must be evidenced and approved,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,A11,A,"Competence must be maintained/valid during the contract term, not only at bid",not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,A12,A,Formal certification (ISO 17100 / ISO 9001 / equivalent) as eligibility or scored,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,B1,B,Revision required before delivery,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,B2,B,Reviser must be a different person from the translator,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,B3,B,Provider must ensure quality prior to delivery (no buyer-side fixing),not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,B4,B,Explicit statement that one person may perform all stages,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,B5,B,Machine translation use governed or disclosed,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,B6,B,Terminology resource mandated (UNTERM / ESTER / government glossary),not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,B7,B,Escalation / query path defined during delivery,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,C1,C,Provider must describe its QA/QC procedure in the bid,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,C2,C,Named error categories specified by the buyer,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,C3,C,Quantitative quality threshold / error tolerance specified,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,C4,C,Sampling rate for quality checking specified,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,C5,C,Corrective action / rework obligation defined,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,C6,C,Buyer evaluates delivered quality itself (not provider self-certification),not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,C7,C,Test translation / competency test as part of award,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,C8,C,Quality weighted above price in award,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,D1,D,Named-linguist identity recorded per assignment / deliverable,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,D2,D,Proof of qualifications retained and auditable by buyer,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,D3,D,Revision / QC records retained or producible,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,D4,D,Terminology / glossary decisions recorded,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,D5,D,Change history / version tracking required,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,D6,D,Complaints / error reports logged and traceable,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,D7,D,Retention period for records specified,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,D8,D,Buyer has audit / inspection right over provider records,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,E1,E,"Deliverable must be usable as delivered, without buyer correction",not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,E2,E,Buyer may reject and require correction within a defined period,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,E3,E,Price deduction / penalty for poor quality,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,E4,E,Service credits / performance regime,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,E5,E,Buyer-side independent inspection / sampling of deliverables,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,E6,E,Acceptance formally recorded (sign-off artefact),not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,E7,E,Cryptographic / hash-based integrity verification of delivery,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,E8,E,Digital signature of deliverable or manifest,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,F1,F,Confidentiality / NDA obligation,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,F2,F,Data-protection / GDPR-type obligation,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,F3,F,Secure transmission or storage specified,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,F4,F,Data residency / hosting location required,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,F5,F,Named software platform / tool mandated,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,F6,F,Security certification required (ISO 27001 etc.),not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,G1,G,Turnaround time / SLA specified,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,G2,G,Capacity / volume commitment evidenced,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,G3,G,Ranking / cascade among awarded suppliers,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,G4,G,Vendor performance monitoring by buyer,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,G5,G,Business continuity / disaster recovery required,not_specified
+T09,UNFCCC,International organisation,ITB 2023-119,2024,B,yes,G6,G,Named project manager / single point of contact,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,A1,A,Named individual linguists must be identified in the tender,weak
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,A2,A,CVs of proposed linguists required,weak
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,A3,A,University degree in translation required (or equivalent pathway),not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,A4,A,Minimum years of experience specified numerically,strong
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,A5,A,"Separate, distinct qualification standard for revisers",not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,A6,A,"Documented proof of qualification (diploma copies, certificates) required, not just a CV",not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,A7,A,Subject-matter / domain expertise required,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,A8,A,Client references required as evidence of capability,strong
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,A9,A,"Buyer will independently verify linguist claims (contact references, background checks)",not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,A10,A,Subcontractor / replacement linguists must be evidenced and approved,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,A11,A,"Competence must be maintained/valid during the contract term, not only at bid",not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,A12,A,Formal certification (ISO 17100 / ISO 9001 / equivalent) as eligibility or scored,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,B1,B,Revision required before delivery,strong
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,B2,B,Reviser must be a different person from the translator,strong
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,B3,B,Provider must ensure quality prior to delivery (no buyer-side fixing),not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,B4,B,Explicit statement that one person may perform all stages,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,B5,B,Machine translation use governed or disclosed,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,B6,B,Terminology resource mandated (UNTERM / ESTER / government glossary),not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,B7,B,Escalation / query path defined during delivery,weak
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,C1,C,Provider must describe its QA/QC procedure in the bid,weak
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,C2,C,Named error categories specified by the buyer,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,C3,C,Quantitative quality threshold / error tolerance specified,weak
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,C4,C,Sampling rate for quality checking specified,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,C5,C,Corrective action / rework obligation defined,strong
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,C6,C,Buyer evaluates delivered quality itself (not provider self-certification),weak
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,C7,C,Test translation / competency test as part of award,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,C8,C,Quality weighted above price in award,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,D1,D,Named-linguist identity recorded per assignment / deliverable,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,D2,D,Proof of qualifications retained and auditable by buyer,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,D3,D,Revision / QC records retained or producible,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,D4,D,Terminology / glossary decisions recorded,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,D5,D,Change history / version tracking required,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,D6,D,Complaints / error reports logged and traceable,weak
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,D7,D,Retention period for records specified,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,D8,D,Buyer has audit / inspection right over provider records,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,E1,E,"Deliverable must be usable as delivered, without buyer correction",weak
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,E2,E,Buyer may reject and require correction within a defined period,strong
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,E3,E,Price deduction / penalty for poor quality,strong
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,E4,E,Service credits / performance regime,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,E5,E,Buyer-side independent inspection / sampling of deliverables,weak
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,E6,E,Acceptance formally recorded (sign-off artefact),not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,E7,E,Cryptographic / hash-based integrity verification of delivery,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,E8,E,Digital signature of deliverable or manifest,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,F1,F,Confidentiality / NDA obligation,weak
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,F2,F,Data-protection / GDPR-type obligation,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,F3,F,Secure transmission or storage specified,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,F4,F,Data residency / hosting location required,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,F5,F,Named software platform / tool mandated,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,F6,F,Security certification required (ISO 27001 etc.),not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,G1,G,Turnaround time / SLA specified,strong
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,G2,G,Capacity / volume commitment evidenced,weak
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,G3,G,Ranking / cascade among awarded suppliers,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,G4,G,Vendor performance monitoring by buyer,weak
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,G5,G,Business continuity / disaster recovery required,not_specified
+T10,IIM Nagpur,National government,IIMN/158/25-26/14,2025-09-24,A,yes,G6,G,Named project manager / single point of contact,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,A1,A,Named individual linguists must be identified in the tender,strong
+T11,NEGD (India),National government,EOI,2025-01,B,yes,A2,A,CVs of proposed linguists required,strong
+T11,NEGD (India),National government,EOI,2025-01,B,yes,A3,A,University degree in translation required (or equivalent pathway),strong
+T11,NEGD (India),National government,EOI,2025-01,B,yes,A4,A,Minimum years of experience specified numerically,strong
+T11,NEGD (India),National government,EOI,2025-01,B,yes,A5,A,"Separate, distinct qualification standard for revisers",not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,A6,A,"Documented proof of qualification (diploma copies, certificates) required, not just a CV",weak
+T11,NEGD (India),National government,EOI,2025-01,B,yes,A7,A,Subject-matter / domain expertise required,weak
+T11,NEGD (India),National government,EOI,2025-01,B,yes,A8,A,Client references required as evidence of capability,strong
+T11,NEGD (India),National government,EOI,2025-01,B,yes,A9,A,"Buyer will independently verify linguist claims (contact references, background checks)",not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,A10,A,Subcontractor / replacement linguists must be evidenced and approved,strong
+T11,NEGD (India),National government,EOI,2025-01,B,yes,A11,A,"Competence must be maintained/valid during the contract term, not only at bid",weak
+T11,NEGD (India),National government,EOI,2025-01,B,yes,A12,A,Formal certification (ISO 17100 / ISO 9001 / equivalent) as eligibility or scored,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,B1,B,Revision required before delivery,weak
+T11,NEGD (India),National government,EOI,2025-01,B,yes,B2,B,Reviser must be a different person from the translator,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,B3,B,Provider must ensure quality prior to delivery (no buyer-side fixing),not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,B4,B,Explicit statement that one person may perform all stages,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,B5,B,Machine translation use governed or disclosed,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,B6,B,Terminology resource mandated (UNTERM / ESTER / government glossary),weak
+T11,NEGD (India),National government,EOI,2025-01,B,yes,B7,B,Escalation / query path defined during delivery,weak
+T11,NEGD (India),National government,EOI,2025-01,B,yes,C1,C,Provider must describe its QA/QC procedure in the bid,weak
+T11,NEGD (India),National government,EOI,2025-01,B,yes,C2,C,Named error categories specified by the buyer,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,C3,C,Quantitative quality threshold / error tolerance specified,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,C4,C,Sampling rate for quality checking specified,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,C5,C,Corrective action / rework obligation defined,strong
+T11,NEGD (India),National government,EOI,2025-01,B,yes,C6,C,Buyer evaluates delivered quality itself (not provider self-certification),weak
+T11,NEGD (India),National government,EOI,2025-01,B,yes,C7,C,Test translation / competency test as part of award,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,C8,C,Quality weighted above price in award,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,D1,D,Named-linguist identity recorded per assignment / deliverable,weak
+T11,NEGD (India),National government,EOI,2025-01,B,yes,D2,D,Proof of qualifications retained and auditable by buyer,weak
+T11,NEGD (India),National government,EOI,2025-01,B,yes,D3,D,Revision / QC records retained or producible,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,D4,D,Terminology / glossary decisions recorded,weak
+T11,NEGD (India),National government,EOI,2025-01,B,yes,D5,D,Change history / version tracking required,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,D6,D,Complaints / error reports logged and traceable,weak
+T11,NEGD (India),National government,EOI,2025-01,B,yes,D7,D,Retention period for records specified,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,D8,D,Buyer has audit / inspection right over provider records,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,E1,E,"Deliverable must be usable as delivered, without buyer correction",not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,E2,E,Buyer may reject and require correction within a defined period,strong
+T11,NEGD (India),National government,EOI,2025-01,B,yes,E3,E,Price deduction / penalty for poor quality,strong
+T11,NEGD (India),National government,EOI,2025-01,B,yes,E4,E,Service credits / performance regime,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,E5,E,Buyer-side independent inspection / sampling of deliverables,weak
+T11,NEGD (India),National government,EOI,2025-01,B,yes,E6,E,Acceptance formally recorded (sign-off artefact),not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,E7,E,Cryptographic / hash-based integrity verification of delivery,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,E8,E,Digital signature of deliverable or manifest,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,F1,F,Confidentiality / NDA obligation,weak
+T11,NEGD (India),National government,EOI,2025-01,B,yes,F2,F,Data-protection / GDPR-type obligation,weak
+T11,NEGD (India),National government,EOI,2025-01,B,yes,F3,F,Secure transmission or storage specified,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,F4,F,Data residency / hosting location required,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,F5,F,Named software platform / tool mandated,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,F6,F,Security certification required (ISO 27001 etc.),not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,G1,G,Turnaround time / SLA specified,strong
+T11,NEGD (India),National government,EOI,2025-01,B,yes,G2,G,Capacity / volume commitment evidenced,weak
+T11,NEGD (India),National government,EOI,2025-01,B,yes,G3,G,Ranking / cascade among awarded suppliers,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,G4,G,Vendor performance monitoring by buyer,weak
+T11,NEGD (India),National government,EOI,2025-01,B,yes,G5,G,Business continuity / disaster recovery required,not_specified
+T11,NEGD (India),National government,EOI,2025-01,B,yes,G6,G,Named project manager / single point of contact,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,A1,A,Named individual linguists must be identified in the tender,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,A2,A,CVs of proposed linguists required,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,A3,A,University degree in translation required (or equivalent pathway),not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,A4,A,Minimum years of experience specified numerically,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,A5,A,"Separate, distinct qualification standard for revisers",not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,A6,A,"Documented proof of qualification (diploma copies, certificates) required, not just a CV",not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,A7,A,Subject-matter / domain expertise required,weak
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,A8,A,Client references required as evidence of capability,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,A9,A,"Buyer will independently verify linguist claims (contact references, background checks)",not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,A10,A,Subcontractor / replacement linguists must be evidenced and approved,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,A11,A,"Competence must be maintained/valid during the contract term, not only at bid",not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,A12,A,Formal certification (ISO 17100 / ISO 9001 / equivalent) as eligibility or scored,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,B1,B,Revision required before delivery,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,B2,B,Reviser must be a different person from the translator,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,B3,B,Provider must ensure quality prior to delivery (no buyer-side fixing),not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,B4,B,Explicit statement that one person may perform all stages,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,B5,B,Machine translation use governed or disclosed,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,B6,B,Terminology resource mandated (UNTERM / ESTER / government glossary),not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,B7,B,Escalation / query path defined during delivery,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,C1,C,Provider must describe its QA/QC procedure in the bid,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,C2,C,Named error categories specified by the buyer,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,C3,C,Quantitative quality threshold / error tolerance specified,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,C4,C,Sampling rate for quality checking specified,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,C5,C,Corrective action / rework obligation defined,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,C6,C,Buyer evaluates delivered quality itself (not provider self-certification),not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,C7,C,Test translation / competency test as part of award,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,C8,C,Quality weighted above price in award,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,D1,D,Named-linguist identity recorded per assignment / deliverable,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,D2,D,Proof of qualifications retained and auditable by buyer,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,D3,D,Revision / QC records retained or producible,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,D4,D,Terminology / glossary decisions recorded,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,D5,D,Change history / version tracking required,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,D6,D,Complaints / error reports logged and traceable,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,D7,D,Retention period for records specified,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,D8,D,Buyer has audit / inspection right over provider records,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,E1,E,"Deliverable must be usable as delivered, without buyer correction",not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,E2,E,Buyer may reject and require correction within a defined period,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,E3,E,Price deduction / penalty for poor quality,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,E4,E,Service credits / performance regime,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,E5,E,Buyer-side independent inspection / sampling of deliverables,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,E6,E,Acceptance formally recorded (sign-off artefact),not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,E7,E,Cryptographic / hash-based integrity verification of delivery,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,E8,E,Digital signature of deliverable or manifest,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,F1,F,Confidentiality / NDA obligation,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,F2,F,Data-protection / GDPR-type obligation,weak
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,F3,F,Secure transmission or storage specified,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,F4,F,Data residency / hosting location required,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,F5,F,Named software platform / tool mandated,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,F6,F,Security certification required (ISO 27001 etc.),not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,G1,G,Turnaround time / SLA specified,weak
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,G2,G,Capacity / volume commitment evidenced,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,G3,G,Ranking / cascade among awarded suppliers,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,G4,G,Vendor performance monitoring by buyer,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,G5,G,Business continuity / disaster recovery required,not_specified
+T12,ESAVI (Finland),National agency,ESAVI/34196/2025,2026-01-06,B,yes,G6,G,Named project manager / single point of contact,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,A1,A,Named individual linguists must be identified in the tender,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,A2,A,CVs of proposed linguists required,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,A3,A,University degree in translation required (or equivalent pathway),not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,A4,A,Minimum years of experience specified numerically,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,A5,A,"Separate, distinct qualification standard for revisers",not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,A6,A,"Documented proof of qualification (diploma copies, certificates) required, not just a CV",not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,A7,A,Subject-matter / domain expertise required,strong
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,A8,A,Client references required as evidence of capability,weak
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,A9,A,"Buyer will independently verify linguist claims (contact references, background checks)",not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,A10,A,Subcontractor / replacement linguists must be evidenced and approved,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,A11,A,"Competence must be maintained/valid during the contract term, not only at bid",not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,A12,A,Formal certification (ISO 17100 / ISO 9001 / equivalent) as eligibility or scored,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,B1,B,Revision required before delivery,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,B2,B,Reviser must be a different person from the translator,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,B3,B,Provider must ensure quality prior to delivery (no buyer-side fixing),not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,B4,B,Explicit statement that one person may perform all stages,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,B5,B,Machine translation use governed or disclosed,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,B6,B,Terminology resource mandated (UNTERM / ESTER / government glossary),not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,B7,B,Escalation / query path defined during delivery,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,C1,C,Provider must describe its QA/QC procedure in the bid,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,C2,C,Named error categories specified by the buyer,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,C3,C,Quantitative quality threshold / error tolerance specified,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,C4,C,Sampling rate for quality checking specified,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,C5,C,Corrective action / rework obligation defined,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,C6,C,Buyer evaluates delivered quality itself (not provider self-certification),not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,C7,C,Test translation / competency test as part of award,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,C8,C,Quality weighted above price in award,strong
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,D1,D,Named-linguist identity recorded per assignment / deliverable,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,D2,D,Proof of qualifications retained and auditable by buyer,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,D3,D,Revision / QC records retained or producible,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,D4,D,Terminology / glossary decisions recorded,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,D5,D,Change history / version tracking required,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,D6,D,Complaints / error reports logged and traceable,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,D7,D,Retention period for records specified,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,D8,D,Buyer has audit / inspection right over provider records,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,E1,E,"Deliverable must be usable as delivered, without buyer correction",not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,E2,E,Buyer may reject and require correction within a defined period,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,E3,E,Price deduction / penalty for poor quality,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,E4,E,Service credits / performance regime,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,E5,E,Buyer-side independent inspection / sampling of deliverables,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,E6,E,Acceptance formally recorded (sign-off artefact),not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,E7,E,Cryptographic / hash-based integrity verification of delivery,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,E8,E,Digital signature of deliverable or manifest,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,F1,F,Confidentiality / NDA obligation,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,F2,F,Data-protection / GDPR-type obligation,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,F3,F,Secure transmission or storage specified,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,F4,F,Data residency / hosting location required,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,F5,F,Named software platform / tool mandated,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,F6,F,Security certification required (ISO 27001 etc.),not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,G1,G,Turnaround time / SLA specified,weak
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,G2,G,Capacity / volume commitment evidenced,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,G3,G,Ranking / cascade among awarded suppliers,weak
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,G4,G,Vendor performance monitoring by buyer,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,G5,G,Business continuity / disaster recovery required,not_specified
+T13,European Central Bank,EU institution,PRO-006349 / 353770-2025,2025-06-02,B,yes,G6,G,Named project manager / single point of contact,not_specified
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,A1,A,Named individual linguists must be identified in the tender,strong
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,A2,A,CVs of proposed linguists required,weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,A3,A,University degree in translation required (or equivalent pathway),strong
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,A4,A,Minimum years of experience specified numerically,strong
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,A5,A,"Separate, distinct qualification standard for revisers",strong
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,A6,A,"Documented proof of qualification (diploma copies, certificates) required, not just a CV",not_specified
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,A7,A,Subject-matter / domain expertise required,weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,A8,A,Client references required as evidence of capability,not_specified
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,A9,A,"Buyer will independently verify linguist claims (contact references, background checks)",not_specified
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,A10,A,Subcontractor / replacement linguists must be evidenced and approved,not_specified
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,A11,A,"Competence must be maintained/valid during the contract term, not only at bid",weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,A12,A,Formal certification (ISO 17100 / ISO 9001 / equivalent) as eligibility or scored,weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,B1,B,Revision required before delivery,strong
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,B2,B,Reviser must be a different person from the translator,weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,B3,B,Provider must ensure quality prior to delivery (no buyer-side fixing),strong
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,B4,B,Explicit statement that one person may perform all stages,not_specified
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,B5,B,Machine translation use governed or disclosed,weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,B6,B,Terminology resource mandated (UNTERM / ESTER / government glossary),weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,B7,B,Escalation / query path defined during delivery,weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,C1,C,Provider must describe its QA/QC procedure in the bid,weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,C2,C,Named error categories specified by the buyer,strong
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,C3,C,Quantitative quality threshold / error tolerance specified,weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,C4,C,Sampling rate for quality checking specified,weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,C5,C,Corrective action / rework obligation defined,weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,C6,C,Buyer evaluates delivered quality itself (not provider self-certification),strong
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,C7,C,Test translation / competency test as part of award,strong
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,C8,C,Quality weighted above price in award,strong
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,D1,D,Named-linguist identity recorded per assignment / deliverable,weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,D2,D,Proof of qualifications retained and auditable by buyer,not_specified
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,D3,D,Revision / QC records retained or producible,weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,D4,D,Terminology / glossary decisions recorded,not_specified
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,D5,D,Change history / version tracking required,not_specified
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,D6,D,Complaints / error reports logged and traceable,weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,D7,D,Retention period for records specified,not_specified
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,D8,D,Buyer has audit / inspection right over provider records,weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,E1,E,"Deliverable must be usable as delivered, without buyer correction",strong
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,E2,E,Buyer may reject and require correction within a defined period,weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,E3,E,Price deduction / penalty for poor quality,strong
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,E4,E,Service credits / performance regime,weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,E5,E,Buyer-side independent inspection / sampling of deliverables,strong
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,E6,E,Acceptance formally recorded (sign-off artefact),weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,E7,E,Cryptographic / hash-based integrity verification of delivery,not_specified
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,E8,E,Digital signature of deliverable or manifest,not_specified
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,F1,F,Confidentiality / NDA obligation,strong
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,F2,F,Data-protection / GDPR-type obligation,strong
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,F3,F,Secure transmission or storage specified,weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,F4,F,Data residency / hosting location required,not_specified
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,F5,F,Named software platform / tool mandated,weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,F6,F,Security certification required (ISO 27001 etc.),not_specified
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,G1,G,Turnaround time / SLA specified,strong
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,G2,G,Capacity / volume commitment evidenced,strong
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,G3,G,Ranking / cascade among awarded suppliers,strong
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,G4,G,Vendor performance monitoring by buyer,strong
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,G5,G,Business continuity / disaster recovery required,weak
+T14,European Commission (DGT),EU institution,TRAD23,2023-03-01,B,yes,G6,G,Named project manager / single point of contact,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,A1,A,Named individual linguists must be identified in the tender,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,A2,A,CVs of proposed linguists required,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,A3,A,University degree in translation required (or equivalent pathway),not_specified
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,A4,A,Minimum years of experience specified numerically,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,A5,A,"Separate, distinct qualification standard for revisers",weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,A6,A,"Documented proof of qualification (diploma copies, certificates) required, not just a CV",not_specified
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,A7,A,Subject-matter / domain expertise required,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,A8,A,Client references required as evidence of capability,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,A9,A,"Buyer will independently verify linguist claims (contact references, background checks)",weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,A10,A,Subcontractor / replacement linguists must be evidenced and approved,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,A11,A,"Competence must be maintained/valid during the contract term, not only at bid",weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,A12,A,Formal certification (ISO 17100 / ISO 9001 / equivalent) as eligibility or scored,not_specified
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,B1,B,Revision required before delivery,strong
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,B2,B,Reviser must be a different person from the translator,strong
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,B3,B,Provider must ensure quality prior to delivery (no buyer-side fixing),strong
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,B4,B,Explicit statement that one person may perform all stages,not_specified
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,B5,B,Machine translation use governed or disclosed,strong
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,B6,B,Terminology resource mandated (UNTERM / ESTER / government glossary),strong
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,B7,B,Escalation / query path defined during delivery,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,C1,C,Provider must describe its QA/QC procedure in the bid,strong
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,C2,C,Named error categories specified by the buyer,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,C3,C,Quantitative quality threshold / error tolerance specified,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,C4,C,Sampling rate for quality checking specified,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,C5,C,Corrective action / rework obligation defined,strong
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,C6,C,Buyer evaluates delivered quality itself (not provider self-certification),strong
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,C7,C,Test translation / competency test as part of award,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,C8,C,Quality weighted above price in award,not_specified
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,D1,D,Named-linguist identity recorded per assignment / deliverable,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,D2,D,Proof of qualifications retained and auditable by buyer,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,D3,D,Revision / QC records retained or producible,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,D4,D,Terminology / glossary decisions recorded,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,D5,D,Change history / version tracking required,not_specified
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,D6,D,Complaints / error reports logged and traceable,strong
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,D7,D,Retention period for records specified,not_specified
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,D8,D,Buyer has audit / inspection right over provider records,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,E1,E,"Deliverable must be usable as delivered, without buyer correction",strong
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,E2,E,Buyer may reject and require correction within a defined period,strong
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,E3,E,Price deduction / penalty for poor quality,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,E4,E,Service credits / performance regime,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,E5,E,Buyer-side independent inspection / sampling of deliverables,strong
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,E6,E,Acceptance formally recorded (sign-off artefact),weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,E7,E,Cryptographic / hash-based integrity verification of delivery,not_specified
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,E8,E,Digital signature of deliverable or manifest,not_specified
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,F1,F,Confidentiality / NDA obligation,strong
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,F2,F,Data-protection / GDPR-type obligation,not_specified
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,F3,F,Secure transmission or storage specified,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,F4,F,Data residency / hosting location required,not_specified
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,F5,F,Named software platform / tool mandated,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,F6,F,Security certification required (ISO 27001 etc.),not_specified
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,G1,G,Turnaround time / SLA specified,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,G2,G,Capacity / volume commitment evidenced,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,G3,G,Ranking / cascade among awarded suppliers,not_specified
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,G4,G,Vendor performance monitoring by buyer,strong
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,G5,G,Business continuity / disaster recovery required,weak
+T16,U.S. General Services Administration,National government,SIN 541930 Ordering Guide,2025-12,A,yes,G6,G,Named project manager / single point of contact,weak
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,A1,A,Named individual linguists must be identified in the tender,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,A2,A,CVs of proposed linguists required,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,A3,A,University degree in translation required (or equivalent pathway),not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,A4,A,Minimum years of experience specified numerically,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,A5,A,"Separate, distinct qualification standard for revisers",not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,A6,A,"Documented proof of qualification (diploma copies, certificates) required, not just a CV",not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,A7,A,Subject-matter / domain expertise required,strong
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,A8,A,Client references required as evidence of capability,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,A9,A,"Buyer will independently verify linguist claims (contact references, background checks)",not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,A10,A,Subcontractor / replacement linguists must be evidenced and approved,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,A11,A,"Competence must be maintained/valid during the contract term, not only at bid",not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,A12,A,Formal certification (ISO 17100 / ISO 9001 / equivalent) as eligibility or scored,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,B1,B,Revision required before delivery,weak
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,B2,B,Reviser must be a different person from the translator,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,B3,B,Provider must ensure quality prior to delivery (no buyer-side fixing),not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,B4,B,Explicit statement that one person may perform all stages,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,B5,B,Machine translation use governed or disclosed,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,B6,B,Terminology resource mandated (UNTERM / ESTER / government glossary),not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,B7,B,Escalation / query path defined during delivery,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,C1,C,Provider must describe its QA/QC procedure in the bid,weak
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,C2,C,Named error categories specified by the buyer,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,C3,C,Quantitative quality threshold / error tolerance specified,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,C4,C,Sampling rate for quality checking specified,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,C5,C,Corrective action / rework obligation defined,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,C6,C,Buyer evaluates delivered quality itself (not provider self-certification),not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,C7,C,Test translation / competency test as part of award,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,C8,C,Quality weighted above price in award,strong
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,D1,D,Named-linguist identity recorded per assignment / deliverable,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,D2,D,Proof of qualifications retained and auditable by buyer,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,D3,D,Revision / QC records retained or producible,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,D4,D,Terminology / glossary decisions recorded,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,D5,D,Change history / version tracking required,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,D6,D,Complaints / error reports logged and traceable,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,D7,D,Retention period for records specified,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,D8,D,Buyer has audit / inspection right over provider records,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,E1,E,"Deliverable must be usable as delivered, without buyer correction",not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,E2,E,Buyer may reject and require correction within a defined period,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,E3,E,Price deduction / penalty for poor quality,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,E4,E,Service credits / performance regime,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,E5,E,Buyer-side independent inspection / sampling of deliverables,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,E6,E,Acceptance formally recorded (sign-off artefact),not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,E7,E,Cryptographic / hash-based integrity verification of delivery,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,E8,E,Digital signature of deliverable or manifest,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,F1,F,Confidentiality / NDA obligation,weak
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,F2,F,Data-protection / GDPR-type obligation,weak
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,F3,F,Secure transmission or storage specified,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,F4,F,Data residency / hosting location required,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,F5,F,Named software platform / tool mandated,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,F6,F,Security certification required (ISO 27001 etc.),not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,G1,G,Turnaround time / SLA specified,weak
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,G2,G,Capacity / volume commitment evidenced,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,G3,G,Ranking / cascade among awarded suppliers,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,G4,G,Vendor performance monitoring by buyer,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,G5,G,Business continuity / disaster recovery required,not_specified
+T17,HaDEA (EU agency),EU agency,HADEA/2024/OP/0026,2025-11-25,B,yes,G6,G,Named project manager / single point of contact,not_specified
