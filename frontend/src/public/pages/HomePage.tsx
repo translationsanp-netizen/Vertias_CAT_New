@@ -35,7 +35,8 @@ export const HomePage: React.FC<Props> = ({ onNavigate }) => (
     <Section id="offerings" className="p31-offerings">
       <div className="p31-intro">
         <div><span className="vc-eyebrow">A connected approach</span><h2 className="p31-heading">Different needs.<br /><em>One considered approach.</em></h2></div>
-        <p>From the tools your team uses every day to professionally managed language projects, explore three distinct ways to work with us. <PublicLink to="/commercial" onNavigate={onNavigate} className="p31-inline-link">Read the commercial overview</PublicLink></p>
+        <p>From the tools your team uses every day to professionally managed language projects, explore three distinct ways to work with us.</p>
+        <PublicLink to="/commercial" onNavigate={onNavigate} className="p31-card-link">Read the commercial overview <Arrow /></PublicLink>
       </div>
       <div className="p31-offering-grid">
         <article className="p31-offering">

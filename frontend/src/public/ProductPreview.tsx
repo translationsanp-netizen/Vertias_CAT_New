@@ -307,6 +307,9 @@ export const IntegrationPreview: React.FC = () => (
   <PreviewFrame label="Webhook delivery · document.approved" note="Synthetic payload for illustration.">
     <div className="vc-preview__body">
       <pre
+        tabIndex={0}
+        role="region"
+        aria-label="Synthetic example webhook request payload"
         style={{
           margin: 0,
           fontSize: 11.5,

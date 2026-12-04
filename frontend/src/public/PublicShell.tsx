@@ -298,8 +298,10 @@ export const PublicFooter: React.FC<{ onNavigate: (to: string) => void }> = ({ o
               src="/brand/veritascat-logo-transparent.png"
               alt={`VeritasCAT — ${SITE_TAGLINE}`}
               className="vc-footer__logo"
-              width={161}
+              width={158}
               height={34}
+              loading="lazy"
+              decoding="async"
               style={{ filter: "brightness(0) invert(1)" }}
             />
             <p className="vc-footer__brand-text">
