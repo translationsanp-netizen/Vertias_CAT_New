@@ -420,7 +420,13 @@ export const ContactPage: React.FC<{ onNavigate: Nav }> = ({ onNavigate }) => (
               If you already have a working relationship with the team, use that channel and reference this site.
             </p>
           </div>
-          <div style={{ marginTop: 18 }}>
+          <div style={{ marginTop: 18, display: "flex", flexWrap: "wrap", gap: 12 }}>
+            <PublicLink to="/commercial" onNavigate={onNavigate} className="vc-btn vc-btn--secondary">
+              Compare the offerings
+            </PublicLink>
+            <PublicLink to="/services/inquiry" onNavigate={onNavigate} className="vc-btn vc-btn--secondary">
+              Prepare a service inquiry
+            </PublicLink>
             <PublicLink to={SIGN_IN_PATH} onNavigate={onNavigate} className="vc-btn vc-btn--secondary">
               {SIGN_IN_LABEL} to the platform
             </PublicLink>
