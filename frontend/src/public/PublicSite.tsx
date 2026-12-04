@@ -4,6 +4,7 @@ import { headTagsFor } from "./seo";
 import { PublicFooter, PublicHeader } from "./PublicShell";
 import { HomePage } from "./pages/HomePage";
 import { PlatformShowcase } from "./pages/PlatformShowcase";
+import { CommercialOverview, PricingPage } from "./pages/CommercialPages";
 import { EnterpriseSolutions, IndustriesOverview, IndustryPage, InquiryPage, ProcessPage, ServicePage, ServicesOverview } from "./pages/ServicesPages";
 import { INDUSTRIES, SERVICES } from "./phase33content";
 import {
@@ -24,6 +25,7 @@ import "./public.css";
 import "./phase31.css";
 import "./phase32.css";
 import "./phase33.css";
+import "./phase34.css";
 
 /**
  * The public site's router.
@@ -116,6 +118,8 @@ export const PublicSite: React.FC<{ pathname: string }> = ({ pathname: initialPa
 
 function renderPage(pathname: string, onNavigate: (to: string) => void): React.ReactNode {
   if (pathname === "/home") return <HomePage onNavigate={onNavigate} />;
+  if (pathname === "/commercial") return <CommercialOverview onNavigate={onNavigate} />;
+  if (pathname === "/pricing") return <PricingPage onNavigate={onNavigate} />;
   if (pathname === "/services") return <ServicesOverview onNavigate={onNavigate} />;
   if (pathname === "/services/process") return <ProcessPage onNavigate={onNavigate} />;
   if (pathname === "/services/inquiry") return <InquiryPage onNavigate={onNavigate} />;

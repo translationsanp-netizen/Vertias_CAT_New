@@ -45,7 +45,7 @@ afterEach(() => {
 
 describe("Phase 26 route inventory", () => {
   it("has metadata for every advertised public path and nothing else", () => {
-    expect(PUBLIC_PATHS.length).toBe(35);
+    expect(PUBLIC_PATHS.length).toBe(37);
     expect(PUBLIC_PATHS).toContain("/home");
     expect(new Set(PUBLIC_PATHS).size).toBe(PUBLIC_PATHS.length);
     for (const path of PUBLIC_PATHS) {
@@ -203,9 +203,14 @@ describe("Phase 26 navigation", () => {
     const menu = document.getElementById("nav-menu-solutions")!;
     expect(within(menu).getByText(/Language service providers/i)).toBeTruthy();
     expect(within(menu).getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual([
+      "/commercial",
+      "/pricing",
+      "/services",
+      "/services/process",
+      "/industries",
+      "/enterprise-solutions",
       "/solutions/lsp",
       "/solutions/enterprise",
-      "/enterprise-solutions",
     ]);
 
     await user.keyboard("{Escape}");

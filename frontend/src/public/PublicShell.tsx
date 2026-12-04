@@ -216,7 +216,7 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
           <PublicLink to="/platform" onNavigate={navigate} className="vc-btn vc-btn--primary vc-btn--sm vc-btn--mobile-keep">
             Explore platform
           </PublicLink>
-          <a href="/services" className="vc-header__services">Services <span aria-hidden="true">↗</span></a>
+          <a href="/pricing" className="vc-header__services">Pricing <span aria-hidden="true">↗</span></a>
           <button
             type="button"
             className="vc-mobile-toggle"
@@ -269,6 +269,7 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
             </div>
           ))}
           <div className="vc-mobile-nav__actions">
+            <PublicLink to="/commercial" onNavigate={navigate} className="vc-btn vc-btn--secondary">Ways to work</PublicLink>
             <PublicLink to="/platform" onNavigate={navigate} className="vc-btn vc-btn--primary">
               Explore platform
             </PublicLink>
@@ -280,7 +281,7 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
         </div>
       </div>
       <noscript><style>{`.vc-public .vc-nav, .vc-public .vc-mobile-toggle { display: none !important; }`}</style><nav className="p31-nojs-nav vc-container" aria-label="Primary navigation without JavaScript">
-        <a href="/platform">Platform</a><a href="/solutions/lsp">Solutions</a><a href="/services">Professional Services</a><a href="/industries">Industries</a><a href="/features/cat-editor">Resources</a><a href="/about">About</a><a href="/login">Sign in</a>
+        <a href="/platform">Platform</a><a href="/commercial">Ways to work</a><a href="/pricing">Pricing</a><a href="/solutions/lsp">Solutions</a><a href="/services">Professional Services</a><a href="/industries">Industries</a><a href="/features/cat-editor">Resources</a><a href="/about">About</a><a href="/login">Sign in</a>
       </nav></noscript>
     </header>
   );

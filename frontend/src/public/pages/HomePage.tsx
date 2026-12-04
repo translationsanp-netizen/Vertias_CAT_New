@@ -21,7 +21,7 @@ export const HomePage: React.FC<Props> = ({ onNavigate }) => (
             <PublicLink to="/platform" onNavigate={onNavigate} className="vc-btn vc-btn--accent">Explore the platform <Arrow /></PublicLink>
             <PublicLink to="/services" onNavigate={onNavigate} className="vc-btn vc-btn--on-dark">Explore professional services <Arrow /></PublicLink>
           </div>
-          <a className="p31-inline-link" href="/home#integrated">Discover integrated solutions <ArrowDownRight size={16} aria-hidden="true" /></a>
+          <a className="p31-inline-link" href="#integrated">Compare the three offerings <ArrowDownRight size={16} aria-hidden="true" /></a>
         </div>
         <div className="p31-hero__visual">
           <div className="p31-visual__top"><span>THE WORKSPACE</span><span>01 / PLATFORM</span></div>
@@ -35,7 +35,7 @@ export const HomePage: React.FC<Props> = ({ onNavigate }) => (
     <Section id="offerings" className="p31-offerings">
       <div className="p31-intro">
         <div><span className="vc-eyebrow">A connected approach</span><h2 className="p31-heading">Different needs.<br /><em>One considered approach.</em></h2></div>
-        <p>From the tools your team uses every day to professionally managed language projects, explore three distinct ways to work with us.</p>
+        <p>From the tools your team uses every day to professionally managed language projects, explore three distinct ways to work with us. <PublicLink to="/commercial" onNavigate={onNavigate} className="p31-inline-link">Read the commercial overview</PublicLink></p>
       </div>
       <div className="p31-offering-grid">
         <article className="p31-offering">
@@ -51,7 +51,7 @@ export const HomePage: React.FC<Props> = ({ onNavigate }) => (
         <article className="p31-offering p31-offering--navy" data-surface="dark">
           <div className="p31-offering__top"><span>03 / TOGETHER</span><Boxes size={24} aria-hidden="true" /></div>
           <h3>Integrated<br />Solutions</h3><p>Bring platform capabilities and managed professional services together around your organisation's needs.</p>
-          <a href="/home#integrated" className="p31-card-link">Explore the approach <Arrow /></a>
+          <PublicLink to="/commercial" onNavigate={onNavigate} className="p31-card-link">Explore the approach <Arrow /></PublicLink>
         </article>
       </div>
     </Section>
@@ -83,7 +83,7 @@ export const HomePage: React.FC<Props> = ({ onNavigate }) => (
     <Section id="managed-services" className="p31-services">
       <div className="p31-services__layout">
         <div><span className="vc-eyebrow">TMU professional services</span><h2 className="p31-heading">Language expertise,<br /><em>thoughtfully managed.</em></h2></div>
-        <div className="p31-services__copy"><p>TMU coordinates human translation projects through a professional network of linguists, subject-matter specialists, proofreaders and quality professionals.</p><p>Each engagement starts with understanding the scope. The applicable service and quotation are determined for the project; they are separate from platform subscription pricing.</p><span className="p31-service-note">Service enquiries are not yet available through this website.</span><PublicLink to="/services" onNavigate={onNavigate} className="p31-card-link">Explore professional services <Arrow /></PublicLink></div>
+        <div className="p31-services__copy"><p>TMU coordinates human translation projects through a professional network of linguists, subject-matter specialists, proofreaders and quality professionals.</p><p>Each engagement starts with understanding the scope. The applicable service and quotation are determined for the project; they are separate from platform subscription pricing.</p><span className="p31-service-note">Service enquiries are not yet available through this website.</span><PublicLink to="/services" onNavigate={onNavigate} className="p31-card-link">Explore professional services <Arrow /></PublicLink><PublicLink to="/pricing" onNavigate={onNavigate} className="p31-card-link p33-home-industry-link">Software pricing approach <Arrow /></PublicLink></div>
       </div>
       <div className="p31-journey" aria-label="Illustrative managed-services journey">
         {[

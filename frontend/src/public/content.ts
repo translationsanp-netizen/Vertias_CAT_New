@@ -1,3 +1,4 @@
+import { P34_METADATA } from "./phase34content";
 import { P33_METADATA } from "./phase33content";
 
 /**
@@ -31,10 +32,15 @@ export const SIGN_IN_LABEL = "Sign in";
 export const PRIMARY_NAV: NavItem[] = [
   { label: "Platform", to: "/platform" },
   {
-    label: "Solutions", to: "/solutions/lsp", children: [
+    label: "Solutions", to: "/commercial", children: [
+      { label: "Commercial overview", to: "/commercial", description: "Software, managed services or both." },
+      { label: "Software pricing approach", to: "/pricing", description: "How subscription scope is assessed." },
+      { label: "Professional services", to: "/services", description: "TMU-managed translation projects." },
+      { label: "Managed project journey", to: "/services/process", description: "Scope, quotation and delivery." },
+      { label: "Industry solutions", to: "/industries", description: "Sector-specific language needs." },
+      { label: "Integrated enterprise solutions", to: "/enterprise-solutions", description: "Technology and managed services together." },
       { label: "Language service providers", to: "/solutions/lsp", description: "Tools for language service teams." },
       { label: "Enterprise localization", to: "/solutions/enterprise", description: "Platform capabilities for organisations." },
-      { label: "Integrated enterprise solutions", to: "/enterprise-solutions", description: "Technology and managed services together." },
     ],
   },
   { label: "Professional Services", to: "/services" },
@@ -70,10 +76,13 @@ export const FOOTER_COLUMNS: Array<{ title: string; items: NavItem[] }> = [
   {
     title: "Solutions",
     items: [
+      { label: "Commercial overview", to: "/commercial" },
+      { label: "Software pricing", to: "/pricing" },
       { label: "Language service providers", to: "/solutions/lsp" },
       { label: "Enterprise localization", to: "/solutions/enterprise" },
       { label: "Professional services", to: "/services" },
       { label: "Managed project delivery", to: "/services/process" },
+      { label: "Prepare an inquiry", to: "/services/inquiry" },
       { label: "Integrated enterprise solutions", to: "/enterprise-solutions" },
       { label: "Industries", to: "/industries" },
       { label: "Integrations", to: "/integrations" },
@@ -500,6 +509,7 @@ export interface PageMeta {
 }
 
 export const PAGE_METADATA: PageMeta[] = [
+  ...P34_METADATA,
   ...P33_METADATA,
   {
     path: "/home",
@@ -604,6 +614,8 @@ export const PAGE_METADATA: PageMeta[] = [
  */
 export const PUBLIC_NAMESPACES = [
   "/platform",
+  "/commercial",
+  "/pricing",
   "/services",
   "/industries",
   "/enterprise-solutions",
