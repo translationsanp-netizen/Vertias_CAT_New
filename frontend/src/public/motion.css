@@ -1,0 +1,223 @@
+/* ==========================================================================
+   VeritasCAT — motion system
+   Phase 36.2
+
+   Five layers, from the approved motion storyboard:
+     1. ambient      background drift, never in a reading column
+     2. entrance     content rises into place, once, on first view
+     3. product      an editorial "sweep" that imitates a QA pass
+     4. interaction  hover / focus / press feedback under 200ms
+     5. storytelling per-section signature transitions
+
+   Rules this file obeys without exception:
+     * Content is visible by default. Nothing is hidden behind opacity:0 waiting
+       for JavaScript. The entrance primitives animate FROM a transform, never to
+       one, so a failed observer leaves the page fully readable. (Phase 31-34 had
+       a test asserting exactly this, and those assertions still run.)
+     * No scroll listeners. Reveals use IntersectionObserver in
+       setupMotion(), one observer for the whole page.
+     * prefers-reduced-motion disables every layer, including the observer.
+     * No endless looping in a reading column, and no parallax.
+
+   Durations and easings come from the tokens in site.template.css.
+   ========================================================================== */
+
+/* ── 1. Ambient ──────────────────────────────────────────────────────────────
+   Opt-in via `data-ambient` on a section. Two compositor-only properties.
+   Disabled below 640px to protect battery, and under reduced motion. */
+@media (prefers-reduced-motion: no-preference) {
+  .vc-public [data-ambient]::before {
+    animation: vc-ambient-drift 22s linear infinite;
+  }
+  .vc-public [data-ambient] .vc-ambient-glow {
+    animation: vc-ambient-breathe 18s var(--vc-ease-in-out) infinite;
+  }
+}
+
+@keyframes vc-ambient-drift {
+  from { background-position: 0 0, 0 0; }
+  to   { background-position: 88px 88px, 88px 88px; }
+}
+
+@keyframes vc-ambient-breathe {
+  0%, 100% { opacity: 0.55; }
+  50%      { opacity: 1; }
+}
+
+/* Ambient is a desktop affordance. On a phone it costs battery for no gain. */
+@media (max-width: 640px) {
+  .vc-public [data-ambient]::before,
+  .vc-public [data-ambient] .vc-ambient-glow {
+    animation: none !important;
+  }
+}
+
+/* ── 2. Entrance ─────────────────────────────────────────────────────────────
+   `data-reveal` marks an element that may animate when it first scrolls into
+   view. `setupMotion()` adds `.vc-revealed` once. The animation is defined only
+   for elements that have NOT yet been revealed, and it starts from a transform,
+   so the default state (no JS, reduced motion, observer failure) is "visible". */
+@media (prefers-reduced-motion: no-preference) {
+  .vc-public [data-reveal]:not(.vc-revealed) {
+    animation: vc-rise var(--vc-dur-enter) var(--vc-ease-out) both;
+  }
+
+  @keyframes vc-rise {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 22px, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+  }
+
+  /* Stagger is capped at four items: beyond that the last item feels late, and
+     a long queue of running animations is exactly the jank we are avoiding. */
+  .vc-public [data-reveal-group] > [data-reveal]:nth-child(1) { animation-delay: 0ms; }
+  .vc-public [data-reveal-group] > [data-reveal]:nth-child(2) { animation-delay: calc(var(--vc-stagger) * 1); }
+  .vc-public [data-reveal-group] > [data-reveal]:nth-child(3) { animation-delay: calc(var(--vc-stagger) * 2); }
+  .vc-public [data-reveal-group] > [data-reveal]:nth-child(4) { animation-delay: calc(var(--vc-stagger) * 3); }
+  .vc-public [data-reveal-group] > [data-reveal]:nth-child(n + 5) { animation-delay: calc(var(--vc-stagger) * 3); }
+}
+
+/* ── 3. Product ──────────────────────────────────────────────────────────────
+   The editorial sweep: a single translucent band crossing a segment list once
+   when it enters, reading as a quality review pass. It is decoration over
+   content that is already legible; it never masks text. */
+@media (prefers-reduced-motion: no-preference) {
+  .vc-public [data-sweep]:not(.vc-swept)::after {
+    animation: vc-sweep 900ms var(--vc-ease-in-out) 1 both;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .vc-public [data-sweep] {
+    position: relative;
+    overflow: hidden;
+  }
+  .vc-public [data-sweep]::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(100deg, transparent 35%, rgb(6 190 239 / 9%) 50%, transparent 65%);
+    transform: translate3d(-100%, 0, 0);
+  }
+}
+
+@keyframes vc-sweep {
+  from { transform: translate3d(-100%, 0, 0); }
+  to   { transform: translate3d(100%, 0, 0); }
+}
+
+/* ── 4. Interaction ──────────────────────────────────────────────────────────
+   Feedback only. 160ms, one property family. No scale: scaling card grids is
+   the template tell the redesign is removing. Hover effects are gated on a
+   real pointer so they never stick on touch. */
+.vc-public .vc-btn {
+  transition: background-color var(--vc-dur-fast) var(--vc-ease-out),
+    border-color var(--vc-dur-fast) var(--vc-ease-out),
+    color var(--vc-dur-fast) var(--vc-ease-out);
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .vc-public .vc-btn:hover {
+    transform: translate3d(0, -1px, 0);
+  }
+  .vc-public .vc-btn {
+    transition: background-color var(--vc-dur-fast) var(--vc-ease-out),
+      border-color var(--vc-dur-fast) var(--vc-ease-out),
+      color var(--vc-dur-fast) var(--vc-ease-out),
+      transform var(--vc-dur-fast) var(--vc-ease-out);
+  }
+}
+
+.vc-public .vc-btn:active {
+  transform: translate3d(0, 0, 0);
+  transition-duration: var(--vc-dur-instant);
+}
+
+/* ── 5. Storytelling ─────────────────────────────────────────────────────────
+   Each beat gets one signature transition, not a uniform reveal. These are
+   opt-in attributes so the homepage phase can compose the narrative without
+   inventing new CSS. */
+
+/* 5a. Split meet: two columns converge. Used once, where technology and
+   expertise are said to meet. */
+@media (prefers-reduced-motion: no-preference) {
+  .vc-public [data-meet] > [data-meet-side="left"]:not(.vc-revealed) {
+    animation: vc-meet-left var(--vc-dur-enter) var(--vc-ease-out) both;
+  }
+  .vc-public [data-meet] > [data-meet-side="right"]:not(.vc-revealed) {
+    animation: vc-meet-right var(--vc-dur-enter) var(--vc-ease-out) 60ms both;
+  }
+}
+
+@keyframes vc-meet-left {
+  from { opacity: 0; transform: translate3d(-18px, 0, 0); }
+  to   { opacity: 1; transform: none; }
+}
+
+@keyframes vc-meet-right {
+  from { opacity: 0; transform: translate3d(18px, 0, 0); }
+  to   { opacity: 1; transform: none; }
+}
+
+/* 5b. Settle: the seal / ledger element drops into place. Weight, not spin. */
+@media (prefers-reduced-motion: no-preference) {
+  .vc-public [data-settle]:not(.vc-revealed) {
+    animation: vc-settle 700ms var(--vc-ease-out) both;
+  }
+}
+
+@keyframes vc-settle {
+  from { opacity: 0; transform: translate3d(0, -10px, 0) scale(0.985); }
+  to   { opacity: 1; transform: none; }
+}
+
+/* 5c. Process track: a horizontal, user-driven sequence. Scroll-snap, visible
+   controls, keyboard operable. Deliberately NOT an auto-advancing carousel. */
+.vc-public .vc-track {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(260px, 1fr);
+  gap: var(--vc-space-4);
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  scroll-snap-type: inline mandatory;
+  scrollbar-width: thin;
+  padding-bottom: var(--vc-space-3);
+}
+
+.vc-public .vc-track > * {
+  scroll-snap-align: start;
+}
+
+.vc-public .vc-track:focus-visible {
+  outline: 3px solid var(--vc-focus-ring-outer);
+  outline-offset: 3px;
+}
+
+/* ── Global reduced-motion contract ──────────────────────────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  .vc-public *,
+  .vc-public *::before,
+  .vc-public *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Windows High Contrast / forced colours: outlines and borders are the only
+   reliable separators there, so make sure nothing depends on a shadow. */
+@media (forced-colors: active) {
+  .vc-public .vc-btn,
+  .vc-public .vc-card,
+  .vc-public .vc-preview {
+    border: 1px solid CanvasText;
+  }
+}

@@ -97,6 +97,19 @@ export default defineConfig({
      */
     rollupOptions: {
       output: {
+        /*
+         * Fonts are emitted under a stable name instead of a content hash.
+         *
+         * Hashed names are the right default for JS and CSS, which change every deploy. Webloads do not: these five
+         * files change when the type system changes, which is rare. A stable name lets the prerendered documents
+         * declare `<link rel="preload">` for the two faces used above the fold, which removes a round trip on the
+         * first paint of every marketing page. The documents are prerendered before the font is ever requested, so
+         * the head cannot be written from the finished bundle the way the script preload is.
+         */
+        assetFileNames: (asset) =>
+          asset.names?.some((name) => name.endsWith(".woff2"))
+            ? "assets/fonts/[name][extname]"
+            : "assets/[name]-[hash][extname]",
         manualChunks(id: string) {
           if (!id.includes("node_modules")) return undefined;
           if (id.includes("/react-dom/") || id.includes("/react/") || id.includes("/scheduler/")) {

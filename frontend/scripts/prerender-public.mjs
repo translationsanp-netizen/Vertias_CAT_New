@@ -82,7 +82,12 @@ try {
     platform: "node",
     format: "cjs",
     outfile: BUNDLE,
-    loader: { ".tsx": "tsx", ".ts": "ts" },
+    /*
+     * The public site imports its stylesheet and webfonts. This Node build only needs the JavaScript, so both are
+     * stubbed: CSS to an empty module, and .woff2 is never reached because the stub stylesheet has no url() in it.
+     * (Vite remains the authority on how those assets are actually emitted for the browser.)
+     */
+    loader: { ".tsx": "tsx", ".ts": "ts", ".css": "empty" },
     external: ["react", "react-dom", "react-dom/server"],
     jsx: "automatic",
     logLevel: "error",

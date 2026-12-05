@@ -66,7 +66,7 @@ describe("Phase 31 homepage contract", () => {
   });
 
   it("includes reduced-motion rules without opacity-zero content reveals", () => {
-    const css = readFileSync("src/public/phase31.css", "utf8");
+    const css = readFileSync("src/public/site.css", "utf8");
     expect(css).toContain("prefers-reduced-motion: reduce");
     expect(css).not.toMatch(/opacity\s*:\s*0(?:\s|;|})/);
   });

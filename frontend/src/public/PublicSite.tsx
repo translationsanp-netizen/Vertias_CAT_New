@@ -21,11 +21,10 @@ import {
   NotFoundPage,
   SecurityPage,
 } from "./pages/TrustPages";
-import "./public.css";
-import "./phase31.css";
-import "./phase32.css";
-import "./phase33.css";
-import "./phase34.css";
+import "./fonts.css";
+import "./site.css";
+import "./motion.css";
+import { setupMotion } from "./motion";
 
 /**
  * The public site's router.
@@ -50,6 +49,16 @@ function currentIndex(): number {
 
 export const PublicSite: React.FC<{ pathname: string }> = ({ pathname: initialPathname }) => {
   const [pathname, setPathname] = useState(() => normalizePath(initialPathname));
+
+  /*
+   * Scroll reveals.
+   *
+   * Re-armed on every route change because a client-side navigation replaces the page's contents: the
+   * observer holds references to the previous route's nodes, and the new route's `data-reveal` elements
+   * have never been observed. The teardown disconnects the old observer so a detached subtree is not kept
+   * alive by a callback that can no longer fire.
+   */
+  useEffect(() => setupMotion(document), [pathname]);
 
   const navigate = useCallback((to: string) => {
     const target = to.startsWith("/") ? to : `/${to}`;

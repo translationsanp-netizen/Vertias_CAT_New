@@ -36,6 +36,19 @@ export const OG_IMAGE_PATH = "/og/veritascat-og.png";
  * application shell keeps whatever head it already had. `favicon.png` is a 64px copy because browsers request
  * `/favicon.ico` by convention and a missing icon is a 404 on every page view.
  */
+/**
+ * Preloads for the two faces used above the fold.
+ *
+ * Fonts are emitted under stable names (see `assetFileNames` in vite.config.ts) precisely so this list can be static:
+ * a hashed filename is not knowable when this module is prerendered. Newsreader and the Arabic face are deliberately
+ * absent — they are only fetched when a page actually renders editorial or Arabic-script text, so preloading them
+ * would cost every visitor bytes most pages never use.
+ */
+export const FONT_PRELOADS: HeadTag[] = [
+  { tag: "link", attrs: { rel: "preload", href: "/assets/fonts/sora-latin-wght-normal.woff2", as: "font", type: "font/woff2", crossorigin: "" } },
+  { tag: "link", attrs: { rel: "preload", href: "/assets/fonts/instrument-sans-latin-wght-normal.woff2", as: "font", type: "font/woff2", crossorigin: "" } },
+];
+
 export const FAVICON_TAGS: HeadTag[] = [
   { tag: "link", attrs: { rel: "icon", type: "image/png", href: "/favicon.png" } },
   { tag: "link", attrs: { rel: "apple-touch-icon", href: "/brand/icon-180.png" } },
@@ -67,6 +80,7 @@ export function headTagsFor(pathname: string): HeadTag[] {
 
   const tags: HeadTag[] = [
     { tag: "title", attrs: {}, content: meta.title },
+    ...FONT_PRELOADS,
     ...FAVICON_TAGS,
     { tag: "meta", attrs: { name: "description" }, content: meta.description },
     // A page that does not exist is not indexable even after launch has approved indexing. Canonicalising a 404 would
