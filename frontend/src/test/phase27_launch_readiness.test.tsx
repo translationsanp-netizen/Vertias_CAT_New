@@ -35,12 +35,12 @@ const contrast = (a: string, b: string) => {
 
 const tokenValue = (css: string, token: string): string => {
   const match = css.match(new RegExp(`--${token}:\\s*(#[0-9a-fA-F]{6})`));
-  if (!match) throw new Error(`token --${token} not found in public.css`);
+  if (!match) throw new Error(`token --${token} not found in site.css`);
   return match[1];
 };
 
 describe("Phase 27 colour contrast", () => {
-  const css = read("src/public/public.css");
+  const css = read("src/public/site.css");
   const WHITE = "#ffffff";
   const SUBTLE = "#f1f5f9";
   const NAVY = "#183852";
@@ -76,7 +76,7 @@ describe("Phase 27 colour contrast", () => {
 });
 
 describe("Phase 27 dark-surface text cascade", () => {
-  const css = read("src/public/public.css");
+  const css = read("src/public/site.css");
 
   // Only `.vc-section--navy` used to carry light-on-dark rules, so the hero, the dark pathway card and the closing CTA
   // rendered dark body text and dark eyebrows on navy (1.9:1 and 2.2:1). The rules now key off `data-surface`.

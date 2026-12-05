@@ -191,7 +191,7 @@ describe("Phase 34 commercial content", () => {
   });
 
   it("keeps commercial styling responsive and motion-safe", () => {
-    const css = readFileSync("src/public/phase34.css", "utf8");
+    const css = readFileSync("src/public/site.css", "utf8");
     expect(css).toContain("max-width: 1000px");
     expect(css).toContain("max-width: 640px");
     expect(css).toContain("prefers-reduced-motion: reduce");

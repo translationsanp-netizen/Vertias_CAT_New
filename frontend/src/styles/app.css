@@ -1,3 +1,13 @@
+/* Phase 36.2 — cascade boundary.
+ *
+ * The public site and the authenticated application share one document and one bundle. The application's unlayered
+ * element rules (`a { color: ... }`, `body { ... }`, `input { ... }`) used to compete with the marketing pages on
+ * source order alone, so a public page could inherit the app's link colour.
+ *
+ * Wrapping this file in `@layer base` places every rule here below every unlayered rule at any specificity, which is
+ * the separation both experiences want. No selector inside the file changed.
+ */
+@layer base {
 :root {
   --navy-950: #0a1222;
   --navy-900: #101b31;
@@ -1993,4 +2003,5 @@ a:hover {
 
 #sso-form {
   margin-bottom: 4px;
+}
 }

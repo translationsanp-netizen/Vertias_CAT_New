@@ -93,7 +93,7 @@ describe("Phase 33 services and industry routes", () => {
   });
 
   it("provides responsive and reduced-motion rules without hiding content for animation", () => {
-    const css = readFileSync("src/public/phase33.css", "utf8");
+    const css = readFileSync("src/public/site.css", "utf8");
     expect(css).toContain("max-width: 640px");
     expect(css).toContain("max-width: 900px");
     expect(css).toContain("prefers-reduced-motion: reduce");
