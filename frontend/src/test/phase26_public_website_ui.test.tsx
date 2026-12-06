@@ -441,10 +441,20 @@ describe("Phase 26 content honesty", () => {
     renderAt("/home");
     const previews = document.querySelectorAll(".vc-preview");
     expect(previews.length).toBeGreaterThan(0);
+    // Every *preview frame* carries its own qualifier.
+    for (const preview of Array.from(previews)) {
+      expect(preview.textContent).toMatch(/synthetic|illustration|illustrative/i);
+    }
+    // Phase 36.3 added evidence panels that are not preview frames — a QA findings
+    // card and a document excerpt — and each carries the same qualifier. The rule
+    // this case exists for is "no synthetic surface is unlabelled", which holds for
+    // both counts, so it is asserted over every note rather than by a fixed ratio.
     const notes = document.querySelectorAll(".vc-synthetic-note");
-    expect(notes.length).toBe(previews.length);
+    expect(notes.length).toBeGreaterThanOrEqual(previews.length);
     for (const note of Array.from(notes)) {
       expect(note.textContent).toMatch(/synthetic|illustration|illustrative/i);
+      // A qualifier must never read as a certification or a customer claim.
+      expect(note.textContent).not.toMatch(/certif|accredit|verified by|trusted by/i);
     }
   });
 

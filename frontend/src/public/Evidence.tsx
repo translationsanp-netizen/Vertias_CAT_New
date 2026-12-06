@@ -47,6 +47,14 @@ export const DeliveryRecord: React.FC<{
   steps?: RecordStep[];
   reference?: string;
   title?: string;
+  /**
+   * Heading level for the record's title.
+   *
+   * The component shipped as an `h3`, which is correct on a page that already has an `h2` above it. In the homepage
+   * hero it sits directly under the page `h1`, so an `h3` skips a level. Placing it is the page's decision, so the
+   * level is a prop with the previous value as its default.
+   */
+  titleLevel?: "h2" | "h3" | "h4";
 }> = ({
   steps = [
     { index: "01", label: "Scope and quotation agreed", state: "agreed" },
@@ -56,10 +64,11 @@ export const DeliveryRecord: React.FC<{
   ],
   reference = "PRJ-0000",
   title = "Delivery record",
+  titleLevel: Title = "h3",
 }) => (
   <div className="vc-record" data-surface="light">
     <div className="vc-record__head">
-      <h3 className="vc-record__title">{title}</h3>
+      <Title className="vc-record__title">{title}</Title>
       <span className="vc-record__ref">{reference}</span>
     </div>
     <ol className="vc-record__list">
