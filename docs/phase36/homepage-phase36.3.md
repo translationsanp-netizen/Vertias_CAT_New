@@ -1,8 +1,18 @@
 # Phase 36.3 — Homepage Redesign
 
 **Branch:** `arena/cb5b4ffa-vertias-cat-new` · **Base:** `8269926` (main, includes Phase 36.2)
+**Commit:** `799f46a4f1f39456c8384d3eb5571101e4551013`
 **Status:** complete — homepage rebuilt and reviewed. No other route was redesigned, and nothing was merged or
 deployed to production.
+
+**Cloudflare Pages preview** (branch preview of this commit — deployment succeeded):
+`https://679d96bc.tmu-cat-staging-frontend.pages.dev` ·
+branch alias `https://arena-cb5b4ffa-vertias-cat-n.tmu-cat-staging-frontend.pages.dev`
+
+The preview is *checked*, not *opened*: Cloudflare reported the deployment successful for `799f46a`, and every
+result in §7 comes from the identical local production build. The sandbox cannot reach `*.pages.dev`, so the
+deployed URL has not been rendered or measured by me. Please spot-check the hero, the RTL layout and the phone
+layout on that URL.
 
 Approved direction: **A — Institutional Ledger**, carrying **B — Evidence-document storytelling** from Phase 36.1,
 built on the Phase 36.2 design system and motion architecture.
@@ -249,7 +259,9 @@ Each was re-checked after the fix; items 3, 4, 8 and 10 are visible in the befor
 ## 9. Known limitations
 
 1. **The Cloudflare preview was not opened from the sandbox.** Outbound access is limited to GitHub, npm and PyPI;
-   `*.pages.dev` returns `ERR_CONNECTION_CLOSED`. All browser results above are from the local production build.
+   `*.pages.dev` returns `ERR_CONNECTION_CLOSED`. The deployment is confirmed successful by Cloudflare's own check
+   run, but the *deployed* URL has not been rendered or measured. All browser results in §7 are from the local
+   production build of the same commit.
 2. **No screen-reader or assistive-technology testing.** Axe covers a subset of automated checks only.
 3. **The page is not translated.** See §5 — RTL and bidi behaviour is verified; Dari and Pashto *copy* does not exist.
 4. **Illustrations are hand-built, not screenshots.** That is deliberate (a real tenant screenshot would expose
