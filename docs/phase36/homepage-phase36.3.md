@@ -1,15 +1,15 @@
 # Phase 36.3 — Homepage Redesign
 
 **Branch:** `arena/cb5b4ffa-vertias-cat-new` · **Base:** `8269926` (main, includes Phase 36.2)
-**Commit:** `a53c24cd276ac7ee351228eafcd2d066b7b6e117` (code in `799f46a`; this commit adds this report)
+**Commit:** `77530101880c064530a54fc8cc4020718cba7db1` (code in `799f46a`; later commits add this report)
 **Status:** complete — homepage rebuilt and reviewed. No other route was redesigned, and nothing was merged or
 deployed to production.
 
-**Cloudflare Pages preview** (deployment succeeded for `a53c24c`):
-`https://b2c7a3b8.tmu-cat-staging-frontend.pages.dev` ·
+**Cloudflare Pages preview** (deployment succeeded for `7753010`):
+`https://fec3c967.tmu-cat-staging-frontend.pages.dev` ·
 branch alias `https://arena-cb5b4ffa-vertias-cat-n.tmu-cat-staging-frontend.pages.dev`
 
-The preview is *checked*, not *opened*: Cloudflare reported the deployment successful for `a53c24c`, and every
+The preview is *checked*, not *opened*: Cloudflare reported the deployment successful for `7753010`, and every
 result in §7 comes from the identical local production build. The sandbox cannot reach `*.pages.dev`, so the
 deployed URL has not been rendered or measured by me. Please spot-check the hero, the RTL layout and the phone
 layout on that URL.
