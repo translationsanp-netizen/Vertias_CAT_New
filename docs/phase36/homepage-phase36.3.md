@@ -43,6 +43,32 @@ dependence on the Phase 31 `<div>`-stack layout rather than adding a second one.
 
 ---
 
+## 1a. Before / after
+
+`docs/phase36/screens/phase363-before-after-1440.png` — both builds, same pipeline, full page at 1440.
+
+![Before and after](screens/phase363-before-after-1440.png)
+
+Side by side, the change is structural rather than cosmetic:
+
+| | Before | After |
+|---|---|---|
+| Sections | 8 | 10 |
+| `<h2>` on the page | 7 | 10 |
+| Prerendered text | 7,079 characters | **12,725 characters** |
+| Distinct section shapes | ~2 (text+preview, 3-up cards) | 10 |
+| Hero objects | 1 screenshot | 2 layered objects + a spec strip |
+| Illustrations | 3 | 4 preview frames + 2 evidence panels |
+| Synthetic-data labels | 3 | 6 |
+| Internal links | 88 | 106 |
+
+The before page is competent and legible — that was never the problem. Its problem is that after the hero, every
+band is the same band: eyebrow, heading, and either a three-up card grid or a preview beside two paragraphs. The
+after page answers each section with a different form: a ledger, a stage, a paper spread, a specimen, a matrix, an
+index, a chain, a full-bleed close.
+
+---
+
 ## 2. The narrative, as built
 
 The page makes one argument in ten beats: *a translation is a controlled process, and a controlled process leaves a
@@ -253,6 +279,7 @@ Each was re-checked after the fix; items 3, 4, 8 and 10 are visible in the befor
 | `src/public/Evidence.tsx` | `DeliveryRecord` gains an optional `titleLevel`, default unchanged |
 | `src/test/phase36_3_homepage.test.tsx` | New — 23 contract cases |
 | `src/test/phase26_public_website_ui.test.tsx` | One guard strengthened: every preview *and* every note must be labelled, and a note may not read as a certification |
+| `docs/phase36/screens/phase363-*.png` | 9 screenshots, 2.9 MB total (palette-compressed): desktop 1440 full page, tablet 768, mobile 390, hero close-up, RTL 1440, reduced-motion hero, before/after strip, and the two Phase 31 "before" captures for comparison |
 
 ---
 
