@@ -266,6 +266,13 @@
    these render is synthetic and labelled; see src/public/Evidence.tsx.
    ========================================================================= */
 
+/* A preview panel is a light surface (§27 boundary), but it never declared its own
+   text colour, so any typography it did not individually colour inherited the
+   navy section's pale ink. One declaration at the boundary fixes every panel. */
+.vc-public .vc-preview {
+  color: var(--vc-text);
+}
+
 /* Utility: visible to assistive technology, not to the eye. */
 .vc-public .vc-visually-hidden {
   position: absolute;
@@ -645,3 +652,1912 @@
 /* === END EVIDENCE COMPONENTS ============================================== */
 
 /*__BODY__*/
+
+/* ==========================================================================
+   PHASE 36.3 — HOMEPAGE  (`.hp-*`)
+
+   Scoped entirely under `.hp-`, so no other public route can be affected, and
+   appended after the merged Phase 26–34 body so a homepage rule wins a tie
+   against an older page module without either being rewritten.
+
+   Composition rules this block encodes:
+     * the page is a sequence of *different* shapes, not a repeating card grid;
+     * structure is drawn with hairlines and typographic weight, not with
+       shadows, blobs or gradient fills;
+     * every colour is a token or an rgba() of one — no new hex literals, so the
+       Phase 36.2 colour-budget guard keeps passing;
+     * every direction-sensitive property is logical (`inline-start`), so an RTL
+       document mirrors without a second stylesheet;
+     * nothing is hidden pending an animation.
+   ========================================================================== */
+
+/* ── Shared homepage primitives ─────────────────────────────────────────── */
+
+.vc-public .hp-sect {
+  padding-block: clamp(62px, 6.6vw, 104px);
+}
+
+.vc-public .hp-eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--vc-font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--vc-cyan-deep);
+  margin-bottom: var(--vc-space-5);
+}
+
+.vc-public .hp-eyebrow::before {
+  content: "";
+  width: 26px;
+  height: 1px;
+  background: var(--vc-cyan);
+  flex: none;
+}
+
+.vc-public .hp-h2 {
+  font-family: var(--vc-font-display);
+  font-size: clamp(31px, 3.5vw, 48px);
+  line-height: 1.06;
+  letter-spacing: -0.035em;
+  font-weight: 600;
+  color: var(--vc-navy-ink);
+  margin: 0;
+  max-width: 22ch;
+}
+
+.vc-public .hp-h2 em {
+  font-family: var(--vc-font-editorial);
+  font-style: italic;
+  font-weight: 400;
+  letter-spacing: -0.025em;
+  /* The italic face is optically smaller than Sora at the same size. */
+  font-size: 1.045em;
+  color: inherit;
+}
+
+.vc-public .hp-h2--wide {
+  max-width: 26ch;
+}
+
+.vc-public .hp-lede {
+  font-size: clamp(16px, 1.28vw, 18px);
+  line-height: 1.7;
+  color: var(--vc-text-secondary);
+  max-width: 62ch;
+  margin: var(--vc-space-5) 0 0;
+}
+
+.vc-public .hp-note {
+  font-size: var(--vc-text-2xs);
+  line-height: 1.6;
+  color: var(--vc-text-muted);
+  margin: var(--vc-space-3) 0 0;
+}
+
+/* Inline links: a rule that thickens, and an arrow that moves. No pill. */
+.vc-public .hp-link,
+.vc-public .hp-ink-link,
+.vc-public .hp-offer__link,
+.vc-public .hp-close__link,
+.vc-public .hp-hero__route {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--vc-navy);
+  text-decoration: none;
+  border-bottom: 1px solid var(--vc-border-strong);
+  padding-bottom: 3px;
+  transition: color var(--vc-dur-fast) var(--vc-ease-out),
+    border-color var(--vc-dur-fast) var(--vc-ease-out);
+}
+
+.vc-public .hp-link svg,
+.vc-public .hp-ink-link svg,
+.vc-public .hp-offer__link svg,
+.vc-public .hp-close__link svg,
+.vc-public .hp-hero__route svg {
+  transition: transform var(--vc-dur-fast) var(--vc-ease-out);
+}
+
+.vc-public .hp-link--quiet {
+  color: var(--vc-text-secondary);
+  border-bottom-color: var(--vc-border);
+}
+
+.vc-public .hp-link:hover,
+.vc-public .hp-ink-link:hover,
+.vc-public .hp-offer__link:hover,
+.vc-public .hp-close__link:hover,
+.vc-public .hp-hero__route:hover {
+  color: var(--vc-cyan-deep);
+  border-bottom-color: var(--vc-cyan);
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .vc-public .hp-link:hover svg,
+  .vc-public .hp-ink-link:hover svg,
+  .vc-public .hp-offer__link:hover svg,
+  .vc-public .hp-close__link:hover svg,
+  .vc-public .hp-hero__route:hover svg {
+    transform: translate3d(4px, 0, 0);
+  }
+}
+
+/* ── 1. Hero ─────────────────────────────────────────────────────────────── */
+
+.vc-public .hp-hero {
+  background: linear-gradient(168deg, var(--vc-navy-ink) 0%, var(--vc-navy-deep) 46%, var(--vc-navy) 100%);
+  padding-block: clamp(46px, 5.4vw, 78px) 0;
+  isolation: isolate;
+}
+
+/* The ambient layer: a hairline grid that drifts. `motion.css` animates only
+   `background-position`, and only when reduced motion is not requested. */
+.vc-public .hp-hero::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.035) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
+  background-size: 88px 88px, 88px 88px;
+  mask-image: linear-gradient(to bottom, transparent 0%, rgb(0 0 0) 34%, rgb(0 0 0) 72%, transparent 100%);
+}
+
+/* A single cyan light source, low and to the trailing edge. It is a light, not a
+   gradient wash: it is confined to the product stage's upper corner. */
+.vc-public .hp-hero .vc-ambient-glow {
+  position: absolute;
+  inset-block-start: 6%;
+  inset-inline-end: 0;
+  width: min(46vw, 640px);
+  aspect-ratio: 1;
+  z-index: 0;
+  pointer-events: none;
+  background: radial-gradient(circle at 50% 50%, rgba(6, 190, 239, 0.17), rgba(6, 190, 239, 0) 66%);
+}
+
+/* Ledger columns: four hairlines that give the page an institutional grid. */
+.vc-public .hp-hero__grid {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-image: linear-gradient(90deg, rgba(255, 255, 255, 0.07) 1px, transparent 1px);
+  background-size: 25% 100%;
+  background-position: -1px 0;
+  mask-image: linear-gradient(to bottom, rgb(0 0 0) 0%, rgb(0 0 0) 55%, transparent 100%);
+}
+
+.vc-public .hp-hero__inner {
+  position: relative;
+  z-index: 1;
+  padding-block: 0 clamp(20px, 2.2vw, 30px);
+}
+
+/* Row one: kicker and headline across the full measure. */
+.vc-public .hp-hero__top {
+  padding-block: 0 clamp(16px, 1.8vw, 22px);
+}
+
+.vc-public .hp-hero__kicker {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-family: var(--vc-font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.15em;
+  text-transform: uppercase;
+  color: var(--vc-cyan-soft) !important;
+}
+
+.vc-public .hp-hero__rule {
+  width: 34px;
+  height: 1px;
+  background: var(--vc-cyan);
+  flex: none;
+}
+
+.vc-public .hp-hero__title {
+  margin: var(--vc-space-5) 0 0;
+  font-size: clamp(38px, 4.9vw, 68px);
+  line-height: 1.0;
+  letter-spacing: -0.045em;
+  font-weight: 600;
+  color: var(--vc-white);
+  max-width: 17ch;
+}
+
+.vc-public .hp-hero__title .hp-hero__line--em {
+  font-family: var(--vc-font-editorial);
+  font-style: italic;
+  font-weight: 300;
+  letter-spacing: -0.02em;
+  font-size: 1.06em;
+  color: var(--vc-cyan-soft);
+  padding-inline-start: 0.52em;
+}
+
+/* Row two: copy under the headline's leading edge, the stage stepping away. */
+.vc-public .hp-hero__row {
+  display: grid;
+  grid-template-columns: minmax(0, 0.76fr) minmax(0, 1.24fr);
+  gap: clamp(28px, 4.4vw, 68px);
+  /* Bottom-aligned, so the copy's last link shares a baseline with the workspace
+     and the empty space falls in the upper corner the record occupies. */
+  align-items: end;
+  padding-top: clamp(18px, 2.2vw, 28px);
+  border-top: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.vc-public .hp-hero__copy {
+  min-width: 0;
+}
+
+.vc-public .hp-hero__lede {
+  margin: 0;
+  max-width: 42ch;
+  font-size: clamp(16px, 1.32vw, 18px);
+  line-height: 1.72;
+  color: var(--vc-text-on-dark-secondary);
+}
+
+.vc-public .hp-hero__actions {
+  margin-top: var(--vc-space-6);
+}
+
+/* Two secondary routes, stacked as a ruled list rather than a second button row. */
+.vc-public .hp-hero__routes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--vc-space-2) var(--vc-space-6);
+  margin-top: var(--vc-space-6);
+  padding-top: var(--vc-space-4);
+  border-top: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.vc-public .hp-hero__route {
+  color: var(--vc-text-on-dark-secondary);
+  border-bottom-color: rgba(255, 255, 255, 0.24);
+  font-size: 13.5px;
+}
+
+.vc-public .hp-hero__route:hover {
+  color: var(--vc-cyan-soft);
+  border-bottom-color: var(--vc-cyan);
+}
+
+/* The pale inline link is confined to the dark hero; the Phase 35 guard checks
+   that it never appears on a light surface. */
+.vc-public .hp-hero .p31-inline-link {
+  color: var(--vc-text-on-dark-secondary);
+  font-size: 13.5px;
+  margin-top: 0;
+}
+
+.vc-public .hp-hero .p31-inline-link:hover {
+  color: var(--vc-cyan-soft);
+}
+
+/* The stage: a staircase, not a centred screenshot. The record steps up and to
+   the leading edge; the workspace sits down and to the trailing edge. */
+.vc-public .hp-hero__stage {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  gap: var(--vc-space-3);
+  min-width: 0;
+  padding-block-start: clamp(0px, 1vw, 12px);
+}
+
+.vc-public .hp-hero__layer--record {
+  width: min(100%, 340px);
+  margin-inline-start: 0;
+  /* The record laps the workspace's upper edge by a hairline: one stack, not two
+     cards in a list. The overlap is deliberately small — enough to read as depth,
+     small enough that the workspace's own title bar stays legible. */
+  margin-block-end: -10px;
+  position: relative;
+  z-index: 2;
+}
+
+.vc-public .hp-hero__layer--record .vc-record {
+  /* A record on a dark ground needs more separation than a hairline shadow. */
+  box-shadow: 0 26px 64px rgba(0, 0, 0, 0.34), 0 0 0 1px rgba(6, 190, 239, 0.18);
+}
+
+.vc-public .hp-hero__layer--product {
+  margin-inline-start: 8%;
+  min-width: 0;
+}
+
+.vc-public .hp-hero__layer--product {
+  position: relative;
+  z-index: 1;
+}
+
+.vc-public .hp-hero__layer--product .vc-preview {
+  box-shadow: 0 34px 90px rgba(0, 0, 0, 0.42);
+}
+
+.vc-public .hp-hero__stage-note {
+  margin: 0;
+  text-align: end;
+  font-family: var(--vc-font-mono);
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--vc-text-on-dark-muted) !important;
+}
+
+/* The compact hero workspace. Its own small type scale: it is an illustration,
+   not body copy, and it must stay legible without competing with the headline. */
+.vc-public .hp-hw {
+  padding: var(--vc-space-3) var(--vc-space-4) var(--vc-space-3);
+}
+
+.vc-public .hp-hw__bar {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--vc-space-3);
+  font-family: var(--vc-font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.1em;
+  color: var(--vc-text-muted);
+  padding-bottom: var(--vc-space-2);
+  border-bottom: 1px solid var(--vc-border);
+}
+
+.vc-public .hp-hw__seg {
+  padding-block: var(--vc-space-3);
+}
+
+.vc-public .hp-hw__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.vc-public .hp-hw__index {
+  font-family: var(--vc-font-mono);
+  font-size: 10px;
+  color: var(--vc-text-muted);
+  margin-inline-end: 2px;
+}
+
+.vc-public .hp-chip {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--vc-border);
+  color: var(--vc-text-muted);
+  background: var(--vc-surface-mist);
+}
+
+.vc-public .hp-chip--attention {
+  background: var(--vc-status-warn-bg);
+  border-color: var(--vc-status-warn-line);
+  color: var(--vc-status-warn-ink);
+}
+
+.vc-public .hp-hw__source {
+  margin: var(--vc-space-2) 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--vc-text-secondary);
+}
+
+.vc-public .hp-hw__target {
+  margin: 3px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--vc-navy-ink);
+}
+
+.vc-public .hp-hw__terms {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: var(--vc-space-3);
+}
+
+.vc-public .hp-hw__terms span {
+  font-family: var(--vc-font-mono);
+  font-size: 9.5px;
+  padding: 2px 6px;
+  border: 1px solid var(--vc-status-term-line);
+  background: var(--vc-status-term-bg);
+  color: var(--vc-status-term-ink);
+}
+
+.vc-public .hp-hw__foot {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding-top: var(--vc-space-2);
+  border-top: 1px solid var(--vc-border);
+  font-size: 10px;
+  color: var(--vc-text-muted);
+}
+
+.vc-public .hp-hw__foot strong {
+  font-family: var(--vc-font-mono);
+  font-size: 11px;
+  color: var(--vc-navy-ink);
+  margin-inline-end: 6px;
+}
+
+.vc-public .hp-hw__sep {
+  width: 1px;
+  height: 9px;
+  background: var(--vc-border);
+  align-self: center;
+}
+
+.vc-public .hp-hero__spec {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--vc-space-4);
+  margin: 0;
+  padding-block: var(--vc-space-5) var(--vc-space-5);
+  border-top: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+.vc-public .hp-hero__spec > div {
+  min-width: 0;
+  padding-inline-start: var(--vc-space-4);
+  border-inline-start: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.vc-public .hp-hero__spec > div:first-child {
+  padding-inline-start: 0;
+  border-inline-start: 0;
+}
+
+.vc-public .hp-hero__spec dt {
+  font-family: var(--vc-font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--vc-cyan-soft);
+  margin-bottom: 7px;
+}
+
+.vc-public .hp-hero__spec dd {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--vc-text-on-dark-secondary);
+}
+
+/* ── 2. Three offerings, as a ledger ────────────────────────────────────── */
+
+.vc-public .hp-offers {
+  background: var(--vc-white);
+}
+
+.vc-public .hp-offers__head {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+  gap: clamp(24px, 4vw, 64px);
+  align-items: end;
+  padding-bottom: clamp(30px, 3.4vw, 46px);
+}
+
+.vc-public .hp-offers__intro p {
+  margin: 0;
+  color: var(--vc-text-secondary);
+  font-size: 16.5px;
+  line-height: 1.72;
+  max-width: 46ch;
+}
+
+.vc-public .hp-offers__intro .hp-link {
+  margin-top: var(--vc-space-4);
+}
+
+.vc-public .hp-offers__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--vc-border-strong);
+}
+
+.vc-public .hp-offer {
+  display: grid;
+  grid-template-columns: 54px minmax(0, 1fr) minmax(0, 17.5rem);
+  align-items: start;
+  gap: var(--vc-space-3) clamp(16px, 2.4vw, 34px);
+  padding-block: clamp(22px, 2.6vw, 34px);
+  border-bottom: 1px solid var(--vc-border);
+  transition: background-color var(--vc-dur-base) var(--vc-ease-out);
+}
+
+/* The meta column is the trailing fact column; the link belongs with the copy. */
+.vc-public .hp-offer__body {
+  grid-column: 2 / 3;
+  grid-row: 1 / 3;
+}
+
+.vc-public .hp-offer__meta {
+  grid-column: 3 / 4;
+  grid-row: 1 / 2;
+  text-align: end;
+  /* Letterspaced mono: the tracking must not be allowed to wrap mid-phrase. */
+  letter-spacing: 0.07em;
+  white-space: nowrap;
+}
+
+@media (max-width: 1100px) {
+  .vc-public .hp-offer__meta {
+    white-space: normal;
+  }
+}
+
+.vc-public .hp-offer__body .hp-offer__body-inner {
+  display: block;
+}
+
+@media (hover: hover) {
+  .vc-public .hp-offer:not(.hp-offer--ink):hover {
+    background: var(--vc-surface-mist);
+  }
+}
+
+.vc-public .hp-offer__index {
+  grid-column: 1 / 2;
+  grid-row: 1 / 2;
+  font-family: var(--vc-font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--vc-cyan-deep);
+  padding-top: 0.5em;
+}
+
+.vc-public .hp-offer__body h3 {
+  font-family: var(--vc-font-display);
+  font-size: clamp(22px, 2.1vw, 30px);
+  line-height: 1.12;
+  letter-spacing: -0.03em;
+  font-weight: 600;
+  color: var(--vc-navy-ink);
+  max-width: 18ch;
+}
+
+.vc-public .hp-offer__body h3 em {
+  font-family: var(--vc-font-editorial);
+  font-style: italic;
+  font-weight: 400;
+  letter-spacing: -0.02em;
+  font-size: 1.06em;
+}
+
+.vc-public .hp-offer__body p {
+  margin: var(--vc-space-3) 0 0;
+  font-size: 15px;
+  line-height: 1.7;
+  color: var(--vc-text-secondary);
+  max-width: 44ch;
+}
+
+.vc-public .hp-offer__meta {
+  font-family: var(--vc-font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--vc-text-muted);
+  padding-top: 0.6em;
+}
+
+.vc-public .hp-offer__link {
+  grid-column: 3 / 4;
+  grid-row: 2 / 3;
+  justify-self: end;
+  align-self: start;
+  white-space: nowrap;
+  margin-top: var(--vc-space-2);
+}
+
+/* The third offering is the integrated route, and it is the one row that is
+   inverted. `p31-offering--navy` is retained deliberately: the Phase 27 guard
+   asserts that every dark surface on `/home` declares a known role. */
+@media (hover: hover) {
+  .vc-public .hp-offer--ink.p31-offering--navy:hover {
+    background: var(--vc-navy-ink);
+  }
+}
+
+.vc-public .hp-offer--ink.p31-offering--navy {
+  background: var(--vc-navy-ink);
+  border-color: var(--vc-navy-ink);
+  padding-inline: clamp(16px, 2vw, 28px);
+  margin-inline: calc(-1 * clamp(16px, 2vw, 28px));
+  border-bottom-color: var(--vc-navy-ink);
+}
+
+.vc-public .hp-offer--ink .hp-offer__index {
+  color: var(--vc-cyan);
+}
+
+.vc-public .hp-offer--ink .hp-offer__body h3,
+.vc-public .hp-offer--ink .hp-offer__body h3 em {
+  color: var(--vc-white);
+}
+
+.vc-public .hp-offer--ink .hp-offer__body p {
+  color: var(--vc-text-on-dark-secondary);
+}
+
+.vc-public .hp-offer--ink .hp-offer__meta {
+  color: var(--vc-cyan-soft);
+}
+
+.vc-public .hp-offer--ink .hp-offer__link {
+  color: var(--vc-cyan-soft);
+  border-bottom-color: rgba(255, 255, 255, 0.28);
+}
+
+.vc-public .hp-offer--ink .hp-offer__link:hover {
+  color: var(--vc-white);
+  border-bottom-color: var(--vc-cyan);
+}
+
+/* ── 3. Product stage (the one dark band mid-page) ──────────────────────── */
+
+.vc-public .hp-show {
+  background: var(--vc-navy-deep);
+  border-top: 0;
+  border-bottom: 0;
+  padding-block: clamp(58px, 6.4vw, 96px);
+}
+
+.vc-public .hp-show__head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 0.92fr);
+  gap: clamp(28px, 4.6vw, 72px);
+  align-items: start;
+}
+
+.vc-public .hp-show__lede {
+  color: var(--vc-text-on-dark-secondary);
+  max-width: 44ch;
+}
+
+.vc-public .hp-show__annotations {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.2);
+}
+
+.vc-public .hp-show__annotations li {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr);
+  gap: var(--vc-space-3);
+  padding-block: var(--vc-space-4);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.vc-public .hp-show__num {
+  font-family: var(--vc-font-mono);
+  font-size: 10.5px;
+  color: var(--vc-cyan) !important;
+  padding-top: 4px;
+}
+
+.vc-public .hp-show__annotations p {
+  margin: 6px 0 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--vc-text-on-dark-muted);
+}
+
+.vc-public .hp-ink-link {
+  color: var(--vc-text-on-dark);
+  border-bottom-color: rgba(255, 255, 255, 0.22);
+  font-size: 14.5px;
+  line-height: 1.45;
+  text-align: start;
+}
+
+.vc-public .hp-ink-link:hover {
+  color: var(--vc-cyan-soft);
+}
+
+.vc-public .hp-show__frame {
+  position: relative;
+  margin-top: clamp(34px, 4vw, 54px);
+}
+
+/* An offset hairline plate behind the interface: depth from rule-work, not from
+   a drop shadow or a blurred blob. */
+.vc-public .hp-show__plate {
+  position: absolute;
+  inset: 14px -14px -14px 14px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  pointer-events: none;
+}
+
+.vc-public .hp-show__product {
+  position: relative;
+  max-width: 100%;
+}
+
+.vc-public .hp-show__product .vc-preview {
+  box-shadow: 0 40px 100px rgba(0, 0, 0, 0.4);
+}
+
+.vc-public .hp-show__caps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-top: clamp(34px, 4.2vw, 56px);
+  border-top: 1px solid rgba(255, 255, 255, 0.2);
+}
+
+.vc-public .hp-cap {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: auto auto;
+  align-items: start;
+  align-content: start;
+  gap: 4px var(--vc-space-3);
+  padding: var(--vc-space-4) var(--vc-space-4) var(--vc-space-4) 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  border-inline-end: 1px solid rgba(255, 255, 255, 0.12);
+  color: var(--vc-text-on-dark);
+  transition: background-color var(--vc-dur-fast) var(--vc-ease-out);
+}
+
+.vc-public .hp-cap:nth-child(3n) {
+  border-inline-end: 0;
+  padding-inline-end: 0;
+}
+
+.vc-public .hp-cap__label {
+  grid-column: 1 / 2;
+  grid-row: 1 / 2;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--vc-white) !important;
+}
+
+.vc-public .hp-cap__detail {
+  grid-column: 1 / 2;
+  grid-row: 2 / 3;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--vc-text-on-dark-muted) !important;
+}
+
+.vc-public .hp-cap svg {
+  grid-row: 1 / 3;
+  grid-column: 2 / 3;
+  align-self: center;
+  justify-self: end;
+  color: var(--vc-cyan);
+}
+
+@media (hover: hover) {
+  .vc-public .hp-cap:hover {
+    background: rgba(255, 255, 255, 0.05);
+  }
+}
+
+/* ── 4. Process ledger ──────────────────────────────────────────────────── */
+
+.vc-public .hp-proc {
+  background: var(--vc-white);
+}
+
+.vc-public .hp-proc__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.02fr) minmax(0, 0.98fr);
+  gap: clamp(28px, 5vw, 78px);
+  align-items: center;
+}
+
+.vc-public .hp-proc__visual {
+  order: 2;
+  min-width: 0;
+  padding: clamp(16px, 2.6vw, 34px);
+  background: var(--vc-surface-cool);
+  border: 1px solid var(--vc-border);
+}
+
+.vc-public .hp-proc__visual .vc-preview {
+  box-shadow: var(--vc-shadow-md);
+}
+
+.vc-public .hp-proc__copy {
+  order: 1;
+  min-width: 0;
+}
+
+.vc-public .hp-proc__copy .hp-link {
+  margin-top: var(--vc-space-5);
+}
+
+.vc-public .hp-steps {
+  list-style: none;
+  margin: clamp(38px, 4.6vw, 60px) 0 0;
+  padding: 0;
+  border-top: 1px solid var(--vc-navy-ink);
+}
+
+.vc-public .hp-steps li {
+  display: grid;
+  grid-template-columns: 52px 170px minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: var(--vc-space-3) clamp(14px, 2vw, 30px);
+  padding-block: var(--vc-space-4);
+  border-bottom: 1px solid var(--vc-border);
+}
+
+.vc-public .hp-steps__index {
+  font-family: var(--vc-font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--vc-cyan-deep);
+}
+
+.vc-public .hp-steps__name {
+  font-size: 15.5px;
+  font-weight: 650;
+  color: var(--vc-navy-ink);
+  letter-spacing: -0.01em;
+}
+
+.vc-public .hp-steps__detail {
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--vc-text-secondary);
+  max-width: 66ch;
+}
+
+.vc-public .hp-state {
+  font-family: var(--vc-font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  white-space: nowrap;
+}
+
+.vc-public .hp-state--recorded {
+  background: var(--vc-surface-cool-strong);
+  color: var(--vc-text-secondary);
+  border-color: var(--vc-border);
+}
+
+.vc-public .hp-state--reviewed {
+  background: var(--vc-status-info-bg);
+  color: var(--vc-status-info-ink);
+  border-color: var(--vc-status-info-line);
+}
+
+.vc-public .hp-state--adjudicated {
+  background: var(--vc-status-term-bg);
+  color: var(--vc-status-term-ink);
+  border-color: var(--vc-status-term-line);
+}
+
+.vc-public .hp-state--delivered {
+  background: var(--vc-status-ok-bg);
+  color: var(--vc-status-ok-ink);
+  border-color: var(--vc-status-ok-line);
+}
+
+/* ── 5. Quality, on paper ───────────────────────────────────────────────── */
+
+.vc-public .hp-qual {
+  background: var(--vc-surface-paper);
+  border-top: 1px solid var(--vc-border);
+  border-bottom: 1px solid var(--vc-border);
+}
+
+.vc-public .hp-qual__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.06fr) minmax(0, 0.94fr);
+  gap: clamp(30px, 5vw, 80px);
+  align-items: center;
+}
+
+.vc-public .hp-qual__objects {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 0.86fr);
+  gap: var(--vc-space-5);
+  align-items: start;
+  min-width: 0;
+}
+
+/* The findings card overlaps the document's lower trailing corner: two pieces
+   of one review, not two unrelated panels. */
+.vc-public .hp-qual__findings {
+  margin-top: clamp(18px, 3vw, 38px);
+  background: var(--vc-white);
+  border: 1px solid var(--vc-border);
+  border-radius: var(--vc-radius-md);
+  box-shadow: var(--vc-shadow-md);
+  padding: var(--vc-space-4);
+  min-width: 0;
+}
+
+.vc-public .hp-qual__findings-head {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--vc-space-2);
+  padding-bottom: var(--vc-space-2);
+  border-bottom: 1px solid var(--vc-border);
+  font-family: var(--vc-font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--vc-text-muted);
+}
+
+.vc-public .hp-qual__findings ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.vc-public .hp-qual__findings .vc-finding__detail {
+  font-size: 12px;
+}
+
+.vc-public .hp-qual__copy {
+  min-width: 0;
+}
+
+.vc-public .hp-qual__copy .vc-stages {
+  margin-top: var(--vc-space-6);
+  padding-top: var(--vc-space-4);
+  border-top: 1px solid var(--vc-border-strong);
+  row-gap: var(--vc-space-2);
+}
+
+/* Five stages in a narrow column: the shared rule gives each item a 104px floor,
+   which pushes "Quality" and "Delivery" onto a second row with a dangling
+   connector. In this column the row is compact, so the floor is removed and the
+   type is one step down — the stages still read as a chain, on one line. */
+.vc-public .hp-qual__copy .vc-stages__item {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--vc-text-2xs);
+  padding-inline-end: var(--vc-space-2);
+  white-space: nowrap;
+}
+
+.vc-public .hp-qual__copy .vc-stages__item:not(:last-child)::after {
+  min-width: 6px;
+}
+
+.vc-public .hp-qual__copy .vc-stages {
+  flex-wrap: nowrap;
+}
+
+.vc-public .hp-qual__caveat {
+  margin: var(--vc-space-5) 0 0;
+  padding-inline-start: var(--vc-space-4);
+  border-inline-start: 2px solid var(--vc-cyan);
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--vc-text-muted);
+  max-width: 46ch;
+}
+
+.vc-public .hp-qual__links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--vc-space-3) var(--vc-space-6);
+  margin-top: var(--vc-space-5);
+}
+
+/* ── 6. Script and direction ────────────────────────────────────────────── */
+
+.vc-public .hp-lang {
+  background: var(--vc-surface-cool);
+}
+
+.vc-public .hp-lang__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+  gap: clamp(30px, 5vw, 80px);
+  align-items: center;
+}
+
+.vc-public .hp-lang__notes {
+  list-style: none;
+  margin: var(--vc-space-5) 0 0;
+  padding: 0;
+  display: grid;
+  gap: var(--vc-space-2);
+  font-size: 13.5px;
+  color: var(--vc-text-secondary);
+}
+
+.vc-public .hp-lang__notes li {
+  display: flex;
+  align-items: center;
+  gap: var(--vc-space-2);
+}
+
+.vc-public .hp-lang__notes svg {
+  color: var(--vc-cyan-deep);
+  flex: none;
+}
+
+.vc-public .hp-lang__copy .hp-link {
+  margin-top: var(--vc-space-5);
+}
+
+/* The specimen is its own dark panel: text direction is legible against a
+   ground that does not compete with the two scripts. */
+.vc-public .hp-specimen {
+  background: var(--vc-navy-ink);
+  border: 1px solid var(--vc-navy-ink);
+  box-shadow: var(--vc-shadow-lg);
+  padding: 0 0 var(--vc-space-4);
+  min-width: 0;
+}
+
+.vc-public .hp-specimen__bar {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--vc-space-3);
+  padding: var(--vc-space-3) var(--vc-space-4);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.16);
+  font-family: var(--vc-font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--vc-cyan-soft);
+}
+
+.vc-public .hp-specimen__row {
+  padding: var(--vc-space-3) var(--vc-space-4) var(--vc-space-4);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.vc-public .hp-specimen__row:last-of-type {
+  border-bottom: 0;
+}
+
+.vc-public .hp-specimen__lang {
+  display: block;
+  font-family: var(--vc-font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--vc-text-on-dark-muted);
+  margin-bottom: 6px;
+}
+
+.vc-public .hp-specimen__text {
+  margin: 0;
+  font-size: 16px;
+  line-height: 1.6;
+  color: var(--vc-text-on-dark);
+  max-width: 100%;
+}
+
+/* Arabic script: no tracking (it breaks cursive joins) and more leading (or
+   diacritics clip). Written after the base rule so it wins on equal weight. */
+.vc-public .hp-specimen__text:lang(fa),
+.vc-public .hp-specimen__text:lang(ps) {
+  letter-spacing: 0;
+  line-height: 1.95;
+  font-size: 17px;
+}
+
+.vc-public .hp-specimen__note {
+  margin: 0;
+  padding: var(--vc-space-3) var(--vc-space-4) 0;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--vc-text-on-dark-muted);
+}
+
+/* ── 7. Professional expertise ──────────────────────────────────────────── */
+
+.vc-public .hp-svc {
+  background: var(--vc-white);
+}
+
+.vc-public .hp-svc__head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: clamp(24px, 4vw, 64px);
+  align-items: start;
+  padding-bottom: clamp(30px, 3.6vw, 48px);
+  border-bottom: 1px solid var(--vc-border-strong);
+}
+
+.vc-public .hp-svc__head-copy p {
+  margin: 0;
+  font-size: 16.5px;
+  line-height: 1.72;
+  color: var(--vc-text-secondary);
+  max-width: 52ch;
+}
+
+.vc-public .hp-svc__links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--vc-space-3) var(--vc-space-6);
+  margin-top: var(--vc-space-5);
+}
+
+.vc-public .hp-svc__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+  gap: clamp(28px, 4.6vw, 72px);
+  padding-top: clamp(28px, 3.4vw, 44px);
+}
+
+.vc-public .hp-show .hp-eyebrow,
+.vc-public .hp-close .hp-eyebrow {
+  color: var(--vc-cyan);
+}
+
+.vc-public .hp-svc__label {
+  font-family: var(--vc-font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--vc-cyan-deep);
+  padding-bottom: var(--vc-space-3);
+  border-bottom: 1px solid var(--vc-border);
+  margin-bottom: var(--vc-space-4);
+}
+
+.vc-public .hp-roles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--vc-border);
+  border: 1px solid var(--vc-border);
+}
+
+.vc-public .hp-role {
+  background: var(--vc-surface-mist);
+  padding: var(--vc-space-4);
+  min-width: 0;
+}
+
+.vc-public .hp-role__index {
+  display: block;
+  font-family: var(--vc-font-mono);
+  font-size: 10px;
+  color: var(--vc-text-muted);
+  margin-bottom: var(--vc-space-3);
+}
+
+.vc-public .hp-role strong {
+  display: block;
+  font-size: 14.5px;
+  font-weight: 650;
+  color: var(--vc-navy-ink);
+  letter-spacing: -0.01em;
+}
+
+.vc-public .hp-role p {
+  margin: 7px 0 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--vc-text-secondary);
+}
+
+/* The engagement sequence: a numbered vertical track with a continuous rule. */
+.vc-public .hp-journey {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--vc-space-3);
+  border-inline-start: 1px solid var(--vc-border-strong);
+  padding-inline-start: var(--vc-space-4);
+}
+
+.vc-public .hp-journey li {
+  position: relative;
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr);
+  gap: 2px var(--vc-space-3);
+  padding-block: 2px;
+}
+
+/* The tick that ties each step to the track. */
+.vc-public .hp-journey li::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: calc(-1 * var(--vc-space-4) - 3px);
+  inset-block-start: 8px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--vc-cyan);
+}
+
+.vc-public .hp-journey__index {
+  grid-row: 1 / 3;
+  font-family: var(--vc-font-mono);
+  font-size: 10.5px;
+  color: var(--vc-cyan-deep);
+  padding-top: 3px;
+}
+
+.vc-public .hp-journey strong {
+  font-size: 14.5px;
+  font-weight: 650;
+  color: var(--vc-navy-ink);
+}
+
+.vc-public .hp-journey__detail {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--vc-text-secondary);
+}
+
+.vc-public .hp-svc__availability {
+  margin: var(--vc-space-5) 0 0;
+  padding: var(--vc-space-3) var(--vc-space-4);
+  background: var(--vc-surface-warn, var(--vc-surface-mist));
+  background: var(--vc-status-warn-soft);
+  border-inline-start: 2px solid var(--vc-status-warn);
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--vc-status-warn-ink);
+}
+
+.vc-public .hp-svc__journey .hp-link {
+  margin-top: var(--vc-space-4);
+}
+
+/* ── 8. Industries and the enterprise route ─────────────────────────────── */
+
+.vc-public .hp-ind {
+  background: var(--vc-surface-subtle);
+  border-top: 1px solid var(--vc-border);
+}
+
+.vc-public .hp-ind__head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 0.9fr);
+  gap: clamp(24px, 4vw, 64px);
+  align-items: end;
+  padding-bottom: clamp(26px, 3.2vw, 40px);
+}
+
+.vc-public .hp-ind__head .hp-lede {
+  margin-top: 0;
+}
+
+.vc-public .hp-ind__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
+  gap: clamp(24px, 3.4vw, 52px);
+  align-items: start;
+}
+
+.vc-public .hp-ind__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--vc-border-strong);
+}
+
+.vc-public .hp-ind__list li {
+  border-bottom: 1px solid var(--vc-border);
+}
+
+.vc-public .hp-ind__link {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 2px var(--vc-space-3);
+  padding: var(--vc-space-3) var(--vc-space-2);
+  margin-inline: calc(-1 * var(--vc-space-2));
+  color: var(--vc-navy-ink);
+  transition: background-color var(--vc-dur-fast) var(--vc-ease-out);
+}
+
+.vc-public .hp-ind__index {
+  grid-row: 1 / 3;
+  font-family: var(--vc-font-mono);
+  font-size: 10px;
+  color: var(--vc-text-muted);
+  padding-top: 3px;
+}
+
+.vc-public .hp-ind__name {
+  font-size: 14.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.vc-public .hp-ind__short {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--vc-text-secondary);
+}
+
+.vc-public .hp-ind__link svg {
+  grid-row: 1 / 3;
+  grid-column: 3 / 4;
+  color: var(--vc-cyan-deep);
+  align-self: center;
+}
+
+@media (hover: hover) {
+  .vc-public .hp-ind__link:hover {
+    background: var(--vc-white);
+  }
+}
+
+.vc-public .hp-ent {
+  background: var(--vc-white);
+  border: 1px solid var(--vc-border-strong);
+  border-top: 3px solid var(--vc-navy-ink);
+  padding: clamp(20px, 2.4vw, 30px);
+  min-width: 0;
+}
+
+.vc-public .hp-ent__copy h3 {
+  margin: 0 0 var(--vc-space-3);
+  font-family: var(--vc-font-display);
+  font-size: clamp(19px, 1.6vw, 23px);
+  line-height: 1.24;
+  letter-spacing: -0.025em;
+  font-weight: 600;
+  color: var(--vc-navy-ink);
+  max-width: 30ch;
+}
+
+.vc-public .hp-ent__copy p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.68;
+  color: var(--vc-text-secondary);
+}
+
+.vc-public .hp-ent__links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--vc-space-2) var(--vc-space-5);
+  margin-top: var(--vc-space-4);
+}
+
+.vc-public .hp-ent__links .hp-link {
+  font-size: 13px;
+}
+
+.vc-public .hp-ent__visual {
+  margin-top: var(--vc-space-5);
+  min-width: 0;
+}
+
+.vc-public .hp-ent__visual .vc-preview {
+  box-shadow: var(--vc-shadow-sm);
+}
+
+/* ── 9. Institutional foundation ────────────────────────────────────────── */
+
+.vc-public .hp-found {
+  background: var(--vc-white);
+  border-top: 1px solid var(--vc-border);
+}
+
+.vc-public .hp-found__head .hp-h2 {
+  max-width: 24ch;
+}
+
+.vc-public .hp-chain {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0;
+  margin-top: clamp(28px, 3.4vw, 44px);
+  border-top: 1px solid var(--vc-navy-ink);
+  border-bottom: 1px solid var(--vc-border);
+}
+
+.vc-public .hp-chain__node {
+  position: relative;
+  padding: var(--vc-space-5) var(--vc-space-4) var(--vc-space-6);
+  border-inline-end: 1px solid var(--vc-border);
+  min-width: 0;
+}
+
+.vc-public .hp-chain__node:first-child {
+  padding-inline-start: 0;
+}
+
+.vc-public .hp-chain__node:last-child {
+  border-inline-end: 0;
+}
+
+/* The chain connector: a cyan tick on the top rule, marking the sequence. */
+.vc-public .hp-chain__node::before {
+  content: "";
+  position: absolute;
+  inset-block-start: -1px;
+  inset-inline-start: var(--vc-space-4);
+  width: 22px;
+  height: 3px;
+  background: var(--vc-cyan);
+}
+
+.vc-public .hp-chain__node:first-child::before {
+  inset-inline-start: 0;
+}
+
+.vc-public .hp-chain__index {
+  display: block;
+  font-family: var(--vc-font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.1em;
+  color: var(--vc-text-muted);
+  margin-bottom: var(--vc-space-4);
+}
+
+.vc-public .hp-chain__node strong {
+  display: block;
+  font-family: var(--vc-font-display);
+  font-size: clamp(16px, 1.4vw, 19px);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  color: var(--vc-navy-ink);
+}
+
+.vc-public .hp-chain__node p {
+  margin: var(--vc-space-2) 0 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--vc-text-secondary);
+}
+
+.vc-public .hp-found__body {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--vc-space-4) clamp(24px, 4vw, 64px);
+  margin-top: var(--vc-space-6);
+}
+
+.vc-public .hp-found__body p {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.72;
+  color: var(--vc-text-secondary);
+  max-width: 52ch;
+}
+
+.vc-public .hp-found__links {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--vc-space-3) var(--vc-space-6);
+}
+
+/* ── 10. Closing band ───────────────────────────────────────────────────── */
+
+.vc-public .hp-close {
+  padding: 0;
+  background: var(--vc-navy-ink);
+}
+
+/* Full-bleed: the container is neutralised and the band supplies its own
+   gutter, centred on the site measure. */
+.vc-public .hp-close > .vc-container {
+  max-width: none;
+  padding: 0;
+}
+
+.vc-public .hp-close__inner {
+  border-radius: 0;
+  background: var(--vc-navy-ink);
+  padding-block: clamp(52px, 6.4vw, 88px);
+  padding-inline: max(var(--vc-gutter), calc((100% - var(--vc-max-width)) / 2 + var(--vc-gutter)));
+  grid-template-columns: minmax(0, 1.45fr) auto;
+  gap: clamp(24px, 4vw, 56px);
+  align-items: center;
+}
+
+.vc-public .hp-close__inner .hp-h2 {
+  color: var(--vc-white);
+  max-width: 20ch;
+}
+
+.vc-public .hp-close__lede {
+  margin: var(--vc-space-4) 0 0;
+  font-size: 15.5px;
+  line-height: 1.7;
+  color: var(--vc-text-on-dark-secondary);
+  max-width: 52ch;
+}
+
+.vc-public .hp-close__actions {
+  display: grid;
+  justify-items: start;
+  gap: var(--vc-space-3);
+}
+
+.vc-public .hp-close__link {
+  color: var(--vc-cyan-soft);
+  border-bottom-color: rgba(255, 255, 255, 0.28);
+}
+
+.vc-public .hp-close__link:hover {
+  color: var(--vc-white);
+  border-bottom-color: var(--vc-cyan);
+}
+
+/* ── Dark-surface corrections ─────────────────────────────────────────────
+   These rules exist because this block is appended *after* the merged body: a
+   light-surface colour set above would otherwise outrank the Phase 27
+   `[data-surface="dark"]` rules that came before it. Each one restores the
+   intended light-on-dark value rather than adding a new colour. */
+
+[data-surface="dark"] .hp-eyebrow {
+  color: var(--vc-cyan);
+}
+
+.vc-public .hp-show .hp-h2,
+.vc-public .hp-show .hp-h2 em,
+.vc-public .hp-close .hp-h2,
+.vc-public .hp-close .hp-h2 em {
+  color: var(--vc-white);
+}
+
+.vc-public .hp-show .hp-lede,
+.vc-public .hp-close .hp-lede {
+  color: var(--vc-text-on-dark-secondary);
+}
+
+/* ── Responsive ─────────────────────────────────────────────────────────── */
+
+@media (max-width: 1100px) {
+  .vc-public .hp-hero__row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--vc-space-6);
+    align-items: start;
+  }
+  .vc-public .hp-hero__title {
+    max-width: 18ch;
+  }
+  .vc-public .hp-hero__stage {
+    max-width: 640px;
+  }
+  .vc-public .hp-hero__layer--record {
+    margin-inline-start: 0;
+  }
+  .vc-public .hp-hero__layer--product {
+    margin-inline-start: 0;
+  }
+  .vc-public .hp-hero__stage-note {
+    text-align: start;
+  }
+  .vc-public .hp-hero__spec {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    row-gap: var(--vc-space-4);
+  }
+  .vc-public .hp-hero__spec > div:nth-child(3) {
+    padding-inline-start: 0;
+    border-inline-start: 0;
+  }
+  .vc-public .hp-show__head,
+  .vc-public .hp-proc__grid,
+  .vc-public .hp-qual__grid,
+  .vc-public .hp-lang__grid,
+  .vc-public .hp-ind__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .vc-public .hp-proc__visual {
+    order: 0;
+  }
+  .vc-public .hp-qual__objects {
+    max-width: 720px;
+  }
+  .vc-public .hp-svc__head,
+  .vc-public .hp-offers__head,
+  .vc-public .hp-ind__head {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--vc-space-5);
+  }
+  .vc-public .hp-close__inner {
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: stretch;
+  }
+  .vc-public .hp-close__actions {
+    justify-items: stretch;
+  }
+  .vc-public .hp-close__actions .vc-btn {
+    text-align: center;
+  }
+}
+
+@media (max-width: 900px) {
+  .vc-public .hp-offer {
+    grid-template-columns: 40px minmax(0, 1fr);
+    gap: var(--vc-space-2) var(--vc-space-4);
+    padding-block: var(--vc-space-5);
+  }
+  .vc-public .hp-offer__body h3 {
+    max-width: none;
+  }
+  .vc-public .hp-offer__body,
+  .vc-public .hp-offer__meta,
+  .vc-public .hp-offer__link {
+    grid-column: 2 / 3;
+    grid-row: auto;
+    text-align: start;
+    justify-self: start;
+  }
+  .vc-public .hp-offer__meta {
+    padding-top: 0;
+  }
+  .vc-public .hp-steps li {
+    grid-template-columns: 40px minmax(0, 1fr) auto;
+  }
+  .vc-public .hp-steps__detail {
+    grid-column: 2 / -1;
+  }
+  .vc-public .hp-show__caps {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .vc-public .hp-cap:nth-child(3n) {
+    border-inline-end: 1px solid rgba(255, 255, 255, 0.12);
+    padding-inline-end: var(--vc-space-4);
+  }
+  .vc-public .hp-cap:nth-child(2n) {
+    border-inline-end: 0;
+    padding-inline-end: 0;
+  }
+  .vc-public .hp-svc__grid,
+  .vc-public .hp-found__body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .vc-public .hp-chain {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .vc-public .hp-chain__node {
+    border-inline-end: 0;
+    border-bottom: 1px solid var(--vc-border);
+    padding: var(--vc-space-4) 0;
+  }
+  .vc-public .hp-chain__node:last-child {
+    border-bottom: 0;
+  }
+  .vc-public .hp-chain__node::before {
+    inset-inline-start: 0;
+  }
+  .vc-public .hp-qual__objects {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .vc-public .hp-qual__findings {
+    margin-top: 0;
+  }
+}
+
+/* The webhook payload is a <pre>: on a phone its longest line is wider than the
+   card. It stays keyboard-scrollable, but wrapping it reads better than a hard
+   clip at the card edge. */
+@media (max-width: 640px) {
+  .vc-public .hp-ent__visual pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+}
+
+@media (max-width: 640px) {
+  .vc-public .hp-sect {
+    padding-block: 52px;
+  }
+  .vc-public .hp-hero {
+    padding-block: 34px 0;
+  }
+  .vc-public .hp-hero__title {
+    font-size: clamp(34px, 9.6vw, 44px);
+    max-width: 16ch;
+  }
+  .vc-public .hp-hero__kicker {
+    font-size: 9.5px;
+    letter-spacing: 0.1em;
+  }
+  .vc-public .hp-hero__routes {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--vc-space-3);
+  }
+  .vc-public .hp-hero__actions .vc-btn {
+    width: 100%;
+    white-space: normal;
+  }
+  .vc-public .hp-hero__stage {
+    max-width: none;
+  }
+  .vc-public .hp-hero__layer--record {
+    width: 100%;
+  }
+  .vc-public .hp-hero__layer--product {
+    margin-inline-start: 0;
+  }
+  .vc-public .hp-hero__spec {
+    grid-template-columns: minmax(0, 1fr);
+    padding-block: var(--vc-space-4);
+  }
+  .vc-public .hp-hero__spec > div {
+    padding-inline-start: 0;
+    border-inline-start: 0;
+    padding-block: 0 var(--vc-space-3);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .vc-public .hp-hero__spec > div:last-child {
+    border-bottom: 0;
+    padding-block-end: 0;
+  }
+  .vc-public .hp-roles {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .vc-public .hp-show__plate {
+    inset: 8px -8px -8px 8px;
+  }
+  .vc-public .hp-show__caps {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .vc-public .hp-cap,
+  .vc-public .hp-cap:nth-child(3n),
+  .vc-public .hp-cap:nth-child(2n) {
+    border-inline-end: 0;
+    padding-inline: 0;
+  }
+  .vc-public .hp-steps li {
+    grid-template-columns: 34px minmax(0, 1fr);
+    gap: var(--vc-space-1) var(--vc-space-3);
+  }
+  .vc-public .hp-steps__detail {
+    grid-column: 2 / -1;
+  }
+  .vc-public .hp-state {
+    grid-column: 2 / -1;
+    justify-self: start;
+    margin-top: var(--vc-space-2);
+  }
+  .vc-public .hp-h2 {
+    font-size: clamp(28px, 7.6vw, 34px);
+    max-width: none;
+  }
+  .vc-public .hp-close__inner {
+    padding-inline: var(--vc-gutter);
+  }
+  .vc-public .hp-close__actions .vc-btn {
+    width: 100%;
+    white-space: normal;
+  }
+}
+
+/* ── Right-to-left corrections ────────────────────────────────────────────
+   Logical properties handle the layout; these three cases need more than that:
+   the hero's staircase is authored as leading/trailing, the offset plate is
+   directional decoration, and mixed-script strings must keep their own order. */
+
+:is(html[dir="rtl"] .vc-public, .vc-public [dir="rtl"]) .hp-show__plate {
+  inset: 14px 14px -14px -14px;
+}
+
+:is(html[dir="rtl"] .vc-public, .vc-public [dir="rtl"]) .hp-journey li::before,
+:is(html[dir="rtl"] .vc-public, .vc-public [dir="rtl"]) .hp-chain__node::before {
+  inset-inline-start: auto;
+  inset-inline-end: calc(-1 * var(--vc-space-4) - 3px);
+}
+
+:is(html[dir="rtl"] .vc-public, .vc-public [dir="rtl"]) .hp-chain__node::before {
+  inset-inline-end: var(--vc-space-4);
+}
+
+:is(html[dir="rtl"] .vc-public, .vc-public [dir="rtl"]) .hp-chain__node:first-child::before {
+  inset-inline-end: 0;
+}
+
+:is(html[dir="rtl"] .vc-public, .vc-public [dir="rtl"]) .hp-hero__spec dt,
+:is(html[dir="rtl"] .vc-public, .vc-public [dir="rtl"]) .hp-hero__stage-note {
+  letter-spacing: 0;
+}
+
+.vc-public .hp-specimen__text bdi {
+  unicode-bidi: isolate;
+}
+
+/* ── Skip link: clipped, never off-canvas ─────────────────────────────────
+   The Phase 26 rule parks the link at `left: -9999px`, which is genuine
+   scrollable overflow: focusing it — the first thing a keyboard user does —
+   widened the document to 10,000px and put a horizontal scrollbar on every RTL
+   page. It is declared last here, at equal weight, so it wins the cascade. */
+.vc-public .vc-skip-link {
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border-radius: 0;
+}
+
+.vc-public .vc-skip-link:focus {
+  width: auto;
+  height: auto;
+  padding: 12px 20px;
+  overflow: visible;
+  clip-path: none;
+  border-radius: 0 0 var(--vc-radius-md) 0;
+}
+
+:is(html[dir="rtl"] .vc-public, .vc-public [dir="rtl"]) .vc-skip-link:focus {
+  inset-inline-start: 0;
+}
+
+/* ── Direction-neutral typesetting ────────────────────────────────────────
+   An RTL page is not a page where every string is Arabic. On the homepage the
+   headline, most body copy and every product label are English, and an Arabic
+   homepage will carry Latin product names in the same blocks. With a fixed
+   paragraph direction the trailing period of an English sentence reorders to
+   the visual start (`.Translation technology`), and a Latin file name inside an
+   Arabic sentence splits its own punctuation.
+
+   `unicode-bidi: plaintext` is the specification's answer for content whose
+   direction is not known when the stylesheet is written: each block derives its
+   base direction from its own first strong character. Layout direction, grid
+   order and alignment still come from the document, so the page mirrors; only
+   the *order of the characters inside each run* follows the language actually
+   written there. */
+.vc-public :is(.hp-hero__title, .hp-hero__lede, .hp-hero__kicker, .hp-hero__spec dd, .hp-hero__spec dt,
+  .hp-h2, .hp-lede, .hp-note, .hp-eyebrow, .hp-offer__body h3, .hp-offer__body p, .hp-offer__meta,
+  .hp-steps__detail, .hp-steps__name, .hp-state, .hp-qual__caveat, .hp-svc__availability,
+  .hp-lang__notes li, .hp-svc__label, .hp-role strong, .hp-role p, .hp-journey strong,
+  .hp-journey__detail, .hp-ent__copy h3, .hp-ent__copy p, .hp-chain__node strong, .hp-chain__node p,
+  .hp-found__body p, .hp-close__lede, .hp-specimen__note, .hp-hw__source, .hp-hw__target,
+  .hp-hero__stage-note, .hp-specimen__bar span, .hp-specimen__lang, .hp-hw__bar, .hp-hw__foot,
+  .vc-synthetic-note, .vc-record__label, .vc-record__state, .vc-finding__detail, .vc-stages__name,
+  .vc-doc__seg p, .vc-preview__stat-label, .vc-preview__label, .vc-preview__badge, .vc-side-panel__title) {
+  unicode-bidi: plaintext;
+}
+
+/* The same rule for the pieces that carry a number or a file name next to a
+   sentence: without isolation the digits jump to the far side of the line. */
+.vc-public :is(.hp-ind__name, .hp-ind__short, .hp-hero__stage-note, .hp-cap__label, .hp-cap__detail,
+  .hp-ink-link, .hp-link, .hp-offer__link, .hp-hero__route) {
+  unicode-bidi: isolate;
+}
+
+/* A card, row or cell that carries an index in front of a name keeps the index
+   on the same side as the text it numbers, in either direction. */
+:is(html[dir="rtl"] .vc-public, .vc-public [dir="rtl"]) .hp-steps li,
+:is(html[dir="rtl"] .vc-public, .vc-public [dir="rtl"]) .hp-ind__link,
+:is(html[dir="rtl"] .vc-public, .vc-public [dir="rtl"]) .hp-journey li {
+  direction: rtl;
+}
