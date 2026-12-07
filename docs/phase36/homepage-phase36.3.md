@@ -1,7 +1,7 @@
 # Phase 36.3 — Homepage Redesign
 
 **Branch:** `arena/cb5b4ffa-vertias-cat-new` · **Base:** `8269926` (main, includes Phase 36.2)
-**Commit:** `028634c` at time of writing (homepage code landed in `799f46a`; later commits only add this report)
+**Commit:** `2bdbf94213db859557495e9570b39cc4e52ae721` — homepage code landed in `799f46a`; later commits only add this report and its screenshots
 **Status:** complete — homepage rebuilt and reviewed. No other route was redesigned, and nothing was merged or
 deployed to production.
 
