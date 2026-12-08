@@ -14,9 +14,15 @@ return the 909-byte SPA shell and would have made the no-JS checks meaningless).
 
 - **Verified by measurement or by looking at a capture:** every number in §5, §6 and §7,
   and every screenshot in `docs/phase36/screens/36.3.3/`.
-- **NOT verified:** the hosted Cloudflare preview. Both preview hostnames return
-  **HTTP 000** from this sandbox (no outbound route to them), so the deployed rendering of
-  this branch is **not visually confirmed**. The local production build is what is verified.
+- **NOT verified:** the hosted Cloudflare preview. The deploy **succeeded** —
+  Cloudflare Pages check on `9535b44` is `completed / success` — but both preview hostnames
+  return **HTTP 000** from this sandbox (no outbound route to them), so the **deployed
+  rendering of this branch is not visually confirmed**. The local production build is what
+  every number and capture here reflects.
+
+  Preview: `https://3b65b48a.tmu-cat-staging-frontend.pages.dev`
+  Branch preview: `https://arena-4edcb439-vertias-cat-n.tmu-cat-staging-frontend.pages.dev`
+  Homepage path on both: `/home`
 - Recordings: no animated capture (GIF/video) was produced. The mask entrance was instead
   verified by **sampling computed transforms over time** (§4.1), which is a stronger
   artefact than a GIF but is not the same as watching it. Motion is proven by sampled
@@ -333,6 +339,19 @@ and SSO behaviour are untouched; the homepage is still `/home`.
 
 ---
 
-## 10. Next step
+## 10. Delivery
+
+| | |
+|---|---|
+| Branch | `arena/4edcb439-vertias-cat-new` |
+| Starting commit | `7098fbfcbdb1350b6ba529162080dd1368ed7a18` |
+| Previous HEAD | `bf2e967` |
+| **Final commit** | **`9535b44`** (implementation + audit + report + evidence) |
+| Pushed | yes, to the branch only |
+| Cloudflare Pages | `completed / success` for `9535b44` |
+| Merged | **no** |
+| Production deployment | **none** |
+
+## 11. Next step
 
 Stop here for owner review. **Not merged. No production deployment. Phase 36.4 not started.**
