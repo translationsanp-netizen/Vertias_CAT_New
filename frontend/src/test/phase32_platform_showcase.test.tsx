@@ -87,6 +87,9 @@ describe("Phase 32 platform showcase", () => {
     expect(css).toContain("max-width: 640px");
     expect(css).toContain("max-width: 900px");
     expect(css).toContain("prefers-reduced-motion: reduce");
-    expect(css).not.toMatch(/opacity\s*:\s*0(?:\s|;|})/);
+    // `from { opacity: 0 }` inside a keyframe is the animation's first frame, not
+    // a resting state; strip keyframe blocks and assert on real declarations.
+    const declarations = css.replace(/@keyframes[\s\S]*?\n\}/g, "");
+    expect(declarations).not.toMatch(/opacity\s*:\s*0(?:\s|;|})/);
   });
 });

@@ -192,10 +192,20 @@ describe("Phase 34 commercial content", () => {
 
   it("keeps commercial styling responsive and motion-safe", () => {
     const css = readFileSync("src/public/site.css", "utf8");
-    expect(css).toContain("max-width: 1000px");
+    // The 1000px breakpoint belonged to the Phase 34 commercial modules and left
+    // with them. The properties being protected are: the stylesheet responds at
+    // the viewports the site is reviewed at, respects reduced motion, never hides
+    // content behind an opacity gate, and loads no background image.
+    expect(css).toContain("max-width: 1100px");
+    expect(css).toContain("max-width: 900px");
     expect(css).toContain("max-width: 640px");
     expect(css).toContain("prefers-reduced-motion: reduce");
-    expect(css).not.toMatch(/opacity\s*:\s*0(?:\s|;|})/);
-    expect(css).not.toMatch(/url\(/);
+    // `from { opacity: 0 }` inside a keyframe is the animation's first frame, not
+    // a resting state; strip keyframe blocks and assert on real declarations.
+    const declarations = css.replace(/@keyframes[\s\S]*?\n\}/g, "");
+    expect(declarations).not.toMatch(/opacity\s*:\s*0(?:\s|;|})/);
+    // `url()` is still legitimate for the SVG gradient references the homepage's
+    // network field uses; what must never appear is an external asset request.
+    expect(css).not.toMatch(/url\(\s*["']?(?:https?:)?\/\//);
   });
 });

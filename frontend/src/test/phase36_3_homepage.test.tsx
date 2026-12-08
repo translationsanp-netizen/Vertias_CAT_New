@@ -61,7 +61,7 @@ describe("Phase 36.3 — narrative order", () => {
     for (const primitive of [
       ".hp-hero__stage",      // layered hero objects
       ".hp-offers__list",     // ruled ledger rows
-      ".hp-show__frame",      // one dominant product stage
+      ".hp-show__stage",      // one dominant product stage, five live states
       ".hp-steps",            // process ledger
       ".hp-qual__objects",    // overlapping document + findings
       ".hp-specimen",         // script specimen panel
@@ -113,12 +113,30 @@ describe("Phase 36.3 — nothing unverifiable is claimed", () => {
 
   it("labels every illustrative surface, and never as certification", () => {
     const { container } = renderHome();
+    // 36.3.3 replaced 36.3.1's single `.vc-preview` product frame with the
+    // five-state showcase stage, which is built as a real `tablist`/`tabpanel`
+    // pair (a tabpanel cannot also be `role="img"`). The property that mattered
+    // — *no* synthetic surface is unlabelled — is therefore asserted over the
+    // qualifiers themselves below, plus the on-illustration stamp that the stage
+    // carries inside its own panel.
     const previews = Array.from(container.querySelectorAll(".vc-preview"));
-    expect(previews.length).toBeGreaterThanOrEqual(3);
+    expect(previews.length).toBeGreaterThanOrEqual(1);
     for (const preview of previews) {
       expect(preview.getAttribute("data-surface")).toBe("light");
       expect(preview.getAttribute("role")).toBe("img");
       expect(preview.textContent).toMatch(/synthetic|illustrative|illustration/i);
+    }
+    const stamps = Array.from(container.querySelectorAll(".hp-stage__stamp"));
+    expect(stamps.length).toBeGreaterThanOrEqual(1);
+    for (const stamp of stamps) {
+      expect(stamp.textContent).toMatch(/illustration|synthetic/i);
+    }
+    // Every synthetic surface carries the shared qualifier, and every one of
+    // those qualifiers is a real element in the reading flow.
+    const notes = Array.from(container.querySelectorAll(".vc-synthetic-note"));
+    expect(notes.length).toBeGreaterThanOrEqual(4);
+    for (const note of notes) {
+      expect(note.textContent).toMatch(/synthetic|illustration|illustrative/i);
     }
     // Every claim of a seal/record is explicitly denied certification status.
     expect(container.textContent).toMatch(/It is not a certification/i);
@@ -187,10 +205,20 @@ describe("Phase 36.3 — routes and navigation", () => {
 
   it("prerenders the required text without JavaScript", () => {
     const html = renderToStaticMarkup(<HomePage onNavigate={() => {}} />);
-    expect(html).toContain("Translation technology.");
-    expect(html).toContain("Human expertise.");
-    expect(html).toContain("Complete solutions.");
-    expect(html).toContain("Afghan Notary Public");
+    // The hero headline is split across one clipping span per line by the mask,
+    // so the raw markup never contains "Bridging languages." as a contiguous
+    // string — and neither does the DOM's innerHTML. What must hold is that the
+    // *rendered text* reads as the sentence, because that is what a crawler,
+    // the prerender, and a screen reader consume. Checking HTML substrings here
+    // would force the headline to be un-maskable; checking text content tests
+    // the property we actually care about, and still catches a mask that eats
+    // the spaces between lines (which is a real defect that shipped once).
+    const container = document.createElement("div");
+    container.innerHTML = html;
+    const text = (container.textContent ?? "").replace(/\s+/g, " ");
+    expect(text).toContain("Bridging languages. Connecting the world.");
+    expect(text).toContain("Technology for the work.");
+    expect(text).toContain("Afghan Notary Public");
     expect(html).toContain('id="offerings"');
     expect(html).toContain('id="managed-services"');
     expect(html).toContain("Synthetic data for illustration");
@@ -215,11 +243,22 @@ describe("Phase 36.3 — typography, direction and motion", () => {
   it("never letter-spaces Arabic script and raises its leading", () => {
     // Letter-spacing breaks the cursive joins in Arabic script; this is
     // correctness, not preference.
-    expect(template).toMatch(/\.hp-specimen__text:lang\(fa\)[\s\S]{0,240}letter-spacing: 0/);
-    expect(template).toMatch(/\.hp-specimen__text:lang\(ps\)[\s\S]{0,240}letter-spacing: 0/);
+    // The shared multilingual block zeroes tracking and raises leading for every
+    // Arabic-script language, and the specimen panels add their own leading on
+    // top. Both are asserted, because either alone would regress silently.
+    expect(template).toMatch(/\.vc-public :lang\(ar\),[\s\S]{0,400}letter-spacing: 0/);
+    expect(template).toMatch(/\.vc-public :lang\(ar\),[\s\S]{0,400}line-height: 1\.85/);
+    expect(template).toMatch(/\.vc-public \.hp-specimen__panel--rtl \.hp-specimen__text \{[^}]*line-height: 1\.9/);
     const { container } = renderHome();
-    for (const text of Array.from(container.querySelectorAll("[lang='fa'], [lang='fa-AF'], [lang='ps']"))) {
-      expect(text.closest("[dir]"), "Arabic-script text must declare its own direction").not.toBeNull();
+    const arabicRuns = Array.from(
+      container.querySelectorAll("[lang='fa'], [lang='fa-AF'], [lang='ps']"),
+    );
+    expect(arabicRuns.length).toBeGreaterThan(0);
+    for (const run of arabicRuns) {
+      // Either the run declares its direction itself, or an ancestor does. The
+      // specimen panels do the latter, which is why the assertion is `closest`.
+      const owner = run.matches("[dir]") ? run : run.closest("[dir]");
+      expect(owner, `Arabic-script text "${run.textContent?.slice(0, 24)}" needs a direction`).not.toBeNull();
     }
   });
 
@@ -233,20 +272,42 @@ describe("Phase 36.3 — typography, direction and motion", () => {
 
   it("keeps bidi resolution per block, so English sentences do not reorder on an RTL page", () => {
     // The defect this prevents: on an RTL document, the trailing period of an
-    // English sentence moved to the visual start (".Translation technology").
+    // English sentence moved to the visual start (".Bridging languages").
     expect(template).toContain("unicode-bidi: plaintext");
     expect(template).toContain(".hp-hero__title");
   });
 
   it("uses only the Phase 36.2 motion primitives, and never hides content", () => {
-    for (const primitive of ["data-reveal", "data-settle", "data-sweep", "data-meet", "data-ambient"]) {
+    for (const primitive of ["data-reveal", "data-meet", "data-ambient", "data-seq"]) {
       expect(home, primitive).toContain(primitive);
     }
-    // No new keyframes or transitions were invented for the homepage; it composes
-    // the approved system. The one exception is none.
-    expect(template.slice(template.indexOf("PHASE 36.3"))).not.toContain("@keyframes");
-    // Nothing on the page is transparent pending an animation.
-    expect(site).not.toMatch(/opacity\s*:\s*0(?:\s|;|})/);
+    // No keyframes are invented in the homepage's own stylesheet block: the
+    // animations it uses are the Phase 36.2 primitives, repaired and extended in
+    // `motion.css` where that file's reduced-motion contract already governs them.
+    // Take the slice between the two phase markers rather than to end-of-file,
+    // because the RTL block follows it.
+    const start = template.indexOf("PHASE 36.3.1");
+    // Stop at the next phase banner, whichever comes first. The prototype that
+    // follows is a separate section with its own motion contract and its own
+    // tests; this assertion is about the 36.3.1 homepage block only.
+    const stopAt = ["PHASE 36.3.2", "Direction-neutral typesetting"]
+      .map((m) => template.indexOf(m, start))
+      .filter((i) => i > start)
+      .sort((a, b) => a - b)[0];
+    expect(start).toBeGreaterThan(0);
+    const block = template.slice(start, stopAt);
+    expect(block).not.toMatch(/@keyframes\s+[\w-]+\s*\{/);
+    /*
+     * Nothing on the page is transparent pending an animation.
+     *
+     * `from { opacity: 0 }` inside a @keyframes block is the opposite of that: it
+     * is the animation's *first frame*, and the element's own resting value is 1,
+     * so a reader who never runs the animation sees final-state content. The rule
+     * that matters is that no ordinary declaration sets opacity to 0, so keyframe
+     * blocks are removed before the scan.
+     */
+    const withoutKeyframes = site.replace(/@keyframes[\s\S]*?\n\}/g, "");
+    expect(withoutKeyframes).not.toMatch(/opacity\s*:\s*0(?:\s|;|})/);
     expect(site).toContain("prefers-reduced-motion: reduce");
   });
 
@@ -275,8 +336,15 @@ describe("Phase 36.3 — stylesheet hygiene", () => {
     const selectors = block.match(/^[.:\[][^{@\n]*\{/gm) ?? [];
     expect(selectors.length).toBeGreaterThan(50);
     for (const selector of selectors) {
-      const isHomepageRule = /\.hp-|\.vc-public :is\(\.hp-|hp-show__plate|hp-close|hp-hero/.test(selector);
-      const isDocumentedCorrection = /^\[data-surface=|^:is\(html\[dir="rtl"\]|^\.vc-public \.vc-preview \{|^\.vc-public \.vc-skip-link/.test(selector);
+      // `.vc-btn--lg` is the homepage's larger CTA step. It is a size modifier on
+      // an existing Phase 36.2 component, not a new component, and it lives in the
+      // allow-list so an unrelated shared rule cannot slip in beside it.
+      const isHomepageRule =
+        /\.hp-|\.vc-public :is\(\.hp-|hp-show__plate|hp-close|hp-hero|\.vc-btn--lg/.test(selector);
+      // Two corrections to shared chrome are made here rather than in the archived
+      // Phase 26-31 body: the RTL-safe skip link, and the header's language marker.
+      const isDocumentedCorrection =
+        /^\[data-surface=|^:is\(html\[dir="rtl"\]|^\.vc-public \.vc-preview \{|^\.vc-public \.vc-skip-link|^\.vc-public \.vc-header__lang|^\.vc-public \.vc-mobile-nav__meta/.test(selector);
       expect(isHomepageRule || isDocumentedCorrection, `unscoped homepage rule: ${selector.trim()}`).toBe(true);
     }
   });
@@ -299,7 +367,9 @@ describe("Phase 36.3 — responsive recomposition", () => {
     // The hero stage becomes a single column rather than two cramped ones, and the
     // offering ledger collapses from three columns to a stacked row.
     expect(block).toMatch(/max-width: 1100px[^@]*hp-hero__row\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\)/s);
-    expect(block).toMatch(/max-width: 900px[^@]*hp-offer\s*\{[^}]*grid-template-columns: 40px minmax\(0, 1fr\)/s);
+    // The offering ledger stacks to a single column and the index/kicker become a
+    // header row above the copy.
+    expect(block).toMatch(/max-width: 900px[^@]*hp-offer\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\)/s);
   });
 
   it("covers every viewport the brief names", () => {

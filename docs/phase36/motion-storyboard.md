@@ -105,3 +105,111 @@ list. This contract is verified at 36.2 and re-verified at 36.7.
 3. Keyboard-only pass over the horizontal track and nav.
 4. Re-run axe at 360/390/768/1440.
 5. Confirm no `scroll` event listener exists in the shipped bundle (`grep -c addEventListener.*scroll`).
+
+---
+
+# Phase 36.3.1 — Storyboard update (homepage as built)
+
+The five layers above are the 36.2 contract and remain authoritative. This section
+records what the built homepage actually does, the three primitives added, and where the
+implementation had to be corrected.
+
+## Signature tier added
+
+| Beat | Spec | Implementation |
+|---|---|---|
+| Lattice draw | Stroke dash-offset on 29 edges, 380–1668 ms staggered, 46 ms apart | `.hp-net__link` + `vc-net-draw` |
+| Node ignition | 22 nodes fade/scale in at 900–1782 ms | `.hp-net__node` + `vc-net-node` |
+| Packets | 4 dots travel a fixed vector, 9 s loop, 2.5 s apart | `vc-net-packet`, `--hp-packet-x/y` |
+| Latent globe | 9 ellipses, some at 0.5 opacity, static | inline SVG, no animation |
+
+The field is `aria-hidden`, `pointer-events: none`, `z-index: -1`, and sits at a resting
+`calc(0.55 * --vc-ambient-level)`. It is decoration, and it is dimmed — not hidden — when
+ambient focus drops.
+
+## Hero choreography
+
+Six `data-seq` beats, CSS-only stagger:
+
+| Seq | Content | Settles |
+|---|---|---|
+| 1 | Lattice field | — (continuous) |
+| 2 | Kicker + headline | 2600 ms |
+| 3 | Lede + journey CTAs | 2600 ms |
+| 4 | Workspace panel | 2600 ms |
+| 5 | Contradiction chips | 2600 ms |
+| 6 | Figure caption | 2600 ms |
+
+`setupHeroSequence` adds `data-vc-settled` at 2600 ms and arms one beat per frame delay.
+After settling, **all six beats are at their final state**; the only things still moving
+are `vc-net-packet` (signature) and `vc-ambient-breathe` (ambient), both allowed by the
+budget. Verified: `{"beats":[all 6 armed+settled], "running":["vc-net-packet","vc-ambient-breathe"]}`.
+
+## The arming correction
+
+The 36.2 mechanism was: CSS animates only `[data-vc-armed]`; an IntersectionObserver with
+`rootMargin: 0px 0px -8%` arms elements. That is wrong for entrances — a negative bottom
+margin means the element is already *inside* the viewport by the time it fires, so the
+animation plays while it is being read.
+
+Corrected contract, now implemented:
+
+- **Lead observer** — `rootMargin: 0px 0px +25%` — arms the element before it arrives.
+- **Viewport observer** — `threshold 0.15`, `rootMargin: 0px 0px -8%` — reveals it.
+- **Two observers, not one.** Arming and revealing are different moments.
+- **Above-the-fold skip** — anything within 92 % viewport height at load is never armed.
+  It is already being read. The check now requires a non-zero rect height: with no layout
+  (test runner, or a browser before first layout) every rect is zero, and "zero is not
+  below the fold" would exclude the entire page from the reveal system.
+
+The `rootMargin` sign is the trap worth recording: it must be **positive** for a lead.
+
+## Reduced-motion contract, re-verified
+
+Measured, not assumed: `document.getAnimations()` returns **0 running** animations at
+1440 and 390 under `prefers-reduced-motion: reduce`, every `[data-reveal]`, `[data-seq]`
+and `[data-meet]` element is at `opacity 1`, and no content element is hidden.
+
+The decorative hero field sits at its design opacity (0.55) in that mode; it is
+`aria-hidden` decoration, not content, and the check was narrowed to content elements so
+that a dimmed backdrop is not confused with hidden text.
+
+## Animation inventory
+
+| Name | File | Duration | Easing | Iteration | Properties |
+|---|---|---|---|---|---|
+| `vc-rise` | motion.css §5d | 720 ms (`--vc-dur-reveal`) | `--vc-ease-enter` | 1 | `opacity`, `translate` |
+| `vc-sweep` | motion.css §5d | 900 ms | ease-in-out | 1 | `transform` |
+| `vc-meet-left` / `--right` | motion.css §5d | 720 ms (`--vc-dur-reveal`) | `--vc-ease-enter` | 1 | `translate`, `opacity` |
+| `vc-settle` | motion.css §5d | 700 ms | `--vc-ease-out` | 1 | `opacity`, `transform` |
+| `vc-seq-rise` | motion.css §5d | 900 ms | `--vc-ease-enter` | 1 | `opacity`, `transform` |
+| `vc-net-draw` | motion.css §5d | 1400 ms | ease-out | 1 | `stroke-dashoffset` |
+| `vc-net-node` | motion.css §5d | 700 ms | ease-out | 1 | `opacity`, `transform` (on an SVG node) |
+| `vc-net-packet` | motion.css §5d | 9000 ms | linear | ∞ | `transform`, `opacity` |
+| `vc-ambient-breathe` | motion.css | 18 s | ease-in-out | ∞ | `opacity` |
+| `vc-ambient-drift` | motion.css | 22 s | linear | ∞ | `background-position` |
+
+Two infinite animations on the page, both allowed by the 36.2 budget, both stopped under
+reduced motion. Everything else is one-shot.
+
+## Performance
+
+| Item | Budget | Actual |
+|---|---|---|
+| Motion JS | 0 KB library; one helper | `motion.ts`, no dependency |
+| Scroll listeners | 0 in page code | 0 in page code — IntersectionObserver only (see note) |
+| Animated properties | opacity / transform / background-position | as listed above, plus `stroke-dashoffset` and `filter` on one hero beat |
+| CLS | 0 | nothing animates layout-affecting properties |
+| Hero settle | ≤ 2.6 s | 2.6 s |
+
+The shipped `App` bundle contains exactly one `scroll` listener, and it is not this
+page's: `@tanstack/virtual-core`, used by `SegmentGrid` in the authenticated application,
+attaches it for row virtualisation. No `scroll` listener exists anywhere in
+`frontend/src/public`. Recorded rather than rounded to zero, because "grep returns 0" is
+not what the bundle says.
+
+`vc-seq-rise` animates `opacity` and `transform` only — there is no `filter` anywhere in
+the shipped motion, so the 36.2 "opacity / transform / background-position only" budget
+holds without exception. Hero beats stagger at 130 ms per beat via `--vc-seq`, and the
+`[data-vc-settled]` attribute added at 2600 ms removes the animation rule entirely, so a
+bead never re-plays on a later navigation.

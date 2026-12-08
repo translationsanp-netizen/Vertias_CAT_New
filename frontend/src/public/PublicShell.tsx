@@ -216,7 +216,14 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
           <PublicLink to="/platform" onNavigate={navigate} className="vc-btn vc-btn--primary vc-btn--sm vc-btn--mobile-keep">
             Explore platform
           </PublicLink>
-          <a href="/pricing" className="vc-header__services">Pricing <span aria-hidden="true">↗</span></a>
+          <a href="/pricing" className="vc-header__services">Pricing</a>
+          {/* The public site is served in English only. A language menu would be a
+              control with nothing behind it, so the header states the fact and
+              points to what actually exists: the languages we work in. */}
+          <a href="/home#language" className="vc-header__lang" aria-label="EN — English. See the languages VeritasCAT works in.">
+            <span className="vc-header__lang-globe" aria-hidden="true">◍</span>
+            <span className="vc-header__lang-code">EN</span>
+          </a>
           <button
             type="button"
             className="vc-mobile-toggle"
@@ -277,6 +284,13 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
             <PublicLink to={SIGN_IN_PATH} onNavigate={onNavigate} className="vc-btn vc-btn--secondary">
               {SIGN_IN_LABEL}
             </PublicLink>
+          </div>
+          {/* The header hides "Pricing" and the language marker below the
+              navigation breakpoint. Without these two lines the mobile menu would
+              be the only primary navigation that cannot reach /pricing at all. */}
+          <div className="vc-mobile-nav__meta">
+            <a href="/pricing">Pricing</a>
+            <a href="/home#language" aria-label="EN — English. See the languages VeritasCAT works in.">EN · English</a>
           </div>
         </div>
       </div>

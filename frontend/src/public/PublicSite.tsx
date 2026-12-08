@@ -3,6 +3,7 @@ import { isPublicNamespacePath, normalizePath } from "./content";
 import { headTagsFor } from "./seo";
 import { PublicFooter, PublicHeader } from "./PublicShell";
 import { HomePage } from "./pages/HomePage";
+import { PrototypePage } from "./pages/PrototypePage";
 import { PlatformShowcase } from "./pages/PlatformShowcase";
 import { CommercialOverview, PricingPage } from "./pages/CommercialPages";
 import { EnterpriseSolutions, IndustriesOverview, IndustryPage, InquiryPage, ProcessPage, ServicePage, ServicesOverview } from "./pages/ServicesPages";
@@ -24,7 +25,7 @@ import {
 import "./fonts.css";
 import "./site.css";
 import "./motion.css";
-import { setupMotion } from "./motion";
+import { setupAmbientFocus, setupHeroSequence, setupMotion } from "./motion";
 
 /**
  * The public site's router.
@@ -58,7 +59,29 @@ export const PublicSite: React.FC<{ pathname: string }> = ({ pathname: initialPa
    * have never been observed. The teardown disconnects the old observer so a detached subtree is not kept
    * alive by a callback that can no longer fire.
    */
-  useEffect(() => setupMotion(document), [pathname]);
+  useEffect(() => {
+    /*
+     * Three observers, attached once per route.
+     *
+     * `setupMotion`                     arms and reveals scroll-entrance targets.
+     * `setupHeroSequence`               stages the homepage hero's six beats.
+     * `setupAmbientFocus`               raises atmosphere on the section in view.
+     *
+     * They are separate functions rather than one because they have different
+     * lifetimes in principle: the sequence must run even though the hero is
+     * above the fold, while the reveal system must never touch anything that is
+     * already being read. Keeping them apart makes that difference explicit
+     * instead of hiding it behind a flag.
+     */
+    const teardownMotion = setupMotion(document);
+    const teardownHero = setupHeroSequence(document);
+    const teardownAmbient = setupAmbientFocus(document);
+    return () => {
+      teardownMotion();
+      teardownHero();
+      teardownAmbient();
+    };
+  }, [pathname]);
 
   const navigate = useCallback((to: string) => {
     const target = to.startsWith("/") ? to : `/${to}`;
@@ -127,6 +150,8 @@ export const PublicSite: React.FC<{ pathname: string }> = ({ pathname: initialPa
 
 function renderPage(pathname: string, onNavigate: (to: string) => void): React.ReactNode {
   if (pathname === "/home") return <HomePage onNavigate={onNavigate} />;
+  // Phase 36.3.2 review artefact. Unlinked from site chrome by design.
+  if (pathname === "/home/prototype") return <PrototypePage />;
   if (pathname === "/commercial") return <CommercialOverview onNavigate={onNavigate} />;
   if (pathname === "/pricing") return <PricingPage onNavigate={onNavigate} />;
   if (pathname === "/services") return <ServicesOverview onNavigate={onNavigate} />;

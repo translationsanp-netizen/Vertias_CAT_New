@@ -1,160 +1,1139 @@
 import React from "react";
-import { ArrowRight, ArrowUpRight, CircleDot } from "lucide-react";
-import { CatEditorPreview, IntegrationPreview, PreviewFrame, WorkflowPreview } from "../ProductPreview";
-import { DeliveryRecord, EvidenceDocument, QaFinding, ReviewStages, SYNTHETIC_NOTE } from "../Evidence";
-import { PublicLink, Section } from "../PublicShell";
-import { INDUSTRIES } from "../phase33content";
+import { ArrowRight, ArrowUpRight, ChevronDown } from "lucide-react";
+import { QaFinding, SYNTHETIC_NOTE } from "../Evidence";
+import { PublicLink } from "../PublicShell";
+import { INDUSTRIES, SERVICES } from "../phase33content";
+import { PLATFORM_CAPABILITIES } from "../content";
+import { NetworkField } from "../home/NetworkField";
+import { WorkbenchPanel } from "../home/WorkbenchPanel";
+import { MaskedLines, ShowcaseStage } from "../home/PrototypeHero";
+import { setupScrollProgress } from "../progress";
 
 type Props = { onNavigate: (to: string) => void };
 
 /**
  * The public homepage.
  *
- * Phase 36.3 rebuilt this page around one argument rather than eight interchangeable bands: a translation is a
- * controlled process, and a controlled process leaves a record. Everything below is either evidence of that record
- * (the workspace, the workflow ledger, the quality findings, the delivery record) or the institution that stands
- * behind it (TMU, ANP, the professional network).
+ * ── What this page is arguing ───────────────────────────────────────────────
  *
- * Three rules are structural, not cosmetic:
+ * Phase 36.3 built a page that reasoned well and looked like a specification
+ * document: navy bands of ruled text, one product panel, no atmosphere. The
+ * owner's verdict was that it was not visually competitive with an international
+ * language-technology company, and that is a fair reading of the screenshots.
  *
- *  1. **Nothing here claims a capability the merged code does not have.** Every product sentence maps to a
- *     `PLATFORM_CAPABILITIES` entry in `content.ts`; every interface is a labelled illustration with synthetic
- *     data; no customer, benchmark, certification, statistic or performance improvement appears.
- *  2. **The composition varies by beat.** An editorial hero with a layered record; an offering ledger (rows, not
- *     three equal cards); a dark product stage; a process ledger; a paper-ground evidence spread; a script
- *     specimen; an editorial services spread; an industry index with an enterprise aside; an institutional chain;
- *     a full-bleed closing band. No section repeats the previous section's shape.
- *  3. **Motion is inherited, never invented here.** `data-reveal`, `data-settle`, `data-sweep`, `data-meet` and
- *     `data-ambient` are the Phase 36.2 primitives. Content is visible without them; see `motion.ts`.
+ * 36.3.1 keeps the argument — a translation is a controlled process, and a
+ * controlled process leaves a record — and rebuilds the *experience* of it:
  *
- * Routes: every link resolves to an existing public page or an anchor on this one. Service intake is still not
- * live, and the page says so exactly once, in the services section.
+ *   * a cinematic hero with an original network motif, an assembled workspace
+ *     and a staggered entrance;
+ *   * fifteen beats whose compositions genuinely differ (a chain, a console,
+ *     a document spread, a spec sheet, a specimen, an accordion index);
+ *   * motion at three deliberate levels, repaired so that scroll entrances
+ *     actually fire on approach rather than at page load;
+ *   * the full institutional story, stated accurately.
+ *
+ * ── The rules this file obeys, without exception ────────────────────────────
+ *
+ *  1. **Nothing claims a capability the merged code does not have.** Every
+ *     product sentence traces to a `PLATFORM_CAPABILITIES` entry. Interfaces are
+ *     labelled illustrations. No customer, logo, testimonial, case study, award,
+ *     certification, endorsement, percentage improvement, SLA, price, plan limit
+ *     or availability guarantee appears anywhere.
+ *  2. **The owner-supplied network figure is not on this page.** The institution
+ *     section says, in the page, that it is not a count of platform users and
+ *     that no figure for it is published here.
+ *  3. **Certified work is scoped, not promised.** It is described as subject to
+ *     the requirements of the receiving authority and applicable jurisdiction —
+ *     the same language the service pages use.
+ *  4. **Illustrations are visibly illustrations.** Every synthetic surface
+ *     carries a badge and a note; no shape reads as a seal, a certificate or an
+ *     accreditation mark.
+ *  5. **Nothing is hidden pending an animation.** Motion only ever animates
+ *     elements *into* place from a transform, and only when the runtime has
+ *     armed them. With JavaScript off, or reduced motion on, the page is
+ *     complete and static.
  */
 
 const Arrow: React.FC<{ size?: number }> = ({ size = 17 }) => (
   <ArrowRight size={size} aria-hidden="true" className="vc-icon-directional" />
 );
 
-/** A section heading with the editorial clause in Newsreader italic. */
-const Heading: React.FC<{ children: React.ReactNode; className?: string }> = ({ children, className }) => (
-  <h2 className={className ? `hp-h2 ${className}` : "hp-h2"}>{children}</h2>
+/** Section heading, with the editorial clause in Newsreader italic. */
+const Heading: React.FC<{ children: React.ReactNode; className?: string; id?: string }> = ({
+  children,
+  className,
+  id,
+}) => (
+  <h2 id={id} className={className ? `hp-h2 ${className}` : "hp-h2"}>
+    {children}
+  </h2>
 );
 
 const Eyebrow: React.FC<{ children: React.ReactNode }> = ({ children }) => (
   <div className="hp-eyebrow">{children}</div>
 );
 
-/** The three offerings. Rows in a ledger, deliberately not three equal cards. */
-const OFFERINGS = [
-  {
-    index: "01",
-    title: <>VeritasCAT <em>Platform</em></>,
-    body: "Subscription-based CAT and translation management software for translators, language service providers and organisations.",
-    meta: "Editor · Memory · Quality · Delivery",
-    to: "/platform",
-    cta: "Explore the platform",
-    ink: false,
-  },
-  {
-    index: "02",
-    title: <>Professional <em>Services</em></>,
-    body: "Human translation and language projects coordinated by TMU through its professional network.",
-    meta: "Scope · Review · Delivery",
-    to: "/services",
-    cta: "Explore professional services",
-    ink: false,
-  },
-  {
-    index: "03",
-    title: <>Integrated <em>Solutions</em></>,
-    body: "Platform capabilities and managed professional services considered together, around the organisation's own requirements. Scope and commercial structure remain subject to agreement.",
-    meta: "Technology + expertise",
-    to: "/enterprise-solutions",
-    cta: "Explore integrated solutions",
-    ink: true,
-  },
+/* ── Hero ─────────────────────────────────────────────────────────────────── */
+
+/** The hero's four ruled facts. Its footer, not a third paragraph. */
+const HERO_FACTS = [
+  { term: "CAT and translation management", detail: "One pipeline, ingestion to delivery." },
+  { term: "Review, quality and evidence", detail: "A record behind every delivered file." },
+  { term: "SSO, SCIM and MFA", detail: "Organisation identity, role-scoped." },
+  { term: "API and signed webhooks", detail: "Scoped credentials, idempotent writes." },
 ];
 
 /**
- * The hero's compact workspace.
+ * The hero's entrance order.
  *
- * The full `CatEditorPreview` is ~700px tall, which would push the hero past the
- * first screen and leave the copy column half empty. This is the same interface
- * reduced to what the hero has to prove — one segment pair, its status, its
- * revision and its memory match — drawn in the exported `PreviewFrame` so it
- * keeps the illustration badge and the synthetic-data note. It is a reduction of
- * a real screen, not a mock of a different product.
+ * Six beats, each `data-seq`-numbered so the runtime can stage them in one
+ * compositor pass. The order is the reading order of the composition: atmosphere,
+ * then the words, then the machine, then the details, then the exits. Nothing
+ * appears after ~1.6s, because a hero that is still assembling while the reader
+ * is reading has already failed.
  */
-const HeroWorkspace: React.FC = () => (
-  <PreviewFrame label="manual_pump_v4.docx · fr-FR" note="Illustrative interface with synthetic data.">
-    <div className="hp-hw">
-      <div className="hp-hw__bar">
-        <span>SEGMENT 042 / 1,204</span>
-        <span>REV 3</span>
-      </div>
-      <div className="hp-hw__seg">
-        <div className="hp-hw__meta">
-          <span className="hp-hw__index">042</span>
-          <span className="hp-chip hp-chip--attention">Needs review</span>
-          <span className="hp-chip">84% match</span>
+export const HeroSequence: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => {
+  /*
+   * Scroll-linked depth for the hero. `setupScrollProgress` publishes `--vc-p`
+   * (0 → 1) as the section crosses the viewport; CSS maps it onto small
+   * transforms for the wash, the panel and the copy. It is a read of the reader's
+   * scroll position, never a write: nothing is pinned and nothing snaps. The
+   * value defaults to 1, so with reduced motion or no JS the hero renders in its
+   * complete state.
+   *
+   * The listener lives in progress.ts, not here — `HomePage.tsx` still attaches
+   * no scroll listener of its own, which is what the contract asserts.
+   */
+  const heroRef = React.useRef<HTMLElement>(null);
+  React.useEffect(() => {
+    const root = heroRef.current;
+    if (!root) return;
+    return setupScrollProgress(root);
+  }, []);
+
+  return (
+  <section className="hp-hero" data-surface="dark" data-ambient data-progress ref={heroRef}>
+    {/* Atmosphere. Two layers: a static gradient wash that is always present,
+        and the network field, which is the only thing that moves. */}
+    <div className="hp-hero__wash" aria-hidden="true" />
+    <div className="hp-hero__field" aria-hidden="true" data-seq="1">
+      <NetworkField />
+    </div>
+    <div className="hp-hero__glow vc-ambient-glow" aria-hidden="true" />
+
+    <div className="vc-container hp-hero__inner">
+      <div className="hp-hero__top" data-seq="2">
+        <div className="hp-hero__kicker">
+          <span className="hp-hero__rule" aria-hidden="true" />
+          Translation Management Unit · Afghan Notary Public
         </div>
-        <p className="hp-hw__source">Replace the filter housing if the seal is compressed or discoloured.</p>
-        <p className="hp-hw__target">Remplacez le boîtier du filtre si le joint est comprimé ou décoloré.</p>
-        <div className="hp-hw__terms">
-          <span>seal → joint</span>
-          <span>housing → boîtier</span>
-        </div>
+        <h1 className="hp-hero__title">
+          {/* Masked lines, reused from the 36.3.2 prototype where this technique
+              was measured and verified. Each line is inside its own clipping box,
+              so the type rises into place instead of fading. The `em` selector is
+              preserved on the emphasis line because the typography contract
+              asserts the editorial italic there. */}
+          <MaskedLines
+            lines={[
+              <>Bridging</>,
+              <>languages.</>,
+              <em key="em" className="hp-hero__line--em">Connecting the world.</em>,
+            ]}
+          />
+        </h1>
       </div>
-      <div className="hp-hw__foot">
-        <span>TM leverage</span>
-        <strong>38%</strong>
-        <span className="hp-hw__sep" aria-hidden="true" />
-        <span>Confirmed</span>
-        <strong>61%</strong>
-        <span className="hp-hw__sep" aria-hidden="true" />
-        <span>QA flags</span>
-        <strong>3</strong>
+
+      <div className="hp-hero__row">
+        <div className="hp-hero__copy" data-seq="3">
+          <p className="hp-hero__lede">
+            A CAT and translation-management platform for controlled production — paired with the
+            professional language services behind it. One institution, three ways to work.
+          </p>
+          <div className="vc-btn-row hp-hero__actions">
+            <PublicLink to="/platform" onNavigate={onNavigate} className="vc-btn vc-btn--accent vc-btn--lg">
+              Explore the VeritasCAT platform <Arrow />
+            </PublicLink>
+            <PublicLink to="/services" onNavigate={onNavigate} className="vc-btn vc-btn--on-dark vc-btn--lg">
+              Explore professional services <Arrow />
+            </PublicLink>
+          </div>
+          <div className="hp-hero__routes">
+            <PublicLink to="/enterprise-solutions" onNavigate={onNavigate} className="hp-hero__route">
+              Integrated enterprise solutions
+              <ArrowUpRight size={15} aria-hidden="true" className="vc-icon-directional" />
+            </PublicLink>
+            <a className="p31-inline-link hp-hero__route" href="#offerings">
+              Compare the three offerings
+              <Arrow size={15} />
+            </a>
+          </div>
+        </div>
+
+        {/* The machine. This is the one element that must be whole in the first
+            viewport: the 36.3 hero cropped its workspace at the fold, so the
+            product appeared as a header row with nothing under it. */}
+        <div className="hp-hero__stage" data-seq="4">
+          <div className="hp-hero__panel">
+            <WorkbenchPanel />
+          </div>
+          <div className="hp-hero__overlay" data-seq="5">
+            <div className="hp-hero__chip">
+              <span className="hp-hero__chip-dot" aria-hidden="true" />
+              <div>
+                <strong>Quality pass recorded</strong>
+                <span>MQM-style framework · adjudicated</span>
+              </div>
+            </div>
+            <div className="hp-hero__chip hp-hero__chip--alt">
+              <span className="hp-hero__chip-mark" aria-hidden="true">§</span>
+              <div>
+                <strong>Delivery evidence</strong>
+                <span>Package, handover, service window</span>
+              </div>
+            </div>
+          </div>
+          <p className="hp-hero__stage-note">
+            Layered illustration — the workspace, and the record it produces.
+          </p>
+        </div>
       </div>
     </div>
-  </PreviewFrame>
+
+    <div className="vc-container" data-seq="6">
+      <dl className="hp-hero__spec">
+        {HERO_FACTS.map((item) => (
+          <div key={item.term}>
+            <dt>{item.term}</dt>
+            <dd>{item.detail}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  </section>
+  );
+};
+
+/* ── Institutional relationship ───────────────────────────────────────────── */
+
+const INSTITUTION = [
+  {
+    index: "01",
+    name: "Afghan Notary Public",
+    role: "Institutional foundation",
+    detail:
+      "The notarial institution the language work is accountable to. Official and certified material is handled within that institutional context.",
+  },
+  {
+    index: "02",
+    name: "TMU",
+    role: "Language services",
+    detail:
+      "The Translation Management Unit: the operating unit that scopes a project, staffs it through the professional network and delivers it.",
+  },
+  {
+    index: "03",
+    name: "VeritasCAT",
+    role: "Technology platform",
+    detail:
+      "The CAT and translation-management software the work runs on: editing, memory, terminology, review, quality and delivery.",
+  },
+];
+
+/*
+ * The institutional chain, drawn.
+ *
+ * ANP → TMU → VeritasCAT is a real structural relationship, not decoration, so
+ * the motion has to teach it: the connector between two nodes draws itself and
+ * then the next node arrives, top-down, as the reader scrolls the section. It is
+ * driven by the same `--vc-p` value as everything else, so it inherits reduced
+ * motion and off-screen pausing for free, and it cannot run away from the
+ * reader's own pace.
+ *
+ * The diagram is fully legible with the motion off: the nodes, their roles and
+ * the connectors are all present in the markup, and the CSS only animates a
+ * scale on the connector rule. Nothing is revealed that is not also stated.
+ */
+const InstitutionalStrip: React.FC = () => {
+  const chainRef = React.useRef<HTMLElement>(null);
+  React.useEffect(() => {
+    const root = chainRef.current;
+    if (!root) return;
+    return setupScrollProgress(root);
+  }, []);
+
+  return (
+  <section className="hp-rel" data-ambient data-progress ref={chainRef} aria-labelledby="hp-rel-title">
+    <div className="vc-container">
+      <div className="hp-rel__head" data-reveal>
+        <Eyebrow>The institution behind the platform</Eyebrow>
+        <Heading id="hp-rel-title">
+          One foundation. <em>Three responsibilities.</em>
+        </Heading>
+      </div>
+
+      <ol className="hp-rel__chain" data-reveal-group>
+        {INSTITUTION.map((node, i) => (
+          <li key={node.name} className="hp-rel__node" data-reveal>
+            <span className="hp-rel__index" aria-hidden="true">{node.index}</span>
+            <div className="hp-rel__body">
+              <span className="hp-rel__role">{node.role}</span>
+              <h3 className="hp-rel__name">{node.name}</h3>
+              <p className="hp-rel__detail">{node.detail}</p>
+            </div>
+            {i < INSTITUTION.length - 1 && (
+              <span className="hp-rel__link" aria-hidden="true">
+                <i />
+              </span>
+            )}
+          </li>
+        ))}
+      </ol>
+
+      <p className="hp-rel__note" data-reveal>
+        These are the institution&rsquo;s own three parts, described as they are structured. This is not a
+        third-party endorsement, and no certification, accreditation or customer relationship is implied.
+      </p>
+    </div>
+  </section>
+  );
+};
+
+/* ── Three offerings ──────────────────────────────────────────────────────── */
+
+const OFFERINGS = [
+  {
+    index: "01",
+    kicker: "Subscription software",
+    title: <>VeritasCAT <em>Platform</em></>,
+    body:
+      "CAT and translation management for translators, language-service providers, agencies and institutional teams. Editing, memory, terminology, review, quality and delivery in one system.",
+    meta: ["Editor", "Memory", "Quality", "Delivery"],
+    to: "/platform",
+    cta: "Explore the platform",
+    variant: "console",
+  },
+  {
+    index: "02",
+    kicker: "Project-based services",
+    title: <>Professional <em>Translation Services</em></>,
+    body:
+      "Human translation and language projects managed by TMU: scoped against the material, staffed through the professional network, reviewed before delivery.",
+    meta: ["Scope", "Staff", "Review", "Deliver"],
+    to: "/services",
+    cta: "Explore professional services",
+    variant: "paper",
+  },
+  {
+    index: "03",
+    kicker: "Technology + expertise",
+    title: <>Integrated <em>Enterprise Solutions</em></>,
+    body:
+      "The platform and managed service capacity considered together, around an organisation\u2019s own requirements. Scope and commercial structure remain subject to agreement.",
+    meta: ["Assessed together"],
+    to: "/enterprise-solutions",
+    cta: "Explore integrated solutions",
+    variant: "split",
+  },
+];
+
+const Offerings: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => {
+  // Same engine as the rest of the page: the section publishes `--vc-p`, and each
+  // route's object animates against it at its own tempo.
+  const offersRef = React.useRef<HTMLElement>(null);
+  React.useEffect(() => {
+    const root = offersRef.current;
+    if (!root) return;
+    return setupScrollProgress(root);
+  }, []);
+
+  return (
+  <section id="offerings" className="hp-offers hp-sect" aria-labelledby="hp-offers-title" data-progress ref={offersRef}>
+    <div className="vc-container">
+      <div className="hp-sec-head" data-reveal>
+        <Eyebrow>Three ways to work</Eyebrow>
+        <Heading id="hp-offers-title">
+          Different needs. <em>One institution.</em>
+        </Heading>
+        <p className="hp-lede">
+          Software, managed language services, or the two together. Each is a real route into the
+          institution, and each is scoped honestly: a subscription is not a project, and a project is
+          not a subscription.
+        </p>
+      </div>
+
+      <div className="hp-offers__list" data-reveal-group>
+        {OFFERINGS.map((offer) => (
+          <article key={offer.index} className={`hp-offer hp-offer--${offer.variant}`} data-reveal>
+            <div className="hp-offer__label">
+              <span className="hp-offer__index">{offer.index}</span>
+              <span className="hp-offer__kicker">{offer.kicker}</span>
+            </div>
+
+            <div className="hp-offer__body">
+              <h3 className="hp-offer__title">{offer.title}</h3>
+              <p className="hp-offer__copy">{offer.body}</p>
+              <ul className="hp-offer__meta">
+                {offer.meta.map((m) => (
+                  <li key={m}>{m}</li>
+                ))}
+              </ul>
+            </div>
+
+            {/* Each offering carries its own object. The console shows a
+                workspace; the paper route shows a project sheet; the integrated
+                route shows the two halves meeting. Three shapes, one section —
+                the point of the redesign. */}
+            <div className="hp-offer__object" aria-hidden="true">
+              {offer.variant === "console" && (
+                <div className="hp-obj-console">
+                  <div className="hp-obj-console__bar">
+                    <i /><i /><i />
+                  </div>
+                  <div className="hp-obj-console__grid">
+                    {[0, 1, 2, 3].map((r) => (
+                      <div key={r} className={`hp-obj-console__seg hp-obj-console__seg--${r % 3}`} />
+                    ))}
+                  </div>
+                  <div className="hp-obj-console__foot">
+                    <span /><span /><span />
+                  </div>
+                </div>
+              )}
+              {offer.variant === "paper" && (
+                <div className="hp-obj-paper">
+                  <div className="hp-obj-paper__head">
+                    <span>Project</span>
+                    <span>Sheet</span>
+                  </div>
+                  <div className="hp-obj-paper__rows">
+                    {[92, 74, 84, 58].map((w, i) => (
+                      <span key={i} style={{ width: `${w}%` }} />
+                    ))}
+                  </div>
+                  <div className="hp-obj-paper__stamp">
+                    <span>Scoped</span>
+                    <span>Reviewed</span>
+                  </div>
+                </div>
+              )}
+              {offer.variant === "split" && (
+                <div className="hp-obj-split">
+                  <div className="hp-obj-split__half hp-obj-split__half--tech">
+                    <span>Platform</span>
+                  </div>
+                  <div className="hp-obj-split__seam" />
+                  <div className="hp-obj-split__half hp-obj-split__half--svc">
+                    <span>Services</span>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="hp-offer__foot">
+              <PublicLink to={offer.to} onNavigate={onNavigate} className="hp-link">
+                {offer.cta} <Arrow size={16} />
+              </PublicLink>
+            </div>
+          </article>
+        ))}
+      </div>
+    </div>
+  </section>
+  );
+};
+
+/* ── Product showcase ─────────────────────────────────────────────────────── */
+
+const SHOWCASE_POINTS = [
+  "Source and target side by side, with inline tags preserved.",
+  "Segment status and revision, so a stale write is rejected rather than merged.",
+  "Translation memory measured before translation begins.",
+  "Termbase concepts enforced per locale, not suggested in prose.",
+  "Review decisions recorded against the finding that produced them.",
+];
+
+const Showcase: React.FC = () => (
+  <section id="platform-showcase" className="hp-show" data-surface="dark" data-ambient aria-labelledby="hp-show-title">
+    <div className="hp-show__glow" aria-hidden="true" />
+    <div className="vc-container">
+      <div className="hp-show__head">
+        <div data-reveal>
+          <Eyebrow>The product</Eyebrow>
+          <Heading id="hp-show-title">
+            A production environment, <em>not a text box.</em>
+          </Heading>
+        </div>
+        <p className="hp-show__lede" data-reveal>
+          The workspace is where control actually happens: a document opens, segments carry state,
+          terminology is applied, and every decision is written down. This is the same interface the
+          platform runs in production, illustrated with synthetic content.
+        </p>
+      </div>
+
+      {/*
+       * The five-state stage, promoted from the 36.3.2 prototype.
+       *
+       * The audit found this section was the homepage's biggest gap: a single
+       * static preview and two static asides, so the page *showed* a product
+       * without ever demonstrating one. The stage walks the real workflow —
+       * Segment, Translate, Review, QA, Deliver — as one workspace that changes
+       * state, with the state named on screen. It is stoppable, pauses on hover
+       * and focus, and stops entirely when off screen.
+       */}
+      <div className="hp-show__stage" data-reveal>
+        <ShowcaseStage />
+      </div>
+
+      <ul className="hp-show__points" data-reveal-group>
+        {SHOWCASE_POINTS.map((point) => (
+          <li key={point} data-reveal>{point}</li>
+        ))}
+      </ul>
+    </div>
+  </section>
 );
 
-/** What the platform is, in four ruled facts — the hero's footer rather than a third paragraph. */
-const SPEC = [
-  { term: "CAT and translation management", detail: "One system, from ingestion to delivery." },
-  { term: "SSO, SCIM and MFA", detail: "Organisation identity in a role-scoped model." },
-  { term: "API and signed webhooks", detail: "Scoped credentials, idempotent writes." },
-  { term: "TMU professional network", detail: "Managed language services behind the platform." },
-];
+/* ── Capabilities ─────────────────────────────────────────────────────────── */
 
-/** The capabilities the product stage names. Each `to` is an existing public route. */
-const CAPABILITIES = [
-  { to: "/platform", label: "Translation production", detail: "Ingestion to round-trip reconstruction" },
-  { to: "/features/quality", label: "Linguistic quality", detail: "Versioned frameworks and adjudication" },
-  { to: "/features/workflow", label: "Workflow and delivery", detail: "Stages, assignments, service levels" },
-  { to: "/features/delivery-reporting", label: "Reporting", detail: "Stored snapshots and scheduled reports" },
-  { to: "/security", label: "Identity and access", detail: "Roles, SSO, SCIM and MFA policy" },
-  { to: "/integrations", label: "API and webhooks", detail: "Scoped credentials, signed events" },
-];
+const CAPABILITY_OBJECTS: Record<string, React.ReactNode> = {
+  production: (
+    <div className="hp-cap-obj">
+      <div className="hp-cap-obj__flow">
+        {["Ingest", "Segment", "Translate", "Review", "Export"].map((s, i) => (
+          <span key={s} className={i < 3 ? "is-done" : undefined}>{s}</span>
+        ))}
+      </div>
+      <div className="hp-cap-obj__line" aria-hidden="true" />
+      <p className="hp-cap-obj__caption">DOCX · PPTX · XLSX · PDF · IDML · XLIFF · PO · RESX · JSON</p>
+    </div>
+  ),
+  cat: (
+    <div className="hp-cap-obj">
+      <div className="hp-cap-obj__seg">
+        <span className="hp-cap-obj__idx">042</span>
+        <span className="hp-cap-obj__text">Replace the filter housing…</span>
+        <span className="hp-chip hp-chip--attention">Review</span>
+      </div>
+      <div className="hp-cap-obj__seg hp-cap-obj__seg--done">
+        <span className="hp-cap-obj__idx">043</span>
+        <span className="hp-cap-obj__text">Torque the cover bolts…</span>
+        <span className="hp-chip hp-chip--ok">Confirmed</span>
+      </div>
+    </div>
+  ),
+  tm: (
+    <div className="hp-cap-obj">
+      <div className="hp-cap-obj__meter"><i style={{ width: "38%" }} /></div>
+      <div className="hp-cap-obj__meter"><i style={{ width: "61%" }} /></div>
+      <p className="hp-cap-obj__caption">TM leverage 38% · confirmed 61% · measured before work begins</p>
+    </div>
+  ),
+  quality: (
+    <div className="hp-cap-obj">
+      <div className="hp-cap-obj__score">
+        <strong>92</strong><span>/100 · MQM profile v3</span>
+      </div>
+      <div className="hp-cap-obj__line" aria-hidden="true" />
+      <p className="hp-cap-obj__caption">Categories weighted by severity, adjudication recorded</p>
+    </div>
+  ),
+  workflow: (
+    <div className="hp-cap-obj">
+      <div className="hp-cap-obj__stages">
+        {["Prepared", "Translated", "Reviewed", "Adjudicated", "Delivered"].map((s) => (
+          <span key={s}>{s}</span>
+        ))}
+      </div>
+    </div>
+  ),
+  reporting: (
+    <div className="hp-cap-obj">
+      <div className="hp-cap-obj__bars" aria-hidden="true">
+        {[46, 72, 58, 88, 64, 79, 52].map((h, i) => (
+          <i key={i} style={{ height: `${h}%` }} />
+        ))}
+      </div>
+      <p className="hp-cap-obj__caption">Stored snapshot · period resolved once, re-readable later</p>
+    </div>
+  ),
+  identity: (
+    <div className="hp-cap-obj">
+      <div className="hp-cap-obj__roles">
+        {["Admin", "Project manager", "Translator", "Reviewer", "Client"].map((r) => (
+          <span key={r}>{r}</span>
+        ))}
+      </div>
+      <p className="hp-cap-obj__caption">Role-scoped and tenant-scoped, in the app and the database</p>
+    </div>
+  ),
+  api: (
+    <div className="hp-cap-obj">
+      <div className="hp-cap-obj__code" aria-hidden="true">
+        <span>POST /api/v1/jobs</span>
+        <span>Idempotency-Key: 9f2c…</span>
+        <span className="is-ok">202 Accepted · webhook signed</span>
+      </div>
+    </div>
+  ),
+};
 
-/** The recorded state of each production stage. Labels are the platform's own vocabulary. */
+const Capabilities: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => (
+  <section id="capabilities" className="hp-caps" aria-labelledby="hp-caps-title">
+    <div className="vc-container">
+      <div className="hp-sec-head" data-reveal>
+        <Eyebrow>What the platform actually does</Eyebrow>
+        <Heading id="hp-caps-title">
+          Eight capabilities, <em>each one demonstrable.</em>
+        </Heading>
+        <p className="hp-lede">
+          Every row below corresponds to shipped code and to a page that describes it in full. Where a
+          capability is partial or not yet activated, the feature page says so rather than this summary
+          smoothing it over.
+        </p>
+      </div>
+
+      <p className="hp-fig-note vc-synthetic-note">{SYNTHETIC_NOTE}</p>
+
+      <div className="hp-caps__split">
+        {/* A sticky board rather than a grid of small cards. It holds its
+            position while the list scrolls, so each row is read beside a
+            demonstration instead of beside a second column of text. */}
+        <div className="hp-caps__board" aria-hidden="true">
+          <div className="hp-caps__board-frame">
+            <div className="hp-caps__board-head">
+              <span>Workspace</span>
+              <i />
+              <i />
+            </div>
+            <div className="hp-caps__board-grid">
+              <div className="hp-caps__board-col">
+                <span className="hp-caps__mini-title">Segments</span>
+                {[88, 72, 94, 61, 80].map((w, i) => (
+                  <span key={i} className={`hp-caps__mini-row${i === 1 ? " is-active" : ""}`} style={{ width: `${w}%` }} />
+                ))}
+              </div>
+              <div className="hp-caps__board-col">
+                <span className="hp-caps__mini-title">Quality</span>
+                <span className="hp-caps__mini-score">92</span>
+                <span className="hp-caps__mini-note">MQM profile v3</span>
+                <span className="hp-caps__mini-title">Delivery</span>
+                <span className="hp-caps__mini-row" style={{ width: "84%" }} />
+                <span className="hp-caps__mini-row" style={{ width: "66%" }} />
+              </div>
+            </div>
+            <div className="hp-caps__board-foot">
+              <span>Synthetic data · illustration</span>
+            </div>
+          </div>
+        </div>
+
+        <ol className="hp-caps__list" data-reveal-group>
+          {PLATFORM_CAPABILITIES.map((cap, i) => (
+            <li key={cap.id} className="hp-cap" data-reveal>
+              <div className="hp-cap__head">
+                <span className="hp-cap__index" aria-hidden="true">
+                  {String(i + 1).padStart(2, "0")}
+                </span>
+                <h3 className="hp-cap__title">{cap.title}</h3>
+                {/* The anchor carries its own text rather than an aria-label:
+                    a link whose only child is an icon is reported as having no
+                    accessible name, and a visually-hidden span is both a real
+                    name and a real hit target for the label. */}
+                <PublicLink to={cap.to} onNavigate={onNavigate} className="hp-cap__link">
+                  <span className="hp-cap__link-text">{cap.title} detail</span>
+                  <ArrowUpRight size={16} aria-hidden="true" className="vc-icon-directional" />
+                </PublicLink>
+              </div>
+              <p className="hp-cap__summary">{cap.summary}</p>
+              <div className="hp-cap__object" data-illustration="synthetic">
+                {CAPABILITY_OBJECTS[cap.id]}
+              </div>
+            </li>
+          ))}
+        </ol>
+      </div>
+    </div>
+  </section>
+);
+
+/* ── Workflow ─────────────────────────────────────────────────────────────── */
+
 const PROCESS = [
-  { index: "01", name: "Preparation", detail: "Files ingested and segmented, then leverage measured against translation memory before work begins.", state: "Recorded" },
-  { index: "02", name: "Translation", detail: "Segment statuses and revision numbers, with inline tags and termbase terminology kept in view.", state: "Recorded" },
-  { index: "03", name: "Review", detail: "Reviewer assignment, review decisions and the findings those decisions produced.", state: "Reviewed" },
-  { index: "04", name: "Quality", detail: "Evaluation against a versioned framework, with two-sided adjudication recorded rather than overwritten.", state: "Adjudicated" },
-  { index: "05", name: "Delivery", detail: "The package assembled, handover to the client role, and service-level windows tracked with escalations.", state: "Delivered" },
+  {
+    index: "01",
+    name: "Preparation",
+    detail:
+      "Files are ingested and segmented, and leverage is measured against translation memory before work begins.",
+    state: "Recorded",
+    object: (
+      <div className="hp-step-obj">
+        <div className="hp-step-obj__row"><span>manual_pump_v4.docx</span><span className="hp-chip">Parsed</span></div>
+        <div className="hp-step-obj__row"><span>1,204 segments</span><span className="hp-chip">Segmented</span></div>
+        <div className="hp-step-obj__meter"><i style={{ width: "38%" }} /></div>
+        <div className="hp-step-obj__caption">TM leverage 38% · measured before assignment</div>
+      </div>
+    ),
+  },
+  {
+    index: "02",
+    name: "Translation",
+    detail:
+      "Segment statuses and revision numbers track the work, with inline tags preserved and termbase terminology in view.",
+    state: "Recorded",
+    object: (
+      <div className="hp-step-obj">
+        <div className="hp-step-obj__seg">
+          <span>042</span>
+          <p>Remplacez le boîtier du filtre si le joint est comprimé.</p>
+          <em className="hp-chip hp-chip--attention">Needs review</em>
+        </div>
+        <div className="hp-step-obj__seg">
+          <span>043</span>
+          <p>Serrez les boulons du capot à 12 Nm.</p>
+          <em className="hp-chip hp-chip--ok">Confirmed</em>
+        </div>
+      </div>
+    ),
+  },
+  {
+    index: "03",
+    name: "Review",
+    detail:
+      "A reviewer is assigned, checks the target against the source, and records a decision on each finding raised.",
+    state: "Reviewed",
+    object: (
+      <div className="hp-step-obj">
+        <div className="hp-step-obj__finding">
+          <span className="hp-step-obj__sev">Major</span>
+          <p>Approved term rendered with a synonym.</p>
+          <span className="hp-step-obj__decision">Adjudicated</span>
+        </div>
+      </div>
+    ),
+  },
+  {
+    index: "04",
+    name: "Quality",
+    detail:
+      "An evaluation against a versioned framework is scored and stored, and two-sided adjudication records the merged outcome rather than overwriting a reviewer.",
+    state: "Adjudicated",
+    object: (
+      <div className="hp-step-obj">
+        <div className="hp-step-obj__score">
+          <strong>92</strong>
+          <span>MQM profile v3</span>
+        </div>
+        <div className="hp-step-obj__cats">
+          <span>Accuracy</span><span>Terminology</span><span>Style</span>
+        </div>
+      </div>
+    ),
+  },
+  {
+    index: "05",
+    name: "Delivery",
+    detail:
+      "The package is assembled and handed over to the client role, with service-level windows tracked and escalations recorded.",
+    state: "Delivered",
+    object: (
+      <div className="hp-step-obj">
+        <div className="hp-step-obj__row"><span>Package assembled</span><span className="hp-chip hp-chip--ok">Signed</span></div>
+        <div className="hp-step-obj__row"><span>Client handover</span><span className="hp-chip hp-chip--ok">Recorded</span></div>
+        <div className="hp-step-obj__caption">Service window tracked · escalations recorded</div>
+      </div>
+    ),
+  },
 ];
+
+/*
+ * The workflow, as one connected line.
+ *
+ * The five stages are a real sequence, so the section draws the spine of that
+ * sequence and fills it as the reader advances — a progress bar that is also a
+ * table of contents. Each stage's marker lights as the fill passes it, which is
+ * the "controlled transition" the brief asks for: the reader is never moved, the
+ * record simply catches up with where they are.
+ *
+ * `data-meet` (the 36.3 reveal-on-approach system) still does the entry work on
+ * the stage blocks; this adds the connective layer on top.
+ */
+const Workflow: React.FC = () => {
+  const flowRef = React.useRef<HTMLElement>(null);
+  React.useEffect(() => {
+    const root = flowRef.current;
+    if (!root) return;
+    return setupScrollProgress(root);
+  }, []);
+
+  return (
+  <section id="workflow" className="hp-flow" data-progress ref={flowRef} aria-labelledby="hp-flow-title">
+    <div className="vc-container">
+      <div className="hp-sec-head" data-reveal>
+        <Eyebrow>The work, from first file to final package</Eyebrow>
+        <Heading id="hp-flow-title">
+          Five stages. <em>Each one leaves a record.</em>
+        </Heading>
+        <p className="hp-lede">
+          A project is not a file passed between people. It is a sequence of recorded states, and the
+          platform holds the state of every one of them.
+        </p>
+      </div>
+
+      <p className="hp-fig-note vc-synthetic-note">{SYNTHETIC_NOTE}</p>
+
+      <ol className="hp-steps" data-meet>
+        {PROCESS.map((step, i) => (
+          <li key={step.index} className="hp-steps__item" data-meet-side={i % 2 === 0 ? "left" : "right"}>
+            <div className="hp-steps__marker" aria-hidden="true">
+              <span>{step.index}</span>
+            </div>
+            <div className="hp-steps__content">
+              <div className="hp-steps__top">
+                <h3 className="hp-steps__name">{step.name}</h3>
+                <span className="hp-state">{step.state}</span>
+              </div>
+              <p className="hp-steps__detail">{step.detail}</p>
+              <div className="hp-steps__object">{step.object}</div>
+            </div>
+          </li>
+        ))}
+      </ol>
+
+      <p className="hp-flow__note" data-reveal>
+        Stages are configured per project. Not every engagement runs every stage, and the platform does
+        not claim that any of this work is autonomous — the decisions in it are made by people.
+      </p>
+    </div>
+  </section>
+  );
+};
+
+/* ── Quality and evidence ─────────────────────────────────────────────────── */
 
 const FINDINGS = [
-  { id: "S-118", severity: "major" as const, category: "Terminology", detail: "An approved termbase term was rendered with a synonym.", status: "Adjudicated" as const },
-  { id: "S-204", severity: "critical" as const, category: "Accuracy", detail: "A unit was omitted from a safety instruction, changing the meaning.", status: "Resolved" as const },
-  { id: "S-247", severity: "minor" as const, category: "Style", detail: "Register inconsistent with the approved style guide.", status: "Resolved" as const },
+  {
+    id: "S-118",
+    severity: "major" as const,
+    category: "Terminology",
+    detail: "An approved termbase term was rendered with a synonym.",
+    status: "Adjudicated" as const,
+  },
+  {
+    id: "S-204",
+    severity: "critical" as const,
+    category: "Accuracy",
+    detail: "A unit was omitted from a safety instruction, changing the meaning.",
+    status: "Resolved" as const,
+  },
+  {
+    id: "S-247",
+    severity: "minor" as const,
+    category: "Style",
+    detail: "Register inconsistent with the approved style guide.",
+    status: "Resolved" as const,
+  },
 ];
+
+/*
+ * Quality findings, resolving in order.
+ *
+ * The three findings are synthetic and labelled as such, but the order matters:
+ * critical first, then major, then minor — the order a review actually handles
+ * them. The section advances each one from "raised" to its recorded status as the
+ * reader scrolls, so the evidence document demonstrates adjudication instead of
+ * merely displaying three finished rows.
+ */
+const Quality: React.FC = () => (
+  <QualityBody />
+);
+
+const QualityBody: React.FC = () => {
+  const qaRef = React.useRef<HTMLElement>(null);
+  React.useEffect(() => {
+    const root = qaRef.current;
+    if (!root) return;
+    return setupScrollProgress(root);
+  }, []);
+
+  return (
+  <section id="quality" className="hp-qual" data-progress ref={qaRef} aria-labelledby="hp-qual-title">
+    <div className="vc-container">
+      <div className="hp-qual__grid">
+        <div className="hp-qual__copy" data-reveal>
+          <Eyebrow>Quality is a process, not an adjective</Eyebrow>
+          <Heading id="hp-qual-title">
+            Quality that is <em>evidenced,</em> not asserted.
+          </Heading>
+          <p className="hp-lede">
+            An evaluation is scored against a versioned framework, findings carry a category and a
+            severity, and a reviewer&rsquo;s decision is a record rather than a revision. When two
+            assessors disagree, the adjudication writes down both the disagreement and the outcome.
+          </p>
+
+          <ul className="hp-qual__facts">
+            <li><span>Framework</span><strong>MQM-style categories and severities, versioned</strong></li>
+            <li><span>Evaluation</span><strong>Persisted against the profile that scored it</strong></li>
+            <li><span>Adjudication</span><strong>Two-sided; the merged outcome is recorded</strong></li>
+            <li><span>Reporting</span><strong>Stored snapshots, re-readable in their period</strong></li>
+          </ul>
+
+          <p className="hp-qual__caveat">
+            An evaluation record is evidence of the process behind a translation. It is not a
+            certification, and this page does not present it as one.
+          </p>
+        </div>
+
+        {/* The objects: a findings sheet, a score, and a delivery record, arranged
+            as an overlapping editorial spread rather than a card row. */}
+        <div className="hp-qual__objects">
+          <div className="hp-qual__doc hp-qual__doc--findings" data-reveal>
+            <div className="hp-qual__doc-head">
+              <span className="hp-qual__doc-title">Review findings</span>
+              <span className="hp-qual__doc-ref">PRJ-0417</span>
+            </div>
+            {/* `QaFinding` already renders its own `<li>`; wrapping it in a
+                second one produced an empty list item for every finding. */}
+            <ul>
+              {FINDINGS.map((f) => (
+                <QaFinding key={f.id} finding={f} />
+              ))}
+            </ul>
+            <div className="hp-qual__doc-note vc-synthetic-note">{SYNTHETIC_NOTE}</div>
+          </div>
+
+          <div className="hp-qual__doc hp-qual__doc--score" data-reveal>
+            <span className="hp-qual__doc-title">Evaluation</span>
+            <div className="hp-qual__score">
+              <strong>92</strong>
+              <span>/ 100</span>
+            </div>
+            <div className="hp-qual__bars" aria-hidden="true">
+              {[
+                ["Accuracy", 96],
+                ["Terminology", 88],
+                ["Style", 94],
+                ["Fluency", 91],
+              ].map(([label, val]) => (
+                <div key={String(label)}>
+                  <span>{label}</span>
+                  <i><b style={{ width: `${val}%` }} /></i>
+                </div>
+              ))}
+            </div>
+            <div className="hp-qual__doc-note vc-synthetic-note">{SYNTHETIC_NOTE}</div>
+          </div>
+
+          <div className="hp-qual__doc hp-qual__doc--record" data-reveal>
+            <span className="hp-qual__doc-title">Delivery record</span>
+            <ul className="hp-qual__record-list">
+              {[
+                ["01", "Scope and quotation agreed"],
+                ["02", "Translation and revision"],
+                ["03", "Linguistic quality evaluated"],
+                ["04", "Package delivered"],
+              ].map(([n, label]) => (
+                <li key={n}>
+                  <span className="hp-qual__record-n">{n}</span>
+                  <span>{label}</span>
+                  <span className="hp-qual__record-tick" aria-hidden="true">✓</span>
+                </li>
+              ))}
+            </ul>
+            <div className="hp-qual__doc-note vc-synthetic-note">{SYNTHETIC_NOTE}</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+  );
+};
+
+/* ── Multilingual specimen ────────────────────────────────────────────────── */
+
+const SPECIMENS = [
+  {
+    lang: "English",
+    tag: "en",
+    dir: "ltr" as const,
+    headline: "Every delivered file carries the record of how it was made.",
+    body: "Scope, revision, review decision and evaluation, held against the project rather than in someone's inbox.",
+  },
+  {
+    lang: "Dari",
+    tag: "fa-AF",
+    dir: "rtl" as const,
+    headline: "\u0647\u0631 \u0633\u0646\u062f \u062a\u062d\u0648\u06cc\u0644\u200c\u0634\u062f\u0647\u060c \u0633\u0627\u0628\u0642\u0647\u0654 \u062a\u0647\u06cc\u0647\u0654 \u062e\u0648\u062f \u0631\u0627 \u0628\u0627 \u062e\u0648\u062f \u062f\u0627\u0631\u062f.",
+    body: "\u062f\u0627\u0645\u0646\u0647\u060c \u062a\u062c\u062f\u06cc\u062f \u0646\u0638\u0631\u060c \u062a\u0635\u0645\u06cc\u0645 \u0628\u0627\u0632\u0628\u06cc\u0646\u06cc \u0648 \u0627\u0631\u0632\u06cc\u0627\u0628\u06cc\u060c \u0628\u0647 \u067e\u0631\u0648\u0698\u0647 \u0648\u0627\u0628\u0633\u062a\u0647 \u0627\u0633\u062a.",
+  },
+  {
+    lang: "Pashto",
+    tag: "ps",
+    dir: "rtl" as const,
+    headline: "\u0647\u0631\u0647 \u0633\u067e\u0627\u0631\u0644 \u0634\u0648\u06cc \u062f\u0648\u06a9\u0648\u0645\u0646\u067c \u062f \u062e\u067e\u0644 \u062c\u0648\u0693\u0648\u0644\u0648 \u0631\u06cc\u06a9\u0627\u0631\u0689 \u0644\u0631\u06cc.",
+    body: "\u0627\u0648\u0631\u06d0\u060c \u0628\u06cc\u0627\u06a9\u062a\u0644\u06cc\u0646\u0647\u060c \u062f \u06a9\u062a\u0646\u06d0 \u067e\u0631\u06cc\u06a9\u0644\u06cc\u0645\u0647 \u0627\u0648 \u0627\u0631\u0632\u06d0\u0646\u0647\u060c \u067e\u0631 \u067e\u0631\u0648\u0698\u06d0 \u067e\u0648\u0631\u06d0 \u062a\u06cc\u0627\u0631\u0647 \u062f\u06d0.",
+  },
+];
+
+/*
+ * Direction demo: one sentence, two directions.
+ *
+ * The sentence is the Dari specimen already used above — no new claims, no
+ * machine-translated filler. Only the container's `dir` changes; the markup of
+ * the document window around it is the same both times, which is what makes the
+ * point: direction is a property of the content flow, and everything laid out
+ * inside it moves with it.
+ */
+const DirectionDemo: React.FC = () => {
+  const [rtl, setRtl] = React.useState(true);
+
+  return (
+    <div className="hp-dirdemo" data-reveal>
+      <div className="hp-dirdemo__head">
+        <span className="hp-dirdemo__label">Direction</span>
+        <div className="hp-dirdemo__switch" role="group" aria-label="Text direction">
+          <button
+            type="button"
+            className="hp-dirdemo__btn"
+            aria-pressed={!rtl}
+            onClick={() => setRtl(false)}
+          >
+            Left to right
+          </button>
+          <button
+            type="button"
+            className="hp-dirdemo__btn"
+            aria-pressed={rtl}
+            onClick={() => setRtl(true)}
+          >
+            Right to left
+          </button>
+        </div>
+      </div>
+
+      {/* A dark glass window, deliberately — it matches the specimen panels
+          above it. The tag chip is the one light element inside it, so its ink
+          is set where it cannot lose to the dark-surface text cascade; see
+          `.hp-dirdemo .hp-dirdemo__tag` in the stylesheet. */}
+      <div
+        className="hp-dirdemo__win"
+        dir={rtl ? "rtl" : "ltr"}
+        lang="fa-AF"
+      >
+        <div className="hp-dirdemo__winbar">
+          <span className="hp-dirdemo__dots" aria-hidden="true"><i /><i /><i /></span>
+          <span className="hp-dirdemo__file">manual_pump_v4.docx</span>
+          <span className="hp-dirdemo__tag">{rtl ? "RTL" : "LTR"}</span>
+        </div>
+        <div className="hp-dirdemo__body">
+          <p className="hp-dirdemo__para">
+            {/* The file name is isolated so it keeps Latin order in both
+                directions: the sentence flows, the identifier does not scramble. */}
+            <bdi className="hp-dirdemo__ident" dir="ltr">manual_pump_v4.docx</bdi>
+            <span className="hp-dirdemo__headline">{SPECIMENS[1].headline}</span>
+          </p>
+          {/* The whole readout is one Latin-script run. Isolating it as a single
+              unit keeps "fa-AF · 412 segments · 38% leverage" in that order;
+              isolating only the language tag left the neutral separators free to
+              be reordered by the RTL paragraph, which produced
+              "segments · 38% leverage 412 · fa-AF". */}
+          <p className="hp-dirdemo__meta">
+            <bdi dir="ltr">fa-AF · 412 segments · 38% leverage</bdi>
+          </p>
+        </div>
+      </div>
+
+      <p className="hp-dirdemo__note">
+        The same markup in both directions. Flipping the container re-aligns the text, mirrors the
+        document chrome and reverses the row order; the Latin identifiers stay readable because they
+        are isolated, not because they were re-typed.
+      </p>
+    </div>
+  );
+};
+
+const Language: React.FC = () => (
+  <section id="language" className="hp-lang" data-surface="dark" data-ambient aria-labelledby="hp-lang-title">
+    <div className="hp-lang__glow" aria-hidden="true" />
+    <div className="vc-container">
+      <div className="hp-sec-head hp-sec-head--on-dark" data-reveal>
+        <Eyebrow>Script and direction</Eyebrow>
+        <Heading id="hp-lang-title">
+          Script is part of <em>the specification.</em>
+        </Heading>
+        <p className="hp-lede">
+          Bilingual work in this region runs between Latin and Arabic-script languages, and the two do
+          not lay out the same way. Direction, joining behaviour, line height and the treatment of
+          identifiers are engineering problems, not a translation detail.
+        </p>
+      </div>
+
+      <div className="hp-specimen" data-reveal-group>
+        {SPECIMENS.map((spec) => (
+          <article
+            key={spec.tag}
+            className={`hp-specimen__panel hp-specimen__panel--${spec.dir}`}
+            data-reveal
+          >
+            <div className="hp-specimen__bar">
+              {/* The label is English chrome ("Dari", "Pashto"); only the body is in the language itself. */}
+              <span className="hp-specimen__lang">{spec.lang}</span>
+              <span className="hp-specimen__code">{spec.tag}</span>
+              <span className="hp-specimen__badge">{spec.dir === "rtl" ? "RTL" : "LTR"}</span>
+            </div>
+            <div className="hp-specimen__body" lang={spec.tag} dir={spec.dir}>
+              <p className="hp-specimen__headline">{spec.headline}</p>
+              <p className="hp-specimen__text">{spec.body}</p>
+            </div>
+          </article>
+        ))}
+      </div>
+
+      {/* Mixed direction is the case that breaks quietly: an English product
+          name, an identifier or a file name inside an Arabic sentence. The
+          specimen shows the isolation rather than describing it. */}
+      <div className="hp-lang__mixed" data-reveal>
+        <span className="hp-lang__mixed-label">Mixed direction</span>
+        <p lang="fa-AF" dir="rtl" className="hp-lang__mixed-text">
+          {"\u0633\u0627\u0645\u0627\u0646\u0647\u0654 "}
+          <bdi dir="ltr"><span className="hp-lang__ident">VeritasCAT</span></bdi>
+          {" \u062f\u0631 "}
+          <bdi dir="ltr"><span className="hp-lang__ident">manual_pump_v4.docx</span></bdi>
+          {" \u0631\u0627 \u062f\u0631 \u067e\u0631\u0648\u0698\u0647\u0654 "}
+          <bdi dir="ltr"><span className="hp-lang__ident">PRJ-0417</span></bdi>
+          {" \u062b\u0628\u062a \u0645\u06cc\u200c\u06a9\u0646\u062f."}
+        </p>
+        <p className="hp-lang__mixed-note">
+          A Latin identifier inside a right-to-left sentence is isolated so its characters keep their
+          own order while the sentence flows around it.
+        </p>
+      </div>
+
+      {/*
+        The direction demo.
+        The specimens above show three panels side by side, which proves the
+        product *contains* the scripts but not that it handles direction. This
+        flips one real Dari sentence between the two directions on demand, so the
+        mirroring is visible: the text re-aligns, the interface chrome swaps
+        sides, and the Latin identifiers stay in their own order inside the RTL
+        line. It is a control, not an autoplay, because the reader is the person
+        who decides what they want to compare.
+      */}
+      <DirectionDemo />
+
+      <ul className="hp-lang__notes" data-reveal>
+        <li>Arabic script is never letter-spaced: tracking breaks the cursive joins.</li>
+        <li>Directional icons mirror; identifiers do not.</li>
+        <li>Line height is raised for Arabic so diacritics are not clipped.</li>
+      </ul>
+    </div>
+  </section>
+);
+
+/* ── Professional services ────────────────────────────────────────────────── */
 
 const ROLES = [
   { name: "Translator", detail: "Translates into the target language, working against the termbase and memory." },
-  { name: "Reviewer", detail: "Reviews the target against the source and records a decision on each finding." },
+  { name: "Reviewer", detail: "Checks the target against the source and records a decision on each finding." },
   { name: "Subject-matter specialist", detail: "Reviews specialist terminology where a suitable specialist is available." },
   { name: "Project manager", detail: "Scopes the work, assigns roles and keeps schedule and handover on record." },
 ];
@@ -167,548 +1146,346 @@ const JOURNEY = [
   { index: "05", name: "Delivery", detail: "The finished package, with the project record behind it." },
 ];
 
-/** The public homepage. All paths resolve to existing pages or in-page anchors; service intake is not live. */
-export const HomePage: React.FC<Props> = ({ onNavigate }) => (
-  <>
-    {/* ── 1. Hero ────────────────────────────────────────────────────────────
-        Two rows, not two columns. The headline takes the full measure and the
-        copy sits under its leading edge, so the eye reads a title, then a
-        staircase: text, record, workspace. The stage is two objects — the
-        record a project leaves, and the workspace that produces it. */}
-    <section className="vc-hero hp-hero" data-surface="dark" data-ambient>
-      <div className="hp-hero__grid" aria-hidden="true" />
-      <div className="hp-hero__glow vc-ambient-glow" aria-hidden="true" />
-      <div className="vc-container hp-hero__inner">
-        <div className="hp-hero__top">
-          <div className="hp-hero__kicker">
-            <span className="hp-hero__rule" aria-hidden="true" />
-            Translation Management Unit · Afghan Notary Public
-          </div>
-          <h1 className="hp-hero__title">
-            Translation technology.
-            <br />
-            <em className="hp-hero__line--em">Human expertise.</em>
-            <br />
-            Complete solutions.
-          </h1>
-        </div>
+const MATERIALS = ["Legal", "Official", "Technical", "Engineering", "Medical", "Institutional"];
 
-        <div className="hp-hero__row">
-          <div className="hp-hero__copy">
-            <p className="hp-hero__lede">
-              A CAT and translation management platform for controlled production, and the professional language
-              services behind it. One institution, three ways to work.
-            </p>
-            <div className="vc-btn-row hp-hero__actions">
-              <PublicLink to="/platform" onNavigate={onNavigate} className="vc-btn vc-btn--accent">
-                Explore the platform <Arrow />
-              </PublicLink>
-              <PublicLink to="/services" onNavigate={onNavigate} className="vc-btn vc-btn--on-dark">
-                Explore professional services <Arrow />
-              </PublicLink>
-            </div>
-            <div className="hp-hero__routes">
-              <PublicLink to="/enterprise-solutions" onNavigate={onNavigate} className="hp-hero__route">
-                Integrated enterprise solutions
-                <ArrowUpRight size={15} aria-hidden="true" className="vc-icon-directional" />
-              </PublicLink>
-              <a className="p31-inline-link" href="#offerings">
-                Compare the three offerings
-                <Arrow size={15} />
-              </a>
-            </div>
-          </div>
-
-          <div className="hp-hero__stage">
-            <div className="hp-hero__layer hp-hero__layer--record" data-settle>
-              <DeliveryRecord
-                reference="PRJ-0417"
-                titleLevel="h2"
-                steps={[
-                  { index: "01", label: "Scope and quotation agreed", state: "agreed" },
-                  { index: "02", label: "Translation and revision", state: "reviewed" },
-                  { index: "03", label: "Linguistic quality evaluated", state: "adjudicated" },
-                  { index: "04", label: "Package delivered", state: "signed" },
-                ]}
-              />
-            </div>
-            <div className="hp-hero__layer hp-hero__layer--product" data-sweep>
-              <HeroWorkspace />
-            </div>
-            <p className="hp-hero__stage-note">
-              Layered illustration — the workspace, and the record it produces.
-            </p>
-          </div>
-        </div>
-      </div>
-
-      <div className="vc-container">
-        <dl className="hp-hero__spec">
-          {SPEC.map((item) => (
-            <div key={item.term}>
-              <dt>{item.term}</dt>
-              <dd>{item.detail}</dd>
-            </div>
-          ))}
-        </dl>
-      </div>
-    </section>
-
-    {/* ── 2. Three offerings ─────────────────────────────────────────────────
-        A ledger of rows. The integrated route is inverted to mark it as the
-        combined path; it is not a third identical card. */}
-    <Section id="offerings" className="hp-offers hp-sect">
-      <div className="hp-offers__head">
-        <div>
-          <Eyebrow>Three ways to work</Eyebrow>
-          <Heading className="hp-h2--wide">
-            Different needs. <em>One considered approach.</em>
-          </Heading>
-        </div>
-        <div className="hp-offers__intro">
-          <p>
-            From the tools a team uses every day to professionally managed projects, there are three distinct ways
-            to work with VeritasCAT. Each is documented separately, and none of them requires the others.
-          </p>
-          <PublicLink to="/commercial" onNavigate={onNavigate} className="hp-link">
-            Read the commercial overview <Arrow size={15} />
-          </PublicLink>
-        </div>
-      </div>
-
-      <ol className="hp-offers__list">
-        {OFFERINGS.map((offer) => (
-          <li
-            key={offer.index}
-            className={
-              offer.ink ? "hp-offer hp-offer--ink p31-offering--navy" : "hp-offer"
-            }
-            {...(offer.ink ? { "data-surface": "dark" as const } : {})}
-          >
-            <span className="hp-offer__index">{offer.index}</span>
-            <div className="hp-offer__body">
-              <h3>{offer.title}</h3>
-              <p>{offer.body}</p>
-            </div>
-            <div className="hp-offer__meta">{offer.meta}</div>
-            <PublicLink to={offer.to} onNavigate={onNavigate} className="hp-offer__link">
-              {offer.cta} <Arrow size={16} />
-            </PublicLink>
-          </li>
-        ))}
-      </ol>
-    </Section>
-
-    {/* ── 3. Product stage ───────────────────────────────────────────────────
-        The one dark band in the middle of the page. The interface is the largest
-        object on the site, and three annotations name the parts a buyer is
-        actually evaluating. */}
-    <Section variant="navy" id="platform-showcase" className="hp-show hp-sect">
-      <div className="hp-show__head">
-        <div>
-          <Eyebrow>The workspace</Eyebrow>
-          <Heading>
-            Built for the work <em>behind the words.</em>
-          </Heading>
-          <p className="hp-lede hp-show__lede">
-            One controlled workspace from the first segment to review and delivery. What follows is an illustration
-            of the interface, drawn with synthetic data.
-          </p>
-        </div>
-        <ol className="hp-show__annotations">
-          <li>
-            <span className="hp-show__num" aria-hidden="true">01</span>
-            <div>
-              <PublicLink to="/features/translation-memory" onNavigate={onNavigate} className="hp-ink-link">
-                Memory leverage is measured before translation begins
-              </PublicLink>
-              <p>Reuse is reported for the document, not guessed afterwards.</p>
-            </div>
-          </li>
-          <li>
-            <span className="hp-show__num" aria-hidden="true">02</span>
-            <div>
-              <PublicLink to="/features/cat-editor" onNavigate={onNavigate} className="hp-ink-link">
-                Every segment carries its status and revision
-              </PublicLink>
-              <p>A stale write is rejected rather than quietly overwriting a colleague.</p>
-            </div>
-          </li>
-          <li>
-            <span className="hp-show__num" aria-hidden="true">03</span>
-            <div>
-              <PublicLink to="/features/terminology" onNavigate={onNavigate} className="hp-ink-link">
-                Terminology comes from a managed termbase
-              </PublicLink>
-              <p>Concepts carry per-locale terms, so terminology can be enforced, not suggested.</p>
-            </div>
-          </li>
-        </ol>
-      </div>
-
-      <div className="hp-show__frame">
-        <div className="hp-show__plate" aria-hidden="true" />
-        <div className="hp-show__product">
-          <CatEditorPreview note="Illustrative interface with synthetic data. Not a live product demo." />
-        </div>
-      </div>
-
-      <div className="hp-show__caps">
-        {CAPABILITIES.map((cap) => (
-          <PublicLink key={cap.to} to={cap.to} onNavigate={onNavigate} className="hp-cap">
-            <span className="hp-cap__label">{cap.label}</span>
-            <span className="hp-cap__detail">{cap.detail}</span>
-            <Arrow size={14} />
-          </PublicLink>
-        ))}
-      </div>
-    </Section>
-
-    {/* ── 4. Process ledger ──────────────────────────────────────────────────
-        A ledger, not a stepper: each stage is a row with the artefact it leaves. */}
-    <Section id="workflow" className="hp-proc hp-sect">
-      <div className="hp-proc__grid">
-        <div className="hp-proc__copy">
-          <Eyebrow>How work moves</Eyebrow>
-          <Heading>
-            Every stage <em>leaves a record.</em>
-          </Heading>
-          <p className="hp-lede">
-            Workflow templates and instances, stage transitions, assignments and handover are recorded against the
-            project. Nothing depends on someone remembering what was agreed.
-          </p>
-          <PublicLink to="/features/workflow" onNavigate={onNavigate} className="hp-link">
-            Workflow, approvals and delivery <Arrow size={15} />
-          </PublicLink>
-        </div>
-        <div className="hp-proc__visual" data-reveal>
-          <WorkflowPreview />
-        </div>
-      </div>
-
-      <ol className="hp-steps" data-reveal-group>
-        {PROCESS.map((stage) => (
-          <li key={stage.index} data-reveal>
-            <span className="hp-steps__index">{stage.index}</span>
-            <span className="hp-steps__name">{stage.name}</span>
-            <span className="hp-steps__detail">{stage.detail}</span>
-            <span className={`hp-state hp-state--${stage.state.toLowerCase()}`}>{stage.state}</span>
-          </li>
-        ))}
-      </ol>
-    </Section>
-
-    {/* ── 5. Quality, on paper ───────────────────────────────────────────────
-        The page changes ground here: warm paper, a document, and the findings
-        a reviewer recorded against it. */}
-    <Section id="quality" className="hp-qual hp-sect">
-      <div className="hp-qual__grid">
-        <div className="hp-qual__objects">
-          <div data-reveal>
-            <EvidenceDocument
-              title="manual_pump_v4.docx · fr-FR"
-              revision="Revision 3"
-              segments={[
-                { index: "041", text: "Les opérateurs doivent vérifier l'étape de calibrage 12 avant le démarrage." },
-                { index: "042", text: "Remplacez le boîtier du filtre si le joint est comprimé ou décoloré.", highlight: true },
-                { index: "043", text: "Serrez les boulons à 45 Nm dans l'ordre indiqué à la figure 3." },
-              ]}
-            />
-          </div>
-          <div className="hp-qual__findings" data-reveal>
-            <div className="hp-qual__findings-head">
-              <span>Findings</span>
-              <span>Illustrative</span>
-            </div>
-            <ul>
-              {FINDINGS.map((finding) => (
-                <QaFinding key={finding.id} finding={finding} />
-              ))}
-            </ul>
-            <p className="hp-note">{SYNTHETIC_NOTE}</p>
-          </div>
-        </div>
-        <div className="hp-qual__copy">
-          <Eyebrow>Linguistic quality</Eyebrow>
-          <Heading>
-            Quality that is <em>evaluated, not asserted.</em>
-          </Heading>
-          <p className="hp-lede">
-            Versioned MQM-style frameworks, scoring profiles and document-level evaluation, with review decisions and
-            two-sided adjudication that record the merged outcome rather than overwriting a reviewer.
-          </p>
-          <ReviewStages
-            stages={["Preparation", "Translation", "Review", "Quality", "Delivery"]}
-            current={3}
-            label="Illustrative project stages"
-          />
-          <p className="hp-qual__caveat">
-            An evaluation record is evidence of the process behind a translation. It is not a certification, and
-            nothing on this page is an independent verification.
-          </p>
-          <div className="hp-qual__links">
-            <PublicLink to="/features/quality" onNavigate={onNavigate} className="hp-link">
-              Explore quality management <Arrow size={15} />
-            </PublicLink>
-            <PublicLink to="/security" onNavigate={onNavigate} className="hp-link hp-link--quiet">
-              How access is governed <Arrow size={15} />
-            </PublicLink>
-          </div>
-        </div>
-      </div>
-    </Section>
-
-    {/* ── 6. Script and direction ────────────────────────────────────────────
-        A real specimen, not an alignment claim. Each row carries its own `lang`
-        and `dir`; the Latin product name inside the Persian sentence is
-        isolated so punctuation cannot reorder around it. */}
-    <Section id="language" className="hp-lang hp-sect">
-      <div className="hp-lang__grid">
-        <div className="hp-lang__copy">
-          <Eyebrow>Right-to-left, end to end</Eyebrow>
-          <Heading>
-            Script is part of <em>the specification.</em>
-          </Heading>
-          <p className="hp-lede">
-            Source and target are handled separately, including right-to-left scripts. Arabic-script text is never
-            letter-spaced, line height is increased for its diacritics, and identifiers stay left-to-right inside a
-            right-to-left sentence.
-          </p>
-          <ul className="hp-lang__notes">
-            <li><CircleDot size={14} aria-hidden="true" /> Per-locale terms in the termbase</li>
-            <li><CircleDot size={14} aria-hidden="true" /> Direction set per source and target</li>
-            <li><CircleDot size={14} aria-hidden="true" /> Isolated identifiers and file names</li>
-          </ul>
-          <PublicLink to="/features/cat-editor" onNavigate={onNavigate} className="hp-link">
-            How the editor handles direction <Arrow size={15} />
-          </PublicLink>
-        </div>
-        <div className="hp-specimen" data-reveal>
-          <div className="hp-specimen__bar">
-            <span>Segment 041 · direction specimen</span>
-            <span>Illustration</span>
-          </div>
-          <div className="hp-specimen__row">
-            <span className="hp-specimen__lang">English · source</span>
-            <p className="hp-specimen__text" lang="en" dir="ltr">
-              Verify calibration step 12 before start-up.
-            </p>
-          </div>
-          <div className="hp-specimen__row">
-            <span className="hp-specimen__lang" lang="fa" dir="rtl">دری · target</span>
-            <p className="hp-specimen__text" lang="fa-AF" dir="rtl">
-              پیش از راه‌اندازی، مرحله ۱۲ کالیبراسیون را بررسی کنید.
-            </p>
-          </div>
-          <div className="hp-specimen__row">
-            <span className="hp-specimen__lang" lang="ps" dir="rtl">پښتو · target</span>
-            <p className="hp-specimen__text" lang="ps" dir="rtl">
-              له پیل کولو دمخه، د کالیبریشن ۱۲ ګام وګورئ.
-            </p>
-          </div>
-          <div className="hp-specimen__row">
-            <span className="hp-specimen__lang">Mixed script</span>
-            <p className="hp-specimen__text" lang="fa-AF" dir="rtl">
-              <bdi dir="ltr">VeritasCAT</bdi> یک سامانه مدیریت ترجمه است.
-            </p>
-          </div>
-          <p className="hp-specimen__note">
-            Illustrative interface strings, not translation output. No translation quality is claimed for them.
-          </p>
-        </div>
-      </div>
-    </Section>
-
-    {/* ── 7. Professional expertise ─────────────────────────────────────────── */}
-    <Section id="managed-services" className="hp-svc hp-sect">
+const Services: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => (
+  <section id="managed-services" className="hp-svc" aria-labelledby="hp-svc-title">
+    <div className="vc-container">
       <div className="hp-svc__head">
-        <div>
-          <Eyebrow>TMU professional services</Eyebrow>
-          <Heading>
+        <div data-reveal>
+          <Eyebrow>Managed by TMU</Eyebrow>
+          <Heading id="hp-svc-title">
             Language expertise, <em>thoughtfully managed.</em>
           </Heading>
         </div>
-        <div className="hp-svc__head-copy">
-          <p>
-            TMU coordinates human translation projects through a professional network of linguists, subject-matter
-            specialists, proofreaders and quality professionals. Each engagement starts with the scope; the service
-            and quotation are determined for the project and are separate from platform subscription pricing.
+        <div className="hp-svc__aside" data-reveal>
+          <p className="hp-lede">
+            TMU is the operating unit behind every project: it scopes the material, staffs the team
+            through the professional network, and reviews before delivery. The platform records the
+            work; the people do it.
           </p>
-          <div className="hp-svc__links">
-            <PublicLink to="/services" onNavigate={onNavigate} className="hp-link">
-              Explore professional services <Arrow size={15} />
-            </PublicLink>
-            <PublicLink to="/pricing" onNavigate={onNavigate} className="hp-link hp-link--quiet">
-              Software pricing approach <Arrow size={15} />
-            </PublicLink>
-          </div>
+          <ul className="hp-svc__materials">
+            {MATERIALS.map((m) => (
+              <li key={m}>{m}</li>
+            ))}
+          </ul>
+          <p className="hp-svc__materials-note">
+            Subject areas addressed within translation work. Specialist and language-pair availability
+            is confirmed for each project.
+          </p>
         </div>
       </div>
 
-      <div className="hp-svc__grid">
-        <div className="hp-svc__roles">
-          <div className="hp-svc__label">Who does the work</div>
-          <div className="hp-roles" data-reveal-group>
-            {ROLES.map((role, index) => (
-              <div className="hp-role" key={role.name} data-reveal>
-                <span className="hp-role__index" aria-hidden="true">{String(index + 1).padStart(2, "0")}</span>
+      <ul className="hp-svc__grid" data-reveal-group>
+        {SERVICES.map((service, i) => (
+          <li key={service.slug} className="hp-svc__item" data-reveal>
+            <span className="hp-svc__num" aria-hidden="true">{String(i + 1).padStart(2, "0")}</span>
+            <h3 className="hp-svc__name">{service.title}</h3>
+            <p className="hp-svc__copy">{service.short}</p>
+            <PublicLink to="/services" onNavigate={onNavigate} className="hp-svc__link">
+              Service detail <Arrow size={14} />
+            </PublicLink>
+          </li>
+        ))}
+      </ul>
+
+      <p className="hp-svc__certified" data-reveal>
+        <strong>On certified and official translation.</strong> Requirements, individual status,
+        authority and receiving-body acceptance are jurisdiction-specific and are confirmed for each
+        project. Nothing on this page constitutes a certification claim.
+      </p>
+
+      <div className="hp-svc__lower">
+        <div className="hp-roles" data-reveal>
+          <h3 className="hp-subhead">Who does the work</h3>
+          <ul>
+            {ROLES.map((role) => (
+              <li key={role.name}>
                 <strong>{role.name}</strong>
                 <p>{role.detail}</p>
-              </div>
+              </li>
             ))}
-          </div>
+          </ul>
         </div>
-        <div className="hp-svc__journey">
-          <div className="hp-svc__label">How an engagement is structured</div>
-          <ol className="hp-journey" data-reveal-group>
+
+        <div className="hp-journey" data-reveal>
+          <h3 className="hp-subhead">How a project runs</h3>
+          <ol>
             {JOURNEY.map((step) => (
-              <li key={step.index} data-reveal>
-                <span className="hp-journey__index">{step.index}</span>
+              <li key={step.index}>
+                <span className="hp-journey__index" aria-hidden="true">{step.index}</span>
                 <strong>{step.name}</strong>
                 <span className="hp-journey__detail">{step.detail}</span>
               </li>
             ))}
           </ol>
-          <p className="hp-svc__availability">Service enquiries are not yet available through this website.</p>
-          <PublicLink to="/services/inquiry" onNavigate={onNavigate} className="hp-link">
-            What an inquiry would include <Arrow size={15} />
-          </PublicLink>
         </div>
       </div>
-    </Section>
 
-    {/* ── 8. Industries and the enterprise route ──────────────────────────── */}
-    <Section id="industries" className="hp-ind hp-sect">
-      <div className="hp-ind__head">
-        <div>
-          <Eyebrow>Industries and teams</Eyebrow>
-          <Heading>
-            Where the work <em>lands.</em>
-          </Heading>
-        </div>
+      <p className="hp-svc__availability" data-reveal>
+        Service enquiries are not yet available through this website. No form is provided here, and no
+        submission is collected.
+      </p>
+    </div>
+  </section>
+);
+
+/* ── Industries ───────────────────────────────────────────────────────────── */
+
+const Industries: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => (
+  <section id="industries" className="hp-ind" aria-labelledby="hp-ind-title">
+    <div className="vc-container">
+      <div className="hp-ind__head" data-reveal>
+        <Eyebrow>Where the work lands</Eyebrow>
+        <Heading id="hp-ind-title">
+          The sector changes <em>what the language has to do.</em>
+        </Heading>
         <p className="hp-lede">
-          Translation teams, agencies and institutional organisations work differently. The platform supports
-          structured review and quality evaluation; specialist language work depends on the specialists available for
-          the subject and the language pair.
+          An engineering manual and a court filing are not different lengths of the same task. Each
+          sector below carries the constraint that shapes the work, and no customer relationship is
+          implied by any of them.
         </p>
       </div>
 
-      <div className="hp-ind__grid">
-        <ol className="hp-ind__list" data-reveal-group>
-          {INDUSTRIES.map((industry, index) => (
-            <li key={industry.slug} data-reveal>
-              <PublicLink to={`/industries/${industry.slug}`} onNavigate={onNavigate} className="hp-ind__link">
-                <span className="hp-ind__index" aria-hidden="true">{String(index + 1).padStart(2, "0")}</span>
-                <span className="hp-ind__name">{industry.title}</span>
-                <span className="hp-ind__short">{industry.short}</span>
-                <Arrow size={14} />
-              </PublicLink>
-            </li>
-          ))}
-        </ol>
-
-        <aside className="hp-ent" id="integrated" aria-labelledby="hp-ent-title">
-          <div className="hp-ent__copy">
-            <Eyebrow>For enterprise</Eyebrow>
-            <h3 id="hp-ent-title">When software and language work have to be considered together.</h3>
-            <p>
-              Integrated solutions place platform capabilities and TMU-managed services in one arrangement. The scope
-              and commercial structure are agreed per organisation; nothing here is a published package, service
-              level or commitment.
-            </p>
-            <div className="hp-ent__links">
-              <PublicLink to="/solutions/enterprise" onNavigate={onNavigate} className="hp-link">
-                Enterprise platform <Arrow size={15} />
-              </PublicLink>
-              <PublicLink to="/enterprise-solutions" onNavigate={onNavigate} className="hp-link">
-                Integrated solutions <Arrow size={15} />
-              </PublicLink>
-              <PublicLink to="/solutions/lsp" onNavigate={onNavigate} className="hp-link hp-link--quiet">
-                For language service providers <Arrow size={15} />
+      <div className="hp-ind__list" data-reveal-group>
+        {INDUSTRIES.map((industry, i) => (
+          <details key={industry.slug} className="hp-ind__item" data-reveal>
+            <summary className="hp-ind__summary">
+              <span className="hp-ind__index" aria-hidden="true">{String(i + 1).padStart(2, "0")}</span>
+              <span className="hp-ind__name">{industry.title}</span>
+              <span className="hp-ind__short">{industry.short}</span>
+              <span className="hp-ind__chev" aria-hidden="true">
+                <ChevronDown size={18} />
+              </span>
+            </summary>
+            <div className="hp-ind__body">
+              <div>
+                <span className="hp-ind__label">The constraint</span>
+                <p>{industry.challenge}</p>
+              </div>
+              <div>
+                <span className="hp-ind__label">How the work is approached</span>
+                <p>{industry.approach}</p>
+              </div>
+              <PublicLink to={`/industries/${industry.slug}`} onNavigate={onNavigate} className="hp-link">
+                Explore this sector <Arrow size={15} />
               </PublicLink>
             </div>
-          </div>
-          <div className="hp-ent__visual" data-reveal>
-            <IntegrationPreview />
-          </div>
-        </aside>
+          </details>
+        ))}
       </div>
-    </Section>
+    </div>
+  </section>
+);
 
-    {/* ── 9. Institutional foundation ───────────────────────────────────────── */}
-    <Section id="foundation" className="hp-found hp-sect">
-      <div className="hp-found__head">
-        <Eyebrow>Our foundation</Eyebrow>
-        <Heading>
+/* ── Institutional identity and operating model ───────────────────────────── */
+
+const OperatingModel: React.FC = () => (
+  <section id="foundation" className="hp-found" aria-labelledby="hp-found-title">
+    <div className="vc-container">
+      <div className="hp-found__head" data-reveal>
+        <Eyebrow>Operating model</Eyebrow>
+        <Heading id="hp-found-title">
           One institution, <em>three responsibilities.</em>
         </Heading>
       </div>
 
       <div className="hp-chain" data-meet>
-        <div className="hp-chain__node" data-meet-side="left" data-reveal>
-          <span className="hp-chain__index">01</span>
-          <strong>Afghan Notary Public</strong>
-          <p>The institutional foundation.</p>
+        <div className="hp-chain__node" data-meet-side="left">
+          <span className="hp-chain__tag">01 · Foundation</span>
+          <h3 className="hp-chain__name">Afghan Notary Public</h3>
+          <p className="hp-chain__detail">
+            Provides the institutional context the language work is accountable to, and the standing
+            under which official documents are handled.
+          </p>
+          <ul>
+            <li>Institutional accountability</li>
+            <li>Official document context</li>
+          </ul>
         </div>
-        <div className="hp-chain__node" data-reveal>
-          <span className="hp-chain__index">02</span>
-          <strong>Translation Management Unit</strong>
-          <p>The operating language-services unit.</p>
+        <div className="hp-chain__node" data-meet-side="right">
+          <span className="hp-chain__tag">02 · Services</span>
+          <h3 className="hp-chain__name">Translation Management Unit</h3>
+          <p className="hp-chain__detail">
+            The operating unit: scopes a project against the material, assigns the roles that fit it,
+            and reviews before anything is delivered.
+          </p>
+          <ul>
+            <li>Scope and staffing</li>
+            <li>Review and handover</li>
+          </ul>
         </div>
-        <div className="hp-chain__node" data-meet-side="right" data-reveal>
-          <span className="hp-chain__index">03</span>
-          <strong>VeritasCAT</strong>
-          <p>The technology platform developed by TMU.</p>
+        <div className="hp-chain__node" data-meet-side="right">
+          <span className="hp-chain__tag">03 · Technology</span>
+          <h3 className="hp-chain__name">VeritasCAT</h3>
+          <p className="hp-chain__detail">
+            The platform all of it runs on: one controlled pipeline from ingestion to delivery, with
+            the evidence held against the project.
+          </p>
+          <ul>
+            <li>Controlled production</li>
+            <li>Recorded delivery evidence</li>
+          </ul>
         </div>
       </div>
 
-      <div className="hp-found__body">
+      <div className="hp-found__body" data-reveal>
         <p>
-          VeritasCAT is the technology platform developed by the Translation Management Unit of Afghan Notary Public.
-          ANP is the institutional foundation; TMU is the operating language-services unit.
+          The professional language network behind TMU is the capacity that makes managed projects
+          possible. It is not a product feature, and no figure for it is published on this page: it is
+          not a count of VeritasCAT users, of registered translators, or of verified or guaranteed
+          available capacity.
         </p>
         <p>
-          TMU&rsquo;s professional network supports managed-services delivery — it is not a count of VeritasCAT users,
-          and no figure for it is published on this page.
+          What the platform claims is what it can show — a pipeline, a review process, an evaluation
+          record and a delivery record, all traceable to shipped code.
         </p>
-        <div className="hp-found__links">
-          <PublicLink to="/about" onNavigate={onNavigate} className="hp-link">
-            About VeritasCAT <Arrow size={15} />
-          </PublicLink>
-          <PublicLink to="/contact" onNavigate={onNavigate} className="hp-link hp-link--quiet">
-            Contact <Arrow size={15} />
-          </PublicLink>
-        </div>
       </div>
-    </Section>
+    </div>
+  </section>
+);
 
-    {/* ── 10. Closing band ─────────────────────────────────────────────────── */}
-    <section className="hp-close">
+/* ── Resources ────────────────────────────────────────────────────────────── */
+
+const RESOURCE_GROUPS = [
+  {
+    title: "Platform documentation",
+    items: [
+      { label: "CAT editor", to: "/features/cat-editor", note: "Segment grid, inline tags, revision handling." },
+      { label: "Translation memory", to: "/features/translation-memory", note: "Leverage measured before work begins." },
+      { label: "Terminology", to: "/features/terminology", note: "Per-locale concepts, enforced not suggested." },
+      { label: "Linguistic quality", to: "/features/quality", note: "Versioned frameworks and adjudication." },
+    ],
+  },
+  {
+    title: "Technology and integration",
+    items: [
+      { label: "Workflow and delivery", to: "/features/workflow", note: "Stages, assignments, service level windows." },
+      { label: "Delivery and reporting", to: "/features/delivery-reporting", note: "Stored snapshots and scheduled reports." },
+      { label: "Integrations", to: "/integrations", note: "A credential-authenticated API and signed events." },
+      { label: "Security", to: "/security", note: "The controls that exist, and the claims not made." },
+    ],
+  },
+  {
+    title: "Institutional and commercial",
+    items: [
+      { label: "About the institution", to: "/about", note: "ANP, TMU and the platform." },
+      { label: "Commercial overview", to: "/commercial", note: "Software, services or both." },
+      { label: "Managed project delivery", to: "/services/process", note: "From first requirement to handover." },
+      { label: "Enterprise solutions", to: "/enterprise-solutions", note: "Technology and expertise together." },
+    ],
+  },
+];
+
+const Resources: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => (
+  <section id="resources" className="hp-res" aria-labelledby="hp-res-title">
+    <div className="vc-container">
+      <div className="hp-res__head" data-reveal>
+        <Eyebrow>Documentation</Eyebrow>
+        <Heading id="hp-res-title">
+          Read the detail <em>before the conversation.</em>
+        </Heading>
+        <p className="hp-lede">
+          There is no news desk here, and no articles published for the sake of a section. These are the
+          product and institutional pages that actually exist.
+        </p>
+      </div>
+
+      <div className="hp-res__grid" data-reveal-group>
+        {RESOURCE_GROUPS.map((group) => (
+          <div key={group.title} className="hp-res__group" data-reveal>
+            <h3 className="hp-res__group-title">{group.title}</h3>
+            <ul>
+              {group.items.map((item) => (
+                <li key={item.to}>
+                  <PublicLink to={item.to} onNavigate={onNavigate} className="hp-res__link">
+                    <span className="hp-res__label">{item.label}</span>
+                    <span className="hp-res__note">{item.note}</span>
+                    <ArrowUpRight size={15} aria-hidden="true" className="hp-res__arrow vc-icon-directional" />
+                  </PublicLink>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+      </div>
+    </div>
+  </section>
+);
+
+/* ── Closing band ─────────────────────────────────────────────────────────── */
+
+/*
+ * The close is the page's second-largest moment, so it gets its own composed
+ * arrival rather than inheriting the generic reveal: the field, the rule above
+ * the kicker and the two pathways settle against the scroll position, and the
+ * third, lighter route follows the two primary ones.
+ */
+const Close: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => {
+  const closeRef = React.useRef<HTMLElement>(null);
+  React.useEffect(() => {
+    const root = closeRef.current;
+    if (!root) return;
+    return setupScrollProgress(root);
+  }, []);
+
+  return (
+  <section
+    className="hp-close"
+    data-surface="dark"
+    data-ambient
+    data-progress
+    ref={closeRef}
+    aria-labelledby="hp-close-title"
+  >
+    <div className="hp-close__field" aria-hidden="true">
+      <NetworkField className="hp-net--close" />
+    </div>
+    <div className="hp-close__inner">
       <div className="vc-container">
-        <div className="vc-cta hp-close__inner" data-surface="dark">
-          <div>
-            <Eyebrow>Start with what you need</Eyebrow>
-            <Heading>
-              A more considered way <em>to work with language.</em>
-            </Heading>
-            <p className="hp-close__lede">
-              Two ways in: read how the platform works, or read how TMU&rsquo;s professional services are structured.
-              The commercial overview compares all three.
-            </p>
-          </div>
-          <div className="hp-close__actions">
-            <PublicLink to="/platform" onNavigate={onNavigate} className="vc-btn vc-btn--accent">
-              Explore the platform <Arrow />
-            </PublicLink>
-            <PublicLink to="/services" onNavigate={onNavigate} className="vc-btn vc-btn--on-dark">
-              Explore professional services <Arrow />
-            </PublicLink>
-            <PublicLink to="/commercial" onNavigate={onNavigate} className="hp-close__link">
-              Compare the three offerings <Arrow size={15} />
-            </PublicLink>
-          </div>
+        <Eyebrow>A more considered way to work with language</Eyebrow>
+        <h2 id="hp-close-title" className="hp-close__title">
+          Technology for the work. <em>People for the judgement.</em>
+        </h2>
+        <p className="hp-close__lede">
+          Whether the requirement is software, a managed project, or both considered together, the
+          route starts in the same place: an accurate reading of what the material actually needs.
+        </p>
+        <div className="hp-close__actions">
+          <PublicLink to="/platform" onNavigate={onNavigate} className="vc-btn vc-btn--accent vc-btn--lg">
+            Explore the platform <Arrow />
+          </PublicLink>
+          <PublicLink to="/services" onNavigate={onNavigate} className="vc-btn vc-btn--on-dark vc-btn--lg">
+            Explore professional services <Arrow />
+          </PublicLink>
+          <PublicLink to="/enterprise-solutions" onNavigate={onNavigate} className="hp-close__link">
+            Integrated enterprise solutions
+            <ArrowUpRight size={15} aria-hidden="true" className="vc-icon-directional" />
+          </PublicLink>
         </div>
       </div>
-    </section>
+    </div>
+  </section>
+  );
+};
+
+/* ── Page ─────────────────────────────────────────────────────────────────── */
+
+/** All paths resolve to existing public pages or in-page anchors; service intake is not live. */
+export const HomePage: React.FC<Props> = ({ onNavigate }) => (
+  <>
+    <HeroSequence onNavigate={onNavigate} />
+    <InstitutionalStrip />
+    <Offerings onNavigate={onNavigate} />
+    <Showcase />
+    <Capabilities onNavigate={onNavigate} />
+    <Workflow />
+    <Quality />
+    <Language />
+    <Services onNavigate={onNavigate} />
+    <Industries onNavigate={onNavigate} />
+    <OperatingModel />
+    <Resources onNavigate={onNavigate} />
+    <Close onNavigate={onNavigate} />
   </>
 );

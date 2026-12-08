@@ -512,6 +512,19 @@ export const PAGE_METADATA: PageMeta[] = [
   ...P34_METADATA,
   ...P33_METADATA,
   {
+    /**
+     * Phase 36.3.2 prototype. Deliberately NOT linked from the site chrome: it is
+     * a review artefact for the owner, reached by URL, and it must not become part
+     * of the public information architecture by accident. It is a real route so it
+     * can be prerendered, indexed closed, and reviewed on a feature preview
+     * exactly as the homepage would be.
+     */
+    path: "/home/prototype",
+    title: "Motion prototype — VeritasCAT",
+    description:
+      "Interactive motion prototype of the VeritasCAT hero and translation workspace demonstration.",
+  },
+  {
     path: "/home",
     title: "VeritasCAT — Enterprise translation management",
     description:

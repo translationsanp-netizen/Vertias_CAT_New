@@ -59,7 +59,13 @@ describe("Phase 31 homepage contract", () => {
 
   it("prerenders meaningful text and labelled illustrative interface without JavaScript", () => {
     const html = renderToStaticMarkup(<PublicSite pathname="/home" />);
-    expect(html).toContain("Translation technology.");
+    // The masked hero splits its headline into one clipped span per line, so the
+    // prerendered markup carries the sentence in its *text*, not as a contiguous
+    // HTML string. Assert the text, which is what survives into the static file
+    // and what a crawler or screen reader reads.
+    const container = document.createElement("div");
+    container.innerHTML = html;
+    expect((container.textContent ?? "").replace(/\s+/g, " ")).toContain("Bridging languages. Connecting the world.");
     expect(html).toContain('id="managed-services"');
     expect(html).toContain("Synthetic data for illustration");
     expect(html).toContain("Primary navigation without JavaScript");
@@ -68,6 +74,9 @@ describe("Phase 31 homepage contract", () => {
   it("includes reduced-motion rules without opacity-zero content reveals", () => {
     const css = readFileSync("src/public/site.css", "utf8");
     expect(css).toContain("prefers-reduced-motion: reduce");
-    expect(css).not.toMatch(/opacity\s*:\s*0(?:\s|;|})/);
+    // `from { opacity: 0 }` inside a keyframe is the animation's first frame, not
+    // a resting state; strip keyframe blocks and assert on real declarations.
+    const declarations = css.replace(/@keyframes[\s\S]*?\n\}/g, "");
+    expect(declarations).not.toMatch(/opacity\s*:\s*0(?:\s|;|})/);
   });
 });
