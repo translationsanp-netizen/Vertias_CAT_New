@@ -260,10 +260,10 @@ each; none is claimed as done. The engine for them exists and is verified.
 | | |
 |---|---|
 | Branch | `arena/4edcb439-vertias-cat-new` |
-| Commit | `1b819fe4fce78afa63c1f0e13bcfa5a6926ef67b` |
+| Commit | `14b87ab811bed4d148a4623efc1cd92be6112e8f` |
 | Base | `c3e057a` |
 | Cloudflare Pages check | ✅ **Deploy successful** |
-| Preview URL | `https://edcae14a.tmu-cat-staging-frontend.pages.dev` |
+| Preview URL | `https://524f09e7.tmu-cat-staging-frontend.pages.dev` |
 | Branch preview URL | `https://arena-4edcb439-vertias-cat-n.tmu-cat-staging-frontend.pages.dev` |
 | **Prototype on the preview** | `…/home/prototype/` — **note the trailing path** |
 | Merged | **No** |
@@ -274,7 +274,7 @@ each; none is claimed as done. The engine for them exists and is verified.
 Both preview URLs were requested from this sandbox and returned **HTTP 000**
 (connection blocked — the sandbox reaches an allowlist of hosts only). No
 screenshot, axe run, or timing trace in this document comes from the hosted
-deployment. Every number in §4 is from a **local production build of `1b819fe`,
+deployment. Every number in §4 is from a **local production build of `14b87ab`,
 served by a static server**.
 
 The deploy itself is confirmed by the Cloudflare check run, not by observation.
