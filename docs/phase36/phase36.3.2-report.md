@@ -255,15 +255,30 @@ each; none is claimed as done. The engine for them exists and is verified.
 | | |
 |---|---|
 | Branch | `arena/4edcb439-vertias-cat-new` |
-| Prototype | `https://<preview>/home/prototype/` — see the deploy note below |
+| Commit | `1b819fe4fce78afa63c1f0e13bcfa5a6926ef67b` |
+| Base | `c3e057a` |
+| Cloudflare Pages check | ✅ **Deploy successful** |
+| Preview URL | `https://edcae14a.tmu-cat-staging-frontend.pages.dev` |
+| Branch preview URL | `https://arena-4edcb439-vertias-cat-n.tmu-cat-staging-frontend.pages.dev` |
+| **Prototype on the preview** | `…/home/prototype/` — **note the trailing path** |
+| Merged | **No** |
+| Production changed | **No** |
 
-**Deploy status is recorded after the push in the handover, from the Cloudflare
-check run — not asserted here.** As in 36.3.1, the hosted preview URLs are not
-reachable from this sandbox (HTTP 000), so **no visual verification was performed
-against the hosted deployment**. Every number in §4 is from a local production
-build of the pushed commit, served statically.
+### The hosted prototype was not visually verified
 
----
+Both preview URLs were requested from this sandbox and returned **HTTP 000**
+(connection blocked — the sandbox reaches an allowlist of hosts only). No
+screenshot, axe run, or timing trace in this document comes from the hosted
+deployment. Every number in §4 is from a **local production build of `1b819fe`,
+served by a static server**.
+
+The deploy itself is confirmed by the Cloudflare check run, not by observation.
+Treat the hosted rendering as unverified until someone opens it.
+
+**If the hosted prototype appears blank or shows only a header**, that is almost
+certainly the SPA-fallback issue from §6 rather than a rendering fault — open the
+URL with the trailing slash, and if it still falls back, the host is not serving
+`home/prototype/index.html` for that path.
 
 ## 9. Honest limitations
 
