@@ -207,6 +207,21 @@ export function setupAmbientFocus(root: ParentNode = document): () => void {
       for (const entry of entries) {
         const el = entry.target as HTMLElement;
         el.style.setProperty("--vc-ambient-level", entry.isIntersecting ? "1" : "0.45");
+        /*
+         * Park the section's ambient animation while it is off screen.
+         *
+         * `--vc-ambient-level` dims the atmosphere but does not stop it: the
+         * hero's network field kept eight packet tweens and a breath running
+         * after the reader had scrolled a full page past it. That is exactly the
+         * "perpetual animation" the brief rules out — it costs battery and main
+         * thread for something nobody can see, on every section at once.
+         *
+         * `animation-play-state` is the cheapest possible fix: no new observer,
+         * no JS per frame, and the animation resumes exactly where it stopped
+         * if the reader scrolls back. Reduced motion never gets here (the early
+         * return above), and CSS still holds the static resting frame.
+         */
+        el.dataset.animState = entry.isIntersecting ? "running" : "paused";
       }
     },
     { threshold: [0, 0.35] },

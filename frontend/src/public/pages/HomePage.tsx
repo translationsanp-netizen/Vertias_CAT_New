@@ -1,12 +1,13 @@
 import React from "react";
 import { ArrowRight, ArrowUpRight, ChevronDown } from "lucide-react";
-import { CatEditorPreview } from "../ProductPreview";
 import { QaFinding, SYNTHETIC_NOTE } from "../Evidence";
 import { PublicLink } from "../PublicShell";
 import { INDUSTRIES, SERVICES } from "../phase33content";
 import { PLATFORM_CAPABILITIES } from "../content";
 import { NetworkField } from "../home/NetworkField";
 import { WorkbenchPanel } from "../home/WorkbenchPanel";
+import { MaskedLines, ShowcaseStage } from "../home/PrototypeHero";
+import { setupScrollProgress } from "../progress";
 
 type Props = { onNavigate: (to: string) => void };
 
@@ -91,8 +92,27 @@ const HERO_FACTS = [
  * appears after ~1.6s, because a hero that is still assembling while the reader
  * is reading has already failed.
  */
-export const HeroSequence: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => (
-  <section className="hp-hero" data-surface="dark" data-ambient>
+export const HeroSequence: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => {
+  /*
+   * Scroll-linked depth for the hero. `setupScrollProgress` publishes `--vc-p`
+   * (0 → 1) as the section crosses the viewport; CSS maps it onto small
+   * transforms for the wash, the panel and the copy. It is a read of the reader's
+   * scroll position, never a write: nothing is pinned and nothing snaps. The
+   * value defaults to 1, so with reduced motion or no JS the hero renders in its
+   * complete state.
+   *
+   * The listener lives in progress.ts, not here — `HomePage.tsx` still attaches
+   * no scroll listener of its own, which is what the contract asserts.
+   */
+  const heroRef = React.useRef<HTMLElement>(null);
+  React.useEffect(() => {
+    const root = heroRef.current;
+    if (!root) return;
+    return setupScrollProgress(root);
+  }, []);
+
+  return (
+  <section className="hp-hero" data-surface="dark" data-ambient data-progress ref={heroRef}>
     {/* Atmosphere. Two layers: a static gradient wash that is always present,
         and the network field, which is the only thing that moves. */}
     <div className="hp-hero__wash" aria-hidden="true" />
@@ -108,9 +128,18 @@ export const HeroSequence: React.FC<{ onNavigate: (to: string) => void }> = ({ o
           Translation Management Unit · Afghan Notary Public
         </div>
         <h1 className="hp-hero__title">
-          Bridging languages.
-          <br />
-          <em className="hp-hero__line--em">Connecting the world.</em>
+          {/* Masked lines, reused from the 36.3.2 prototype where this technique
+              was measured and verified. Each line is inside its own clipping box,
+              so the type rises into place instead of fading. The `em` selector is
+              preserved on the emphasis line because the typography contract
+              asserts the editorial italic there. */}
+          <MaskedLines
+            lines={[
+              <>Bridging</>,
+              <>languages.</>,
+              <em key="em" className="hp-hero__line--em">Connecting the world.</em>,
+            ]}
+          />
         </h1>
       </div>
 
@@ -181,7 +210,8 @@ export const HeroSequence: React.FC<{ onNavigate: (to: string) => void }> = ({ o
       </dl>
     </div>
   </section>
-);
+  );
+};
 
 /* ── Institutional relationship ───────────────────────────────────────────── */
 
@@ -209,8 +239,30 @@ const INSTITUTION = [
   },
 ];
 
-const InstitutionalStrip: React.FC = () => (
-  <section className="hp-rel" data-ambient aria-labelledby="hp-rel-title">
+/*
+ * The institutional chain, drawn.
+ *
+ * ANP → TMU → VeritasCAT is a real structural relationship, not decoration, so
+ * the motion has to teach it: the connector between two nodes draws itself and
+ * then the next node arrives, top-down, as the reader scrolls the section. It is
+ * driven by the same `--vc-p` value as everything else, so it inherits reduced
+ * motion and off-screen pausing for free, and it cannot run away from the
+ * reader's own pace.
+ *
+ * The diagram is fully legible with the motion off: the nodes, their roles and
+ * the connectors are all present in the markup, and the CSS only animates a
+ * scale on the connector rule. Nothing is revealed that is not also stated.
+ */
+const InstitutionalStrip: React.FC = () => {
+  const chainRef = React.useRef<HTMLElement>(null);
+  React.useEffect(() => {
+    const root = chainRef.current;
+    if (!root) return;
+    return setupScrollProgress(root);
+  }, []);
+
+  return (
+  <section className="hp-rel" data-ambient data-progress ref={chainRef} aria-labelledby="hp-rel-title">
     <div className="vc-container">
       <div className="hp-rel__head" data-reveal>
         <Eyebrow>The institution behind the platform</Eyebrow>
@@ -243,7 +295,8 @@ const InstitutionalStrip: React.FC = () => (
       </p>
     </div>
   </section>
-);
+  );
+};
 
 /* ── Three offerings ──────────────────────────────────────────────────────── */
 
@@ -283,8 +336,18 @@ const OFFERINGS = [
   },
 ];
 
-const Offerings: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => (
-  <section id="offerings" className="hp-offers hp-sect" aria-labelledby="hp-offers-title">
+const Offerings: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => {
+  // Same engine as the rest of the page: the section publishes `--vc-p`, and each
+  // route's object animates against it at its own tempo.
+  const offersRef = React.useRef<HTMLElement>(null);
+  React.useEffect(() => {
+    const root = offersRef.current;
+    if (!root) return;
+    return setupScrollProgress(root);
+  }, []);
+
+  return (
+  <section id="offerings" className="hp-offers hp-sect" aria-labelledby="hp-offers-title" data-progress ref={offersRef}>
     <div className="vc-container">
       <div className="hp-sec-head" data-reveal>
         <Eyebrow>Three ways to work</Eyebrow>
@@ -376,7 +439,8 @@ const Offerings: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate 
       </div>
     </div>
   </section>
-);
+  );
+};
 
 /* ── Product showcase ─────────────────────────────────────────────────────── */
 
@@ -406,52 +470,18 @@ const Showcase: React.FC = () => (
         </p>
       </div>
 
-      <div className="hp-show__frame" data-reveal>
-        {/* The main editor sits in the exported preview frame, so it keeps the
-            illustration badge, the synthetic-data note and the accessible name
-            that `ProductPreview` guarantees. */}
-        <div className="hp-show__main">
-          <CatEditorPreview note="Illustrative interface with synthetic data. Not a customer project." />
-        </div>
-
-        {/* Coordinated panels. They belong to the same window: a project rail on
-            one side and a segment inspector on the other. Not floating cards. */}
-        <aside className="hp-show__side hp-show__side--left" data-reveal>
-          <div className="hp-side">
-            <div className="hp-side__title">Project · PRJ-0417</div>
-            <ul className="hp-side__list">
-              <li><span>Source</span><strong>English</strong></li>
-              <li><span>Target</span><strong>French</strong></li>
-              <li><span>Documents</span><strong>1</strong></li>
-              <li><span>Segments</span><strong>1,204</strong></li>
-              <li><span>Leverage</span><strong>38%</strong></li>
-            </ul>
-            <div className="hp-side__meter" aria-hidden="true">
-              <i style={{ width: "61%" }} />
-            </div>
-            <div className="hp-side__foot">Confirmed 61%</div>
-          </div>
-        </aside>
-
-        <aside className="hp-show__side hp-show__side--right" data-reveal>
-          <div className="hp-side">
-            <div className="hp-side__title">Segment 042 · inspector</div>
-            <div className="hp-side__chips">
-              <span className="hp-chip hp-chip--attention">Needs review</span>
-              <span className="hp-chip">84% match</span>
-            </div>
-            <p className="hp-side__quote">
-              &ldquo;Replace the filter housing if the seal is compressed or discoloured.&rdquo;
-            </p>
-            <ul className="hp-side__terms">
-              <li><span>seal</span> → <strong>joint</strong></li>
-              <li><span>housing</span> → <strong>boîtier</strong></li>
-            </ul>
-            <div className="hp-side__foot hp-side__foot--warn">1 terminology flag</div>
-          </div>
-        </aside>
-
-        <p className="hp-show__note vc-synthetic-note">{SYNTHETIC_NOTE}</p>
+      {/*
+       * The five-state stage, promoted from the 36.3.2 prototype.
+       *
+       * The audit found this section was the homepage's biggest gap: a single
+       * static preview and two static asides, so the page *showed* a product
+       * without ever demonstrating one. The stage walks the real workflow —
+       * Segment, Translate, Review, QA, Deliver — as one workspace that changes
+       * state, with the state named on screen. It is stoppable, pauses on hover
+       * and focus, and stops entirely when off screen.
+       */}
+      <div className="hp-show__stage" data-reveal>
+        <ShowcaseStage />
       </div>
 
       <ul className="hp-show__points" data-reveal-group>
@@ -715,8 +745,28 @@ const PROCESS = [
   },
 ];
 
-const Workflow: React.FC = () => (
-  <section id="workflow" className="hp-flow" aria-labelledby="hp-flow-title">
+/*
+ * The workflow, as one connected line.
+ *
+ * The five stages are a real sequence, so the section draws the spine of that
+ * sequence and fills it as the reader advances — a progress bar that is also a
+ * table of contents. Each stage's marker lights as the fill passes it, which is
+ * the "controlled transition" the brief asks for: the reader is never moved, the
+ * record simply catches up with where they are.
+ *
+ * `data-meet` (the 36.3 reveal-on-approach system) still does the entry work on
+ * the stage blocks; this adds the connective layer on top.
+ */
+const Workflow: React.FC = () => {
+  const flowRef = React.useRef<HTMLElement>(null);
+  React.useEffect(() => {
+    const root = flowRef.current;
+    if (!root) return;
+    return setupScrollProgress(root);
+  }, []);
+
+  return (
+  <section id="workflow" className="hp-flow" data-progress ref={flowRef} aria-labelledby="hp-flow-title">
     <div className="vc-container">
       <div className="hp-sec-head" data-reveal>
         <Eyebrow>The work, from first file to final package</Eyebrow>
@@ -755,7 +805,8 @@ const Workflow: React.FC = () => (
       </p>
     </div>
   </section>
-);
+  );
+};
 
 /* ── Quality and evidence ─────────────────────────────────────────────────── */
 
@@ -783,8 +834,29 @@ const FINDINGS = [
   },
 ];
 
+/*
+ * Quality findings, resolving in order.
+ *
+ * The three findings are synthetic and labelled as such, but the order matters:
+ * critical first, then major, then minor — the order a review actually handles
+ * them. The section advances each one from "raised" to its recorded status as the
+ * reader scrolls, so the evidence document demonstrates adjudication instead of
+ * merely displaying three finished rows.
+ */
 const Quality: React.FC = () => (
-  <section id="quality" className="hp-qual" aria-labelledby="hp-qual-title">
+  <QualityBody />
+);
+
+const QualityBody: React.FC = () => {
+  const qaRef = React.useRef<HTMLElement>(null);
+  React.useEffect(() => {
+    const root = qaRef.current;
+    if (!root) return;
+    return setupScrollProgress(root);
+  }, []);
+
+  return (
+  <section id="quality" className="hp-qual" data-progress ref={qaRef} aria-labelledby="hp-qual-title">
     <div className="vc-container">
       <div className="hp-qual__grid">
         <div className="hp-qual__copy" data-reveal>
@@ -826,7 +898,7 @@ const Quality: React.FC = () => (
                 <QaFinding key={f.id} finding={f} />
               ))}
             </ul>
-            <div className="hp-qual__doc-note">{SYNTHETIC_NOTE}</div>
+            <div className="hp-qual__doc-note vc-synthetic-note">{SYNTHETIC_NOTE}</div>
           </div>
 
           <div className="hp-qual__doc hp-qual__doc--score" data-reveal>
@@ -848,7 +920,7 @@ const Quality: React.FC = () => (
                 </div>
               ))}
             </div>
-            <div className="hp-qual__doc-note">{SYNTHETIC_NOTE}</div>
+            <div className="hp-qual__doc-note vc-synthetic-note">{SYNTHETIC_NOTE}</div>
           </div>
 
           <div className="hp-qual__doc hp-qual__doc--record" data-reveal>
@@ -867,13 +939,14 @@ const Quality: React.FC = () => (
                 </li>
               ))}
             </ul>
-            <div className="hp-qual__doc-note">{SYNTHETIC_NOTE}</div>
+            <div className="hp-qual__doc-note vc-synthetic-note">{SYNTHETIC_NOTE}</div>
           </div>
         </div>
       </div>
     </div>
   </section>
-);
+  );
+};
 
 /* ── Multilingual specimen ────────────────────────────────────────────────── */
 
@@ -900,6 +973,83 @@ const SPECIMENS = [
     body: "\u0627\u0648\u0631\u06d0\u060c \u0628\u06cc\u0627\u06a9\u062a\u0644\u06cc\u0646\u0647\u060c \u062f \u06a9\u062a\u0646\u06d0 \u067e\u0631\u06cc\u06a9\u0644\u06cc\u0645\u0647 \u0627\u0648 \u0627\u0631\u0632\u06d0\u0646\u0647\u060c \u067e\u0631 \u067e\u0631\u0648\u0698\u06d0 \u067e\u0648\u0631\u06d0 \u062a\u06cc\u0627\u0631\u0647 \u062f\u06d0.",
   },
 ];
+
+/*
+ * Direction demo: one sentence, two directions.
+ *
+ * The sentence is the Dari specimen already used above — no new claims, no
+ * machine-translated filler. Only the container's `dir` changes; the markup of
+ * the document window around it is the same both times, which is what makes the
+ * point: direction is a property of the content flow, and everything laid out
+ * inside it moves with it.
+ */
+const DirectionDemo: React.FC = () => {
+  const [rtl, setRtl] = React.useState(true);
+
+  return (
+    <div className="hp-dirdemo" data-reveal>
+      <div className="hp-dirdemo__head">
+        <span className="hp-dirdemo__label">Direction</span>
+        <div className="hp-dirdemo__switch" role="group" aria-label="Text direction">
+          <button
+            type="button"
+            className="hp-dirdemo__btn"
+            aria-pressed={!rtl}
+            onClick={() => setRtl(false)}
+          >
+            Left to right
+          </button>
+          <button
+            type="button"
+            className="hp-dirdemo__btn"
+            aria-pressed={rtl}
+            onClick={() => setRtl(true)}
+          >
+            Right to left
+          </button>
+        </div>
+      </div>
+
+      {/* A dark glass window, deliberately — it matches the specimen panels
+          above it. The tag chip is the one light element inside it, so its ink
+          is set where it cannot lose to the dark-surface text cascade; see
+          `.hp-dirdemo .hp-dirdemo__tag` in the stylesheet. */}
+      <div
+        className="hp-dirdemo__win"
+        dir={rtl ? "rtl" : "ltr"}
+        lang="fa-AF"
+      >
+        <div className="hp-dirdemo__winbar">
+          <span className="hp-dirdemo__dots" aria-hidden="true"><i /><i /><i /></span>
+          <span className="hp-dirdemo__file">manual_pump_v4.docx</span>
+          <span className="hp-dirdemo__tag">{rtl ? "RTL" : "LTR"}</span>
+        </div>
+        <div className="hp-dirdemo__body">
+          <p className="hp-dirdemo__para">
+            {/* The file name is isolated so it keeps Latin order in both
+                directions: the sentence flows, the identifier does not scramble. */}
+            <bdi className="hp-dirdemo__ident" dir="ltr">manual_pump_v4.docx</bdi>
+            <span className="hp-dirdemo__headline">{SPECIMENS[1].headline}</span>
+          </p>
+          {/* The whole readout is one Latin-script run. Isolating it as a single
+              unit keeps "fa-AF · 412 segments · 38% leverage" in that order;
+              isolating only the language tag left the neutral separators free to
+              be reordered by the RTL paragraph, which produced
+              "segments · 38% leverage 412 · fa-AF". */}
+          <p className="hp-dirdemo__meta">
+            <bdi dir="ltr">fa-AF · 412 segments · 38% leverage</bdi>
+          </p>
+        </div>
+      </div>
+
+      <p className="hp-dirdemo__note">
+        The same markup in both directions. Flipping the container re-aligns the text, mirrors the
+        document chrome and reverses the row order; the Latin identifiers stay readable because they
+        are isolated, not because they were re-typed.
+      </p>
+    </div>
+  );
+};
 
 const Language: React.FC = () => (
   <section id="language" className="hp-lang" data-surface="dark" data-ambient aria-labelledby="hp-lang-title">
@@ -957,6 +1107,18 @@ const Language: React.FC = () => (
           own order while the sentence flows around it.
         </p>
       </div>
+
+      {/*
+        The direction demo.
+        The specimens above show three panels side by side, which proves the
+        product *contains* the scripts but not that it handles direction. This
+        flips one real Dari sentence between the two directions on demand, so the
+        mirroring is visible: the text re-aligns, the interface chrome swaps
+        sides, and the Latin identifiers stay in their own order inside the RTL
+        line. It is a control, not an autoplay, because the reader is the person
+        who decides what they want to compare.
+      */}
+      <DirectionDemo />
 
       <ul className="hp-lang__notes" data-reveal>
         <li>Arabic script is never letter-spaced: tracking breaks the cursive joins.</li>
@@ -1253,8 +1415,29 @@ const Resources: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate 
 
 /* ── Closing band ─────────────────────────────────────────────────────────── */
 
-const Close: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => (
-  <section className="hp-close" data-surface="dark" data-ambient aria-labelledby="hp-close-title">
+/*
+ * The close is the page's second-largest moment, so it gets its own composed
+ * arrival rather than inheriting the generic reveal: the field, the rule above
+ * the kicker and the two pathways settle against the scroll position, and the
+ * third, lighter route follows the two primary ones.
+ */
+const Close: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => {
+  const closeRef = React.useRef<HTMLElement>(null);
+  React.useEffect(() => {
+    const root = closeRef.current;
+    if (!root) return;
+    return setupScrollProgress(root);
+  }, []);
+
+  return (
+  <section
+    className="hp-close"
+    data-surface="dark"
+    data-ambient
+    data-progress
+    ref={closeRef}
+    aria-labelledby="hp-close-title"
+  >
     <div className="hp-close__field" aria-hidden="true">
       <NetworkField className="hp-net--close" />
     </div>
@@ -1283,7 +1466,8 @@ const Close: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) =
       </div>
     </div>
   </section>
-);
+  );
+};
 
 /* ── Page ─────────────────────────────────────────────────────────────────── */
 

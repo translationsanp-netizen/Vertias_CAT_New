@@ -169,8 +169,15 @@ describe("Phase 36.3.2 — line-mask typography", () => {
     );
     const lines = Array.from(container.querySelectorAll(".hp-mask__line"));
     expect(lines).toHaveLength(3);
-    // The accessible text must be the sentences, in order — never per character.
-    expect(container.textContent).toBe("Bridginglanguages.Connecting the world.");
+    // The accessible text must be the sentences, in order — never per character,
+    // and never with the lines run together: the mask renders each line as its
+    // own clipped block, so without an explicit separator the text content
+    // concatenates into "Bridginglanguages.Connecting the world." That shipped
+    // once. A screen reader, the prerendered HTML and a crawler all read this
+    // string, so the spaces are part of the contract, not cosmetics.
+    expect(container.textContent?.replace(/\s+/g, " ").trim()).toBe(
+      "Bridging languages. Connecting the world.",
+    );
     for (const line of lines) expect(line.children).toHaveLength(1);
   });
 

@@ -70,7 +70,13 @@ export const MaskedLines: React.FC<{
           className="hp-mask__inner"
           style={{ ["--hp-line-i" as string]: String(index), ["--hp-line-start" as string]: `${start}ms` }}
         >
-          {line}
+          {/* The trailing space is load-bearing. Each line is its own clipped
+              block, so visually the space collapses and changes nothing — but
+              without it the element's text content concatenates into
+              "Bridginglanguages.Connecting the world.", which is what a screen
+              reader announces, what the prerendered HTML contains and what a
+              crawler indexes. The mask must not break the sentence. */}
+          {line}{" "}
         </span>
       </span>
     ))}
@@ -185,6 +191,15 @@ export const PrototypeHero: React.FC = () => {
 /** The five states the demonstration moves through. Real workflow order. */
 const STAGES = ["segment", "translate", "review", "qa", "deliver"] as const;
 type Stage = (typeof STAGES)[number];
+
+/** Human names for the five states, used by the tabs and the panel's description. */
+const STAGE_LABELS: Record<Stage, string> = {
+  segment: "Segment",
+  translate: "Translate",
+  review: "Review",
+  qa: "QA",
+  deliver: "Deliver",
+};
 
 const STAGE_LABEL: Record<Stage, string> = {
   segment: "Segment",
@@ -379,6 +394,12 @@ export const ShowcaseStage: React.FC = () => {
   return (
     <div
       className="hp-stage"
+      /* The stage is an opaque white panel sitting inside a navy section. It has
+         to declare that, or the dark-surface text cascade (`[data-surface="dark"]
+         span:not([data-surface="light"] *)`) claims the tab labels as on-dark text
+         and paints #b7cbd9 on a #f5f8fa rail — 1.57:1, which axe flags as serious
+         and a sighted reader simply cannot read. The boundary is the fix. */
+      data-surface="light"
       ref={rootRef}
       onMouseEnter={() => setInteracting(true)}
       onMouseLeave={() => setInteracting(false)}
@@ -420,6 +441,12 @@ export const ShowcaseStage: React.FC = () => {
         </button>
       </div>
 
+      {/*
+       * A real tab panel, not an image: it belongs to the `tablist` above, and
+       * `aria-labelledby` keeps its announcement tied to whichever tab is
+       * selected. Its contents are non-interactive illustrations, so the
+       * relationship is one-way (tab → panel) exactly as the pattern expects.
+       */}
       <div
         className="hp-stage__panel"
         id="hp-stage-panel"
@@ -427,7 +454,27 @@ export const ShowcaseStage: React.FC = () => {
         aria-labelledby={`hp-stage-tab-${stage}`}
         data-stage={stage}
       >
-        <StageContent stage={stage} />
+        {/*
+         * The tab panel is the control region; the scene inside it is the
+         * illustration. Two different things, so two different roles: the panel
+         * belongs to the tablist, and the frame it wraps is a labelled image of
+         * a synthetic workspace. Collapsing them into one element would either
+         * break the tab relationship or present an illustration as something
+         * operable.
+         */}
+        <div
+          className="hp-stage__scene-wrap vc-preview"
+          role="img"
+          data-surface="light"
+          aria-label={`${STAGE_LABELS[stage]} — synthetic illustration of the VeritasCAT workspace`}
+        >
+          <StageContent stage={stage} />
+          {/* The qualifier belongs inside the illustration, not only in the note
+              beneath it: an image whose own text does not say it is synthetic is
+              an image that can be detached from its caption and still look like
+              a real product screenshot. */}
+          <span className="hp-stage__stamp">Synthetic data · illustration</span>
+        </div>
       </div>
 
       <p className="hp-stage__note vc-synthetic-note">

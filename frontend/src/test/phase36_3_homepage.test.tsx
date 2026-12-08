@@ -61,7 +61,7 @@ describe("Phase 36.3 — narrative order", () => {
     for (const primitive of [
       ".hp-hero__stage",      // layered hero objects
       ".hp-offers__list",     // ruled ledger rows
-      ".hp-show__frame",      // one dominant product stage
+      ".hp-show__stage",      // one dominant product stage, five live states
       ".hp-steps",            // process ledger
       ".hp-qual__objects",    // overlapping document + findings
       ".hp-specimen",         // script specimen panel
@@ -113,16 +113,23 @@ describe("Phase 36.3 — nothing unverifiable is claimed", () => {
 
   it("labels every illustrative surface, and never as certification", () => {
     const { container } = renderHome();
+    // 36.3.3 replaced 36.3.1's single `.vc-preview` product frame with the
+    // five-state showcase stage, which is built as a real `tablist`/`tabpanel`
+    // pair (a tabpanel cannot also be `role="img"`). The property that mattered
+    // — *no* synthetic surface is unlabelled — is therefore asserted over the
+    // qualifiers themselves below, plus the on-illustration stamp that the stage
+    // carries inside its own panel.
     const previews = Array.from(container.querySelectorAll(".vc-preview"));
-    // 36.3.1 builds most of its interface fragments by hand so they fit their
-    // compositions; only the full product stage uses the exported frame. What
-    // the section must keep proving is that *no* synthetic surface is unlabelled,
-    // which is asserted below over every `.vc-synthetic-note`.
     expect(previews.length).toBeGreaterThanOrEqual(1);
     for (const preview of previews) {
       expect(preview.getAttribute("data-surface")).toBe("light");
       expect(preview.getAttribute("role")).toBe("img");
       expect(preview.textContent).toMatch(/synthetic|illustrative|illustration/i);
+    }
+    const stamps = Array.from(container.querySelectorAll(".hp-stage__stamp"));
+    expect(stamps.length).toBeGreaterThanOrEqual(1);
+    for (const stamp of stamps) {
+      expect(stamp.textContent).toMatch(/illustration|synthetic/i);
     }
     // Every synthetic surface carries the shared qualifier, and every one of
     // those qualifiers is a real element in the reading flow.
@@ -198,10 +205,20 @@ describe("Phase 36.3 — routes and navigation", () => {
 
   it("prerenders the required text without JavaScript", () => {
     const html = renderToStaticMarkup(<HomePage onNavigate={() => {}} />);
-    expect(html).toContain("Bridging languages.");
-    expect(html).toContain("Connecting the world.");
-    expect(html).toContain("Technology for the work.");
-    expect(html).toContain("Afghan Notary Public");
+    // The hero headline is split across one clipping span per line by the mask,
+    // so the raw markup never contains "Bridging languages." as a contiguous
+    // string — and neither does the DOM's innerHTML. What must hold is that the
+    // *rendered text* reads as the sentence, because that is what a crawler,
+    // the prerender, and a screen reader consume. Checking HTML substrings here
+    // would force the headline to be un-maskable; checking text content tests
+    // the property we actually care about, and still catches a mask that eats
+    // the spaces between lines (which is a real defect that shipped once).
+    const container = document.createElement("div");
+    container.innerHTML = html;
+    const text = (container.textContent ?? "").replace(/\s+/g, " ");
+    expect(text).toContain("Bridging languages. Connecting the world.");
+    expect(text).toContain("Technology for the work.");
+    expect(text).toContain("Afghan Notary Public");
     expect(html).toContain('id="offerings"');
     expect(html).toContain('id="managed-services"');
     expect(html).toContain("Synthetic data for illustration");
