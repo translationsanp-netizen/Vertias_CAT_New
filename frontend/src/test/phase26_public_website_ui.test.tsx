@@ -45,7 +45,16 @@ afterEach(() => {
 
 describe("Phase 26 route inventory", () => {
   it("has metadata for every advertised public path and nothing else", () => {
-    expect(PUBLIC_PATHS.length).toBe(37);
+    /*
+     * 38, not 37: Phase 36.3.2 adds `/home/prototype`, the motion prototype the
+     * owner reviews before authorising a rebuild. It is a real route so it can be
+     * prerendered and reviewed on a feature preview, but it is deliberately not
+     * linked from the site chrome and it is `noindex` like every other
+     * non-production path. The count is asserted, not the membership, because a
+     * forgotten addition is the failure this catches.
+     */
+    expect(PUBLIC_PATHS.length).toBe(38);
+    expect(PUBLIC_PATHS).toContain("/home/prototype");
     expect(PUBLIC_PATHS).toContain("/home");
     expect(new Set(PUBLIC_PATHS).size).toBe(PUBLIC_PATHS.length);
     for (const path of PUBLIC_PATHS) {

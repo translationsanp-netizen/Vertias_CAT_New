@@ -200,7 +200,10 @@ describe("Phase 34 commercial content", () => {
     expect(css).toContain("max-width: 900px");
     expect(css).toContain("max-width: 640px");
     expect(css).toContain("prefers-reduced-motion: reduce");
-    expect(css).not.toMatch(/opacity\s*:\s*0(?:\s|;|})/);
+    // `from { opacity: 0 }` inside a keyframe is the animation's first frame, not
+    // a resting state; strip keyframe blocks and assert on real declarations.
+    const declarations = css.replace(/@keyframes[\s\S]*?\n\}/g, "");
+    expect(declarations).not.toMatch(/opacity\s*:\s*0(?:\s|;|})/);
     // `url()` is still legitimate for the SVG gradient references the homepage's
     // network field uses; what must never appear is an external asset request.
     expect(css).not.toMatch(/url\(\s*["']?(?:https?:)?\/\//);

@@ -3,6 +3,7 @@ import { isPublicNamespacePath, normalizePath } from "./content";
 import { headTagsFor } from "./seo";
 import { PublicFooter, PublicHeader } from "./PublicShell";
 import { HomePage } from "./pages/HomePage";
+import { PrototypePage } from "./pages/PrototypePage";
 import { PlatformShowcase } from "./pages/PlatformShowcase";
 import { CommercialOverview, PricingPage } from "./pages/CommercialPages";
 import { EnterpriseSolutions, IndustriesOverview, IndustryPage, InquiryPage, ProcessPage, ServicePage, ServicesOverview } from "./pages/ServicesPages";
@@ -149,6 +150,8 @@ export const PublicSite: React.FC<{ pathname: string }> = ({ pathname: initialPa
 
 function renderPage(pathname: string, onNavigate: (to: string) => void): React.ReactNode {
   if (pathname === "/home") return <HomePage onNavigate={onNavigate} />;
+  // Phase 36.3.2 review artefact. Unlinked from site chrome by design.
+  if (pathname === "/home/prototype") return <PrototypePage />;
   if (pathname === "/commercial") return <CommercialOverview onNavigate={onNavigate} />;
   if (pathname === "/pricing") return <PricingPage onNavigate={onNavigate} />;
   if (pathname === "/services") return <ServicesOverview onNavigate={onNavigate} />;

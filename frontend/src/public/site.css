@@ -6409,6 +6409,1067 @@
   }
 }
 
+/* ═══════════════════════════════════════════════════════════════════════════
+   PHASE 36.3.2 — MOTION PROTOTYPE  (`.hp-mask`, `.hp-hero2`, `.hp-win`, `.hp-stage`)
+
+   Standalone from the 36.3.1 homepage block on purpose: this is a prototype the
+   owner reviews before authorising a rebuild, so it can be deleted wholesale or
+   promoted wholesale, without unpicking anything.
+
+   Every animation below follows one rule: the resting state is the COMPLETE
+   state. Motion draws from an offset via an animation that only exists inside
+   `@media (prefers-reduced-motion: no-preference)`, so with no JS, no CSS support
+   or reduced motion, the content is finished and readable. Nothing here is
+   hidden by default, and nothing depends on a class being added.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* ── Line-masked type ────────────────────────────────────────────────────── */
+
+.vc-public .hp-mask {
+  display: block;
+}
+
+/* One clipping box per line. `overflow: hidden` is what makes the mask: the
+   inner span starts below the box and rises into view. */
+.vc-public .hp-mask__line {
+  display: block;
+  overflow: hidden;
+  /* The descenders of a serif line need room, or the mask clips the tail of a
+     "g". This padding is paid back by an equal negative margin so the line box
+     stays where the layout wants it. */
+  padding-block-end: 0.08em;
+  margin-block-end: -0.08em;
+}
+
+.vc-public .hp-mask__inner {
+  display: block;
+  /* Resting state: exactly where the type belongs. */
+  transform: translate3d(0, 0, 0);
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .vc-public .hp-mask__inner {
+    animation: hp-line-rise 1000ms var(--vc-ease-out) both;
+    animation-delay: calc(var(--hp-line-start, 0ms) + var(--hp-line-i, 0) * 90ms);
+  }
+}
+
+@keyframes hp-line-rise {
+  from {
+    transform: translate3d(0, 108%, 0);
+  }
+  to {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* ── Hero ────────────────────────────────────────────────────────────────── */
+
+.vc-public .hp-hero2 {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  background:
+    radial-gradient(120% 90% at 78% 8%, var(--vc-navy) 0%, transparent 58%),
+    linear-gradient(180deg, var(--vc-navy-ink) 0%, var(--vc-navy-deep) 68%, var(--vc-navy-ink) 100%);
+  color: var(--vc-text-on-dark);
+  padding-block: clamp(56px, 7vw, 104px) clamp(64px, 8vw, 120px);
+}
+
+/* The wash is a single slow-drifting radial that gives the flat navy a sense of
+   light. It is one compositor layer, `aria-hidden`, and it is the ONLY ambient
+   motion in the hero — the previous version had a lattice self-drawing plus
+   four travelling packets, which is the "generic glowing particles" the owner
+   asked us to stop doing. */
+.vc-public .hp-hero2__wash {
+  position: absolute;
+  inset: -20% -10%;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(38% 42% at 74% 22%, color-mix(in srgb, var(--vc-cyan) 16%, transparent) 0%, transparent 70%),
+    radial-gradient(30% 36% at 18% 78%, color-mix(in srgb, var(--vc-cyan) 9%, transparent) 0%, transparent 72%);
+  opacity: calc(0.85 * var(--vc-ambient-level, 1));
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .vc-public .hp-hero2__wash {
+    animation: hp-wash-drift 26s var(--vc-ease-in-out) infinite alternate;
+  }
+}
+
+@keyframes hp-wash-drift {
+  from {
+    transform: translate3d(-1.2%, -0.8%, 0) scale(1);
+  }
+  to {
+    transform: translate3d(1.2%, 1%, 0) scale(1.05);
+  }
+}
+
+.vc-public .hp-hero2__inner {
+  display: grid;
+  gap: clamp(24px, 3vw, 40px);
+}
+
+.vc-public .hp-hero2__head {
+  min-width: 0;
+}
+
+/* Copy and product sit side by side beneath the headline. `minmax(0, …)` on both
+   tracks is what stops the panel's intrinsic width from blowing the grid out at
+   narrow desktop widths. */
+.vc-public .hp-hero2__row {
+  display: grid;
+  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+  gap: clamp(28px, 4vw, 64px);
+  align-items: start;
+}
+
+.vc-public .hp-hero2__copy {
+  min-width: 0;
+  padding-block-start: var(--vc-space-2);
+}
+
+.vc-public .hp-hero2__kicker {
+  display: flex;
+  align-items: center;
+  gap: var(--vc-space-3);
+  margin: 0 0 var(--vc-space-5);
+  font-family: var(--vc-font-mono);
+  font-size: var(--vc-text-2xs);
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--vc-text-on-dark-secondary);
+}
+
+/* The rule extends from the left rather than fading, so the eyebrow reads as an
+   instrument label attaching itself to the headline. */
+.vc-public .hp-hero2__rule {
+  display: block;
+  inline-size: 44px;
+  block-size: 1px;
+  flex: none;
+  background: var(--vc-cyan);
+  transform-origin: left center;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .vc-public .hp-hero2__rule {
+    animation: hp-rule-extend 760ms var(--vc-ease-out) both;
+  }
+}
+
+@keyframes hp-rule-extend {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.vc-public .hp-hero2__title {
+  margin: 0;
+  font-family: var(--vc-font-display);
+  font-size: clamp(36px, 5.9vw, 92px);
+  font-weight: 650;
+  line-height: 0.98;
+  letter-spacing: -0.035em;
+  color: var(--vc-white);
+}
+
+.vc-public .hp-hero2__title em {
+  font-family: var(--vc-font-editorial);
+  font-style: italic;
+  font-weight: 400;
+  letter-spacing: -0.01em;
+  color: var(--vc-cyan-soft);
+}
+
+.vc-public .hp-hero2__lede {
+  max-inline-size: 46ch;
+  margin: 0 0 var(--vc-space-6);
+  font-size: var(--vc-text-lg);
+  line-height: 1.62;
+  color: var(--vc-text-on-dark-secondary);
+}
+
+.vc-public .hp-hero2__actions {
+  margin: 0;
+}
+
+/* The copy column is one block that fades up behind the type, timed so it
+   arrives as the last headline line settles rather than competing with it. */
+@media (prefers-reduced-motion: no-preference) {
+  .vc-public .hp-hero2__lede,
+  .vc-public .hp-hero2__actions {
+    animation: hp-copy-in 820ms var(--vc-ease-out) both;
+  }
+
+  .vc-public .hp-hero2__lede {
+    animation-delay: 520ms;
+  }
+
+  .vc-public .hp-hero2__actions {
+    animation-delay: 640ms;
+  }
+}
+
+@keyframes hp-copy-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* ── The workspace window ────────────────────────────────────────────────── */
+
+.vc-public .hp-hero2__stage {
+  min-width: 0;
+  perspective: 1400px;
+}
+
+/* Depth: the panel sits very slightly rotated in Z, and comes to rest square on.
+   This is the whole of the "camera" budget — a 4-5 degree settle, once, 1.1 s.
+   A 3D scene was evaluated and rejected (see motion-technology-36.3.2.md): the
+   depth that matters here is the panel floating over the band, not a camera. */
+@media (prefers-reduced-motion: no-preference) {
+  .vc-public .hp-win {
+    animation: hp-panel-arrive 1180ms var(--vc-ease-out) both;
+    animation-delay: 380ms;
+  }
+}
+
+@keyframes hp-panel-arrive {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 28px, 0) rotateX(5deg) rotateY(-3deg) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) rotateX(0) rotateY(0) scale(1);
+  }
+}
+
+.vc-public .hp-win {
+  border-radius: var(--vc-radius-lg);
+  overflow: hidden;
+  background: var(--vc-surface);
+  border: 1px solid var(--vc-glass-line);
+  box-shadow: var(--vc-shadow-panel-lg);
+  color: var(--vc-ink);
+  font-size: var(--vc-text-xs);
+}
+
+.vc-public .hp-win__bar {
+  display: flex;
+  align-items: center;
+  gap: var(--vc-space-3);
+  padding: 10px 12px;
+  background: var(--vc-surface-subtle);
+  border-block-end: 1px solid var(--vc-border-soft);
+}
+
+.vc-public .hp-win__dots {
+  display: flex;
+  gap: 4px;
+  flex: none;
+}
+
+.vc-public .hp-win__dots i {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  background: var(--vc-border-strong);
+}
+
+.vc-public .hp-win__file {
+  font-family: var(--vc-font-mono);
+  font-size: var(--vc-text-2xs);
+  color: var(--vc-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vc-public .hp-win__langs {
+  margin-inline-start: auto;
+  font-family: var(--vc-font-mono);
+  font-size: var(--vc-text-2xs);
+  font-weight: 600;
+  color: var(--vc-ink);
+  white-space: nowrap;
+}
+
+.vc-public .hp-win__badge {
+  flex: none;
+  font-family: var(--vc-font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--vc-status-warn-ink);
+  background: var(--vc-status-warn-bg);
+  border: 1px solid var(--vc-status-warn-line);
+  border-radius: 3px;
+  padding: 2px 6px;
+  white-space: nowrap;
+}
+
+.vc-public .hp-win__body {
+  display: grid;
+  grid-template-columns: 132px minmax(0, 1fr);
+}
+
+.vc-public .hp-win__rail {
+  padding: 14px 12px;
+  border-inline-end: 1px solid var(--vc-border-soft);
+  background: var(--vc-surface-mist);
+}
+
+.vc-public .hp-win__rail-title {
+  margin: 0 0 8px;
+  font-family: var(--vc-font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--vc-text-muted);
+}
+
+.vc-public .hp-win__rail-list {
+  margin: 0 0 12px;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 5px;
+  font-size: var(--vc-text-2xs);
+  color: var(--vc-ink);
+}
+
+.vc-public .hp-win__rail-list li {
+  padding: 3px 6px;
+  border-radius: var(--vc-radius-sm);
+}
+
+.vc-public .hp-win__rail-list .is-current {
+  background: var(--vc-surface-cool-strong);
+  font-weight: 650;
+}
+
+.vc-public .hp-win__rail-meta {
+  margin: 0;
+  display: grid;
+  gap: 6px;
+  font-size: 10px;
+}
+
+.vc-public .hp-win__rail-meta div {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.vc-public .hp-win__rail-meta dt {
+  color: var(--vc-text-muted);
+}
+
+.vc-public .hp-win__rail-meta dd {
+  margin: 0;
+  font-weight: 650;
+  color: var(--vc-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.vc-public .hp-win__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 1px;
+  background: var(--vc-border-soft);
+  padding-block-start: 1px;
+}
+
+.vc-public .hp-win__col-head {
+  margin: 0;
+  padding: 7px 12px;
+  background: var(--vc-surface-subtle);
+  font-family: var(--vc-font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--vc-text-muted);
+}
+
+.vc-public .hp-win__src,
+.vc-public .hp-win__tgt {
+  position: relative;
+  padding: 10px 12px 12px;
+  background: var(--vc-surface);
+  min-width: 0;
+}
+
+.vc-public .hp-win__src p,
+.vc-public .hp-win__tgt p {
+  margin: 0;
+  font-size: var(--vc-text-2xs);
+  line-height: 1.5;
+  color: var(--vc-ink);
+}
+
+.vc-public .hp-win__id {
+  display: block;
+  margin-block-end: 3px;
+  font-family: var(--vc-font-mono);
+  font-size: 9px;
+  color: var(--vc-text-muted);
+}
+
+.vc-public .hp-win__state {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-family: var(--vc-font-mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.vc-public .hp-win__tgt.is-confirmed .hp-win__state {
+  color: var(--vc-status-ok-ink);
+  background: var(--vc-status-ok-bg);
+}
+
+.vc-public .hp-win__tgt.is-review .hp-win__state {
+  color: var(--vc-status-warn-ink);
+  background: var(--vc-status-warn-bg);
+}
+
+.vc-public .hp-win__tgt.is-draft .hp-win__state {
+  color: var(--vc-text-muted);
+  background: var(--vc-surface-cool-strong);
+}
+
+/* Confidence sits on the badge row, in flow. Absolutely positioning it over the
+   target text collided with the translation at every width — the figure is a
+   metric about the segment, so it belongs beside the segment's state. */
+.vc-public .hp-win__state-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-block-start: 6px;
+}
+
+.vc-public .hp-win__conf {
+  font-family: var(--vc-font-mono);
+  font-size: 9px;
+  color: var(--vc-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Boot: the rows come in one at a time, 70 ms apart, inside the panel's own
+   arrival. This is the "interface starts working" beat the owner asked for —
+   small, ordered, and once. */
+@media (prefers-reduced-motion: no-preference) {
+  .vc-public .hp-win.is-booting .hp-win__src,
+  .vc-public .hp-win.is-booting .hp-win__tgt {
+    animation: hp-row-in 440ms var(--vc-ease-out) both;
+  }
+
+  .vc-public .hp-win.is-booting .hp-win__src:nth-of-type(1),
+  .vc-public .hp-win.is-booting .hp-win__tgt:nth-of-type(2) {
+    animation-delay: 1250ms;
+  }
+
+  .vc-public .hp-win.is-booting .hp-win__src:nth-of-type(3),
+  .vc-public .hp-win.is-booting .hp-win__tgt:nth-of-type(4) {
+    animation-delay: 1320ms;
+  }
+
+  .vc-public .hp-win.is-booting .hp-win__src:nth-of-type(5),
+  .vc-public .hp-win.is-booting .hp-win__tgt:nth-of-type(6) {
+    animation-delay: 1390ms;
+  }
+}
+
+@keyframes hp-row-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.vc-public .hp-win__note {
+  margin: 0;
+  padding: 8px 12px 10px;
+  font-size: 10px;
+  color: var(--vc-text-muted);
+  background: var(--vc-surface-mist);
+  border-block-start: 1px solid var(--vc-border-soft);
+}
+
+/* ── Showcase stage ──────────────────────────────────────────────────────── */
+
+.vc-public .hp-stage {
+  border-radius: var(--vc-radius-lg);
+  background: var(--vc-surface);
+  border: 1px solid var(--vc-border);
+  box-shadow: var(--vc-shadow-md);
+  overflow: hidden;
+  color: var(--vc-ink);
+}
+
+.vc-public .hp-stage__head {
+  display: flex;
+  align-items: center;
+  gap: var(--vc-space-4);
+  padding: 10px 12px;
+  border-block-end: 1px solid var(--vc-border-soft);
+  background: var(--vc-surface-subtle);
+}
+
+.vc-public .hp-stage__steps {
+  display: flex;
+  flex: 1 1 auto;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.vc-public .hp-stage__steps::-webkit-scrollbar {
+  display: none;
+}
+
+.vc-public .hp-stage__step {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  min-block-size: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--vc-radius-sm);
+  background: transparent;
+  color: var(--vc-text-secondary);
+  font-family: inherit;
+  font-size: var(--vc-text-2xs);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--vc-dur-fast) var(--vc-ease-in-out),
+    color var(--vc-dur-fast) var(--vc-ease-in-out);
+}
+
+.vc-public .hp-stage__step:hover {
+  background: var(--vc-surface-cool);
+  color: var(--vc-ink);
+}
+
+.vc-public .hp-stage__step:focus-visible {
+  outline: 2px solid var(--vc-cyan-deep);
+  outline-offset: 1px;
+}
+
+.vc-public .hp-stage__step-num {
+  font-family: var(--vc-font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  color: var(--vc-text-muted);
+}
+
+.vc-public .hp-stage__step.is-active {
+  background: var(--vc-navy-ink);
+  color: var(--vc-white);
+}
+
+.vc-public .hp-stage__step.is-active .hp-stage__step-num {
+  color: var(--vc-cyan-soft);
+}
+
+.vc-public .hp-stage__toggle {
+  flex: none;
+  min-block-size: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--vc-border-input);
+  border-radius: var(--vc-radius-sm);
+  background: var(--vc-white);
+  color: var(--vc-ink);
+  font-family: var(--vc-font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.vc-public .hp-stage__toggle:hover {
+  background: var(--vc-surface-cool);
+}
+
+.vc-public .hp-stage__toggle:focus-visible {
+  outline: 2px solid var(--vc-cyan-deep);
+  outline-offset: 1px;
+}
+
+.vc-public .hp-stage__panel {
+  min-block-size: 268px;
+  padding: clamp(18px, 2.4vw, 26px);
+}
+
+/* State transition: the incoming scene moves 10px and fades. Deliberately
+   short and small — the change of content is the message, not the movement. */
+@media (prefers-reduced-motion: no-preference) {
+  .vc-public .hp-stage__panel > .hp-stage__scene {
+    animation: hp-scene-in 420ms var(--vc-ease-out) both;
+  }
+}
+
+@keyframes hp-scene-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.vc-public .hp-stage__scene-title {
+  margin: 0 0 6px;
+  font-family: var(--vc-font-display);
+  font-size: var(--vc-text-lg);
+  font-weight: 650;
+  color: var(--vc-navy);
+}
+
+.vc-public .hp-stage__scene-lede {
+  margin: 0 0 var(--vc-space-4);
+  max-inline-size: 62ch;
+  font-size: var(--vc-text-sm);
+  line-height: 1.6;
+  color: var(--vc-text-secondary);
+}
+
+.vc-public .hp-stage__rows {
+  display: grid;
+  gap: 1px;
+  background: var(--vc-border-soft);
+  border: 1px solid var(--vc-border-soft);
+  border-radius: var(--vc-radius-sm);
+  overflow: hidden;
+}
+
+.vc-public .hp-stage__row {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  padding: 9px 11px;
+  background: var(--vc-surface);
+  font-size: var(--vc-text-2xs);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .vc-public .hp-stage__row {
+    animation: hp-row-in 380ms var(--vc-ease-out) both;
+    animation-delay: calc(var(--hp-row-i, 0) * 80ms);
+  }
+}
+
+.vc-public .hp-stage__row-id {
+  font-family: var(--vc-font-mono);
+  font-size: 9px;
+  color: var(--vc-text-muted);
+}
+
+.vc-public .hp-stage__row-text {
+  color: var(--vc-ink);
+  line-height: 1.45;
+}
+
+.vc-public .hp-stage__row-tag {
+  font-family: var(--vc-font-mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--vc-status-ok-ink);
+  background: var(--vc-status-ok-bg);
+  border-radius: 3px;
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+
+.vc-public .hp-stage__compare {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--vc-space-4);
+}
+
+.vc-public .hp-stage__compare-label {
+  margin: 0 0 4px;
+  font-family: var(--vc-font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--vc-text-muted);
+}
+
+.vc-public .hp-stage__compare-text {
+  margin: 0;
+  padding: 10px 11px;
+  border: 1px solid var(--vc-border-soft);
+  border-radius: var(--vc-radius-sm);
+  background: var(--vc-surface-mist);
+  font-size: var(--vc-text-2xs);
+  line-height: 1.55;
+  color: var(--vc-ink);
+}
+
+.vc-public .hp-stage__compare-text mark {
+  background: var(--vc-status-warn-bg);
+  color: var(--vc-status-warn-ink);
+  font-weight: 650;
+  padding: 0 2px;
+  border-radius: 2px;
+}
+
+.vc-public .hp-stage__term {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: var(--vc-space-3) 0 0;
+  font-size: var(--vc-text-2xs);
+  color: var(--vc-text-secondary);
+}
+
+.vc-public .hp-stage__term-badge {
+  font-family: var(--vc-font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--vc-cyan-deep);
+  border: 1px solid var(--vc-border);
+  border-radius: 3px;
+  padding: 2px 6px;
+}
+
+.vc-public .hp-stage__findings {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 8px;
+}
+
+.vc-public .hp-stage__findings li {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 11px;
+  border: 1px solid var(--vc-border-soft);
+  border-radius: var(--vc-radius-sm);
+  background: var(--vc-surface-mist);
+  font-size: var(--vc-text-2xs);
+  line-height: 1.5;
+  color: var(--vc-ink);
+}
+
+.vc-public .hp-stage__findings li.is-warn {
+  border-color: var(--vc-status-warn-line);
+  background: var(--vc-status-warn-bg);
+}
+
+.vc-public .hp-stage__finding-mark {
+  flex: none;
+  inline-size: 15px;
+  block-size: 15px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.vc-public .hp-stage__findings li.is-pass .hp-stage__finding-mark {
+  background: var(--vc-status-ok-bg);
+  color: var(--vc-status-ok-ink);
+}
+
+.vc-public .hp-stage__findings li.is-warn .hp-stage__finding-mark {
+  background: var(--vc-status-warn-ink);
+  color: var(--vc-white);
+}
+
+.vc-public .hp-stage__record {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 1px;
+  background: var(--vc-border-soft);
+  border: 1px solid var(--vc-border-soft);
+  border-radius: var(--vc-radius-sm);
+  overflow: hidden;
+}
+
+.vc-public .hp-stage__record div {
+  background: var(--vc-surface);
+  padding: 10px 12px;
+}
+
+.vc-public .hp-stage__record dt {
+  font-family: var(--vc-font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--vc-text-muted);
+  margin-block-end: 3px;
+}
+
+.vc-public .hp-stage__record dd {
+  margin: 0;
+  font-size: var(--vc-text-2xs);
+  line-height: 1.5;
+  color: var(--vc-ink);
+}
+
+.vc-public .hp-stage__note {
+  margin: 0;
+  padding: 8px 12px 10px;
+  font-size: 10px;
+  color: var(--vc-text-muted);
+  background: var(--vc-surface-mist);
+  border-block-start: 1px solid var(--vc-border-soft);
+}
+
+/* ── Scroll-linked depth ─────────────────────────────────────────────────── */
+
+/*
+ * `--vc-p` (0 → 1) is published by `progress.ts` as the hero crosses the
+ * viewport. Three things read it, all of them small:
+ *
+ *   * the wash drifts a little and brightens as the hero leaves
+ *   * the workspace panel sinks 18px and loses 14% of its scale
+ *   * the copy lifts 12px
+ *
+ * Amplitudes are deliberately under 20px. Depth that you can *measure* reads as
+ * a bug or as parallax theatre; depth you can only feel reads as space. No text
+ * moves relative to its own background, because that is a legibility problem.
+ *
+ * The default is `1`, not `0`: with reduced motion or without JS the hero is
+ * already in its scrolled state rather than its un-drawn one.
+ */
+.vc-public .hp-hero2 {
+  --vc-p: 1;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .vc-public .hp-hero2__wash {
+    translate: 0 calc((1 - var(--vc-p)) * -18px);
+    opacity: calc((0.5 + var(--vc-p) * 0.45) * var(--vc-ambient-level, 1));
+  }
+
+  .vc-public .hp-hero2__stage {
+    translate: 0 calc((1 - var(--vc-p)) * 18px);
+    scale: calc(0.985 + var(--vc-p) * 0.015);
+  }
+
+  .vc-public .hp-hero2__copy {
+    translate: 0 calc((1 - var(--vc-p)) * 12px);
+  }
+}
+
+/* ── Responsive ──────────────────────────────────────────────────────────── */
+
+@media (max-width: 1100px) {
+  .vc-public .hp-hero2__row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: clamp(28px, 4vw, 44px);
+  }
+
+  .vc-public .hp-hero2__lede {
+    max-inline-size: 60ch;
+  }
+}
+
+@media (max-width: 900px) {
+  .vc-public .hp-win__body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* The rail is orientation furniture. On a phone the same information is in the
+     column heads and the segment ids, so it is removed rather than crushed. */
+  .vc-public .hp-win__rail {
+    display: none;
+  }
+
+  .vc-public .hp-stage__compare {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .vc-public .hp-stage__panel {
+    min-block-size: 0;
+  }
+}
+
+@media (max-width: 640px) {
+  .vc-public .hp-hero2__title {
+    font-size: clamp(32px, 9.6vw, 46px);
+  }
+
+  /* The mask is kept here. The headline is authored as three lines that each fit
+     at 320px, so a clipping box never has to contain a wrapping line. Releasing
+     the mask below 640px would delete the page's signature motion on exactly the
+     device where the hero is the whole experience. */
+  .vc-public .hp-hero2__title {
+    line-height: 1;
+  }
+
+  .vc-public .hp-win__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* Source and target stack on a phone. The column heads describe the first
+     pair; the ids keep each segment pair legible after that. */
+  .vc-public .hp-win__col-head {
+    display: none;
+  }
+
+  .vc-public .hp-win__tgt {
+    border-block-start: 1px dashed var(--vc-border);
+  }
+
+  .vc-public .hp-stage__row {
+    grid-template-columns: 28px minmax(0, 1fr);
+  }
+
+  .vc-public .hp-stage__row-tag {
+    grid-column: 2;
+    justify-self: start;
+  }
+
+  .vc-public .hp-stage__step-label {
+    display: none;
+  }
+
+  .vc-public .hp-stage__step {
+    padding: 0 8px;
+  }
+
+  .vc-public .hp-stage__step-num {
+    font-size: 10px;
+  }
+}
+
+/* ── Reduced motion ──────────────────────────────────────────────────────── */
+
+/* The global block in motion.css already collapses every animation duration, but
+   an animation with `both` fill that is collapsed to 0.01 ms still *runs* and
+   still leaves the element at its final keyframe. That is fine for a rise, and
+   not fine for anything that would otherwise move continuously, so the ambient
+   drift is removed outright here rather than collapsed. */
+@media (prefers-reduced-motion: reduce) {
+  .vc-public .hp-hero2__wash {
+    animation: none;
+  }
+
+  .vc-public .hp-mask__inner {
+    transform: none;
+    will-change: auto;
+  }
+}
+
+/* ── Prototype page shell ────────────────────────────────────────────────── */
+
+.vc-public .hp-proto {
+  padding-block: var(--vc-band);
+  background: var(--vc-surface-subtle);
+}
+
+.vc-public .hp-proto__head {
+  max-inline-size: 68ch;
+  margin-block-end: var(--vc-space-7);
+}
+
+.vc-public .hp-proto__kicker {
+  margin: 0 0 var(--vc-space-3);
+  font-family: var(--vc-font-mono);
+  font-size: var(--vc-text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--vc-cyan-deep);
+}
+
+.vc-public .hp-proto__title {
+  margin: 0 0 var(--vc-space-4);
+  font-family: var(--vc-font-display);
+  font-size: var(--vc-text-3xl);
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--vc-navy);
+}
+
+.vc-public .hp-proto__title em {
+  font-family: var(--vc-font-editorial);
+  font-style: italic;
+  font-weight: 400;
+}
+
+.vc-public .hp-proto__lede {
+  margin: 0;
+  font-size: var(--vc-text-md);
+  line-height: 1.65;
+  color: var(--vc-text-secondary);
+}
+
+.vc-public .hp-proto__notes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: var(--vc-space-6);
+  margin-block-start: var(--vc-space-7);
+  padding-block-start: var(--vc-space-6);
+  border-block-start: 1px solid var(--vc-border);
+}
+
+.vc-public .hp-proto__notes h3 {
+  margin: 0 0 var(--vc-space-3);
+  font-family: var(--vc-font-mono);
+  font-size: var(--vc-text-2xs);
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--vc-text-muted);
+}
+
+.vc-public .hp-proto__notes ul {
+  margin: 0;
+  padding-inline-start: 1.1em;
+  display: grid;
+  gap: 6px;
+  font-size: var(--vc-text-sm);
+  line-height: 1.55;
+  color: var(--vc-text-secondary);
+}
+
 /* ── Direction-neutral typesetting (RTL) ──────────────────────────────────
    An RTL page is not a page where every string is Arabic. The homepage's
    headline, most body copy and every product label are English, and an Arabic

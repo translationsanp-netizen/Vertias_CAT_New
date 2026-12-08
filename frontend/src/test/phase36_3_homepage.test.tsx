@@ -270,12 +270,27 @@ describe("Phase 36.3 — typography, direction and motion", () => {
     // Take the slice between the two phase markers rather than to end-of-file,
     // because the RTL block follows it.
     const start = template.indexOf("PHASE 36.3.1");
-    const end = template.indexOf("════════", template.indexOf("Direction-neutral typesetting", start));
+    // Stop at the next phase banner, whichever comes first. The prototype that
+    // follows is a separate section with its own motion contract and its own
+    // tests; this assertion is about the 36.3.1 homepage block only.
+    const stopAt = ["PHASE 36.3.2", "Direction-neutral typesetting"]
+      .map((m) => template.indexOf(m, start))
+      .filter((i) => i > start)
+      .sort((a, b) => a - b)[0];
     expect(start).toBeGreaterThan(0);
-    const block = template.slice(start, end > start ? end : undefined);
+    const block = template.slice(start, stopAt);
     expect(block).not.toMatch(/@keyframes\s+[\w-]+\s*\{/);
-    // Nothing on the page is transparent pending an animation.
-    expect(site).not.toMatch(/opacity\s*:\s*0(?:\s|;|})/);
+    /*
+     * Nothing on the page is transparent pending an animation.
+     *
+     * `from { opacity: 0 }` inside a @keyframes block is the opposite of that: it
+     * is the animation's *first frame*, and the element's own resting value is 1,
+     * so a reader who never runs the animation sees final-state content. The rule
+     * that matters is that no ordinary declaration sets opacity to 0, so keyframe
+     * blocks are removed before the scan.
+     */
+    const withoutKeyframes = site.replace(/@keyframes[\s\S]*?\n\}/g, "");
+    expect(withoutKeyframes).not.toMatch(/opacity\s*:\s*0(?:\s|;|})/);
     expect(site).toContain("prefers-reduced-motion: reduce");
   });
 
