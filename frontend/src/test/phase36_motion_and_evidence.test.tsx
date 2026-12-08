@@ -119,23 +119,56 @@ describe("Phase 36.2 motion primitives", () => {
   it("marks an element revealed when it intersects, and unobserves it", () => {
     const observe = vi.fn();
     const unobserve = vi.fn();
-    let callback: (entries: { isIntersecting: boolean; target: Element }[]) => void = () => {};
+    /*
+     * `setupMotion` installs two observers — a lead observer that arms a target
+     * before it is on screen, and a viewport observer that reveals it — so the
+     * mock has to keep each callback rather than overwrite the previous one.
+     * `callbacks[0]` is the arming pass, `callbacks[1]` the reveal pass.
+     */
+    type Cb = (entries: { isIntersecting: boolean; target: Element }[]) => void;
+    const callbacks: Cb[] = [];
     vi.stubGlobal(
       "IntersectionObserver",
-      vi.fn((cb: typeof callback) => {
-        callback = cb;
+      vi.fn((cb: Cb) => {
+        callbacks.push(cb);
         return { observe, unobserve, disconnect: vi.fn() };
       }),
     );
     vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: false })));
 
-    document.body.innerHTML = '<div data-reveal=""></div><div data-reveal=""></div>';
+    /*
+     * Phase 36.3.1 — the arming contract.
+     *
+     * 36.2 animated `[data-reveal]:not(.vc-revealed)`, which meant every target
+     * animated at load and the observer only removed the animation afterwards.
+     * The fix keys the animation on `data-vc-armed`, and this case now pins the
+     * two-step behaviour that makes the entrance fire on *approach*:
+     *
+     *   the lead observer arms a target before it is on screen,
+     *   the viewport observer then marks it revealed and unobserves it.
+     *
+     * A target that is already above the fold at load is deliberately never
+     * observed: it is being read, so it must not be queued for a rise.
+     */
+    vi.stubGlobal("innerHeight", 800);
+    document.body.innerHTML =
+      '<div data-reveal="" style="position:absolute;top:4000px"></div>' +
+      '<div data-reveal="" style="position:absolute;top:4000px"></div>';
     setupMotion(document);
-    expect(observe).toHaveBeenCalledTimes(2);
+    // Two targets × two observers (arming + reveal).
+    expect(observe).toHaveBeenCalledTimes(4);
 
     const [first] = Array.from(document.querySelectorAll("[data-reveal]"));
-    callback([{ isIntersecting: true, target: first }]);
 
+    // Nothing is armed at load: the element is visible in its final state.
+    expect(first.hasAttribute("data-vc-armed")).toBe(false);
+
+    expect(callbacks).toHaveLength(2);
+
+    callbacks[0]([{ isIntersecting: true, target: first }]);
+    expect(first.getAttribute("data-vc-armed")).toBe("");
+
+    callbacks[1]([{ isIntersecting: true, target: first }]);
     expect(first.classList.contains("vc-revealed")).toBe(true);
     // One-shot: the entrance must not replay when the reader scrolls back up.
     expect(unobserve).toHaveBeenCalledWith(first);

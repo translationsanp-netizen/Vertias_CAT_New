@@ -58,8 +58,28 @@
    for elements that have NOT yet been revealed, and it starts from a transform,
    so the default state (no JS, reduced motion, observer failure) is "visible". */
 @media (prefers-reduced-motion: no-preference) {
-  .vc-public [data-reveal]:not(.vc-revealed) {
-    animation: vc-rise var(--vc-dur-enter) var(--vc-ease-out) both;
+  /* Phase 36.3.1 — the arming fix.
+   *
+   * Phase 36.2 shipped `[data-reveal]:not(.vc-revealed) { animation: … }`. A CSS
+   * animation applies the moment an element first matches a selector, so *every*
+   * reveal target on the page animated at load, whether or not it was on screen;
+   * the IntersectionObserver then removed the animation retroactively, by adding
+   * `.vc-revealed`, long after it had finished. Measured on the 36.3 build: 30 of
+   * 32 targets were below the fold, had zero `.vc-revealed` class, and every one
+   * had already run `vc-rise` to completion within 1.2s of load. In other words
+   * the entire scroll-reveal layer had never worked — the page simply changed
+   * from "everything fades in at once at load" to "everything is already
+   * there".
+   *
+   * The animation is now opt-in at runtime. `motion.ts` adds `data-vc-armed` to
+   * an element *before* it scrolls into view; nothing animates until then.
+   *
+   * `data-vc-armed` is an attribute rather than a class so a route change cannot
+   * carry a stale armed state on a recycled node, and the rule is `[data-reveal]`
+   * so a target that is never armed (JS off, observer unsupported, reduced
+   * motion) is styled exactly like a revealed one: visible, in place. */
+  .vc-public [data-reveal][data-vc-armed]:not(.vc-revealed) {
+    animation: vc-rise var(--vc-dur-reveal) var(--vc-ease-enter) both;
   }
 
   @keyframes vc-rise {
@@ -87,7 +107,9 @@
    when it enters, reading as a quality review pass. It is decoration over
    content that is already legible; it never masks text. */
 @media (prefers-reduced-motion: no-preference) {
-  .vc-public [data-sweep]:not(.vc-swept)::after {
+  /* Same arming rule as the entrance: the QA pass sweeps when the panel is
+     about to enter the viewport, not at page load. */
+  .vc-public [data-sweep][data-vc-armed]:not(.vc-swept)::after {
     animation: vc-sweep 900ms var(--vc-ease-in-out) 1 both;
   }
 }
@@ -147,11 +169,11 @@
 /* 5a. Split meet: two columns converge. Used once, where technology and
    expertise are said to meet. */
 @media (prefers-reduced-motion: no-preference) {
-  .vc-public [data-meet] > [data-meet-side="left"]:not(.vc-revealed) {
-    animation: vc-meet-left var(--vc-dur-enter) var(--vc-ease-out) both;
+  .vc-public [data-meet] > [data-meet-side="left"][data-vc-armed]:not(.vc-revealed) {
+    animation: vc-meet-left var(--vc-dur-reveal) var(--vc-ease-enter) both;
   }
-  .vc-public [data-meet] > [data-meet-side="right"]:not(.vc-revealed) {
-    animation: vc-meet-right var(--vc-dur-enter) var(--vc-ease-out) 60ms both;
+  .vc-public [data-meet] > [data-meet-side="right"][data-vc-armed]:not(.vc-revealed) {
+    animation: vc-meet-right var(--vc-dur-reveal) var(--vc-ease-enter) 60ms both;
   }
 }
 
@@ -167,7 +189,7 @@
 
 /* 5b. Settle: the seal / ledger element drops into place. Weight, not spin. */
 @media (prefers-reduced-motion: no-preference) {
-  .vc-public [data-settle]:not(.vc-revealed) {
+  .vc-public [data-settle][data-vc-armed]:not(.vc-revealed) {
     animation: vc-settle 700ms var(--vc-ease-out) both;
   }
 }
@@ -198,6 +220,85 @@
 .vc-public .vc-track:focus-visible {
   outline: 3px solid var(--vc-focus-ring-outer);
   outline-offset: 3px;
+}
+
+/* ── 5d. Hero sequence ───────────────────────────────────────────────────────
+   The hero's six beats, staged rather than revealed. `motion.ts` sets
+   `--vc-seq` (the beat ordinal) and the arming attribute on each element in one
+   pass, so the whole entrance is scheduled by the compositor instead of by six
+   timeouts that drift apart.
+
+   The order matters and is the reading order of the composition: atmosphere,
+   then words, then the machine, then its details, then the exits. Nothing
+   appears after ~1.6s — a hero still assembling while the reader is reading has
+   already failed.
+
+   Each beat rises from its own transform and fades, over 900ms rather than the
+   720ms of a scroll entrance: the first viewport is allowed to take longer,
+   because the reader has not started reading yet. */
+@media (prefers-reduced-motion: no-preference) {
+  .vc-public [data-seq][data-vc-armed]:not([data-vc-settled]) {
+    animation: vc-seq-rise 900ms var(--vc-ease-enter) both;
+    animation-delay: calc((var(--vc-seq, 1) - 1) * 130ms);
+  }
+}
+
+@keyframes vc-seq-rise {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 18px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* The network field assembles rather than rises: its links draw themselves in,
+   its nodes fade up behind them, and then the packets start travelling. This is
+   the page's signature motion and it plays once. */
+@media (prefers-reduced-motion: no-preference) {
+  .vc-public .hp-net__link {
+    stroke-dasharray: 420;
+    stroke-dashoffset: 420;
+    animation: vc-net-draw 1400ms var(--vc-ease-out) both;
+  }
+
+  .vc-public .hp-net__node {
+    animation: vc-net-node 700ms var(--vc-ease-out) both;
+  }
+
+  .vc-public .hp-net__packet {
+    animation: vc-net-packet 9s linear infinite;
+  }
+}
+
+@keyframes vc-net-draw {
+  to { stroke-dashoffset: 0; }
+}
+
+@keyframes vc-net-node {
+  from { opacity: 0; transform: scale(0.4); transform-origin: center; }
+  to   { opacity: 1; transform: scale(1); }
+}
+
+/* A signal crossing the network. `--hp-packet-x/y` is supplied per packet by the
+   component, so the path is data, not a hard-coded motion. */
+@keyframes vc-net-packet {
+  0%   { transform: translate3d(0, 0, 0); opacity: 0; }
+  6%   { opacity: 1; }
+  22%  { transform: translate3d(var(--hp-packet-x), var(--hp-packet-y), 0); opacity: 0; }
+  100% { transform: translate3d(var(--hp-packet-x), var(--hp-packet-y), 0); opacity: 0; }
+}
+
+/* On a phone the field is atmosphere, not information: the drawing animation
+   still plays once, but the travelling packets stop. Nine seconds of looping
+   compositor work on a mid-range phone is not worth a decoration nobody can
+   read at 40% opacity. */
+@media (max-width: 900px) {
+  .vc-public .hp-net__packet {
+    animation: none !important;
+  }
 }
 
 /* ── Global reduced-motion contract ──────────────────────────────────────── */

@@ -59,7 +59,7 @@ describe("Phase 31 homepage contract", () => {
 
   it("prerenders meaningful text and labelled illustrative interface without JavaScript", () => {
     const html = renderToStaticMarkup(<PublicSite pathname="/home" />);
-    expect(html).toContain("Translation technology.");
+    expect(html).toContain("Bridging languages.");
     expect(html).toContain('id="managed-services"');
     expect(html).toContain("Synthetic data for illustration");
     expect(html).toContain("Primary navigation without JavaScript");

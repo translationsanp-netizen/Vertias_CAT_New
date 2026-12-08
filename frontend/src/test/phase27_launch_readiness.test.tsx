@@ -98,20 +98,24 @@ describe("Phase 27 dark-surface text cascade", () => {
     const dark = Array.from(container.querySelectorAll('[data-surface="dark"]'));
     // Hero, dark pathway card, one navy section, closing CTA. Asserted by role rather than by count so adding a
     // navy block is allowed as long as it declares itself.
+    // Phase 36.3.1 rebuilt the homepage, so the navy surfaces are the homepage's
+    // own blocks rather than the Phase 31 modules. What this case is protecting has
+    // not changed: every navy surface declares itself, so the dark-surface text
+    // rules apply, and nothing that is *not* navy claims to be.
+    const NAVY = ["hp-hero", "hp-show", "hp-lang", "hp-close"];
     const roles = dark.map((n) => {
       const c = n.className || "";
-      if (c.includes("vc-hero")) return "hero";
-      if (c.includes("vc-cta")) return "cta";
-      if (c.includes("vc-section--navy")) return "section";
-      if (c.includes("p31-offering--navy")) return "offering-card";
-      return `unknown:${c}`;
+      const match = NAVY.find((name) => c.split(/\s+/).includes(name));
+      return match ?? `unknown:${c}`;
     });
-    expect(roles.sort()).toEqual(["cta", "hero", "offering-card", "section"]);
+    expect(roles.sort()).toEqual([...NAVY].sort());
     for (const node of dark) {
       const cls = node.className || "";
-      const isNavy =
-        cls.includes("vc-hero") || cls.includes("vc-cta") || cls.includes("vc-section--navy") || cls.includes("p31-offering--navy");
+      const isNavy = NAVY.some((name) => cls.split(/\s+/).includes(name));
       expect(isNavy, `unexpected dark surface "${cls}"`).toBe(true);
+      // Every navy surface on this page is a `<section>`: a `<div>` here would
+      // mean a decorative wrapper was given a text surface it does not own.
+      expect(node.tagName).toBe("SECTION");
     }
     unmount();
   });

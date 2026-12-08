@@ -99,7 +99,8 @@ describe("Phase 26 route inventory", () => {
 
 describe("Phase 26 every public route renders", () => {
   const cases: Array<[string, RegExp]> = [
-    ["/home", /Translation technology.*Human expertise.*Complete solutions/i],
+    // Phase 36.3.1 replaced the 36.3 headline with the owner's approved direction.
+    ["/home", /Bridging languages/],
     ["/platform", /integrated translation-production environment/i],
     ["/solutions/lsp", /Run more projects without adding more coordination/i],
     ["/solutions/enterprise", /Centralized multilingual production/i],
