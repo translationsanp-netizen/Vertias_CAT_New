@@ -460,6 +460,37 @@ const StageContent: React.FC<{ stage: Stage }> = ({ stage }) => {
     );
   }
 
+  if (stage === "translate") {
+    return (
+      <div className="hp-stage__scene">
+        <p className="hp-stage__scene-title">Translate with the memory in front of you</p>
+        <p className="hp-stage__scene-lede">
+          A segment with a memory match opens populated, not blank. The translator edits
+          against the previous approved wording, and the provenance of every reused sentence
+          stays attached to it.
+        </p>
+        <div className="hp-stage__compare">
+          <div>
+            <p className="hp-stage__compare-label">Source · 043</p>
+            <p className="hp-stage__compare-text">
+              Torque the cover bolts to 12 Nm in the order shown.
+            </p>
+          </div>
+          <div>
+            <p className="hp-stage__compare-label">Target · applied from memory</p>
+            <p className="hp-stage__compare-text">
+              Serrez les boulons du capot à <mark>12 Nm</mark> dans l&apos;ordre indiqué.
+            </p>
+          </div>
+        </div>
+        <p className="hp-stage__term">
+          <span className="hp-stage__term-badge">Memory</span>
+          100% match · approved 14 Mar · project PRJ-0412
+        </p>
+      </div>
+    );
+  }
+
   if (stage === "review") {
     return (
       <div className="hp-stage__scene">

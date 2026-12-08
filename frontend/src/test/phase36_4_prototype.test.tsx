@@ -105,6 +105,24 @@ describe("Phase 36.3.2 — the showcase is stoppable", () => {
     );
   });
 
+  it("gives every declared state its own scene", () => {
+    /*
+     * Five tabs were declared but only three scenes existed: "Translate" and
+     * "Deliver" both fell through to the delivery record, so a state the page
+     * advertised showed the wrong content. Nothing failed — it looked fine unless
+     * you clicked each tab. This asserts one distinct scene title per state.
+     */
+    render(<PrototypePage />);
+    const titles = new Set<string>();
+    for (const name of ["segment", "translate", "review", "qa", "deliver"]) {
+      fireEvent.click(screen.getByRole("tab", { name: new RegExp(name, "i") }));
+      const title = screen.getByRole("tabpanel").querySelector(".hp-stage__scene-title");
+      expect(title, `${name} has no scene title`).not.toBeNull();
+      titles.add(title!.textContent ?? "");
+    }
+    expect(titles.size).toBe(5);
+  });
+
   it("lets the reader choose a state, and stops autoplay when they do", () => {
     render(<PrototypePage />);
     const deliver = screen.getByRole("tab", { name: /deliver/i });

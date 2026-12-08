@@ -157,7 +157,7 @@ prerendered HTML (see §6 for why that distinction matters).
 | Gate | Result |
 |---|---|
 | `npx tsc --noEmit` | **0 errors** |
-| Full vitest | **486 passed, 3 skipped** (489) — 37 files pass, 1 skipped |
+| Full vitest | **487 passed, 3 skipped** (490) — 37 files pass, 1 skipped |
 | Production build | PASS — **38 pages** prerendered, indexing DISABLED |
 | axe (reduced motion, cache bypassed) | **0 violations** at 1440 and 390 |
 | Overflow | **0** at 320 / 375 / 390 / 768 / 1024 / 1440 / 1920 |
@@ -206,7 +206,12 @@ but subtle" from the outside:
    (absolutely positioned over it). Moved into flow on the badge row.
 7. **A duplicated disclaimer** — `SYNTHETIC_NOTE` already ends in a full stop, so
    appending another sentence repeated "synthetic" twice in one line.
-8. **My own test was wrong** — it banned `/live (product|session|demo)/i` and then
+8. **Two of five states had no scene.** `Translate` and `Deliver` both fell
+   through to the delivery record, so a tab the page advertised showed the wrong
+   content. Nothing failed — it looked correct unless you clicked every tab. Found
+   by reading the contact sheet, fixed with a real Translate scene, and guarded by
+   a test that asserts five distinct scene titles.
+9. **My own test was wrong** — it banned `/live (product|session|demo)/i` and then
    failed on the page's own *disclaimer* ("not a live session"). The ban was
    narrowed to affirmations. A test that fails on honesty is a bad test.
 
