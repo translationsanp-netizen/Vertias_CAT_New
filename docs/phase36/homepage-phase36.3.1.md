@@ -191,11 +191,32 @@ VeritasCAT) is stated as a relationship rather than dressed as a customer roster
 
 ---
 
-## 9. Known limitations
+## 9. Deployment
 
-- **No hosted visual verification.** The Cloudflare preview for `7098fbf` was never opened
-  from this sandbox, and this phase's changes are not deployed. All visual review is of a
-  local production build.
+| Item | Value |
+|---|---|
+| Branch | `arena/4edcb439-vertias-cat-new` |
+| Commit | `4f30eac2bbe26b5090d346458cd83c72105bb0d7` |
+| Base | `7098fbf` |
+| Cloudflare Pages check | ✅ Deploy successful (build in progress → success) |
+| Preview URL | `https://f50c201b.tmu-cat-staging-frontend.pages.dev` |
+| Branch preview URL | `https://arena-4edcb439-vertias-cat-n.tmu-cat-staging-frontend.pages.dev` |
+| Merged | **No** |
+| Production changed | **No** |
+
+**The hosted preview was not opened and was not visually verified.** Both URLs were
+requested from this sandbox and returned HTTP 000 (connection blocked — the sandbox can
+reach only an allowlist of hosts). No screenshot, axe run, or browser result in this
+document comes from the hosted deployment; every one is from a local production build of
+the same commit. Treat the hosted rendering as unverified until someone opens it.
+
+Vercel is connected to the repository and posts preview feedback check runs. It was not
+used as a dependency and no Vercel configuration was added.
+
+## 10. Known limitations
+
+- **No hosted visual verification.** See §9. All visual review is of a local production
+  build of `4f30eac`.
 - axe is a screening tool, not WCAG conformance. **No screen-reader testing was performed**
   (NVDA/JAWS/VoiceOver). No formal WCAG audit.
 - The public site is English-only; the page is not translated. The EN marker reflects that.
@@ -208,7 +229,7 @@ VeritasCAT) is stated as a relationship rather than dressed as a customer roster
 
 ---
 
-## 10. Screens
+## 11. Screens
 
 `docs/phase36/screens/36.3.1-final/`
 
