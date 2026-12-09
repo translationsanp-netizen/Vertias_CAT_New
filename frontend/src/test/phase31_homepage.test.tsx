@@ -65,7 +65,7 @@ describe("Phase 31 homepage contract", () => {
     // and what a crawler or screen reader reads.
     const container = document.createElement("div");
     container.innerHTML = html;
-    expect((container.textContent ?? "").replace(/\s+/g, " ")).toContain("Bridging languages. Connecting the world.");
+    expect((container.textContent ?? "").replace(/\s+/g, " ")).toContain("Translation operations, built for professional control.");
     expect(html).toContain('id="managed-services"');
     expect(html).toContain("Synthetic data for illustration");
     expect(html).toContain("Primary navigation without JavaScript");

@@ -46,3 +46,6 @@ Unselected files/
 
 # esbuild intermediates written by scripts/prerender-public.mjs
 frontend/scripts/.prerender-bundle.*
+
+# Local verification harness: downloaded Chromium + Playwright, not part of the app.
+.harness/
