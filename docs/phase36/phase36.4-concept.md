@@ -165,3 +165,55 @@ Reused verbatim from the existing build, because it is already accurate:
 | Fewer sections = less content | Content is preserved, not deleted; it is re-cut, and §4.3 lists where each beat lands |
 | Longer scroll on mobile | Target: mobile page under 22,000 px; currently 24,790 |
 | Contrast regressions in the new surfaces | axe at 1440/390/320, plus explicit measurement of every new chip |
+
+---
+
+## Addendum — owner review round (PR #82)
+
+The owner reviewed 36.4 and accepted the hero, motion and rhythm work, but rejected the
+product showcase (`#platform-showcase`) and the three offerings (`#offerings`). Both stand.
+
+> "It should communicate the sophistication of an enterprise CAT/TMS environment, not look
+> like a decorative dashboard illustration." — and, of the offerings, "Do not present these as
+> three ordinary identical cards."
+
+### Why the showcase was rejected
+
+Measured at `8dc3ba3`: the stage was **1,132 × 359 px** holding a title, a paragraph and three
+single-line rows. It is a *text card* with a toolbar, not a workspace. Nothing in it looks like
+software a professional would recognise: no document tree, no segment grid with two real
+columns, no dock, no state. Benchmarking against Phrase showed the reference point — a platform
+is shown as **simultaneous panels**, not one panel at a time.
+
+### What replaces it
+
+`WorkspaceView` — a CAT/TMS workspace drawn from the anatomy of the real `CatEditorView` +
+`RightDock` (not invented): toolbar (filename, version badge, locale pair, workflow status,
+completion, save state), a **project rail** with document tree and status dots, a **segment
+grid** with source and target columns, inline tags, status pills and match percentages, and a
+**four-mode dock** using the real dock's own vocabulary:
+
+| Mode | Real source |
+|---|---|
+| Matches | `RightDock` TM tiers — 101% Context / 100% Exact / 99% Tag Diff / Fuzzy, named TMs, Apply |
+| Terminology | termbase concepts with per-locale terms, enforced not suggested |
+| QA & Export | deterministic QA findings distinct from MQM findings |
+| MQM | versioned framework, category/severity weighting, scoring profile v3 |
+
+A **status bar** carries job progress and delivery so "project progress and delivery" is visible
+while all four dock modes are reachable at once — the panel does not disappear when the mode
+changes.
+
+### What replaces the offerings
+
+Three genuinely different shapes, ~two-thirds page width each:
+
+- **A · VeritasCAT Platform** (navy) — the software subscription; carries the live editor excerpt
+  and is the only offering that shows the working product.
+- **B · TMU Professional Translation Services** (warm paper) — the *human* route. No software
+  chrome at all: a project record, the roles that do the work, the five service lines, and how a
+  project runs. Uses TMU's own language, not the platform's.
+- **C · Integrated Enterprise Solutions** (cool ground, split figure) — technology and managed
+  services meeting; the two halves are drawn as one system with a shared seam.
+
+Each has its own heading hierarchy, object, explanation and destination.

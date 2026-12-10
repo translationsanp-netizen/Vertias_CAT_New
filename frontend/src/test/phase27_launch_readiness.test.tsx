@@ -102,7 +102,10 @@ describe("Phase 27 dark-surface text cascade", () => {
     // own blocks rather than the Phase 31 modules. What this case is protecting has
     // not changed: every navy surface declares itself, so the dark-surface text
     // rules apply, and nothing that is *not* navy claims to be.
-    const NAVY = ["hp-hero", "hp-show", "hp-lang", "hp-close"];
+    // Phase 36.4 added a second navy surface on purpose: the Platform offering is a
+    // deep-navy panel, so it must declare itself like every other navy block or its
+    // text falls back to the light-ground cascade.
+    const NAVY = ["hp-hero", "hp-show", "hp-lang", "hp-close", "hp-way--platform"];
     const roles = dark.map((n) => {
       const c = n.className || "";
       const match = NAVY.find((name) => c.split(/\s+/).includes(name));

@@ -83,8 +83,10 @@ describe("Phase 36.3 — narrative order", () => {
     // mounted rather than looking for its class names in the page source.
     expect(home).toContain("HeroWorkbench");
     for (const primitive of [
-      ".hp-offers__list",     // ruled ledger rows
-      ".hp-show__stage",      // one dominant product stage, five live states
+      // Offerings are three genuinely different compositions, rendered by a
+      // child module; assert the module is mounted rather than a class name.
+      // (checked separately below)
+      ".hp-show__workspace",  // one dominant workspace, four switchable panels
       ".hp-steps",            // process ledger
       ".hp-qual__objects",    // overlapping document + findings
       ".hp-specimen",         // script specimen panel
@@ -96,6 +98,7 @@ describe("Phase 36.3 — narrative order", () => {
     ]) {
       expect(home, primitive).toContain(primitive.slice(1));
     }
+    expect(home).toContain("OfferingsList");
     // And the old three-equal-cards offering grid is gone.
     expect(home).not.toContain("p31-offering-grid");
   });
@@ -149,7 +152,10 @@ describe("Phase 36.3 — nothing unverifiable is claimed", () => {
       expect(preview.getAttribute("role")).toBe("img");
       expect(preview.textContent).toMatch(/synthetic|illustrative|illustration/i);
     }
-    const stamps = Array.from(container.querySelectorAll(".hp-stage__stamp"));
+    // Phase 36.4 replaced the five-state stage with the full workspace, and the
+    // qualifier moved inside that panel. The rule has not changed: the surface
+    // says it is synthetic in its own content, not only in a caption beside it.
+    const stamps = Array.from(container.querySelectorAll(".hp-ws__stamp"));
     expect(stamps.length).toBeGreaterThanOrEqual(1);
     for (const stamp of stamps) {
       expect(stamp.textContent).toMatch(/illustration|synthetic/i);

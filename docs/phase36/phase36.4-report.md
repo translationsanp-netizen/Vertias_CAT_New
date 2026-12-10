@@ -237,3 +237,123 @@ frontend/src/test/phase26_public_website_ui.test.tsx  new headline
 docs/phase36/phase36.4-concept.md                 approved concept
 docs/phase36/screens/36.4/                        captures
 ```
+
+
+---
+
+# Review round — PR #82 revision
+
+The owner reviewed the first submission, accepted the hero, the motion behaviour, the corrected
+section rhythm and the technical fixes, and **rejected the product showcase and the three
+offerings**. PR #82 was kept open. This section covers only what changed.
+
+## 1. The product showcase — rebuilt
+
+The previous stage measured **1,132 × 359 px** and held a title, a paragraph and three
+single-line rows. The owner's diagnosis was exact: "a decorative dashboard illustration", not an
+enterprise CAT/TMS environment. Phrase's platform page was the useful benchmark — a platform is
+shown as **simultaneous panels**, not one panel at a time.
+
+`WorkspaceView.tsx` (new) is built from the anatomy of the real components, not invented:
+
+| Region | Drawn from |
+|---|---|
+| Toolbar | `CatEditorView`'s `cat-toolbar`: filename, `v4` version badge, locale pair, workflow badge, completion + confirmed words, save state |
+| Project rail | the document tree, with per-document status |
+| Segment grid | `SegmentGrid`: ordinal, source and target columns, inline `<ph>` tags, status pill, match % and tier |
+| Dock | `RightDock`'s own vocabulary: Matches / Terminology / QA & Export / MQM |
+| Status bar | stage, assignment and delivery, full width, visible whichever panel is open |
+
+The TM tiers are the product's **own strings** (`100% Exact`, `101% Context`, `Fuzzy`, named
+writable/reference memories, `Apply`). The QA panel distinguishes **deterministic QA findings**
+from **human MQM findings**, which is the product's real distinction. The MQM panel shows a
+versioned profile with category and severity weighting. Nothing on it is a capability the
+platform does not have.
+
+**Six segments**, not three. The first build still had dead space beneath three rows, which read
+as a demo rather than a document.
+
+## 2. The three offerings — rebuilt
+
+The previous version was three identical rows: heading, paragraph, four pills, grey skeleton.
+That is the "three ordinary identical cards" the brief rules out. Each is now its own composition
+at roughly two-thirds page width:
+
+| | Ground | Object | Hierarchy |
+|---|---|---|---|
+| **A · VeritasCAT Platform** | deep navy panel | the **full workspace**, spanning the panel | label → title → claim → CTA (left); four pillars + "built for" (right); workspace beneath |
+| **B · TMU Professional Translation Services** | warm paper | a **project record** — deliberately *no* software chrome | object left; label → title → claim → numbered service ledger → CTA |
+| **C · Integrated Enterprise Solutions** | cool ground | a **split figure** with a shared seam — the only object containing both halves | label → title → claim → Platform/Services/Together pairs → caveat → CTA |
+
+The distinction each carries is the point: A is software a team operates; B is human work with
+roles and review; C is the two considered together. B's record says plainly that it is "staffed
+through TMU's professional network" and that availability "is confirmed for each project".
+
+## 3. Defects found and fixed in this round
+
+1. **The workspace was unreadable in a half column.** At 530 px the segment text wrapped a word
+   per line. Offering A now spans the panel full width; a screenshot that is illegible is worse
+   than none.
+2. **`.vc-preview` painted a white card behind the caption.** Two captions that sit on navy
+   measured **1.2:1**. The bare `.vc-preview` rule sets a white background; it belongs on the
+   panel, never on a figure that also holds a caption on dark.
+3. **`nested-interactive` (axe, serious) twice.** The first attempt at the showcase made the
+   workspace `role="img"` and kept its tabs and rows operable, which is invalid: an image role
+   must not contain controls. The panels are now switched by **real buttons outside the
+   illustration**, and the panel inside is a pure picture. The illustration's accessible name
+   names the panel currently open.
+4. **12 `label-content-name-mismatch` and 10 contrast nodes** on the segment rows — a synthesised
+   `aria-label` that did not contain the visible text, and a tier word dimmed with `opacity`.
+5. **320 px overflowed by 12 px.** Bisected to the services ledger's three-column row, then to
+   the offering grid's min-content; both now stack below 560 px and 860 px respectively.
+6. **The synthetic qualifier was inside `aria-hidden` chrome**, so it existed visually but not as
+   content. It is now real text in the panel.
+
+## 4. Verification performed (this round)
+
+Built with `tsc -b && vite build && node scripts/prerender-public.mjs`, served with
+`python3 -m http.server` from `dist/`.
+
+| Gate | Result |
+|---|---|
+| `tsc --noEmit` | **0 errors** |
+| `vitest run` | **487 passed / 3 skipped** (38 files) |
+| Prerender | **38 pages** |
+| axe WCAG 2.0/2.1 A+AA @1440 and @390 | **0 violations** |
+| Horizontal overflow @1920/1440/768/390/375/320 | **0** at every width |
+| Console errors (full-page scroll) | **0** |
+| CLS | **0.0000** |
+| Reduced motion @1440/@390 | **0 running, 0 hidden, beat 5** |
+| Keyboard: panel buttons | 4 tab stops, visible 2 px focus ring; `Enter` switches the panel |
+| Panel switching | all four panels verified: Matches → Termbase → QA (5 checks) → MQM (92/100) |
+| Other public routes (10 sampled) | clean except the two pre-existing, out-of-scope findings on `/` and `/login` |
+| Identity framing | ANP/TMU/VeritasCAT/network all distinct; **no** "2,000 users", **no** guaranteed availability |
+
+**Hero animation, shown frame by frame** — not asserted, photographed:
+`anim-beat0.png` (38% completion, empty grid, "1 flag", no stamp) → `anim-beat2.png` (64%,
+segments populated) → `anim-beat3.png` (in review) → `anim-beat5.png` (100%, "QA clear",
+delivery record written). Beat samples were taken from a fresh load at commit with tight
+intervals; beats 0/2/3/5 fell on the sample points and beats 1 and 4 were not captured as
+still frames — the state changes between them are visible in the frames that were.
+
+**RTL.** Unchanged and re-verified: the Dari and Pashto specimens render true Arabic script on
+Noto Sans Arabic, right-aligned, line height 26.6 px at 14 px, Latin identifiers isolated in
+`<bdi dir="ltr">`. The public site has no RTL document mode and none was simulated.
+
+## 5. Remaining limitations — stated plainly
+
+- **Mobile page height is 27,214 px**, up from 25,122 px. The showcase and the three offerings
+  are substantial product presentations, and they are taller on a phone than the cards they
+  replaced. This is a direct consequence of the substance the brief asked for; the alternatives
+  (shrinking the workspace until it is illegible, or hiding panels behind taps) were rejected.
+  **The 22,000 px target from the original concept is not met and is not claimed.**
+- **Mobile collapses the dock to its tab strip** below 900 px. The segments are the work; the
+  dock is reference. The dock content is not reachable on a phone.
+- **The workspace scrolls horizontally below 420 px** rather than reflowing every pane.
+- **Desktop page height rose to 18,941 px** (from 17,373) because the offerings are now three
+  substantial panels instead of three rows.
+- **Not verified:** any hosted preview. No deployment was made.
+- **Not done:** the `#platform-showcase` section still uses its 36.3 heading ("A production
+  environment, not a text box") and the surrounding sections below `#offerings` are unchanged
+  from the previous round. `/` and `/login` were not touched and keep their pre-existing
+  contrast findings.
