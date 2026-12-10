@@ -27,18 +27,39 @@ const template = readFileSync("src/public/site.template.css", "utf8");
 const renderHome = () => render(<PublicSite pathname="/home" />);
 
 describe("Phase 36.3 — narrative order", () => {
-  it("presents the ten beats in the approved order", () => {
+  it("presents the eight movements in the approved order", () => {
+    /*
+     * Phase 36.4 folded five former sections into the movements around them
+     * instead of deleting them — Industries into capabilities, Operating Model
+     * and Resources into the close, Quality into the workflow evidence, Languages
+     * into expertise. The page still renders thirteen <section> elements, because
+     * a "movement" is an editorial chapter and not a container; what must hold is
+     * that the anchors still exist, still carry their content, and still arrive
+     * in the order the argument depends on.
+     *
+     *   movement 1  hero
+     *   movement 2  institutional foundation   (.hp-rel)
+     *   movement 3  three ways to work         (#offerings)
+     *   movement 4  inside the product         (#platform-showcase, #capabilities)
+     *   movement 5  source to delivery         (#workflow, #quality)
+     *   movement 6  expertise and script       (#language, #managed-services)
+     *   movement 7  sectors and institution    (#industries, #foundation)
+     *   movement 8  close                      (#resources, .hp-close)
+     */
     const { container } = renderHome();
     const order = [
       ".hp-hero",
+      ".hp-rel",
       "#offerings",
       "#platform-showcase",
+      "#capabilities",
       "#workflow",
       "#quality",
       "#language",
       "#managed-services",
       "#industries",
       "#foundation",
+      "#resources",
       ".hp-close",
     ];
     const elements = order.map((selector) => container.querySelector(selector));
@@ -58,10 +79,14 @@ describe("Phase 36.3 — narrative order", () => {
     // The Phase 36.1 audit named the failure precisely: eight sections, each
     // "eyebrow → h2 → 3-up cards". The structural guard against that returning is
     // that the beats are built from different primitives.
+    // The hero's workbench is its own component; assert the component is
+    // mounted rather than looking for its class names in the page source.
+    expect(home).toContain("HeroWorkbench");
     for (const primitive of [
-      ".hp-hero__stage",      // layered hero objects
-      ".hp-offers__list",     // ruled ledger rows
-      ".hp-show__stage",      // one dominant product stage, five live states
+      // Offerings are three genuinely different compositions, rendered by a
+      // child module; assert the module is mounted rather than a class name.
+      // (checked separately below)
+      ".hp-show__workspace",  // one dominant workspace, four switchable panels
       ".hp-steps",            // process ledger
       ".hp-qual__objects",    // overlapping document + findings
       ".hp-specimen",         // script specimen panel
@@ -73,6 +98,7 @@ describe("Phase 36.3 — narrative order", () => {
     ]) {
       expect(home, primitive).toContain(primitive.slice(1));
     }
+    expect(home).toContain("OfferingsList");
     // And the old three-equal-cards offering grid is gone.
     expect(home).not.toContain("p31-offering-grid");
   });
@@ -126,7 +152,10 @@ describe("Phase 36.3 — nothing unverifiable is claimed", () => {
       expect(preview.getAttribute("role")).toBe("img");
       expect(preview.textContent).toMatch(/synthetic|illustrative|illustration/i);
     }
-    const stamps = Array.from(container.querySelectorAll(".hp-stage__stamp"));
+    // Phase 36.4 replaced the five-state stage with the full workspace, and the
+    // qualifier moved inside that panel. The rule has not changed: the surface
+    // says it is synthetic in its own content, not only in a caption beside it.
+    const stamps = Array.from(container.querySelectorAll(".hp-ws__stamp"));
     expect(stamps.length).toBeGreaterThanOrEqual(1);
     for (const stamp of stamps) {
       expect(stamp.textContent).toMatch(/illustration|synthetic/i);
@@ -206,7 +235,7 @@ describe("Phase 36.3 — routes and navigation", () => {
   it("prerenders the required text without JavaScript", () => {
     const html = renderToStaticMarkup(<HomePage onNavigate={() => {}} />);
     // The hero headline is split across one clipping span per line by the mask,
-    // so the raw markup never contains "Bridging languages." as a contiguous
+    // so the raw markup never contains the headline as a contiguous
     // string — and neither does the DOM's innerHTML. What must hold is that the
     // *rendered text* reads as the sentence, because that is what a crawler,
     // the prerender, and a screen reader consume. Checking HTML substrings here
@@ -216,7 +245,7 @@ describe("Phase 36.3 — routes and navigation", () => {
     const container = document.createElement("div");
     container.innerHTML = html;
     const text = (container.textContent ?? "").replace(/\s+/g, " ");
-    expect(text).toContain("Bridging languages. Connecting the world.");
+    expect(text).toContain("Translation operations, built for professional control.");
     expect(text).toContain("Technology for the work.");
     expect(text).toContain("Afghan Notary Public");
     expect(html).toContain('id="offerings"');
@@ -272,7 +301,7 @@ describe("Phase 36.3 — typography, direction and motion", () => {
 
   it("keeps bidi resolution per block, so English sentences do not reorder on an RTL page", () => {
     // The defect this prevents: on an RTL document, the trailing period of an
-    // English sentence moved to the visual start (".Bridging languages").
+    // English sentence moved to the visual start (".Translation operations").
     expect(template).toContain("unicode-bidi: plaintext");
     expect(template).toContain(".hp-hero__title");
   });

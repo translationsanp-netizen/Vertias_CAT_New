@@ -61,7 +61,7 @@ const REVEAL_SELECTOR = [
   `[${MEET_ATTR}] > *`,
 ].join(",");
 
-function prefersReducedMotion(): boolean {
+export function prefersReducedMotion(): boolean {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") return true;
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
