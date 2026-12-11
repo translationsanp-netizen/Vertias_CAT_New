@@ -9,6 +9,7 @@ import {
   isPublicNamespacePath,
   isPublicPath,
   resolveExperience,
+  canonicalPublicPath,
   SIGN_IN_PATH,
   metadataFor,
 } from "../public/content";
@@ -53,8 +54,17 @@ describe("Phase 26 route inventory", () => {
      * non-production path. The count is asserted, not the membership, because a
      * forgotten addition is the failure this catches.
      */
-    expect(PUBLIC_PATHS.length).toBe(38);
+    /*
+     * 39, not 38: Phase 36.5 adds the root as the homepage. `/home` is not a new
+     * page — it is the same page under its old address — but it is a real entry in
+     * the inventory so that it renders instead of 404-ing, and the prerenderer
+     * writing the same document twice is intentional. The count is asserted so a
+     * forgotten addition is still caught.
+     */
+    expect(PUBLIC_PATHS.length).toBe(39);
     expect(PUBLIC_PATHS).toContain("/home/prototype");
+    // Phase 36.5: the homepage is the root, and `/home` remains a working alias.
+    expect(PUBLIC_PATHS).toContain("/");
     expect(PUBLIC_PATHS).toContain("/home");
     expect(new Set(PUBLIC_PATHS).size).toBe(PUBLIC_PATHS.length);
     for (const path of PUBLIC_PATHS) {
@@ -64,8 +74,14 @@ describe("Phase 26 route inventory", () => {
   });
 
   it("gives every page a unique title and description", () => {
-    const titles = PAGE_METADATA.map((page) => page.title);
-    const descriptions = PAGE_METADATA.map((page) => page.description);
+    /*
+     * `/home` is the homepage's alias, so it deliberately shares the homepage's
+     * title and description. Uniqueness is asserted over canonical paths, which is
+     * the property that actually matters: no two DIFFERENT pages may collide.
+     */
+    const canonical = PAGE_METADATA.filter((page) => page.path === canonicalPublicPath(page.path));
+    const titles = canonical.map((page) => page.title);
+    const descriptions = canonical.map((page) => page.description);
     expect(new Set(titles).size).toBe(titles.length);
     expect(new Set(descriptions).size).toBe(descriptions.length);
     for (const title of titles) {
@@ -86,10 +102,10 @@ describe("Phase 26 route inventory", () => {
     expect(normalizePath("/")).toBe("/");
     expect(normalizePath("")).toBe("/");
     expect(isPublicNamespacePath("/features/quality/")).toBe(true);
-    // `/` is public content but is served by the application (see isPublicNamespacePath), so it is not claimed.
     expect(isPublicPath("/home")).toBe(true);
-    // The bare root normalises to itself but belongs to the application, not the website.
-    expect(isPublicPath("/")).toBe(false);
+    // Phase 36.5: the homepage is the root of the public site.
+    expect(isPublicPath("/")).toBe(true);
+    expect(isPublicNamespacePath("/")).toBe(true);
   });
 
   it("keeps unknown paths under a public namespace inside the public site", () => {
@@ -100,15 +116,20 @@ describe("Phase 26 route inventory", () => {
   });
 
   it("does not claim paths that belong to the authenticated application", () => {
-    for (const appPath of ["/", "/dashboard", "/projects", "/admin", "/login", "/handover", "/workflows/instances/x"]) {
+    // Phase 36.5 moved `/` to the public site; sign-in and the workspace stay put.
+    for (const appPath of ["/dashboard", "/projects", "/admin", "/login", "/handover", "/workflows/instances/x"]) {
       expect(isPublicNamespacePath(appPath), `${appPath} must stay with the application`).toBe(false);
     }
+    expect(isPublicNamespacePath("/"), "/ is the public homepage").toBe(true);
+    expect(isPublicNamespacePath("/login"), "/login stays with the application").toBe(false);
   });
 });
 
 describe("Phase 26 every public route renders", () => {
   const cases: Array<[string, RegExp]> = [
-    // Phase 36.3.1 replaced the 36.3 headline with the owner's approved direction.
+    // Phase 36.3.1 replaced the 36.3 headline with the owner's approved direction;
+    // Phase 36.5 serves it at the root, and keeps /home working as an alias.
+    ["/", /Translation operations/],
     ["/home", /Translation operations/],
     ["/platform", /integrated translation-production environment/i],
     ["/solutions/lsp", /Run more projects without adding more coordination/i],
@@ -134,7 +155,9 @@ describe("Phase 26 every public route renders", () => {
 
   it.each(cases)("sets the document title for %s", async (path) => {
     renderAt(path);
-    const expected = PAGE_METADATA.find((page) => page.path === path)!.title;
+    // `/` and its `/home` alias render the same page, so the metadata lookup follows
+    // the canonical path rather than an exact match on the requested one.
+    const expected = PAGE_METADATA.find((page) => page.path === canonicalPublicPath(path))!.title;
     await waitFor(() => expect(document.title).toBe(expected));
   });
 
@@ -366,24 +389,34 @@ describe("Phase 26 root ownership", () => {
    * home page is served at `/home`, and these cases pin that so a later edit cannot quietly move it back onto the
    * root and break the sign-in tests again.
    */
-  it("leaves the bare root with the application", () => {
-    expect(resolveExperience("/")).toBe("app");
-    expect(isPublicNamespacePath("/")).toBe(false);
+  /*
+   * Phase 36.5 REVERSED the previous contract deliberately.
+   *
+   * The root used to belong to the application; the owner's requirement is that
+   * `veritascat.com/` opens the public homepage. These cases pin the NEW contract
+   * so a later edit cannot quietly put the login form back on the front door.
+   */
+  it("gives the bare root to the public site", () => {
+    expect(resolveExperience("/")).toBe("public");
+    expect(isPublicNamespacePath("/")).toBe(true);
   });
 
-  it("serves the website home page at /home", () => {
+  it("keeps the homepage reachable at the legacy /home alias", () => {
+    // Old links and bookmarks must not 404, and both spellings must be public.
     expect(resolveExperience("/home")).toBe("public");
     expect(isPublicPath("/home")).toBe(true);
+    expect(canonicalPublicPath("/home")).toBe("/");
+    expect(canonicalPublicPath("/")).toBe("/");
   });
 
-  it("never lets the root redirect an unauthenticated visitor to the website", () => {
-    // The application's own route handling sends `/` to `/login`; the public site must not intercept it.
-    expect(PUBLIC_PATHS).not.toContain("/");
+  it("lists the root in the public route inventory", () => {
+    expect(PUBLIC_PATHS).toContain("/");
     expect(PUBLIC_PATHS).toContain("/home");
   });
 
   it("keeps every application route in the application", () => {
-    for (const path of ["/", "/login", "/dashboard", "/projects", "/admin", "/settings", "/resources/tm", "/qa"]) {
+    // The root is no longer an application route; sign-in and the workspace still are.
+    for (const path of ["/login", "/dashboard", "/projects", "/admin", "/settings", "/resources/tm", "/qa"]) {
       expect(resolveExperience(path), path).toBe("app");
     }
   });
@@ -396,7 +429,8 @@ describe("Phase 26 root ownership", () => {
 
   it("treats the prerendered homepage file name as the public home route", () => {
     expect(resolveExperience("/home.html")).toBe("public");
-    expect(isPublicPath("/home.html"), "/home.html normalises to /home").toBe(true);
+    expect(isPublicPath("/home.html"), "/home.html normalises to the homepage").toBe(true);
+    expect(canonicalPublicPath("/home.html")).toBe("/");
   });
 
   it("signs in at the existing application entry point, not at a page this phase invented", () => {

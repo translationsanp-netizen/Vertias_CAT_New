@@ -80,7 +80,9 @@ describe("Phase 33 services and industry routes", () => {
     render(<PublicSite pathname="/services/not-real" />);
     expect(screen.getByText(/That page does not exist/i)).toBeTruthy();
     expect(headTagsFor("/services/not-real").find((tag) => tag.attrs.name === "robots")?.content).toBe("noindex, nofollow");
-    for (const path of ["/", "/login", "/dashboard", "/projects"]) expect(resolveExperience(path)).toBe("app");
+    // Phase 36.5: `/` is the public homepage. Sign-in and the workspace remain the application's.
+    expect(resolveExperience("/")).toBe("public");
+    for (const path of ["/login", "/dashboard", "/projects"]) expect(resolveExperience(path)).toBe("app");
     expect(fetch).not.toHaveBeenCalled();
   });
 

@@ -525,6 +525,29 @@ export const PAGE_METADATA: PageMeta[] = [
       "Interactive motion prototype of the VeritasCAT hero and translation workspace demonstration.",
   },
   {
+    /*
+     * The homepage is the ROOT of the public site.
+     *
+     * This reverses an earlier decision that gave `/` to the authenticated
+     * application. The owner's requirement is that `veritascat.com` opens the
+     * public homepage, so `/` is now a public route and `/home` becomes a
+     * compatibility alias that canonicalises to `/`.
+     */
+    path: "/",
+    title: "VeritasCAT — Enterprise translation management",
+    description:
+      "Explore VeritasCAT translation workflow technology, TMU-managed professional translation services and integrated enterprise solutions.",
+  },
+  {
+    /*
+     * The compatibility alias.
+     *
+     * `/home` has been the homepage's public URL since Phase 26 and is linked from
+     * elsewhere in the estate. It must keep rendering the homepage rather than
+     * becoming a 404, so it stays a real route in the inventory; its canonical URL
+     * points at `/`, which is what tells a crawler (and `canonicalPublicPath`)
+     * which of the two addresses counts.
+     */
     path: "/home",
     title: "VeritasCAT — Enterprise translation management",
     description:
@@ -665,8 +688,15 @@ export function normalizePath(pathname: string): string {
   out = out.replace(/\/{2,}/g, "/");
   if (out.length > 1) out = out.replace(/\/+$/, "");
   out = out === "" ? "/" : out;
-  // The prerenderer writes the homepage to `home.html`; the public route for it is `/home`.
-  if (out === "/home.html") return "/home";
+  /*
+   * The homepage document's file name.
+   *
+   * The prerenderer writes the homepage to `index.html` (the file a host serves for `/`) and to `home.html` (the
+   * alias document, kept for existing links). `index.html` is the homepage rather than the application shell because
+   * Vercel resolves the filesystem before rewrites; the shell lives in `app.html` instead. Both spellings address
+   * the same page, and the address bar is normalised to the canonical `/`.
+   */
+  if (out === "/home.html") return "/";
   return out;
 }
 
@@ -677,17 +707,17 @@ export function isPublicPath(pathname: string): boolean {
 /**
  * Which of the two experiences owns this path.
  *
- * The public namespaces own their paths outright. Everything else — including `/` — belongs to the application,
- * unchanged.
+ * Phase 36.5 moved the root to the public site: `veritascat.com/` must open the marketing homepage, not the login
+ * form. The public namespaces and the page inventory own their paths, `/` is the homepage, and everything else stays
+ * with the authenticated application.
  *
- * `/` deliberately stays with the application. An unauthenticated visitor to `/` is redirected to `/login` by
- * `RequireAuth`, and the SSO sign-in journey that the Phase 24 browser suite verifies begins at exactly that URL.
- * Serving marketing copy there would change the authenticated platform's entry behaviour and invalidate that
- * suite, which this phase is not permitted to do. The website's home page therefore lives at `/home`.
+ * This is safe for the sign-in journey because of a property that was already in the code: a successful login
+ * navigates to `resolvePostLoginDestination`, which returns a role's default route (`/dashboard`, or `/handover` for
+ * a client) and never `/`. The application's own router also maps a bare `/` to `/dashboard` internally
+ * (`router.tsx`), so an application document served at the root still lands on the dashboard rather than a dead end.
  *
- * Making `/` the marketing homepage is an owner decision that requires changing the application's unauthenticated
- * root behaviour *and* the browser suite's entry contract together. It is recorded on the launch checklist rather
- * than done here.
+ * `/login` remains the application's sign-in entry and is NOT a public path: it must mount the application, because
+ * the login page lives in the authenticated tree.
  */
 export function resolveExperience(pathname: string): "public" | "app" {
   return isPublicNamespacePath(pathname) ? "public" : "app";
@@ -695,12 +725,24 @@ export function resolveExperience(pathname: string): "public" | "app" {
 
 export function isPublicNamespacePath(pathname: string): boolean {
   const path = normalizePath(pathname);
-  // The homepage is served by the public site from a static build, but `/` itself belongs to the authenticated
-  // application: an unauthenticated visitor to `/` must still be redirected to sign-in by `RequireAuth`, which is
-  // existing behaviour this phase does not change. The root is therefore *not* claimed here.
-  if (path === "/") return false;
+  // The root is the marketing homepage.
+  if (path === "/") return true;
   if (isPublicPath(path)) return true;
   return PUBLIC_NAMESPACES.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
+}
+
+/**
+ * The canonical public URL for a path.
+ *
+ * `/home` is kept working for every existing link, bookmark and prerendered reference, but it is an alias: the
+ * homepage has one address, and two URLs serving identical content would split inbound links and (once indexing is
+ * switched on) create a duplicate. Canonicalisation is expressed as data so the head tags, the prerenderer and the
+ * client redirect all agree without each one hard-coding the rule.
+ */
+export function canonicalPublicPath(pathname: string): string {
+  const path = normalizePath(pathname);
+  if (path === "/home" || path === "/") return "/";
+  return path;
 }
 
 export function metadataFor(pathname: string): PageMeta {

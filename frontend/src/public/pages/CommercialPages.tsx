@@ -21,7 +21,7 @@ const Hero: React.FC<{ eyebrow: string; title: React.ReactNode; lede: string; cu
   <div className="p34-hero">
     <div className="p34-hero__rule" aria-hidden="true" />
     <div className="vc-container">
-      <Breadcrumbs trail={[{ label: "Home", to: "/home" }, { label: current }]} onNavigate={onNavigate} />
+      <Breadcrumbs trail={[{ label: "Home", to: "/" }, { label: current }]} onNavigate={onNavigate} />
       <div className="p34-hero__layout">
         <div>
           <span className="p34-eyebrow">{eyebrow}</span>

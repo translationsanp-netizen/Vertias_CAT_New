@@ -34,7 +34,8 @@ describe("Phase 31 homepage contract", () => {
         expect(container.querySelector(`[id="${fragment}"]`), href).not.toBeNull();
       }
     }
-    expect(resolveExperience("/")).toBe("app");
+    // Phase 36.5: the root is the public homepage; sign-in stays with the application.
+    expect(resolveExperience("/")).toBe("public");
     expect(resolveExperience("/login")).toBe("app");
   });
 

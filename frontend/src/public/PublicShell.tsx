@@ -24,7 +24,9 @@ import {
 const isActive = (pathname: string, to: string): boolean => {
   // `/home` is the site's front page, so it is only "current" on itself; a prefix match here would mark it active on
   // nothing else, but the explicit case documents that the root is not the website's home.
-  if (to === "/home") return pathname === "/home";
+  // `/` and `/home` are the same page, so the brand link and any home-relative
+  // active state must not flicker between them.
+  if (to === "/home" || to === "/") return pathname === "/" || pathname === "/home";
   return pathname === to || pathname.startsWith(`${to}/`);
 };
 
@@ -75,7 +77,7 @@ export const PublicLink: React.FC<LinkProps> = ({
 };
 
 const Brand: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => (
-  <PublicLink to="/home" onNavigate={onNavigate} className="vc-brand" testId="public-brand">
+  <PublicLink to="/" onNavigate={onNavigate} className="vc-brand" testId="public-brand">
     <img
       src="/brand/veritascat-logo-nav.png"
       alt={`VeritasCAT — ${SITE_TAGLINE}`}

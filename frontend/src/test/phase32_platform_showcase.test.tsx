@@ -48,7 +48,9 @@ describe("Phase 32 platform showcase", () => {
       const { unmount } = render(<PublicSite pathname={path} />); unmount();
     }
     expect(fetch).not.toHaveBeenCalled();
-    for (const path of ["/", "/login", "/dashboard", "/projects"]) expect(resolveExperience(path)).toBe("app");
+    // Phase 36.5: `/` is the public homepage. Sign-in and the workspace remain the application's.
+    expect(resolveExperience("/")).toBe("public");
+    for (const path of ["/login", "/dashboard", "/projects"]) expect(resolveExperience(path)).toBe("app");
     expect(resolveExperience("/features/not-a-real-feature")).toBe("public");
     expect(headTagsFor("/features/not-a-real-feature").find((t) => t.attrs.name === "robots")?.content).toBe("noindex, nofollow");
   });

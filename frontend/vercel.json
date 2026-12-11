@@ -6,8 +6,12 @@
   "outputDirectory": "dist",
   "rewrites": [
     {
-      "source": "/((?!assets/|favicon\\.ico|home\\.html|index\\.html).*)",
+      "source": "/home",
       "destination": "/index.html"
+    },
+    {
+      "source": "/((?!assets/|favicon\\.ico|app\\.html|home\\.html|index\\.html).+)",
+      "destination": "/app.html"
     }
   ],
   "trailingSlash": false

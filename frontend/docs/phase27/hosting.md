@@ -15,12 +15,13 @@ actually tested.
 The build writes one static document per route:
 
 ```
-dist/home.html                    ← the front page, served at /home
+dist/index.html                  ← the PUBLIC HOMEPAGE, served at /   (Phase 36.5)
+dist/home.html                   ← the same bytes, kept as the homepage alias
 dist/platform/index.html          ← /platform
 dist/solutions/lsp/index.html     ← /solutions/lsp
 dist/features/quality/index.html  ← /features/quality
 dist/404.html                     ← the not-found document
-dist/index.html                   ← the application shell (NOT a page; see Rule 3)
+dist/app.html                     ← the application shell (NOT a page; see Rule 3)
 dist/assets/*                     ← content-hashed JS and CSS
 dist/robots.txt · dist/sitemap.xml (when an origin is configured)
 ```
@@ -31,21 +32,32 @@ without being configured — and why it is not obvious when it does not.
 
 ### Rule 2 — Fall back to the application shell for everything else that is not a file
 
-The application is a single-page app. `/dashboard`, `/projects/abc/documents/def/editor` and every other authenticated
-deep link must be served `dist/index.html`, or a signed-in user reloading the page gets a 404 from the host.
+The application is a single-page app. `/login`, `/dashboard`, `/projects/abc/documents/def/editor` and every other
+application deep link must be served `dist/app.html`, or a signed-in user reloading the page gets a 404 from the host.
 
 ```json
-{ "source": "/((?!assets/|favicon\\.ico|home\\.html|index\\.html).*)", "destination": "/index.html" }
+{ "source": "/((?!assets/|favicon\\.ico|app\\.html|home\\.html|index\\.html).+)", "destination": "/app.html" }
 ```
 
-The negative lookahead matters: without it the rewrite also swallows the hashed bundles and the shell itself.
+The negative lookahead matters: without it the rewrite also swallows the hashed bundles and the documents. It matches
+one-or-more characters after the slash, so `/` itself is never part of the fallback.
 
-### Rule 3 — Do NOT rewrite `/`
+### Rule 3 — The root is the homepage document, and the shell is a separate file
 
-`/` must reach `dist/index.html` directly, because that is the application's entry point: an unauthenticated visitor
-is redirected to `/login` by `RequireAuth`, and the Phase 24 SSO browser suite begins its sign-in journey there. A
-rewrite from `/` to `home.html` would put marketing copy on the root and break sign-in. **This is the rule most likely
-to be "helpfully" added by someone who assumes a marketing site owns its root.**
+**Phase 36.5 replaced the earlier rule.** `/` now belongs to the public site, and the decisive constraint is not a
+preference but the host's resolution order: **Vercel checks the filesystem before it applies rewrites**, so a rewrite
+from `/` to a homepage file can never fire while `dist/index.html` exists. Two consequences follow, and both are
+requirements rather than style:
+
+1. `dist/index.html` **is** the homepage. It is prerendered, crawlable, and contains no application code.
+2. The application shell is a **different file**, `dist/app.html`, reached only through the Rule 2 rewrite.
+
+An implementation that creates the homepage as `home.html` and rewrites `/` to it looks correct in configuration and
+serves the application shell on a real deployment. It was written during this phase, tested, and rejected for exactly
+that reason.
+
+`/home` is a compatibility alias: it is a real prerendered route (`dist/home/index.html`) as well as a rewrite target,
+and both it and `/home.html` canonicalise to `/`.
 
 ### Rule 4 — Return a real 404 with the site's own document
 
@@ -78,7 +90,8 @@ table as a 404.
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
   "rewrites": [
-    { "source": "/((?!assets/|favicon\\.ico|home\\.html|index\\.html).*)", "destination": "/index.html" }
+    { "source": "/home", "destination": "/index.html" },
+    { "source": "/((?!assets/|favicon\\.ico|app\\.html|home\\.html|index\\.html).+)", "destination": "/app.html" }
   ],
   "trailingSlash": false
 }
@@ -94,10 +107,16 @@ rewrite to `404.html`. Without it Vercel returns its own error page for unknown 
   command = "npm run build"
   publish = "dist"
 
-# Rule 2: SPA fallback. Rule 4: Netlify serves 404.html automatically.
+# Rule 2: SPA fallback to the application shell. Rule 4: Netlify serves 404.html automatically.
+# `/` is served from index.html (the homepage) by the filesystem, so the specific alias comes first.
+[[redirects]]
+  from = "/home"
+  to = "/index.html"
+  status = 200
+
 [[redirects]]
   from = "/*"
-  to = "/index.html"
+  to = "/app.html"
   status = 200
 
 [[headers]]
@@ -142,7 +161,9 @@ otherwise serves `404.html` with a real 404 status. Result:
 | `/solutions/nope` | 200 | site 404 page | yes |
 | `/nonsense` | **404** | site 404 page | yes |
 | `/dashboard` | 200 | application shell → `/login` | yes |
-| `/` | 200 | application shell → `/login` + SSO form | yes |
+| `/login` | 200 | application shell → sign-in form | yes |
+| `/` | 200 | **prerendered homepage** | yes (Phase 36.5; was the application shell) |
+| `/home` | 200 | prerendered homepage, address bar canonicalised to `/` | yes |
 
 Client-side navigation across five pages was checked separately: title, description, robots and canonical update, and
 no head tag is duplicated.
@@ -154,7 +175,8 @@ no head tag is duplicated.
 | Symptom | Cause | Rule |
 |---|---|---|
 | Deep link 404s after a reload | no SPA fallback | 2 |
-| Marketing copy appears at `/`, sign-in redirect gone | a rewrite from `/` to `home.html` | 3 |
+| Application shell served at `/` | a homepage that is not `index.html` | 3 |
+| Homepage markup behind a workspace deep link | fallback rewrite still targets `/index.html` | 2 |
 | Unknown path lands on a sign-in form | SPA fallback applied before the 404 handler | 4 |
 | Hashed bundles return HTML / MIME errors | fallback rewrite missing its asset exclusion | 2 |
 | `/features/quality/` 404s but `/features/quality` works | directory serving disabled | 1, 5 |

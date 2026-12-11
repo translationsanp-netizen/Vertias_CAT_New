@@ -1,0 +1,33 @@
+# Static-host routing. Read the "two documents" note below before editing.
+#
+#   index.html   ← `/`  the PUBLIC HOMEPAGE, fully prerendered. Vercel resolves the
+#                       filesystem before rewrites, so this is the only file that can
+#                       serve the root: a `/` → `/home.html` rewrite can never fire
+#                       while `index.html` exists.
+#   app.html     ← the AUTHENTICATED APPLICATION SHELL. Every application path is
+#                  rewritten here (the catch-all at the bottom), and main.tsx mounts
+#                  the app because those paths resolve to the application experience.
+#   home.html    ← an alias document carrying the same bytes as `/`; kept so existing
+#                  links to `/home.html` and the Phase 26/27 configurations still work.
+#
+# Phase 36.5 made `/` the public homepage. Creating the homepage as a *separate* file
+# and rewriting `/` to it was the first attempt and it does not work on Vercel: routes
+# are checked against the filesystem before `rewrites` are applied, so `dist/index.html`
+# kept winning the root. Swapping the two documents is the fix that holds on every host.
+#
+# Order matters: Vercel applies the FIRST matching rule, so `/home` comes before the
+# catch-all, and the catch-all excludes the build output and both documents.
+
+# ── The homepage alias ──────────────────────────────────────────────────────
+# `/` needs no rule: it is `index.html`. `/home` is the legacy alias and must serve
+# the same document rather than fall through to the shell. main.tsx canonicalises the
+# address bar to `/` once the document has loaded, so the alias costs no redirect.
+/home        /index.html  200
+
+# ── Everything else is the application ──────────────────────────────────────
+# `/login`, `/dashboard`, `/projects/...`, `/admin/...` and the SSO handoffs all mount
+# the authenticated application. Prerendered public pages are real files on disk and are
+# served directly, so they never reach this rule.
+/*           /app.html     200
+# (The rule above matches one or more characters after the slash, so `/` itself is served
+#  by the file on disk rather than through this rule.)

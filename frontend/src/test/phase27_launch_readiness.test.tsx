@@ -226,19 +226,29 @@ describe("Phase 27 static-host contract", () => {
   const vercel = JSON.parse(read("vercel.json"));
 
   it("keeps the bare root out of the rewrite rules", () => {
-    // `/` must reach the application shell so the existing sign-in redirect happens.
+    /*
+     * Phase 36.5 moved the root to the public homepage. Vercel checks the filesystem before rewrites, so `/` is
+     * served by `dist/index.html` - which the prerenderer writes as the homepage - and not by any rule. A rule
+     * claiming `/` would be dead at best and wrong at worst, so its absence is the assertion.
+     */
     expect(vercel.rewrites.some((r: { source: string }) => r.source === "/")).toBe(false);
   });
 
-  it("keeps every public and application route on the SPA fallback", () => {
-    const rule = vercel.rewrites.find((r: { destination: string }) => r.destination === "/index.html");
+  it("keeps every application route on the shell and every document out of it", () => {
+    // The application shell is `app.html` (Phase 36.5). Rewriting to `index.html` would serve marketing markup.
+    const rule = vercel.rewrites.find((r: { destination: string }) => r.destination === "/app.html");
     expect(rule).toBeDefined();
     const re = new RegExp(`^${rule.source}$`);
-    for (const p of [...PUBLIC_PATHS, "/login", "/dashboard", "/projects/x", "/admin"]) {
+    /*
+     * `/` is excluded deliberately. Since Phase 36.5 the root is the homepage document on disk, so it must NOT be on
+     * the fallback; every other public page (prerendered to its own directory) and every application route is.
+     */
+    for (const p of [...PUBLIC_PATHS.filter((path) => path !== "/"), "/login", "/dashboard", "/projects/x", "/admin"]) {
       expect(re.test(p), `not covered by the fallback: ${p}`).toBe(true);
     }
-    // Build output must never be rewritten onto the shell.
-    for (const p of ["/assets/index-abc.js", "/favicon.ico", "/home.html", "/index.html"]) {
+    expect(re.test("/"), "the homepage document must not be rewritten onto the app shell").toBe(false);
+    // Build output and both root documents must never be rewritten onto the shell.
+    for (const p of ["/assets/index-abc.js", "/favicon.ico", "/app.html", "/home.html", "/index.html"]) {
       expect(re.test(p), `incorrectly rewritten: ${p}`).toBe(false);
     }
   });
