@@ -1,18 +1,34 @@
 #!/usr/bin/env node
 /**
- * Prerender the public website into static HTML.
+ * Prerender the public website into static HTML, and give the two experiences their own documents.
  *
  * Why this exists: the public site is the top of the funnel, and a client-rendered marketing page is a poor
  * top-of-funnel. A link preview sees nothing, and a crawler sees an empty `<div id="root">`. Prerendering solves
  * both without introducing a second framework: the same React components are rendered once at build time by the
- * script that already has React available, and the output is static HTML that the existing client bundle hydrates
- * (actually: mounts, since the markup is a static snapshot — see the note on `#root` below).
+ * script that already has React available, and the output is static HTML that the existing client bundle mounts
+ * over (see the note on `#root` below).
+ *
+ * THE DOCUMENT SWAP
+ *
+ * Vercel resolves the filesystem before it applies `rewrites`, so `dist/index.html` is always what `/` serves: a
+ * rewrite from `/` to a homepage file can never win while `index.html` exists. The only reliable way to make the
+ * domain open the homepage is therefore to make `index.html` itself the homepage, and give the application shell
+ * its own file:
+ *
+ *   dist/index.html          ← `/`  the public homepage (prerendered, crawlable, no application code)
+ *   dist/app.html            ← the authenticated application shell; `/login`, `/dashboard`, SSO handoffs and every
+ *                                 other application path are rewritten to it (see vercel.json)
+ *   dist/<route>/index.html  ← every other public page, served directly by the host
+ *   dist/404.html            ← the branded not-found document
+ *
+ * `home.html` is still written as an alias document, because Phase 26/27 host configurations and any link that was
+ * shared as `/home.html` must keep resolving; the same bytes are served for `/home`.
  *
  * What it does NOT do:
- *   - It does not touch `index.html` for the authenticated application. Only `/index.html` and the emitted
- *     `<route>/index.html` files are affected, and the application's own entry is preserved.
  *   - It does not enable indexing. `/robots.txt` and the `robots` meta tag both remain closed unless
  *     `VITE_PUBLIC_SITE_ALLOW_INDEXING=true` *and* an origin are configured.
+ *   - It does not put application markup in a public document: the application's own preload and the application
+ *     chunk are stripped from every public page, and the homepage document contains neither.
  *
  * Usage: node scripts/prerender-public.mjs
  */
@@ -144,22 +160,33 @@ try {
     return out;
   };
 
+  /**
+   * The application shell, to be written as its own document.
+   *
+   * `index.html` is the homepage now, so the shell has to survive somewhere or every authenticated deep link would
+   * 404 at the edge (or, worse, mount the marketing site behind a signed-in user's workspace URL). The shell is the
+   * document Vite emitted, minus the two things that belong only to the homepage document: the prerendered public
+   * markup is never in it, and the application preload stays (this is the document application visitors get, and the
+   * preload is exactly what makes their second round trip disappear).
+   */
+  await writeFile(path.join(DIST, "app.html"), shell, "utf8");
+
   let written = 0;
   for (const page of pages) {
-    /*
-     * The home page is prerendered to `home.html`; every other page goes to `<route>/index.html`.
-     *
-     * `dist/index.html` stays exactly what it was: the shell that every authenticated deep link falls back to
-     * (`vercel.json` rewrites `/dashboard`, `/projects/...` and so on to it) and that an unauthenticated visitor to
-     * `/` boots before being redirected to `/login`. Marketing markup must not enter that document, or a signed-in
-     * user opening a workspace URL would see a storefront first. `home.html` is reached at `/home`.
-     */
-    const target =
-      page.path === "/home"
-        ? path.join(DIST, "home.html")
-        : path.join(DIST, page.path.replace(/^\//, ""), "index.html");
-    await mkdir(path.dirname(target), { recursive: true });
-    await writeFile(target, inject(shell, page.head, page.html), "utf8");
+    const body = inject(shell, page.head, page.html);
+    if (page.path === "/") {
+      /*
+       * The homepage is written twice: as `index.html`, because that is the file a host serves for `/` and Vercel
+       * will not let a rewrite override an existing file, and as `home.html`, which is the name Phase 26/27 host
+       * configurations and existing shared links use. Same bytes, so the two can never disagree.
+       */
+      await writeFile(path.join(DIST, "index.html"), body, "utf8");
+      await writeFile(path.join(DIST, "home.html"), body, "utf8");
+    } else {
+      const target = path.join(DIST, page.path.replace(/^\//, ""), "index.html");
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, body, "utf8");
+    }
     written += 1;
   }
 

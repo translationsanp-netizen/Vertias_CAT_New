@@ -105,7 +105,14 @@ describe("Phase 27 dark-surface text cascade", () => {
     // Phase 36.4 added a second navy surface on purpose: the Platform offering is a
     // deep-navy panel, so it must declare itself like every other navy block or its
     // text falls back to the light-ground cascade.
-    const NAVY = ["hp-hero", "hp-show", "hp-lang", "hp-close", "hp-way--platform"];
+    /*
+     * Phase 36.5 rebuilt the homepage as seven movements, so the navy surfaces are
+     * its own blocks. What this case protects has not changed: every navy surface
+     * declares itself so the dark-surface text rules apply, and nothing that is not
+     * navy claims to be. The workflow band is included because it carries its
+     * artwork and must therefore own a dark text surface too.
+     */
+    const NAVY = ["hp2-hero", "hp2-plat", "hp2-flow", "hp2-close", "hp2-offer--platform", "hp2-offer--integrated"];
     const roles = dark.map((n) => {
       const c = n.className || "";
       const match = NAVY.find((name) => c.split(/\s+/).includes(name));
@@ -226,19 +233,29 @@ describe("Phase 27 static-host contract", () => {
   const vercel = JSON.parse(read("vercel.json"));
 
   it("keeps the bare root out of the rewrite rules", () => {
-    // `/` must reach the application shell so the existing sign-in redirect happens.
+    /*
+     * Phase 36.5 moved the root to the public homepage. Vercel checks the filesystem before rewrites, so `/` is
+     * served by `dist/index.html` - which the prerenderer writes as the homepage - and not by any rule. A rule
+     * claiming `/` would be dead at best and wrong at worst, so its absence is the assertion.
+     */
     expect(vercel.rewrites.some((r: { source: string }) => r.source === "/")).toBe(false);
   });
 
-  it("keeps every public and application route on the SPA fallback", () => {
-    const rule = vercel.rewrites.find((r: { destination: string }) => r.destination === "/index.html");
+  it("keeps every application route on the shell and every document out of it", () => {
+    // The application shell is `app.html` (Phase 36.5). Rewriting to `index.html` would serve marketing markup.
+    const rule = vercel.rewrites.find((r: { destination: string }) => r.destination === "/app.html");
     expect(rule).toBeDefined();
     const re = new RegExp(`^${rule.source}$`);
-    for (const p of [...PUBLIC_PATHS, "/login", "/dashboard", "/projects/x", "/admin"]) {
+    /*
+     * `/` is excluded deliberately. Since Phase 36.5 the root is the homepage document on disk, so it must NOT be on
+     * the fallback; every other public page (prerendered to its own directory) and every application route is.
+     */
+    for (const p of [...PUBLIC_PATHS.filter((path) => path !== "/"), "/login", "/dashboard", "/projects/x", "/admin"]) {
       expect(re.test(p), `not covered by the fallback: ${p}`).toBe(true);
     }
-    // Build output must never be rewritten onto the shell.
-    for (const p of ["/assets/index-abc.js", "/favicon.ico", "/home.html", "/index.html"]) {
+    expect(re.test("/"), "the homepage document must not be rewritten onto the app shell").toBe(false);
+    // Build output and both root documents must never be rewritten onto the shell.
+    for (const p of ["/assets/index-abc.js", "/favicon.ico", "/app.html", "/home.html", "/index.html"]) {
       expect(re.test(p), `incorrectly rewritten: ${p}`).toBe(false);
     }
   });

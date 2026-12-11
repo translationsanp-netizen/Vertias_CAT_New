@@ -29,7 +29,7 @@ export const PlatformShowcase: React.FC<{ onNavigate: Nav }> = ({ onNavigate }) 
   <>
     <div className="p32-hero">
       <div className="vc-container">
-        <Breadcrumbs trail={[{ label: "Home", to: "/home" }, { label: "Platform" }]} onNavigate={onNavigate} />
+        <Breadcrumbs trail={[{ label: "Home", to: "/" }, { label: "Platform" }]} onNavigate={onNavigate} />
         <div className="p32-hero__grid">
           <div className="p32-hero__copy">
             <span className="vc-eyebrow">The VeritasCAT platform</span>

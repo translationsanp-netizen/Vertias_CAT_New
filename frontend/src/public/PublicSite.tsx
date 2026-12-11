@@ -149,7 +149,13 @@ export const PublicSite: React.FC<{ pathname: string }> = ({ pathname: initialPa
 };
 
 function renderPage(pathname: string, onNavigate: (to: string) => void): React.ReactNode {
-  if (pathname === "/home") return <HomePage onNavigate={onNavigate} />;
+  /*
+   * The homepage answers on the canonical root and on `/home`, which is kept as a
+   * working alias for existing links and bookmarks. Rendering the same component
+   * for both is what makes the alias real rather than a redirect that depends on
+   * the host; the head tags canonicalise to `/`.
+   */
+  if (pathname === "/" || pathname === "/home") return <HomePage onNavigate={onNavigate} />;
   // Phase 36.3.2 review artefact. Unlinked from site chrome by design.
   if (pathname === "/home/prototype") return <PrototypePage />;
   if (pathname === "/commercial") return <CommercialOverview onNavigate={onNavigate} />;

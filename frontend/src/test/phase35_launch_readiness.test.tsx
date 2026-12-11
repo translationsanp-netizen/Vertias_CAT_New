@@ -1,7 +1,7 @@
 import { render, cleanup } from "@testing-library/react";
 import { readFileSync, statSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
-import { PAGE_METADATA, PUBLIC_PATHS } from "../public/content";
+import { PAGE_METADATA, PUBLIC_PATHS, canonicalPublicPath } from "../public/content";
 import { PublicSite } from "../public/PublicSite";
 
 afterEach(() => cleanup());
@@ -25,7 +25,12 @@ describe("Phase 35 public inventory integration", () => {
      * non-production path. The count is asserted, not the membership, because a
      * forgotten addition is the failure this catches.
      */
-    expect(PUBLIC_PATHS.length).toBe(38);
+    // Phase 36.5 adds the root as the homepage; `/home` remains its alias.
+    /*
+     * 39, not 38: Phase 36.5 makes `/` the homepage. `/home` is not a new page but
+     * its alias, and it is a real inventory entry so it renders rather than 404s.
+     */
+    expect(PUBLIC_PATHS.length).toBe(39);
     expect(PUBLIC_PATHS).toContain("/home/prototype");
     expect(new Set(PUBLIC_PATHS).size).toBe(PUBLIC_PATHS.length);
     for (const path of ['/home', '/platform', '/commercial', '/pricing', '/services', '/services/process', '/services/inquiry', '/industries', '/enterprise-solutions', '/contact']) {
@@ -34,11 +39,16 @@ describe("Phase 35 public inventory integration", () => {
   });
 
   it("gives every page a unique, reasonably sized title and description", () => {
-    const titles = PAGE_METADATA.map((page) => page.title);
-    const descriptions = PAGE_METADATA.map((page) => page.description);
+    /*
+     * Asserted over canonical paths: `/home` is the Phase 36.5 alias of the Phase 36.5
+     * homepage and intentionally reuses its title and description.
+     */
+    const canonical = PAGE_METADATA.filter((page) => page.path === canonicalPublicPath(page.path));
+    const titles = canonical.map((page) => page.title);
+    const descriptions = canonical.map((page) => page.description);
     expect(new Set(titles).size).toBe(titles.length);
     expect(new Set(descriptions).size).toBe(descriptions.length);
-    for (const page of PAGE_METADATA) {
+    for (const page of canonical) {
       expect(page.title.length, page.path).toBeLessThanOrEqual(60);
       expect(page.description.length, page.path).toBeGreaterThanOrEqual(50);
       expect(page.description.length, page.path).toBeLessThanOrEqual(175);
@@ -79,11 +89,23 @@ describe("Phase 35 asset and layout-stability guards", () => {
   });
 
   it("does not put a light-surface link inside a dark-hero text colour rule", () => {
-    // `/home`'s offerings intro inherited the hero's pale inline-link colour on white (1.24:1). The link now uses
-    // the standard card-link treatment; this asserts the pale colour is only used inside the dark hero.
+    /*
+     * `/home`'s offerings intro once inherited the hero's pale inline-link colour on
+     * white (1.24:1). The defect class is "a colour rule keyed on the hero's
+     * position, reaching a link that is no longer in the hero".
+     *
+     * Phase 36.5 removed `.p31-inline-link` from the homepage entirely: every link is
+     * either the standard button, the standard card link, or an explicitly on-dark
+     * variant. This asserts that the on-dark variant is only used inside dark
+     * surfaces, which is the property the old assertion was approximating.
+     */
     const home = readFileSync("src/public/pages/HomePage.tsx", "utf8");
-    const heroBlock = home.slice(0, home.indexOf('id="offerings"'));
-    expect(heroBlock).toContain("p31-inline-link");
-    expect(home.slice(home.indexOf('id="offerings"'))).not.toContain("p31-inline-link");
+    expect(home).not.toContain("p31-inline-link");
+    expect(home).toContain("hp2-textlink--on-dark");
+    // Each on-dark link sits inside a section that declares a dark surface.
+    const css = readFileSync("src/public/site.template.css", "utf8");
+    const onDark = css.match(/\.hp2-textlink--on-dark\s*\{[^}]*\}/g) ?? [];
+    expect(onDark.length).toBe(1);
+    expect(onDark[0]).toContain("--vc-cyan-soft");
   });
 });

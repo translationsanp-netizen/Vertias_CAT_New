@@ -20,7 +20,7 @@ const steps = [
 const availability = "Service types, language pairs, specialists, formats and capacity are subject to confirmation for each project.";
 
 const PageHero: React.FC<{ eyebrow: string; title: string; lede: string; current: string; parent?: { label: string; to: string }; onNavigate: Nav }> = ({ eyebrow, title, lede, current, parent, onNavigate }) => (
-  <div className="p33-hero"><div className="vc-container"><Breadcrumbs trail={[{ label: "Home", to: "/home" }, ...(parent ? [parent] : []), { label: current }]} onNavigate={onNavigate} />
+  <div className="p33-hero"><div className="vc-container"><Breadcrumbs trail={[{ label: "Home", to: "/" }, ...(parent ? [parent] : []), { label: current }]} onNavigate={onNavigate} />
     <div className="p33-hero__layout"><div><span className="p33-eyebrow">{eyebrow}</span><h1>{title}</h1><p>{lede}</p><div className="p33-hero__actions">{current !== "Prepare an inquiry" && <PublicLink to="/services/inquiry" onNavigate={onNavigate} className="vc-btn vc-btn--accent">Prepare an inquiry <Arrow /></PublicLink>}<PublicLink to="/platform" onNavigate={onNavigate} className="p33-dark-link">Explore the platform <Arrow /></PublicLink></div></div>
       <div className="p33-hero__art" aria-hidden="true"><div className="p33-orbit p33-orbit--one" /><div className="p33-orbit p33-orbit--two" /><div className="p33-orbit__centre"><Languages size={34} /><span>LANGUAGE<br />& CONTEXT</span></div><span className="p33-art__label">TMU / LANGUAGE SERVICES</span><span className="p33-art__corner">ANP · VERITASCAT</span></div>
     </div></div></div>

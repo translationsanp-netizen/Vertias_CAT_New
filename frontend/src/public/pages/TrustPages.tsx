@@ -15,7 +15,7 @@ const PageHead: React.FC<{
 }> = ({ eyebrow, title, lede, crumb, onNavigate }) => (
   <div className="vc-page-head">
     <div className="vc-container">
-      <Breadcrumbs trail={[{ label: "Home", to: "/home" }, { label: crumb }]} onNavigate={onNavigate} />
+      <Breadcrumbs trail={[{ label: "Home", to: "/" }, { label: crumb }]} onNavigate={onNavigate} />
       <span className="vc-eyebrow">{eyebrow}</span>
       <h1 className="vc-heading-lg" style={{ maxWidth: 880 }}>
         {title}
@@ -528,7 +528,7 @@ export const NotFoundPage: React.FC<{ onNavigate: Nav }> = ({ onNavigate }) => (
         The address may be mistyped, or the page may have moved. The rest of the site is still where you left it.
       </p>
       <div className="vc-btn-row" style={{ justifyContent: "center", marginTop: 28 }}>
-        <PublicLink to="/home" onNavigate={onNavigate} className="vc-btn vc-btn--primary">
+        <PublicLink to="/" onNavigate={onNavigate} className="vc-btn vc-btn--primary">
           Back to the homepage
         </PublicLink>
         <PublicLink to="/platform" onNavigate={onNavigate} className="vc-btn vc-btn--secondary">

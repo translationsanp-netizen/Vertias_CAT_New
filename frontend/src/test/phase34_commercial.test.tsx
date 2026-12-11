@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PublicSite } from "../public/PublicSite";
 import { COMMERCIAL_LINES, P34_METADATA, QUOTATION_FACTORS, QUOTATION_SEQUENCE } from "../public/phase34content";
-import { PAGE_METADATA, isPublicPath, resolveExperience } from "../public/content";
+import { PAGE_METADATA, canonicalPublicPath, isPublicPath, resolveExperience } from "../public/content";
 import { headTagsFor } from "../public/seo";
 
 const originalFetch = globalThis.fetch;
@@ -38,9 +38,15 @@ describe("Phase 34 commercial routes", () => {
     for (const { path } of P34_METADATA) {
       expect(PAGE_METADATA.some((page) => page.path === path)).toBe(true);
     }
-    const titles = PAGE_METADATA.map((page) => page.title);
+    /*
+     * `/home` is the homepage alias from Phase 36.5 and deliberately repeats the
+     * homepage's title and description, so uniqueness is asserted over canonical
+     * paths: no two DIFFERENT pages may collide.
+     */
+    const canonical = PAGE_METADATA.filter((page) => page.path === canonicalPublicPath(page.path));
+    const titles = canonical.map((page) => page.title);
     expect(new Set(titles).size).toBe(titles.length);
-    const descriptions = PAGE_METADATA.map((page) => page.description);
+    const descriptions = canonical.map((page) => page.description);
     expect(new Set(descriptions).size).toBe(descriptions.length);
     for (const title of titles) expect(title.length).toBeLessThanOrEqual(60);
     for (const description of descriptions) expect(description.length).toBeLessThanOrEqual(175);
@@ -174,8 +180,10 @@ describe("Phase 34 commercial content", () => {
   it("preserves the application boundary and public 404 for unknown commercial paths", () => {
     renderAt("/pricing/does-not-exist");
     expect(screen.getByText(/That page does not exist/i)).toBeTruthy();
-    for (const path of ["/", "/login", "/dashboard", "/projects", "/home/anything"]) {
-      expect(resolveExperience(path), path).toBe(path === "/home/anything" ? "app" : "app");
+    // Phase 36.5: `/` is the public homepage; the rest stay with the application.
+    expect(resolveExperience("/")).toBe("public");
+    for (const path of ["/login", "/dashboard", "/projects", "/home/anything"]) {
+      expect(resolveExperience(path), path).toBe("app");
     }
     expect(resolveExperience("/commercial")).toBe("public");
     expect(resolveExperience("/pricing")).toBe("public");

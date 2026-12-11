@@ -34,7 +34,8 @@ describe("Phase 31 homepage contract", () => {
         expect(container.querySelector(`[id="${fragment}"]`), href).not.toBeNull();
       }
     }
-    expect(resolveExperience("/")).toBe("app");
+    // Phase 36.5: the root is the public homepage; sign-in stays with the application.
+    expect(resolveExperience("/")).toBe("public");
     expect(resolveExperience("/login")).toBe("app");
   });
 
@@ -65,9 +66,19 @@ describe("Phase 31 homepage contract", () => {
     // and what a crawler or screen reader reads.
     const container = document.createElement("div");
     container.innerHTML = html;
-    expect((container.textContent ?? "").replace(/\s+/g, " ")).toContain("Translation operations, built for professional control.");
-    expect(html).toContain('id="managed-services"');
-    expect(html).toContain("Synthetic data for illustration");
+    expect((container.textContent ?? "").replace(/\s+/g, " ")).toContain("Language work, held to institutional standard.");
+    /*
+     * The 36.5 rebuild renamed the movements' anchors: the managed-services argument
+     * is carried by the offerings and language movements rather than by a
+     * `#managed-services` block of its own, so the assertion follows the anchors that
+     * now exist instead of the ones that used to.
+     */
+    expect(html).toContain('id="offerings"');
+    expect(html).toContain('id="platform-showcase"');
+    expect(html).toContain('id="workflow"');
+    // The interface must carry its own qualifier in the static markup.
+    expect(html).toContain("Synthetic data · illustration");
+    expect(html).toContain('role="img"');
     expect(html).toContain("Primary navigation without JavaScript");
   });
 

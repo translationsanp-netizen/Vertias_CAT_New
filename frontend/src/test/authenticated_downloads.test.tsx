@@ -713,17 +713,27 @@ describe("DEF-010 Authenticated Browser Downloads & Vercel SPA Config", () => {
     // The authenticated application's own build stays available and unaware of the public site.
     expect(frontendPackageJson.scripts["build:app"]).toBe("tsc -b && vite build");
 
-    // Phase 26 must not add a rewrite for `/`: the bare root still belongs to the application, which redirects an
-    // unauthenticated visitor to `/login`. The website's home page is `/home`, prerendered to `home.html`, and it is
-    // reached through the ordinary SPA fallback like any other deep link.
-    expect(frontendVercelConfig.rewrites).toHaveLength(1);
+    /*
+     * Phase 36.5 swapped which document the root serves. Vercel resolves the filesystem *before* rewrites, so the
+     * only way to make `/` show the homepage is for `index.html` to BE the homepage. The application shell therefore
+     * moved to `app.html`, and every application deep link is rewritten to it.
+     *
+     * Both properties are load-bearing:
+     *   - no rewrite may claim `/`, or the root would stop being the homepage on a host that honours rewrites first;
+     *   - the fallback must not target `index.html`, or a signed-in deep link would be served the marketing document.
+     */
     expect(frontendVercelConfig.rewrites.some((r) => r.source === "/")).toBe(false);
-    const spaRewrite = frontendVercelConfig.rewrites[0];
-    expect(spaRewrite.destination).toBe("/index.html");
+    const spaRewrite = frontendVercelConfig.rewrites.find((r) => r.destination === "/app.html");
+    expect(spaRewrite, "no rewrite targets the application shell").toBeDefined();
+    if (!spaRewrite) throw new Error("unreachable: asserted above");
+    expect(
+      frontendVercelConfig.rewrites.some((r) => r.destination === "/index.html" && r.source !== "/home"),
+      "a rewrite still sends application routes to the homepage document"
+    ).toBe(false);
+    expect(frontendVercelConfig.rewrites).toHaveLength(2);
 
     const routeRegex = new RegExp(`^${spaRewrite.source}$`);
     const spaDeepLinks = [
-      "/",
       "/login",
       "/dashboard",
       "/my-work",
@@ -742,7 +752,14 @@ describe("DEF-010 Authenticated Browser Downloads & Vercel SPA Config", () => {
       expect(routeRegex.test(path)).toBe(true);
     }
 
-    // Static bundle paths and favicon must NOT be rewritten to index.html
+    /*
+     * The root is NOT on the fallback: it is `dist/index.html`, which the prerenderer writes as the homepage. A
+     * catch-all that also matched `/` would be harmless on Vercel (the file wins) but wrong on any host that applies
+     * rewrites first, and it would misdescribe the architecture either way.
+     */
+    expect(routeRegex.test("/")).toBe(false);
+
+    // Static bundle paths, the favicon and both documents must NOT be rewritten onto the shell
     expect(routeRegex.test("/assets/index-D8x91a.js")).toBe(false);
     expect(routeRegex.test("/assets/index-B7c02f.css")).toBe(false);
     expect(routeRegex.test("/favicon.ico")).toBe(false);
@@ -751,7 +768,6 @@ describe("DEF-010 Authenticated Browser Downloads & Vercel SPA Config", () => {
     // no prerendered file must still fall back to the application shell rather than 404ing at the edge. Trailing
     // slashes are normalised so `/features/quality/` and `/features/quality` cannot diverge.
     const publicDeepLinks = [
-      "/home",
       "/platform",
       "/solutions/lsp",
       "/solutions/enterprise",
@@ -769,8 +785,13 @@ describe("DEF-010 Authenticated Browser Downloads & Vercel SPA Config", () => {
       expect(routeRegex.test(path), `missing SPA fallback for ${path}`).toBe(true);
     }
     expect(frontendVercelConfig.trailingSlash).toBe(false);
-    // The static homepage document and the app shell must both be reachable without being rewritten onto each other.
+    // Neither document may be rewritten onto the application shell.
     expect(routeRegex.test("/home.html")).toBe(false);
     expect(routeRegex.test("/index.html")).toBe(false);
+    expect(routeRegex.test("/app.html")).toBe(false);
+
+    // `/home` is the homepage alias: it must reach the homepage document, not the application.
+    const alias = frontendVercelConfig.rewrites.find((r) => r.source === "/home");
+    expect(alias?.destination).toBe("/index.html");
   });
 });

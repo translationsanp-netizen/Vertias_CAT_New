@@ -18,15 +18,30 @@ import "./styles/app.css";
  * reads a session at all. The authenticated application
  * keeps its existing tree, its existing routes and its existing behaviour.
  *
- * The bare root stays with the application: an unauthenticated visitor to `/` is still redirected to `/login`, which
- * is also where the Phase 24 SSO browser suite enters. The website's home page is served at `/home`.
+ * Phase 36.5 gives the bare root to the public site: `veritascat.com/` must open the marketing homepage, and
+ * `/login` is the application's sign-in entry. That is a behaviour change with a real risk, and it is contained by
+ * three properties rather than by hope:
+ *
+ *   1. A successful login navigates to the role's default route (`/dashboard`, `/handover`), never to `/`.
+ *   2. The application's router maps a bare `/` to `/dashboard`, so an application document served at the root still
+ *      lands somewhere real.
+ *   3. The host serves `/` from `index.html`, which the prerenderer writes as the homepage document, so the root
+ *      never reaches the application at all. (The application's shell is `app.html`; see `vercel.json`.)
  */
 const pathname = normalizePath(window.location.pathname || "/");
 
-// `/home.html` is the prerendered homepage document. On a host without a rewrite it reaches the browser under that
-// name; the address bar should read the public route instead of a file name.
-if (window.location.pathname === "/home.html") {
-  window.history.replaceState(null, "", "/home");
+/*
+ * The homepage document is `index.html` (see the prerenderer), with `home.html` kept as an identical alias. The
+ * address bar should show the canonical public URL, not a file name and not an alias, so both are rewritten to `/`
+ * before anything mounts.
+ *
+ * `replaceState` rather than a redirect: this must not add a history entry, and it must not cost a round trip on a
+ * host whose rewrites already resolved the right document.
+ */
+if (window.location.pathname === "/home.html" || window.location.pathname === "/home") {
+  const search = window.location.search;
+  const hash = window.location.hash;
+  window.history.replaceState(null, "", `/${search}${hash}`);
 }
 
 const container = document.getElementById("root")!;
@@ -66,7 +81,7 @@ if (experience === "public") {
    * components and the stylesheet.
    *
    * The application's routing, its auth provider and its behaviour are byte-for-byte what they were: this only
-   * changes *when* the module is fetched. `/` and the SSO entry are untouched and still reach the application.
+   * changes *when* the module is fetched. The SSO entry and every application route are untouched.
    */
   void import("./App").then(({ App }) => {
     root.render(
