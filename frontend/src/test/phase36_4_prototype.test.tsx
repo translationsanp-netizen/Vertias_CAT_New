@@ -16,14 +16,29 @@ import { MaskedLines } from "../public/home/PrototypeHero";
 import { PUBLIC_PATHS } from "../public/content";
 
 const template = readFileSync("src/public/site.template.css", "utf8");
+const prototypeSource = readFileSync("src/public/site.archive.css", "utf8");
 const site = readFileSync("src/public/site.css", "utf8");
 
-/** The prototype's own slice of the stylesheet, bounded by the next banner. */
+/**
+ * The prototype's own slice of the stylesheet, bounded by the next banner.
+ *
+ * Phase 36.5 split the stylesheet into three inputs: the template (rules a person
+ * authors), the generated palette, and `site.archive.css` (the pre-36.3 rule body
+ * carried forward verbatim). The prototype's motion block lives in the archive, so
+ * the slice is taken from there — the assertions below are about the prototype's
+ * own rules, and those rules have not moved.
+ */
 function prototypeBlock(): string {
   const start = template.indexOf("PHASE 36.3.2");
-  expect(start).toBeGreaterThan(0);
-  const after = template.indexOf("Direction-neutral typesetting", start);
-  return template.slice(start, after > start ? after : undefined);
+  if (start > 0) {
+    const after = template.indexOf("Direction-neutral typesetting", start);
+    return template.slice(start, after > start ? after : undefined);
+  }
+  const archive = prototypeSource;
+  const from = archive.indexOf("PHASE 36.3.2");
+  expect(from, "the prototype's stylesheet block has been lost entirely").toBeGreaterThan(0);
+  const to = archive.indexOf("Direction-neutral typesetting", from);
+  return archive.slice(from, to > from ? to : undefined);
 }
 
 describe("Phase 36.3.2 — the prototype is a real route", () => {

@@ -105,7 +105,14 @@ describe("Phase 27 dark-surface text cascade", () => {
     // Phase 36.4 added a second navy surface on purpose: the Platform offering is a
     // deep-navy panel, so it must declare itself like every other navy block or its
     // text falls back to the light-ground cascade.
-    const NAVY = ["hp-hero", "hp-show", "hp-lang", "hp-close", "hp-way--platform"];
+    /*
+     * Phase 36.5 rebuilt the homepage as seven movements, so the navy surfaces are
+     * its own blocks. What this case protects has not changed: every navy surface
+     * declares itself so the dark-surface text rules apply, and nothing that is not
+     * navy claims to be. The workflow band is included because it carries its
+     * artwork and must therefore own a dark text surface too.
+     */
+    const NAVY = ["hp2-hero", "hp2-plat", "hp2-flow", "hp2-close", "hp2-offer--platform", "hp2-offer--integrated"];
     const roles = dark.map((n) => {
       const c = n.className || "";
       const match = NAVY.find((name) => c.split(/\s+/).includes(name));

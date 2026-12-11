@@ -37,7 +37,7 @@ const FRONTEND = path.resolve(__dirname, "../..");
 const read = (rel: string) => readFileSync(path.join(FRONTEND, rel), "utf8");
 
 /** The homepage heading, asserted on the rendered markup rather than on a component name. */
-const HOMEPAGE_HEADING = /Translation operations, built for professional control\./;
+const HOMEPAGE_HEADING = /Language work, held to institutional standard\./;
 
 const renderAt = (pathname: string) => render(<PublicSite pathname={pathname} />);
 

@@ -129,8 +129,8 @@ describe("Phase 26 every public route renders", () => {
   const cases: Array<[string, RegExp]> = [
     // Phase 36.3.1 replaced the 36.3 headline with the owner's approved direction;
     // Phase 36.5 serves it at the root, and keeps /home working as an alias.
-    ["/", /Translation operations/],
-    ["/home", /Translation operations/],
+    ["/", /Language work/],
+    ["/home", /Language work/],
     ["/platform", /integrated translation-production environment/i],
     ["/solutions/lsp", /Run more projects without adding more coordination/i],
     ["/solutions/enterprise", /Centralized multilingual production/i],

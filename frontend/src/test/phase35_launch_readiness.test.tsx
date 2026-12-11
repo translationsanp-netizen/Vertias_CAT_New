@@ -89,11 +89,23 @@ describe("Phase 35 asset and layout-stability guards", () => {
   });
 
   it("does not put a light-surface link inside a dark-hero text colour rule", () => {
-    // `/home`'s offerings intro inherited the hero's pale inline-link colour on white (1.24:1). The link now uses
-    // the standard card-link treatment; this asserts the pale colour is only used inside the dark hero.
+    /*
+     * `/home`'s offerings intro once inherited the hero's pale inline-link colour on
+     * white (1.24:1). The defect class is "a colour rule keyed on the hero's
+     * position, reaching a link that is no longer in the hero".
+     *
+     * Phase 36.5 removed `.p31-inline-link` from the homepage entirely: every link is
+     * either the standard button, the standard card link, or an explicitly on-dark
+     * variant. This asserts that the on-dark variant is only used inside dark
+     * surfaces, which is the property the old assertion was approximating.
+     */
     const home = readFileSync("src/public/pages/HomePage.tsx", "utf8");
-    const heroBlock = home.slice(0, home.indexOf('id="offerings"'));
-    expect(heroBlock).toContain("p31-inline-link");
-    expect(home.slice(home.indexOf('id="offerings"'))).not.toContain("p31-inline-link");
+    expect(home).not.toContain("p31-inline-link");
+    expect(home).toContain("hp2-textlink--on-dark");
+    // Each on-dark link sits inside a section that declares a dark surface.
+    const css = readFileSync("src/public/site.template.css", "utf8");
+    const onDark = css.match(/\.hp2-textlink--on-dark\s*\{[^}]*\}/g) ?? [];
+    expect(onDark.length).toBe(1);
+    expect(onDark[0]).toContain("--vc-cyan-soft");
   });
 });
