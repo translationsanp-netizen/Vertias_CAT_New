@@ -1582,7 +1582,7 @@
    drop its own text to 1.67:1. These two rules keep the class (and therefore the
    shared "this is synthetic" contract) while giving it the surface treatment of the
    place it actually sits. */
-.vc-public [data-surface="dark"] .vc-synthetic-note {
+.vc-public .hp2 [data-surface="dark"] .vc-synthetic-note {
   background: none;
   border-top: 0;
   padding: 0;

@@ -108,15 +108,22 @@ rewrite to `404.html`. Without it Vercel returns its own error page for unknown 
   publish = "dist"
 
 # Rule 2: SPA fallback to the application shell. Rule 4: Netlify serves 404.html automatically.
-# `/` is served from index.html (the homepage) by the filesystem, so the specific alias comes first.
+#
+# Phase 36.6: the target is `/app`, not `/app.html`. Netlify canonicalises a document
+# name the same way Cloudflare does, so `/* → /app.html` answers `/login` with a
+# redirect to `/app`, which the catch-all then rewrites again — a redirect loop.
+#
+# A catch-all is survivable on Netlify ONLY because it is applied after the filesystem,
+# and `/app` is a real file. It is still written explicitly below for parity with
+# `_redirects`, so the two hosts cannot describe the routing differently.
 [[redirects]]
-  from = "/home"
-  to = "/index.html"
+  from = "/login"
+  to = "/app"
   status = 200
 
 [[redirects]]
-  from = "/*"
-  to = "/app.html"
+  from = "/dashboard/*"
+  to = "/app"
   status = 200
 
 [[headers]]
@@ -130,13 +137,32 @@ rewrite to `404.html`. Without it Vercel returns its own error page for unknown 
     Cache-Control = "no-cache"
 ```
 
-### Cloudflare Pages
+### Cloudflare Pages — `frontend/public/_redirects` (committed)
 
-Pages serves prerendered directories and `404.html` automatically. Rule 2 needs a `_redirects` file:
+Pages serves prerendered directories and `404.html` automatically, so Rules 1, 4 and 5 need no
+configuration. Rule 2 does, and **Pages is the one host where the obvious rule is wrong**.
 
-```
-/*  /index.html  200
-```
+Two documented behaviours combine:
+
+1. Pages redirects an HTML file name to its extensionless form — `/app.html` → 301 → `/app`.
+2. Pages applies `_redirects` **before** it matches static assets, and does not re-apply the
+   rules to a proxy's result.
+
+So `/*  /app.html  200` cannot work: `/login` proxies to `/app.html`, Pages redirects that to
+`/app`, the catch-all matches `/app` and proxies to `/app.html` again. The loop is in the
+destination's **canonical form**, not in the destination string. The same file previously
+carried `/*  /index.html  200`, which is worse — it removes the loop by serving the marketing
+homepage on every application route.
+
+The committed rule set therefore:
+
+* targets `/app`, the form Pages actually serves;
+* lists the application's paths explicitly, exact paths before splats, because a catch-all that
+  matched `/app` would re-enter the rewrite;
+* leaves public paths entirely unconfigured — they are prerendered files, and a rule would
+  replace the document;
+* is checked by `src/test/_redirects.test.ts`, which reads `App.tsx` and fails if a route has no
+  rule, and asserts that no rule can match `/app`.
 
 ---
 
@@ -182,3 +208,5 @@ no head tag is duplicated.
 | `/features/quality/` 404s but `/features/quality` works | directory serving disabled | 1, 5 |
 | Two indexed URLs for one page | trailing slashes not normalised | 5 |
 | Old copy after a deploy | HTML cached | C2 in the checklist |
+| `ERR_TOO_MANY_REDIRECTS` on `/login`, `/` or `/dashboard` | a catch-all proxying to a document name the host canonicalises (`app.html`) | 2 |
+| Application routes render the homepage | a catch-all rewrote to `index.html` | 2, 3 |

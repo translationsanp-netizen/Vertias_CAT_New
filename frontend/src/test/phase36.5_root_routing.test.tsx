@@ -250,14 +250,59 @@ describe("Phase 36.5 no application code on a public route", () => {
     }
   });
 
-  it("ships a static-host rule set that agrees with vercel.json", () => {
-    // `_redirects` is not read by Vercel, but it is the file a Cloudflare/Netlify preview uses, and the two must not
-    // disagree about which document is which.
+  it("ships a Cloudflare rule set that serves the homepage and the shell without a loop", () => {
+    /*
+     * Cloudflare Pages is NOT Vercel here, and the difference is the whole correction:
+     *
+     *   · Pages 301s an HTML file name to its extensionless form, so `/app.html` → `/app`.
+     *   · Pages applies `_redirects` before it consults static assets, and does not
+     *     re-apply it to a proxy's result.
+     *
+     * Together those turned the old catch-all (`/* /app.html 200`) into an unbreakable
+     * loop: `/login` → `/app.html` → 301 → `/app` → matches `/*` → `/app.html` → …
+     *
+     * The full ruleset is examined in `_redirects.test.ts`. This case keeps the two
+     * contracts that the routing phase owns: the loop's two ingredients must never
+     * come back, and `/home` must still address the homepage.
+     */
     const redirects = read("public/_redirects");
-    expect(redirects).toMatch(/^\/home\s+\/index\.html\s+200$/m);
-    // The catch-all: `/` is the only thing excluded, because `index.html` is the homepage document.
-    expect(redirects).toMatch(/^\/\*\s+\/app\.html\s+200$/m);
-    expect(redirects).not.toMatch(/^\/\s+\/home\.html/m);
+    const rules = redirects
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith("#"))
+      .map((line) => line.split(/\s+/));
+
+    // 1. No rule may proxy to `app.html`. That name is canonicalised away by Pages, so a
+    //    proxy to it is a redirect to `/app`, which is the loop.
+    for (const [source, destination] of rules) {
+      expect(destination, `a rule still targets the canonicalised document name: ${source}`).not.toBe("/app.html");
+    }
+
+    // 2. No rule may catch `/app` itself. It is served by the `app.html` asset through
+    //    Pages' own canonicalisation; any rule matching it re-enters the rewrite.
+    for (const [source] of rules) {
+      if (!source.includes("*")) continue;
+      const re = new RegExp(`^${source.replace(/\*/g, ".*")}$`);
+      expect(re.test("/app"), `a wildcard rule swallows /app: ${source}`).toBe(false);
+    }
+
+    // 3. No rule may target `index.html` either: it is the homepage, and Pages
+    //    canonicalises it to `/`, so every application route would land on marketing.
+    for (const [source, destination] of rules) {
+      expect(destination, `a rule sends an application route to the homepage: ${source}`).not.toBe("/index.html");
+    }
+
+    // 4. `/` is served by the file on disk and must not be rewritten.
+    expect(rules.some(([source]) => source === "/")).toBe(false);
+
+    // 5. `/home` still works, and works in one hop: it is its own prerendered file, so it
+    //    needs no rule at all. (Proxying it to `/index.html` would cost a second hop,
+    //    because Pages canonicalises that document to `/`.)
+    expect(rules.some(([source]) => source === "/home")).toBe(false);
+    // It exists because the prerenderer writes every non-root page to `<path>/index.html`.
+    const prerender = read("scripts/prerender-public.mjs");
+    expect(prerender).toContain('page.path.replace(/^\\//, "")');
+    expect(prerender).toContain("await mkdir(path.dirname(target), { recursive: true });");
   });
 
   it("canonicalises the alias and the raw document name to the root", () => {
