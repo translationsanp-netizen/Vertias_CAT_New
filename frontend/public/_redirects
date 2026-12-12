@@ -1,33 +1,113 @@
-# Static-host routing. Read the "two documents" note below before editing.
+# Cloudflare Pages routing.
 #
-#   index.html   ← `/`  the PUBLIC HOMEPAGE, fully prerendered. Vercel resolves the
-#                       filesystem before rewrites, so this is the only file that can
-#                       serve the root: a `/` → `/home.html` rewrite can never fire
-#                       while `index.html` exists.
-#   app.html     ← the AUTHENTICATED APPLICATION SHELL. Every application path is
-#                  rewritten here (the catch-all at the bottom), and main.tsx mounts
-#                  the app because those paths resolve to the application experience.
-#   home.html    ← an alias document carrying the same bytes as `/`; kept so existing
-#                  links to `/home.html` and the Phase 26/27 configurations still work.
+# Read this before editing, because two of Pages' own behaviours decide the file.
 #
-# Phase 36.5 made `/` the public homepage. Creating the homepage as a *separate* file
-# and rewriting `/` to it was the first attempt and it does not work on Vercel: routes
-# are checked against the filesystem before `rewrites` are applied, so `dist/index.html`
-# kept winning the root. Swapping the two documents is the fix that holds on every host.
+#   1. Pages REDIRECTS an HTML file's name to its extensionless form:
+#      `/contact.html` → 301 → `/contact`, `/app.html` → 301 → `/app`.
 #
-# Order matters: Vercel applies the FIRST matching rule, so `/home` comes before the
-# catch-all, and the catch-all excludes the build output and both documents.
+#   2. Pages applies `_redirects` BEFORE it looks at static assets, and it does not
+#      re-apply the file to the result of a proxy. So a rule whose source matches the
+#      extensionless target produces a loop that no rule can break:
+#
+#          /*        /app.html  200     ← the rule this file used to carry
+#          /login                → proxy to /app.html
+#                                → Pages 301s to /app
+#          /app                  → matches /* again → proxy to /app.html → 301 → …
+#
+#      The loop is not in the destination, it is in the DESTINATION'S CANONICAL FORM.
+#      The rewrite target must therefore be `/app`, the form Pages actually serves.
+#
+# Three consequences shape every rule below:
+#
+#   · No catch-all. A catch-all cannot be written without either re-creating the loop
+#     (`/*  /app.html`) or serving marketing markup to application routes
+#     (`/*  /index.html`). The application's paths are listed explicitly instead, and a
+#     test reads `src/App.tsx` and fails if a route exists without a rule here.
+#   · The rewrite target is `/app`. Never `/app.html`.
+#   · Public paths need no rule at all: every prerendered public page is a real file on
+#     disk (`dist/platform/index.html`, `dist/services/index.html`, …) and Pages serves
+#     it directly. Only the application's own paths are rewritten.
+#
+# Cloudflare applies the FIRST matching rule and proxies are not chained, so exact
+# paths are listed before the nested ones, as the documentation recommends.
+#
+# ── Documents ────────────────────────────────────────────────────────────────
+#   index.html   `/`                 the PUBLIC HOMEPAGE (no rule needed: it is the root file)
+#   <route>/      every public page  prerendered, served as a file
+#   app.html     `/app`             the APPLICATION SHELL — the only rewrite target
+#   404.html     unmatched paths      the branded not-found document; it also disables
+#                                    Pages' SPA fallback, so a typo'd marketing URL can
+#                                    no longer mount the application and call /auth/me.
 
-# ── The homepage alias ──────────────────────────────────────────────────────
-# `/` needs no rule: it is `index.html`. `/home` is the legacy alias and must serve
-# the same document rather than fall through to the shell. main.tsx canonicalises the
-# address bar to `/` once the document has loaded, so the alias costs no redirect.
-/home        /index.html  200
+# ── `/app` is deliberately absent ───────────────────────────────────────────
+# `/app` is where Pages canonicalises `app.html` to, so it is served by that asset
+# directly, with no rule involved and therefore nothing to loop through. The rule that
+# makes this work is the one that is NOT here: no source in this file matches `/app`.
+# `_redirects.test.ts` asserts that, because re-adding a broad rule is exactly how the
+# loop returns.
 
-# ── Everything else is the application ──────────────────────────────────────
-# `/login`, `/dashboard`, `/projects/...`, `/admin/...` and the SSO handoffs all mount
-# the authenticated application. Prerendered public pages are real files on disk and are
-# served directly, so they never reach this rule.
-/*           /app.html     200
-# (The rule above matches one or more characters after the slash, so `/` itself is served
-#  by the file on disk rather than through this rule.)
+# ── The application, exact paths ────────────────────────────────────────────
+/login        /app   200
+/dashboard    /app   200
+/projects     /app   200
+/admin        /app   200
+/workflows    /app   200
+/handover     /app   200
+/deliveries   /app   200
+/settings     /app   200
+/reports      /app   200
+/resources    /app   200
+/my-work      /app   200
+/reviews      /app   200
+/qa           /app   200
+/quality      /app   200
+/notifications /app  200
+/sso/callback         /app   200
+/sso/default/callback /app   200
+
+# ── The application, nested paths ───────────────────────────────────────────
+# Deep links must reach the shell too, or a signed-in user who reloads
+# `/projects/PRJ-0417/documents/doc-3/editor` gets a 404 from the host.
+#
+#   /projects/*    → /projects/:projectId, …/workflow, …/documents/:documentId/editor|preview
+#   /admin/*       → /admin/api-platform, /admin/identity,
+#                    /admin/notification-delivery, /admin/operations-scheduling
+#   /workflows/*   → /workflows/templates, /calendars, /escalations, /instances/:instanceId
+#   /reports/*     → /reports/summary, /reports/subscriptions
+#   /resources/*   → /resources/tm, /resources/termbases
+#   /settings/*    → /settings/notifications
+#   /login/*       → the sign-in page's own sub-paths
+/dashboard/*  /app   200
+/projects/*   /app   200
+/admin/*      /app   200
+/workflows/*  /app   200
+/handover/*   /app   200
+/deliveries/* /app   200
+/settings/*   /app   200
+/reports/*    /app   200
+/resources/*  /app   200
+/login/*      /app   200
+/sso/*        /app   200
+
+# ── SSO callbacks ───────────────────────────────────────────────────────────
+# Two different things are called "the SSO path"; do not conflate them.
+#
+#   The OIDC redirect URI is https://<api-origin>/api/v1/auth/sso/<provider>/callback
+#   — on the API origin, never here. That request is routed by the API host and this
+#   file has no part in it.
+#
+#   What lands on the frontend origin is a browser handoff to `/login` carrying the
+#   marker `sso=complete` (or `sso_error=<code>`), which the rules above already serve.
+#
+# `/sso/callback` and `/sso/default/callback` are listed with the exact paths above, and
+# `/sso/*` with the nested ones below. They are kept because a provider can be configured
+# with its own frontend return path, and they must reach the shell, which mounts the
+# login page and redeems the one-shot HttpOnly handoff cookie. A 404 or a marketing page
+# here breaks federation.
+
+# ── `/home` needs no rule ───────────────────────────────────────────────────
+# `/home` is a real prerendered page (`dist/home/index.html`), so Pages serves the
+# homepage there directly. The file previously proxied it to `/index.html`, which on
+# Pages would have cost a second hop: `/index.html` is itself canonicalised to `/`, so
+# `/home` → 200 `/index.html` → 301 `/`. Serving the file is one hop, and `main.tsx`
+# canonicalises the address bar to `/` once the document has loaded.
