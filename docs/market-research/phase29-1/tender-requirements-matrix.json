@@ -1,0 +1,1214 @@
+{
+  "research_date": "2026-12-03",
+  "validated_tenders": 16,
+  "target": 20,
+  "shortfall": 4,
+  "tenders": [
+    {
+      "id": "T01",
+      "buyer": "United Nations Procurement Division",
+      "buyer_group": "International organisation",
+      "reference": "EOIUNPD23989",
+      "date": "2025-11-25",
+      "evidence_class": "B",
+      "current_2023_plus": true
+    },
+    {
+      "id": "T02",
+      "buyer": "Council of Europe",
+      "buyer_group": "International organisation",
+      "reference": "2023/AO/01",
+      "date": "2023-02",
+      "evidence_class": "A",
+      "current_2023_plus": true
+    },
+    {
+      "id": "T03",
+      "buyer": "European Commission (DGT)",
+      "buyer_group": "EU institution",
+      "reference": "CASC17",
+      "date": "2017",
+      "evidence_class": "A",
+      "current_2023_plus": false
+    },
+    {
+      "id": "T04",
+      "buyer": "RB Rail AS (Rail Baltica)",
+      "buyer_group": "Public undertaking",
+      "reference": "RBR 2017/7",
+      "date": "2017",
+      "evidence_class": "A",
+      "current_2023_plus": false
+    },
+    {
+      "id": "T05",
+      "buyer": "International IDEA",
+      "buyer_group": "International organisation",
+      "reference": "2021-05-002",
+      "date": "2021",
+      "evidence_class": "B",
+      "current_2023_plus": false
+    },
+    {
+      "id": "T06",
+      "buyer": "Pacific Community (SPC)",
+      "buyer_group": "International organisation",
+      "reference": "EOI21-008",
+      "date": "2021-02",
+      "evidence_class": "B",
+      "current_2023_plus": false
+    },
+    {
+      "id": "T07",
+      "buyer": "UNOPS",
+      "buyer_group": "International organisation",
+      "reference": "RFP/2022/40516",
+      "date": "2022",
+      "evidence_class": "B",
+      "current_2023_plus": false
+    },
+    {
+      "id": "T08",
+      "buyer": "UNFPA Asia-Pacific",
+      "buyer_group": "International organisation",
+      "reference": "RFQ-25-002",
+      "date": "2025",
+      "evidence_class": "A",
+      "current_2023_plus": true
+    },
+    {
+      "id": "T09",
+      "buyer": "UNFCCC",
+      "buyer_group": "International organisation",
+      "reference": "ITB 2023-119",
+      "date": "2024",
+      "evidence_class": "B",
+      "current_2023_plus": true
+    },
+    {
+      "id": "T10",
+      "buyer": "IIM Nagpur",
+      "buyer_group": "National government",
+      "reference": "IIMN/158/25-26/14",
+      "date": "2025-09-24",
+      "evidence_class": "A",
+      "current_2023_plus": true
+    },
+    {
+      "id": "T11",
+      "buyer": "NEGD (India)",
+      "buyer_group": "National government",
+      "reference": "EOI",
+      "date": "2025-01",
+      "evidence_class": "B",
+      "current_2023_plus": true
+    },
+    {
+      "id": "T12",
+      "buyer": "ESAVI (Finland)",
+      "buyer_group": "National agency",
+      "reference": "ESAVI/34196/2025",
+      "date": "2026-01-06",
+      "evidence_class": "B",
+      "current_2023_plus": true
+    },
+    {
+      "id": "T13",
+      "buyer": "European Central Bank",
+      "buyer_group": "EU institution",
+      "reference": "PRO-006349 / 353770-2025",
+      "date": "2025-06-02",
+      "evidence_class": "B",
+      "current_2023_plus": true
+    },
+    {
+      "id": "T14",
+      "buyer": "European Commission (DGT)",
+      "buyer_group": "EU institution",
+      "reference": "TRAD23",
+      "date": "2023-03-01",
+      "evidence_class": "B",
+      "current_2023_plus": true
+    },
+    {
+      "id": "T16",
+      "buyer": "U.S. General Services Administration",
+      "buyer_group": "National government",
+      "reference": "SIN 541930 Ordering Guide",
+      "date": "2025-12",
+      "evidence_class": "A",
+      "current_2023_plus": true
+    },
+    {
+      "id": "T17",
+      "buyer": "HaDEA (EU agency)",
+      "buyer_group": "EU agency",
+      "reference": "HADEA/2024/OP/0026",
+      "date": "2025-11-25",
+      "evidence_class": "B",
+      "current_2023_plus": true
+    }
+  ],
+  "requirements": {
+    "A1": {
+      "requirement": "Named individual linguists must be identified in the tender",
+      "dimension": "A",
+      "strong": [
+        "T01",
+        "T02",
+        "T04",
+        "T06",
+        "T07",
+        "T08",
+        "T11",
+        "T14"
+      ],
+      "weak": [
+        "T03",
+        "T05",
+        "T10",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 8,
+      "n_weak": 4,
+      "n_contrary": 0
+    },
+    "A2": {
+      "requirement": "CVs of proposed linguists required",
+      "dimension": "A",
+      "strong": [
+        "T01",
+        "T02",
+        "T04",
+        "T06",
+        "T07",
+        "T08",
+        "T11"
+      ],
+      "weak": [
+        "T05",
+        "T10",
+        "T14",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 7,
+      "n_weak": 4,
+      "n_contrary": 0
+    },
+    "A3": {
+      "requirement": "University degree in translation required (or equivalent pathway)",
+      "dimension": "A",
+      "strong": [
+        "T02",
+        "T03",
+        "T04",
+        "T06",
+        "T08",
+        "T11",
+        "T14"
+      ],
+      "weak": [
+        "T07"
+      ],
+      "contrary": [],
+      "n_strong": 7,
+      "n_weak": 1,
+      "n_contrary": 0
+    },
+    "A4": {
+      "requirement": "Minimum years of experience specified numerically",
+      "dimension": "A",
+      "strong": [
+        "T01",
+        "T02",
+        "T03",
+        "T04",
+        "T06",
+        "T07",
+        "T08",
+        "T10",
+        "T11",
+        "T14"
+      ],
+      "weak": [
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 10,
+      "n_weak": 1,
+      "n_contrary": 0
+    },
+    "A5": {
+      "requirement": "Separate, distinct qualification standard for revisers",
+      "dimension": "A",
+      "strong": [
+        "T01",
+        "T02",
+        "T04",
+        "T06",
+        "T07",
+        "T14"
+      ],
+      "weak": [
+        "T03",
+        "T05",
+        "T08",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 6,
+      "n_weak": 4,
+      "n_contrary": 0
+    },
+    "A6": {
+      "requirement": "Documented proof of qualification (diploma copies, certificates) required, not just a CV",
+      "dimension": "A",
+      "strong": [
+        "T02",
+        "T04",
+        "T07"
+      ],
+      "weak": [
+        "T06",
+        "T08",
+        "T11"
+      ],
+      "contrary": [],
+      "n_strong": 3,
+      "n_weak": 3,
+      "n_contrary": 0
+    },
+    "A7": {
+      "requirement": "Subject-matter / domain expertise required",
+      "dimension": "A",
+      "strong": [
+        "T02",
+        "T03",
+        "T04",
+        "T06",
+        "T07",
+        "T13",
+        "T17"
+      ],
+      "weak": [
+        "T01",
+        "T05",
+        "T08",
+        "T11",
+        "T12",
+        "T14",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 7,
+      "n_weak": 7,
+      "n_contrary": 0
+    },
+    "A8": {
+      "requirement": "Client references required as evidence of capability",
+      "dimension": "A",
+      "strong": [
+        "T01",
+        "T02",
+        "T07",
+        "T10",
+        "T11"
+      ],
+      "weak": [
+        "T04",
+        "T08",
+        "T13",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 5,
+      "n_weak": 4,
+      "n_contrary": 0
+    },
+    "A9": {
+      "requirement": "Buyer will independently verify linguist claims (contact references, background checks)",
+      "dimension": "A",
+      "strong": [
+        "T01",
+        "T07"
+      ],
+      "weak": [
+        "T02",
+        "T04",
+        "T06",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 2,
+      "n_weak": 4,
+      "n_contrary": 0
+    },
+    "A10": {
+      "requirement": "Subcontractor / replacement linguists must be evidenced and approved",
+      "dimension": "A",
+      "strong": [
+        "T02",
+        "T07",
+        "T11"
+      ],
+      "weak": [
+        "T03",
+        "T04",
+        "T05",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 3,
+      "n_weak": 4,
+      "n_contrary": 0
+    },
+    "A11": {
+      "requirement": "Competence must be maintained/valid during the contract term, not only at bid",
+      "dimension": "A",
+      "strong": [
+        "T02"
+      ],
+      "weak": [
+        "T01",
+        "T03",
+        "T04",
+        "T06",
+        "T07",
+        "T11",
+        "T14",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 1,
+      "n_weak": 8,
+      "n_contrary": 0
+    },
+    "A12": {
+      "requirement": "Formal certification (ISO 17100 / ISO 9001 / equivalent) as eligibility or scored",
+      "dimension": "A",
+      "strong": [],
+      "weak": [
+        "T02",
+        "T03",
+        "T14"
+      ],
+      "contrary": [],
+      "n_strong": 0,
+      "n_weak": 3,
+      "n_contrary": 0
+    },
+    "B1": {
+      "requirement": "Revision required before delivery",
+      "dimension": "B",
+      "strong": [
+        "T01",
+        "T02",
+        "T03",
+        "T04",
+        "T05",
+        "T06",
+        "T10",
+        "T14",
+        "T16"
+      ],
+      "weak": [
+        "T07",
+        "T08",
+        "T11",
+        "T17"
+      ],
+      "contrary": [],
+      "n_strong": 9,
+      "n_weak": 4,
+      "n_contrary": 0
+    },
+    "B2": {
+      "requirement": "Reviser must be a different person from the translator",
+      "dimension": "B",
+      "strong": [
+        "T02",
+        "T04",
+        "T05",
+        "T06",
+        "T10",
+        "T16"
+      ],
+      "weak": [
+        "T03",
+        "T07",
+        "T14"
+      ],
+      "contrary": [],
+      "n_strong": 6,
+      "n_weak": 3,
+      "n_contrary": 0
+    },
+    "B3": {
+      "requirement": "Provider must ensure quality prior to delivery (no buyer-side fixing)",
+      "dimension": "B",
+      "strong": [
+        "T01",
+        "T02",
+        "T03",
+        "T14",
+        "T16"
+      ],
+      "weak": [
+        "T04",
+        "T06",
+        "T07"
+      ],
+      "contrary": [],
+      "n_strong": 5,
+      "n_weak": 3,
+      "n_contrary": 0
+    },
+    "B4": {
+      "requirement": "Explicit statement that one person may perform all stages",
+      "dimension": "B",
+      "strong": [],
+      "weak": [],
+      "contrary": [],
+      "n_strong": 0,
+      "n_weak": 0,
+      "n_contrary": 0
+    },
+    "B5": {
+      "requirement": "Machine translation use governed or disclosed",
+      "dimension": "B",
+      "strong": [
+        "T16"
+      ],
+      "weak": [
+        "T03",
+        "T14"
+      ],
+      "contrary": [],
+      "n_strong": 1,
+      "n_weak": 2,
+      "n_contrary": 0
+    },
+    "B6": {
+      "requirement": "Terminology resource mandated (UNTERM / ESTER / government glossary)",
+      "dimension": "B",
+      "strong": [
+        "T01",
+        "T16"
+      ],
+      "weak": [
+        "T02",
+        "T03",
+        "T04",
+        "T11",
+        "T14"
+      ],
+      "contrary": [],
+      "n_strong": 2,
+      "n_weak": 5,
+      "n_contrary": 0
+    },
+    "B7": {
+      "requirement": "Escalation / query path defined during delivery",
+      "dimension": "B",
+      "strong": [],
+      "weak": [
+        "T02",
+        "T03",
+        "T04",
+        "T07",
+        "T10",
+        "T11",
+        "T14",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 0,
+      "n_weak": 8,
+      "n_contrary": 0
+    },
+    "C1": {
+      "requirement": "Provider must describe its QA/QC procedure in the bid",
+      "dimension": "C",
+      "strong": [
+        "T02",
+        "T03",
+        "T04",
+        "T05",
+        "T16"
+      ],
+      "weak": [
+        "T06",
+        "T07",
+        "T08",
+        "T10",
+        "T11",
+        "T14",
+        "T17"
+      ],
+      "contrary": [],
+      "n_strong": 5,
+      "n_weak": 7,
+      "n_contrary": 0
+    },
+    "C2": {
+      "requirement": "Named error categories specified by the buyer",
+      "dimension": "C",
+      "strong": [
+        "T03",
+        "T04",
+        "T14"
+      ],
+      "weak": [
+        "T02",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 3,
+      "n_weak": 2,
+      "n_contrary": 0
+    },
+    "C3": {
+      "requirement": "Quantitative quality threshold / error tolerance specified",
+      "dimension": "C",
+      "strong": [
+        "T03"
+      ],
+      "weak": [
+        "T02",
+        "T04",
+        "T06",
+        "T10",
+        "T14",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 1,
+      "n_weak": 6,
+      "n_contrary": 0
+    },
+    "C4": {
+      "requirement": "Sampling rate for quality checking specified",
+      "dimension": "C",
+      "strong": [
+        "T04"
+      ],
+      "weak": [
+        "T03",
+        "T14",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 1,
+      "n_weak": 3,
+      "n_contrary": 0
+    },
+    "C5": {
+      "requirement": "Corrective action / rework obligation defined",
+      "dimension": "C",
+      "strong": [
+        "T02",
+        "T03",
+        "T10",
+        "T11",
+        "T16"
+      ],
+      "weak": [
+        "T04",
+        "T05",
+        "T06",
+        "T07",
+        "T14"
+      ],
+      "contrary": [],
+      "n_strong": 5,
+      "n_weak": 5,
+      "n_contrary": 0
+    },
+    "C6": {
+      "requirement": "Buyer evaluates delivered quality itself (not provider self-certification)",
+      "dimension": "C",
+      "strong": [
+        "T02",
+        "T03",
+        "T04",
+        "T06",
+        "T14",
+        "T16"
+      ],
+      "weak": [
+        "T01",
+        "T05",
+        "T07",
+        "T10",
+        "T11"
+      ],
+      "contrary": [],
+      "n_strong": 6,
+      "n_weak": 5,
+      "n_contrary": 0
+    },
+    "C7": {
+      "requirement": "Test translation / competency test as part of award",
+      "dimension": "C",
+      "strong": [
+        "T04",
+        "T05",
+        "T06",
+        "T14"
+      ],
+      "weak": [
+        "T02",
+        "T03",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 4,
+      "n_weak": 3,
+      "n_contrary": 0
+    },
+    "C8": {
+      "requirement": "Quality weighted above price in award",
+      "dimension": "C",
+      "strong": [
+        "T02",
+        "T04",
+        "T13",
+        "T14",
+        "T17"
+      ],
+      "weak": [
+        "T03",
+        "T06",
+        "T08"
+      ],
+      "contrary": [],
+      "n_strong": 5,
+      "n_weak": 3,
+      "n_contrary": 0
+    },
+    "D1": {
+      "requirement": "Named-linguist identity recorded per assignment / deliverable",
+      "dimension": "D",
+      "strong": [
+        "T04",
+        "T07"
+      ],
+      "weak": [
+        "T01",
+        "T02",
+        "T11",
+        "T14",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 2,
+      "n_weak": 5,
+      "n_contrary": 0
+    },
+    "D2": {
+      "requirement": "Proof of qualifications retained and auditable by buyer",
+      "dimension": "D",
+      "strong": [
+        "T02",
+        "T04",
+        "T07"
+      ],
+      "weak": [
+        "T01",
+        "T06",
+        "T08",
+        "T11",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 3,
+      "n_weak": 5,
+      "n_contrary": 0
+    },
+    "D3": {
+      "requirement": "Revision / QC records retained or producible",
+      "dimension": "D",
+      "strong": [
+        "T04"
+      ],
+      "weak": [
+        "T02",
+        "T03",
+        "T05",
+        "T07",
+        "T14",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 1,
+      "n_weak": 6,
+      "n_contrary": 0
+    },
+    "D4": {
+      "requirement": "Terminology / glossary decisions recorded",
+      "dimension": "D",
+      "strong": [
+        "T04"
+      ],
+      "weak": [
+        "T02",
+        "T03",
+        "T11",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 1,
+      "n_weak": 4,
+      "n_contrary": 0
+    },
+    "D5": {
+      "requirement": "Change history / version tracking required",
+      "dimension": "D",
+      "strong": [],
+      "weak": [
+        "T04"
+      ],
+      "contrary": [],
+      "n_strong": 0,
+      "n_weak": 1,
+      "n_contrary": 0
+    },
+    "D6": {
+      "requirement": "Complaints / error reports logged and traceable",
+      "dimension": "D",
+      "strong": [
+        "T16"
+      ],
+      "weak": [
+        "T02",
+        "T03",
+        "T04",
+        "T06",
+        "T07",
+        "T10",
+        "T11",
+        "T14"
+      ],
+      "contrary": [],
+      "n_strong": 1,
+      "n_weak": 8,
+      "n_contrary": 0
+    },
+    "D7": {
+      "requirement": "Retention period for records specified",
+      "dimension": "D",
+      "strong": [],
+      "weak": [
+        "T02"
+      ],
+      "contrary": [],
+      "n_strong": 0,
+      "n_weak": 1,
+      "n_contrary": 0
+    },
+    "D8": {
+      "requirement": "Buyer has audit / inspection right over provider records",
+      "dimension": "D",
+      "strong": [
+        "T02",
+        "T07"
+      ],
+      "weak": [
+        "T01",
+        "T03",
+        "T04",
+        "T06",
+        "T14",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 2,
+      "n_weak": 6,
+      "n_contrary": 0
+    },
+    "E1": {
+      "requirement": "Deliverable must be usable as delivered, without buyer correction",
+      "dimension": "E",
+      "strong": [
+        "T01",
+        "T02",
+        "T03",
+        "T14",
+        "T16"
+      ],
+      "weak": [
+        "T04",
+        "T06",
+        "T07",
+        "T10"
+      ],
+      "contrary": [],
+      "n_strong": 5,
+      "n_weak": 4,
+      "n_contrary": 0
+    },
+    "E2": {
+      "requirement": "Buyer may reject and require correction within a defined period",
+      "dimension": "E",
+      "strong": [
+        "T02",
+        "T03",
+        "T10",
+        "T11",
+        "T16"
+      ],
+      "weak": [
+        "T04",
+        "T05",
+        "T06",
+        "T07",
+        "T14"
+      ],
+      "contrary": [],
+      "n_strong": 5,
+      "n_weak": 5,
+      "n_contrary": 0
+    },
+    "E3": {
+      "requirement": "Price deduction / penalty for poor quality",
+      "dimension": "E",
+      "strong": [
+        "T03",
+        "T10",
+        "T11",
+        "T14"
+      ],
+      "weak": [
+        "T02",
+        "T04",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 4,
+      "n_weak": 3,
+      "n_contrary": 0
+    },
+    "E4": {
+      "requirement": "Service credits / performance regime",
+      "dimension": "E",
+      "strong": [],
+      "weak": [
+        "T03",
+        "T04",
+        "T07",
+        "T14",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 0,
+      "n_weak": 5,
+      "n_contrary": 0
+    },
+    "E5": {
+      "requirement": "Buyer-side independent inspection / sampling of deliverables",
+      "dimension": "E",
+      "strong": [
+        "T02",
+        "T03",
+        "T04",
+        "T06",
+        "T14",
+        "T16"
+      ],
+      "weak": [
+        "T01",
+        "T05",
+        "T07",
+        "T10",
+        "T11"
+      ],
+      "contrary": [],
+      "n_strong": 6,
+      "n_weak": 5,
+      "n_contrary": 0
+    },
+    "E6": {
+      "requirement": "Acceptance formally recorded (sign-off artefact)",
+      "dimension": "E",
+      "strong": [],
+      "weak": [
+        "T02",
+        "T03",
+        "T04",
+        "T07",
+        "T14",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 0,
+      "n_weak": 6,
+      "n_contrary": 0
+    },
+    "E7": {
+      "requirement": "Cryptographic / hash-based integrity verification of delivery",
+      "dimension": "E",
+      "strong": [],
+      "weak": [],
+      "contrary": [],
+      "n_strong": 0,
+      "n_weak": 0,
+      "n_contrary": 0
+    },
+    "E8": {
+      "requirement": "Digital signature of deliverable or manifest",
+      "dimension": "E",
+      "strong": [],
+      "weak": [],
+      "contrary": [],
+      "n_strong": 0,
+      "n_weak": 0,
+      "n_contrary": 0
+    },
+    "F1": {
+      "requirement": "Confidentiality / NDA obligation",
+      "dimension": "F",
+      "strong": [
+        "T02",
+        "T03",
+        "T14",
+        "T16"
+      ],
+      "weak": [
+        "T01",
+        "T04",
+        "T06",
+        "T07",
+        "T10",
+        "T11",
+        "T17"
+      ],
+      "contrary": [],
+      "n_strong": 4,
+      "n_weak": 7,
+      "n_contrary": 0
+    },
+    "F2": {
+      "requirement": "Data-protection / GDPR-type obligation",
+      "dimension": "F",
+      "strong": [
+        "T02",
+        "T03",
+        "T14"
+      ],
+      "weak": [
+        "T04",
+        "T07",
+        "T11",
+        "T12",
+        "T17"
+      ],
+      "contrary": [],
+      "n_strong": 3,
+      "n_weak": 5,
+      "n_contrary": 0
+    },
+    "F3": {
+      "requirement": "Secure transmission or storage specified",
+      "dimension": "F",
+      "strong": [],
+      "weak": [
+        "T02",
+        "T03",
+        "T07",
+        "T14",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 0,
+      "n_weak": 5,
+      "n_contrary": 0
+    },
+    "F4": {
+      "requirement": "Data residency / hosting location required",
+      "dimension": "F",
+      "strong": [],
+      "weak": [],
+      "contrary": [],
+      "n_strong": 0,
+      "n_weak": 0,
+      "n_contrary": 0
+    },
+    "F5": {
+      "requirement": "Named software platform / tool mandated",
+      "dimension": "F",
+      "strong": [],
+      "weak": [
+        "T02",
+        "T03",
+        "T14",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 0,
+      "n_weak": 4,
+      "n_contrary": 0
+    },
+    "F6": {
+      "requirement": "Security certification required (ISO 27001 etc.)",
+      "dimension": "F",
+      "strong": [],
+      "weak": [],
+      "contrary": [],
+      "n_strong": 0,
+      "n_weak": 0,
+      "n_contrary": 0
+    },
+    "G1": {
+      "requirement": "Turnaround time / SLA specified",
+      "dimension": "G",
+      "strong": [
+        "T02",
+        "T03",
+        "T04",
+        "T10",
+        "T11",
+        "T14"
+      ],
+      "weak": [
+        "T01",
+        "T05",
+        "T06",
+        "T07",
+        "T08",
+        "T12",
+        "T13",
+        "T16",
+        "T17"
+      ],
+      "contrary": [],
+      "n_strong": 6,
+      "n_weak": 9,
+      "n_contrary": 0
+    },
+    "G2": {
+      "requirement": "Capacity / volume commitment evidenced",
+      "dimension": "G",
+      "strong": [
+        "T01",
+        "T02",
+        "T03",
+        "T04",
+        "T14"
+      ],
+      "weak": [
+        "T07",
+        "T08",
+        "T10",
+        "T11",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 5,
+      "n_weak": 5,
+      "n_contrary": 0
+    },
+    "G3": {
+      "requirement": "Ranking / cascade among awarded suppliers",
+      "dimension": "G",
+      "strong": [
+        "T04",
+        "T14"
+      ],
+      "weak": [
+        "T02",
+        "T03",
+        "T13"
+      ],
+      "contrary": [],
+      "n_strong": 2,
+      "n_weak": 3,
+      "n_contrary": 0
+    },
+    "G4": {
+      "requirement": "Vendor performance monitoring by buyer",
+      "dimension": "G",
+      "strong": [
+        "T02",
+        "T03",
+        "T14",
+        "T16"
+      ],
+      "weak": [
+        "T01",
+        "T04",
+        "T05",
+        "T06",
+        "T07",
+        "T10",
+        "T11"
+      ],
+      "contrary": [],
+      "n_strong": 4,
+      "n_weak": 7,
+      "n_contrary": 0
+    },
+    "G5": {
+      "requirement": "Business continuity / disaster recovery required",
+      "dimension": "G",
+      "strong": [],
+      "weak": [
+        "T02",
+        "T03",
+        "T07",
+        "T14",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 0,
+      "n_weak": 5,
+      "n_contrary": 0
+    },
+    "G6": {
+      "requirement": "Named project manager / single point of contact",
+      "dimension": "G",
+      "strong": [],
+      "weak": [
+        "T02",
+        "T03",
+        "T04",
+        "T07",
+        "T14",
+        "T16"
+      ],
+      "contrary": [],
+      "n_strong": 0,
+      "n_weak": 6,
+      "n_contrary": 0
+    }
+  },
+  "excluded_from_sample": [
+    {
+      "name": "European Schools OSGES EURSC/2026/OP/0002",
+      "reason": "secondary summary only; specification PDF not obtained",
+      "class": "C"
+    },
+    {
+      "name": "UK MoJ court interpreting contracts",
+      "reason": "contract specifications not public",
+      "class": "C"
+    },
+    {
+      "name": "European Parliament 126176-2024",
+      "reason": "trade-press coverage only; TED notice not obtained",
+      "class": "C"
+    },
+    {
+      "name": "EMA/2024/OP/0016",
+      "reason": "rejected: research services, not translation",
+      "class": "rejected"
+    },
+    {
+      "name": "WHO-SHQ-RFP-26-3007",
+      "reason": "rejected: software procurement, not translation services",
+      "class": "rejected"
+    }
+  ],
+  "notes": "Percentages must use denominator 16. No statistical inference. See 10-limitations-and-unvalidated-hypotheses.md"
+}
