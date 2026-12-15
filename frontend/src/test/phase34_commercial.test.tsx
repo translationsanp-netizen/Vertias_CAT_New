@@ -152,29 +152,36 @@ describe("Phase 34 commercial content", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("exposes software and services paths in the primary navigation", () => {
-    const { container } = renderAt("/commercial");
-    const nav = screen.getByRole("navigation", { name: "Primary" });
-    const hrefs = Array.from(nav.querySelectorAll("a")).map((a) => a.getAttribute("href"));
-    expect(hrefs).toContain("/platform");
-    expect(hrefs).toContain("/services");
-    expect(screen.getByTestId("mobile-nav-professional services").getAttribute("href")).toBe("/services");
-    void container;
+  it("exposes Product and Managed services as distinct navigation groups", async () => {
+    const user = userEvent.setup();
+    renderAt("/commercial");
+    const product = screen.getByTestId("nav-group-product");
+    product.focus();
+    await user.keyboard("{Enter}");
+    const productMenu = document.getElementById("nav-menu-product")!;
+    expect(within(productMenu).getByText("Platform overview").closest("a")?.getAttribute("href")).toBe("/platform");
+
+    const services = screen.getByTestId("nav-group-managed services");
+    services.focus();
+    await user.keyboard("{Enter}");
+    const servicesMenu = document.getElementById("nav-menu-managed services")!;
+    expect(within(servicesMenu).getByText("TMU translation services").closest("a")?.getAttribute("href")).toBe("/services");
+    expect(screen.getByTestId("mobile-nav-managed services").getAttribute("href")).toBe("/services");
   });
 
-  it("reaches the commercial comparison from navigation by keyboard", async () => {
+  it("reaches integrated enterprise solutions from navigation by keyboard", async () => {
     const user = userEvent.setup();
     renderAt("/home");
-    const trigger = screen.getByTestId("nav-group-solutions");
+    const trigger = screen.getByTestId("nav-group-managed services");
     trigger.focus();
     await user.keyboard("{Enter}");
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
-    const menu = document.getElementById("nav-menu-solutions")!;
-    const overview = within(menu).getByText("Commercial overview").closest("a")!;
-    expect(overview.getAttribute("href")).toBe("/commercial");
-    await user.click(overview);
-    expect(window.location.pathname).toBe("/commercial");
-    expect(screen.getByRole("heading", { level: 1 }).textContent).toMatch(/Three ways to work/i);
+    const menu = document.getElementById("nav-menu-managed services")!;
+    const integrated = within(menu).getByText("Integrated enterprise solutions").closest("a")!;
+    expect(integrated.getAttribute("href")).toBe("/enterprise-solutions");
+    await user.click(integrated);
+    expect(window.location.pathname).toBe("/enterprise-solutions");
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toMatch(/Technology and human expertise/i);
   });
 
   it("preserves the application boundary and public 404 for unknown commercial paths", () => {

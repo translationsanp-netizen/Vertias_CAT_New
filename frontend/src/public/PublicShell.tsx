@@ -218,7 +218,6 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
           <PublicLink to="/platform" onNavigate={navigate} className="vc-btn vc-btn--primary vc-btn--sm vc-btn--mobile-keep">
             Explore platform
           </PublicLink>
-          <a href="/pricing" className="vc-header__services">Pricing</a>
           {/* The public site is served in English only. A language menu would be a
               control with nothing behind it, so the header states the fact and
               points to what actually exists: the languages we work in. */}
@@ -291,13 +290,12 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
               navigation breakpoint. Without these two lines the mobile menu would
               be the only primary navigation that cannot reach /pricing at all. */}
           <div className="vc-mobile-nav__meta">
-            <a href="/pricing">Pricing</a>
             <a href="/home#language" aria-label="EN — English. See the languages VeritasCAT works in.">EN · English</a>
           </div>
         </div>
       </div>
       <noscript><style>{`.vc-public .vc-nav, .vc-public .vc-mobile-toggle { display: none !important; }`}</style><nav className="p31-nojs-nav vc-container" aria-label="Primary navigation without JavaScript">
-        <a href="/platform">Platform</a><a href="/commercial">Ways to work</a><a href="/pricing">Pricing</a><a href="/solutions/lsp">Solutions</a><a href="/services">Professional Services</a><a href="/industries">Industries</a><a href="/features/cat-editor">Resources</a><a href="/about">About</a><a href="/login">Sign in</a>
+        <a href="/platform">Product</a><a href="/solutions/lsp">Who it is for</a><a href="/services">Managed services</a><a href="/security">Security</a><a href="/verify">Verification</a><a href="/pricing">Pricing</a><a href="/about">About</a><a href="/login">Sign in</a>
       </nav></noscript>
     </header>
   );

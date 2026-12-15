@@ -30,33 +30,52 @@ export const SIGN_IN_PATH = "/login";
 export const SIGN_IN_LABEL = "Sign in";
 
 export const PRIMARY_NAV: NavItem[] = [
-  { label: "Platform", to: "/platform" },
   {
-    label: "Solutions", to: "/commercial", children: [
-      { label: "Commercial overview", to: "/commercial", description: "Software, managed services or both." },
-      { label: "Software pricing approach", to: "/pricing", description: "How subscription scope is assessed." },
-      { label: "Professional services", to: "/services", description: "TMU-managed translation projects." },
-      { label: "Managed project journey", to: "/services/process", description: "Scope, quotation and delivery." },
-      { label: "Industry solutions", to: "/industries", description: "Sector-specific language needs." },
-      { label: "Integrated enterprise solutions", to: "/enterprise-solutions", description: "Technology and managed services together." },
-      { label: "Language service providers", to: "/solutions/lsp", description: "Tools for language service teams." },
-      { label: "Enterprise localization", to: "/solutions/enterprise", description: "Platform capabilities for organisations." },
+    /*
+     * Phase 39 rebuilt the navigation around what is being sold rather than how the company is
+     * organised. The previous top level mixed a product ("Platform"), a business model
+     * ("Solutions"), a service ("Professional Services") and an audience ("Industries") at the same
+     * level, which left a buyer unable to tell what the offer was.
+     *
+     * The three offerings are now separate at the top level and never merged: Product is the
+     * software, Managed services is TMU doing the work, and the integrated engagement lives inside
+     * managed services because it is sold as an engagement, not as a platform tier.
+     */
+    label: "Product", to: "/platform", children: [
+      { label: "Platform overview", to: "/platform", description: "One environment from first segment to signed delivery." },
+      { label: "Translation production", to: "/platform/translation-production", description: "Segment-level editing with structure, revision and memory." },
+      { label: "Review and approval", to: "/platform/review", description: "Recorded, attributable decisions that gate delivery." },
+      { label: "Quality assurance", to: "/platform/quality", description: "Deterministic findings against the source and the termbase." },
+      { label: "Translation memory", to: "/platform/translation-memory", description: "Explainable leverage across project history." },
+      { label: "Terminology", to: "/platform/terminology", description: "The approved standard quality is measured against." },
+      { label: "Delivery integrity", to: "/platform/delivery", description: "Hashed packages, conditional attestation, immutable delivery." },
+      { label: "Reporting", to: "/platform/reporting", description: "Reports computed by query, with their definitions." },
+      { label: "Workflow and lifecycle", to: "/platform/workflow", description: "Validated transitions and business calendars." },
     ],
   },
-  { label: "Professional Services", to: "/services" },
-  { label: "Industries", to: "/industries" },
   {
-    label: "Resources", to: "/features/cat-editor", children: [
-      { label: "CAT editor", to: "/features/cat-editor" },
-      { label: "Translation memory", to: "/features/translation-memory" },
-      { label: "Terminology", to: "/features/terminology" },
-      { label: "Delivery & reporting", to: "/features/delivery-reporting" },
-      { label: "Linguistic quality", to: "/features/quality" },
-      { label: "Workflow and delivery", to: "/features/workflow" },
-      { label: "Integrations", to: "/integrations" },
-      { label: "Security", to: "/security" },
+    label: "Who it is for", to: "/solutions/lsp", children: [
+      { label: "Language service providers", to: "/solutions/lsp", description: "Teams running client work across many projects." },
+      { label: "Enterprise translation teams", to: "/solutions/enterprise", description: "Organisations localising their own content." },
+      { label: "Individual translators", to: "/roles/translators", description: "Granted access, scoped to your assignments." },
+      { label: "Institutions and public bodies", to: "/solutions/institutions", description: "Verifiable delivery for accountable documents." },
     ],
   },
+  {
+    label: "Managed services", to: "/services", children: [
+      { label: "TMU translation services", to: "/services", description: "Human translation and project delivery by TMU." },
+      { label: "How a managed project runs", to: "/services/process", description: "Scope, assignment, review and handover." },
+      { label: "Integrated enterprise solutions", to: "/enterprise-solutions", description: "The platform and the managed service together." },
+    ],
+  },
+  { label: "Security", to: "/security" },
+  {
+    label: "Verification", to: "/verify", children: [
+      { label: "Verify a delivery", to: "/verify", description: "What a recipient checks, and what it proves." },
+      { label: "Security and integrity", to: "/security", description: "Controls, boundaries and what is not claimed." },
+    ],
+  },
+  { label: "Pricing", to: "/pricing" },
   { label: "About", to: "/about" },
 ];
 
@@ -557,7 +576,80 @@ export const PAGE_METADATA: PageMeta[] = [
     path: "/platform",
     title: "Platform overview — VeritasCAT",
     description:
-      "How VeritasCAT connects CAT production, translation memory and terminology, linguistic quality, workflow, reporting, identity and API access in one environment.",
+      "VeritasCAT is a CAT and translation management platform: translation, review, terminology, quality and delivery share one set of records.",
+  },
+  /*
+   * Phase 39 capability pages.
+   *
+   * Each one is a real route with its own title and description, so it prerenders as a crawlable
+   * document rather than relying on client-side rendering. The list here is the routing inventory;
+   * the page content lives in `pages/CapabilityPages.tsx` and a path is only routable if both agree.
+   */
+  {
+    path: "/platform/translation-production",
+    title: "Translation production — VeritasCAT",
+    description:
+      "Segment-level translation with document structure preserved, per-segment revision history, translation memory leverage and terminology checking.",
+  },
+  {
+    path: "/platform/review",
+    title: "Review and approval — VeritasCAT",
+    description:
+      "A reviewer queue with attributed, dated decisions that gate delivery. Review is a recorded decision, not a comment thread.",
+  },
+  {
+    path: "/platform/quality",
+    title: "Quality assurance — VeritasCAT",
+    description:
+      "Deterministic quality findings computed against the source file and the approved termbase, each naming its rule and the segment it applies to.",
+  },
+  {
+    path: "/platform/translation-memory",
+    title: "Translation memory — VeritasCAT",
+    description:
+      "Organisation-scoped translation memories with explainable match scoring and concordance search across project history.",
+  },
+  {
+    path: "/platform/terminology",
+    title: "Terminology — VeritasCAT",
+    description:
+      "Approved concepts with preferred, admitted and forbidden terms per language. The termbase is what quality checking measures against.",
+  },
+  {
+    path: "/platform/delivery",
+    title: "Delivery integrity — VeritasCAT",
+    description:
+      "Hashed delivery packages with immutable state history and, where signing is configured, an Ed25519 attestation the recipient verifies independently.",
+  },
+  {
+    path: "/platform/reporting",
+    title: "Reporting — VeritasCAT",
+    description:
+      "Five report families computed by query over a stated period and scope, with the metric definitions attached to the figures.",
+  },
+  {
+    path: "/platform/workflow",
+    title: "Workflow and lifecycle — VeritasCAT",
+    description:
+      "Per-document lifecycle state with validated transitions, versioned process templates and due dates resolved against business calendars.",
+  },
+  {
+    path: "/verify",
+    title: "Verify a delivery — VeritasCAT",
+    description:
+      "How a recipient independently verifies a VeritasCAT delivery: what is signed, how to check it, what signing requires, and what verification does not prove.",
+  },
+  {
+    path: "/solutions/institutions",
+    title: "Verifiable delivery for accountable documents — VeritasCAT",
+    description:
+      "How institutions establish what was delivered: hashed packages, recorded approvals, conditional attestation and a documented verification process.",
+  },
+  {
+    path: "/roles/translators",
+    title: "Individual translators: a scoped workspace — VeritasCAT",
+    description:
+      "How a translator works inside VeritasCAT: a queue scoped to their own assignments, revision history and explainable memory matches. Access is granted by an organisation.",
   },
   {
     path: "/solutions/lsp",

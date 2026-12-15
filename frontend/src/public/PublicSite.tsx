@@ -3,8 +3,11 @@ import { isPublicNamespacePath, normalizePath } from "./content";
 import { headTagsFor } from "./seo";
 import { PublicFooter, PublicHeader } from "./PublicShell";
 import { HomePage } from "./pages/HomePage";
+import { PlatformPage } from "./pages/PlatformPage";
+import { VerifyPage } from "./pages/VerifyPage";
+import { CapabilityPage, capabilityPageFor } from "./pages/CapabilityPages";
+import { InstitutionsPage, TranslatorsPage } from "./pages/AudiencePages";
 import { PrototypePage } from "./pages/PrototypePage";
-import { PlatformShowcase } from "./pages/PlatformShowcase";
 import { CommercialOverview, PricingPage } from "./pages/CommercialPages";
 import { EnterpriseSolutions, IndustriesOverview, IndustryPage, InquiryPage, ProcessPage, ServicePage, ServicesOverview } from "./pages/ServicesPages";
 import { INDUSTRIES, SERVICES } from "./phase33content";
@@ -25,6 +28,8 @@ import {
 import "./fonts.css";
 import "./site.css";
 import "./motion.css";
+import "./product/product.css";
+import "./product/homepage.css";
 import { setupAmbientFocus, setupHeroSequence, setupMotion } from "./motion";
 
 /**
@@ -170,7 +175,18 @@ function renderPage(pathname: string, onNavigate: (to: string) => void): React.R
   const industry = INDUSTRIES.find((item) => pathname === `/industries/${item.slug}`);
   if (industry) return <IndustryPage item={industry} onNavigate={onNavigate} />;
 
-  if (pathname === "/platform") return <PlatformShowcase onNavigate={onNavigate} />;
+  // Phase 39 — the product-first platform pages. Capability routes are resolved from the data set so
+  // a page cannot exist without content, and a typo'd slug falls through to the 404 rather than
+  // rendering an empty template.
+  const capability = capabilityPageFor(pathname);
+  if (capability) return <CapabilityPage content={capability} onNavigate={onNavigate} />;
+
+  if (pathname === "/platform") return <PlatformPage onNavigate={onNavigate} />;
+  if (pathname === "/verify") return <VerifyPage onNavigate={onNavigate} />;
+  // Both of these are linked from the primary navigation, so they are real routes rather than
+  // reserved paths; a nav item that resolves to the not-found page is a broken promise.
+  if (pathname === "/roles/translators") return <TranslatorsPage onNavigate={onNavigate} />;
+  if (pathname === "/solutions/institutions") return <InstitutionsPage onNavigate={onNavigate} />;
   if (pathname === "/integrations") return <IntegrationsPage onNavigate={onNavigate} />;
   if (pathname === "/security") return <SecurityPage onNavigate={onNavigate} />;
   if (pathname === "/about") return <AboutPage onNavigate={onNavigate} />;

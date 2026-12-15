@@ -73,4 +73,8 @@ markers = [
     # missing, when no browser is installed: `scripts/verify_sso_browser_flow.sh` provisions one, and
     # `docs/phase24-identity-federation.md` §5.1 records the evidence from the run that did.
     "browser: requires a real browser (Playwright + Chromium); skipped when neither is available",
+    # Phase 38 — drives the demonstration seeder end to end against a throwaway SQLite
+    # database. Slower than a unit test (it ingests real documents through the API) and
+    # skipped when the seeding pipeline cannot run in the environment.
+    "integration: exercises the demonstration seed pipeline end to end; skipped when unavailable",
 ]

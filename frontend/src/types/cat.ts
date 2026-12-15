@@ -1,3 +1,5 @@
+import type { StatusCounts } from "./statusCounts";
+
 export type UserRole =
   | "platform_admin"
   | "admin"
@@ -667,7 +669,7 @@ export interface DocumentSummary {
   total_segments: number;
   total_words: number;
   confirmed_words: number;
-  status_counts: Record<string, number>;
+  status_counts: StatusCounts;
   blocking_qa_segments: number;
   open_qa_errors: number;
   open_qa_warnings: number;

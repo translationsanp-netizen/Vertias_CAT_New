@@ -177,7 +177,7 @@ export const SlaWorkerHealthCard: React.FC<{ health: SlaWorkerHealthDto | null }
       </p>
       {health && (
         <>
-          <div className="banner banner-warning" role="status" data-testid="sla-scheduler-disclaimer">
+          <div className="banner banner-warning banner--prose" role="status" data-testid="sla-scheduler-disclaimer">
             This platform does not run a scheduler. Warning and overdue escalations are raised only
             when an operator or an external scheduler invokes{" "}
             <code>{health.invocation}</code>. SLA states shown on screen are always computed on read

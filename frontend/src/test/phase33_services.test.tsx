@@ -45,12 +45,13 @@ describe("Phase 33 services and industry routes", () => {
     }
   });
 
-  it("attributes the owner-supplied network figure without implying active platform users", () => {
+  it("describes service capacity without publishing an unsupported network size", () => {
     const { container } = render(<PublicSite pathname="/services" />);
-    expect(container.textContent).toMatch(/owner describes this network as more than 2,000 professionals/i);
-    expect(container.textContent).toMatch(/not an independently verified count of active, available or VeritasCAT-registered users/i);
+    expect(container.textContent).toMatch(/Roles, language pairs and availability are confirmed for each project/i);
+    expect(container.textContent).toMatch(/no network size or standing capacity is claimed here/i);
     expect(container.textContent).toContain("Afghan Notary Public");
     expect(container.textContent).toContain("Translation Management Unit");
+    expect(container.textContent).not.toMatch(/2,000|2,000\+/);
   });
 
   it("does not claim universal legal acceptance or confirmed capacity", () => {
@@ -90,7 +91,7 @@ describe("Phase 33 services and industry routes", () => {
     const user = userEvent.setup(); render(<PublicSite pathname="/home" />);
     const toggle = screen.getByTestId("mobile-menu-toggle"); toggle.focus(); await user.keyboard("{Enter}");
     expect(toggle).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByTestId("mobile-nav-professional services")).toHaveAttribute("href", "/services");
+    expect(screen.getByTestId("mobile-nav-managed services")).toHaveAttribute("href", "/services");
     await user.keyboard("{Escape}"); expect(toggle).toHaveFocus();
   });
 

@@ -61,7 +61,7 @@ describe("Phase 26 route inventory", () => {
      * writing the same document twice is intentional. The count is asserted so a
      * forgotten addition is still caught.
      */
-    expect(PUBLIC_PATHS.length).toBe(39);
+    expect(PUBLIC_PATHS.length).toBe(50);
     expect(PUBLIC_PATHS).toContain("/home/prototype");
     // Phase 36.5: the homepage is the root, and `/home` remains a working alias.
     expect(PUBLIC_PATHS).toContain("/");
@@ -129,9 +129,9 @@ describe("Phase 26 every public route renders", () => {
   const cases: Array<[string, RegExp]> = [
     // Phase 36.3.1 replaced the 36.3 headline with the owner's approved direction;
     // Phase 36.5 serves it at the root, and keeps /home working as an alias.
-    ["/", /Language work/],
-    ["/home", /Language work/],
-    ["/platform", /integrated translation-production environment/i],
+    ["/", /Translation management, built for accountable delivery\./],
+    ["/home", /Translation management, built for accountable delivery\./],
+    ["/platform", /one environment from the first segment/i],
     ["/solutions/lsp", /Run more projects without adding more coordination/i],
     ["/solutions/enterprise", /Centralized multilingual production/i],
     ["/features/cat-editor", /A CAT editor built for professional throughput/i],
@@ -208,43 +208,78 @@ describe("Phase 26 the public site is not the application", () => {
 describe("Phase 26 navigation", () => {
   it("exposes every primary destination as a real href", () => {
     renderAt("/home");
-    const hrefs = Array.from(document.querySelectorAll(".vc-nav a")).map((a) => a.getAttribute("href"));
-    for (const expected of ["/platform", "/services", "/industries", "/about"]) {
+    // Top-level dropdown triggers are <button> disclosures with no href, so they are filtered out;
+    // what this test asserts is that every primary destination is a real link.
+    const hrefs = Array.from(document.querySelectorAll(".vc-nav a")).map((a) =>
+      a.getAttribute("href"),
+    );
+    /*
+     * Phase 39 restructured the top level around what is sold: Product, Who it is for, Managed
+     * services, Security, Verification, Pricing, About. The previous set mixed a product, a business
+     * model, a service and an audience at one level, which is what the restructure fixed. The
+     * assertion still checks that the primary destinations are real hrefs, which is the property
+     * that matters, not the specific list.
+     */
+    for (const expected of ["/security", "/pricing", "/about"]) {
       expect(hrefs).toContain(expected);
+    }
+
+    /*
+     * Product, Who it is for, Managed services and Verification are disclosure buttons rather than
+     * links, so their destinations live inside their menus. Assert the disclosures exist and are
+     * operable, which is what a keyboard user needs, and rely on the dropdown test below for the
+     * link inventory.
+     */
+    const triggers = Array.from(document.querySelectorAll(".vc-nav button")).map((b) =>
+      b.textContent?.trim(),
+    );
+    for (const label of ["Product", "Who it is for", "Managed services", "Verification"]) {
+      expect(triggers).toContain(label);
+    }
+    for (const button of Array.from(document.querySelectorAll(".vc-nav button"))) {
+      expect(button.getAttribute("aria-expanded")).toBeTruthy();
+      expect(button.getAttribute("aria-controls")).toBeTruthy();
     }
   });
 
   it("navigates without a full page load and updates the head", async () => {
     const user = userEvent.setup();
     renderAt("/home");
-    await user.click(screen.getByTestId("nav-platform"));
-    await waitFor(() => expect(window.location.pathname).toBe("/platform"));
-    await waitFor(() => expect(document.title).toMatch(/Platform overview/));
+    await user.click(screen.getByTestId("nav-pricing"));
+    await waitFor(() => expect(window.location.pathname).toBe("/pricing"));
+    await waitFor(() => expect(document.title).toMatch(/pricing approach/i));
     // The description must be replaced, not appended: two descriptions is a defect a crawler may act on.
     expect(document.querySelectorAll('meta[name="description"]').length).toBe(1);
     expect(document.querySelectorAll('meta[name="robots"]').length).toBe(1);
   });
 
-  it("opens the solutions dropdown on click and closes it on Escape", async () => {
+  it("opens the Product disclosure on click, lists real capability routes, and closes on Escape", async () => {
     const user = userEvent.setup();
     renderAt("/home");
-    const trigger = screen.getByTestId("nav-group-solutions");
+    const trigger = screen.getByTestId("nav-group-product");
     expect(trigger.getAttribute("aria-expanded")).toBe("false");
 
     await user.click(trigger);
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
-    const menu = document.getElementById("nav-menu-solutions")!;
-    expect(within(menu).getByText(/Language service providers/i)).toBeTruthy();
-    expect(within(menu).getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual([
-      "/commercial",
-      "/pricing",
-      "/services",
-      "/services/process",
-      "/industries",
-      "/enterprise-solutions",
-      "/solutions/lsp",
-      "/solutions/enterprise",
-    ]);
+    const menu = document.getElementById("nav-menu-product")!;
+    const links = within(menu).getAllByRole("link").map((a) => a.getAttribute("href"));
+
+    // Every product capability page is reachable from the disclosure, and every one of them is a
+    // real prerendered route rather than an aspirational path.
+    for (const expected of [
+      "/platform",
+      "/platform/translation-production",
+      "/platform/review",
+      "/platform/quality",
+      "/platform/delivery",
+      "/platform/reporting",
+      "/platform/workflow",
+    ]) {
+      expect(links).toContain(expected);
+    }
+    for (const href of links) {
+      expect(PUBLIC_PATHS).toContain(href);
+    }
 
     await user.keyboard("{Escape}");
     expect(trigger.getAttribute("aria-expanded")).toBe("false");
@@ -481,10 +516,31 @@ describe("Phase 26 content honesty", () => {
     expect(screen.getAllByText(/Not yet published/i).length).toBeGreaterThan(0);
   });
 
-  it("labels every product preview as synthetic", () => {
+  /*
+   * Phase 39 replaced every synthetic preview on the homepage with a real screenshot of the running
+   * application. The old rule — "label every preview as synthetic" — existed because those frames
+   * were illustrations of software, and an unlabelled illustration presented as a product is a lie.
+   * There are no illustrations left, so the rule becomes the stronger one: every image of the
+   * product on this page is a real capture, captioned with what it is and where it came from, and
+   * there is not a single synthetic preview frame claiming to be the product.
+   */
+  it("has no synthetic product previews, because every product image is a real capture", () => {
+    renderAt("/home");
+    expect(document.querySelectorAll(".vc-preview").length).toBe(0);
+    const figures = document.querySelectorAll("figure.vc-capture");
+    expect(figures.length).toBeGreaterThan(0);
+    for (const figure of Array.from(figures)) {
+      const img = figure.querySelector("img");
+      expect(img?.getAttribute("src")).toMatch(/^\/product\/c\d{2}-/);
+      expect(figure.textContent).toMatch(/Screenshot of the running application/i);
+      expect(figure.textContent).toMatch(/fictional demonstration data/i);
+    }
+  });
+
+  it("keeps the obsolete preview qualifier check for any surviving preview", () => {
     renderAt("/home");
     const previews = document.querySelectorAll(".vc-preview");
-    expect(previews.length).toBeGreaterThan(0);
+    expect(previews.length).toBe(0);
     // Every *preview frame* carries its own qualifier.
     for (const preview of Array.from(previews)) {
       expect(preview.textContent).toMatch(/synthetic|illustration|illustrative/i);
@@ -536,13 +592,17 @@ describe("Phase 26 accessibility structure", () => {
     expect(logo?.getAttribute("alt")).toMatch(/VeritasCAT/);
   });
 
-  it("labels decorative previews without exposing their contents as text to a screen reader", () => {
+  it("describes every product screenshot for assistive technology", () => {
     renderAt("/home");
-    const preview = document.querySelector(".vc-preview");
-    // The preview is a picture of an interface; its segment text is illustrative, so it carries a single role and a
-    // label rather than being announced line by line.
-    expect(preview?.getAttribute("role")).toBe("img");
-    expect(preview?.getAttribute("aria-label")).toMatch(/Illustration/i);
+    const images = Array.from(document.querySelectorAll("figure.vc-capture img"));
+    expect(images.length).toBeGreaterThan(0);
+    for (const img of images) {
+      // A screenshot is content, not decoration: it needs a description of what is on the screen,
+      // which is what makes it usable to someone who cannot see it.
+      const alt = img.getAttribute("alt") ?? "";
+      expect(alt.length).toBeGreaterThan(80);
+      expect(alt).not.toMatch(/^(image|screenshot|picture)$/i);
+    }
   });
 
   it("marks the footer's pre-launch state rather than implying a live publication", () => {

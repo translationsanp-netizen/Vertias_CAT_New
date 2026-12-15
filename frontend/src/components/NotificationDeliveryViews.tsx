@@ -757,7 +757,7 @@ export const NotificationDeliveryOperationsView: React.FC<{ currentRole: string 
             {deliveryWorkerStatusLabel(health)}
           </p>
           <div
-            className="banner banner-warning"
+            className="banner banner-warning banner--prose"
             role="status"
             data-testid="delivery-scheduler-disclaimer"
           >
