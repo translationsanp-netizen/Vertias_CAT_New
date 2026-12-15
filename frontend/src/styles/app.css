@@ -365,6 +365,41 @@ a:hover {
   color: var(--text-secondary);
 }
 
+/* Phase 38.1 — `view-header` / `view-title` were used by four views but never defined.
+ *
+ * Linguistic quality, reporting, operations scheduling and notification delivery each render
+ * `<div class="view-header"><div><h1 class="view-title">…` and were relying on browser defaults. With no
+ * flex on the container the action button sat on top of the heading, which is what the C11 capture
+ * showed: an `<h1>` at `2em` overlapping a "Refresh" control. These rules mirror `page-header`/
+ * `page-title` so the four screens match every other view. No markup changed.
+ */
+/* `view-container` is the outer wrapper of the same four views and was also undefined, so those pages
+ * had no page padding while every other screen sat inside `.page-container`. Match it exactly. */
+.view-container {
+  max-width: 1380px;
+  margin: 0 auto;
+  padding: 20px 24px 36px;
+}
+
+.view-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 18px;
+}
+
+.view-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 19px;
+  font-weight: 700;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+}
+
 /* ── Buttons, Inputs, Badges & Cards ────────────────────────────────────── */
 
 .btn {
@@ -786,6 +821,26 @@ a:hover {
   background: var(--success-bg);
   border-color: var(--success-border);
   color: #0e5c37;
+}
+
+/* Phase 38.1 — a banner that is a sentence, not a row of two things.
+ *
+ * `.banner` is `display: flex; justify-content: space-between`, which is right for "message + action".
+ * Two scheduler disclaimers put an inline `<code>` inside the prose, so flexbox treated the command as a
+ * second flex item and pushed it to the far edge, breaking the sentence into three fragments around a
+ * floating word. `display: block` lets the command flow inline where it belongs. No markup changed.
+ */
+.banner--prose {
+  display: block;
+}
+
+.banner--prose code {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.94em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.06);
+  white-space: nowrap;
 }
 
 /* ── Upload Dropzone ────────────────────────────────────────────────────── */

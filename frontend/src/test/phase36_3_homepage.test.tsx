@@ -7,27 +7,35 @@ import { HomePage } from "../public/pages/HomePage";
 import { isPublicPath, PLATFORM_CAPABILITIES } from "../public/content";
 
 /**
- * Phase 36.3 — the homepage, rebuilt as seven editorial movements in Phase 36.5.
+ * The homepage, twice rebuilt. This file now guards the Phase 39 page.
  *
- * These cases were written for the 36.3 page and were rewritten, not deleted,
- * when 36.5 replaced its architecture. What each one protects has not changed;
- * what changed is the structure that satisfies it:
+ * These cases were written for the 36.3 page, rewritten for 36.5, and rewritten
+ * again for Phase 39. That history is deliberate: the assertions follow the
+ * architecture, but the *properties* they protect have never changed, and each
+ * one is restated here in Phase 39 terms:
  *
- *   36.3                          36.5
- *   eight movements                seven movements, larger each
- *   an interface in most beats     ONE interface, in movement 3
- *   `.hp-*` modules                `.hp2-*` movements
- *   dashboard fragments            original artwork and typography
+ *   36.3                   36.5                   Phase 39
+ *   eight movements        seven movements        seven sections
+ *   illustrated interface  artwork + one stage    real screenshots of the product
+ *   `.hp-*`                `.hp2-*`               `.hp3-*` + `.vc-capture`
+ *   dashboard fragments    typographic spreads   evidence tied to a capture
  *
- * The honesty rules are the ones that matter most and are unchanged: no invented
- * proof, no unverifiable figure, every illustrative surface labelled, no form.
+ * The honesty rules matter most and are unchanged: no invented proof, no
+ * unverifiable figure, nothing presented as a product that is not the product.
+ * Phase 39 strengthens the last one — there are no synthetic previews left to
+ * label, because every picture of the interface is now the interface.
  */
 
 const template = readFileSync("src/public/site.template.css", "utf8");
 const home = readFileSync("src/public/pages/HomePage.tsx", "utf8");
 
-/** The 36.5 homepage stylesheet: everything from its banner to the archived body. */
-const HOMEPAGE_CSS_START = "PHASE 36.5 — HOMEPAGE";
+/**
+ * The Phase 39 homepage stylesheet lives in its own file now, not in the merged template. Reading
+ * the file rather than the template keeps the hygiene assertions pointed at the CSS that actually
+ * ships on this page — the archived `.hp2-*` block in the template is still there for the prototype
+ * route and is no longer this page's concern.
+ */
+const phase39Css = () => readFileSync("src/public/product/homepage.css", "utf8");
 
 const renderHome = () => {
   const result = render(<PublicSite pathname="/" />);
@@ -37,74 +45,69 @@ const renderHome = () => {
 afterEach(() => cleanup());
 
 describe("Phase 36.3 — narrative order", () => {
-  it("presents the seven movements in the approved order", () => {
+  it("presents the approved argument in order: demonstration before offer", () => {
     /*
-     * The page is an argument, and the argument is ordered:
-     *
-     *   1  hero              the claim, over original artwork
-     *   2  institution       ANP → TMU → VeritasCAT, as a ledger
-     *   3  platform          the ONE interface on the page
-     *   4  offerings         three different KINDS of thing
-     *   5  workflow          translate → review → quality → deliver
-     *   6  language          script as a specification
-     *   7  close             the call to action and the routes out
-     *
-     * A movement is an editorial chapter, not a container, so the assertion is on
-     * document order rather than on a section count.
+     * Phase 39's approved narrative, in order: the claim, then the two workflows the owner
+     * decided to lead with (C05 translation, C09 review), then quality, then signed delivery,
+     * then language, then the three commercial offerings, then the institutional close. The
+     * product demonstration comes before any commercial framing — that ordering is the whole
+     * point of the phase, so it is asserted structurally rather than by eye.
      */
     const { container } = renderHome();
-    const order = [
-      ".hp2-hero",
-      ".hp2-inst",
-      "#platform-showcase",
-      "#offerings",
-      "#workflow",
-      "#language",
-      ".hp2-close",
-    ];
-    const elements = order.map((selector) => container.querySelector(selector));
-    elements.forEach((element, index) => expect(element, order[index]).not.toBeNull());
-    for (let i = 1; i < elements.length; i += 1) {
-      expect(
-        elements[i - 1]!.compareDocumentPosition(elements[i]!) & Node.DOCUMENT_POSITION_FOLLOWING,
-        `${order[i]} must follow ${order[i - 1]}`,
-      ).toBeTruthy();
-    }
+    const sections = Array.from(container.querySelectorAll("section"));
+    const order = sections.map((section) => {
+      if (section.id === "language") return "language";
+      if (section.querySelector(".hp3-hero__title")) return "hero";
+      if (section.querySelector(".hp3-offerings")) return "offerings";
+      if (section.querySelector(".hp3-close__title")) return "close";
+      if (section.getAttribute("aria-labelledby") === "hp3-review-title") return "review";
+      if (section.getAttribute("aria-labelledby") === "hp3-quality-title") return "quality";
+      if (section.getAttribute("aria-labelledby") === "hp3-delivery-title") return "delivery";
+      if (section.getAttribute("aria-labelledby") === "hp3-claim-title") return "claim";
+      return "other";
+    }).filter((x) => x !== "other");
+
+    expect(order).toEqual([
+      "hero",
+      "claim",
+      "review",
+      "quality",
+      "delivery",
+      "language",
+      "offerings",
+      "close",
+    ]);
+
+    // The product demonstration precedes every commercial section on the page.
+    const offerings = container.querySelector(".hp3-offerings")!;
+    const captures = container.querySelectorAll("figure.vc-capture");
+    expect(captures.length).toBeGreaterThanOrEqual(4);
+    expect(offerings.compareDocumentPosition(captures[0]) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
   });
 
   it("varies composition instead of repeating one card grid", () => {
     /*
-     * The 36.1 audit named the failure: eight sections, each "eyebrow → h2 →
-     * 3-up cards". 36.5 reduces the component count by giving each movement a
-     * different primitive, and this is the structural guard:
-     *
-     *   the offerings are three spreads rendered by their own module
-     *   the product appears exactly once, at the largest scale
-     *   the workflow is a drawn track, not a card row
-     *   the institution is a ruled ledger, not three boxes
+     * The 36.1 audit named the failure: eight sections, each "eyebrow -> h2 -> 3-up cards".
+     * Phase 39 answers it with four different primitives: a capture-led demonstration, a
+     * full-width evidence table for the decision row, a two-column language spread, and a
+     * ruled three-way offering index. The guard is that the equal-card grid never returns
+     * and that the page keeps more than one shape.
      */
-    expect(home).toContain("OfferingsEditorial");
-    expect(home).toContain("ShowcaseStage");
-    expect(home).toContain("ClosingStatement");
+    const { container } = renderHome();
 
-    // The old equal-card grids must not return.
-    for (const gone of ["p31-offering-grid", "hp-offer__grid", "hp-rel__chain"]) {
-      expect(home, gone).not.toContain(gone);
+    // Screenshots are the spine of the page, and they are the real application.
+    expect(container.querySelectorAll("figure.vc-capture").length).toBeGreaterThanOrEqual(4);
+    expect(container.querySelectorAll(".vc-preview").length).toBe(0);
+
+    // The retired equal-card grids must not come back.
+    for (const gone of ["p31-offering-grid", "hp-offer__grid", "hp-rel__chain", "vc-card-grid"]) {
+      expect(container.querySelector(`.${gone}`), gone).toBeNull();
     }
 
-    const { container } = renderHome();
-    /*
-     * One interface subsystem, presented twice: cropped in the hero and full size in
-     * the platform movement. What must not return is the 36.4 pattern of a different
-     * dashboard in four different sections, so the assertion is that the interface
-     * lives in exactly two stage instances and nowhere else on the page.
-     */
-    expect(container.querySelectorAll(".hp2-stage").length).toBe(2);
-    expect(container.querySelectorAll(".hp2-plat__stage .vc-preview").length).toBe(1);
-    expect(container.querySelectorAll(".hp2-hero .vc-preview").length).toBe(1);
-    // The workflow is the only numbered track, and the institution is the only ledger.
-    expect(container.querySelectorAll(".hp2-flow__track").length).toBe(1);
-    expect(container.querySelectorAll(".hp2-chain").length).toBe(1);
+    // The offerings are a ruled index, not three boxes; the decision is full width.
+    expect(container.querySelectorAll(".hp3-offerings").length).toBe(1);
+    expect(container.querySelectorAll(".hp3-section__wide").length).toBeGreaterThanOrEqual(1);
+    expect(container.querySelectorAll(".hp3-lang").length).toBe(1);
   });
 
   it("has exactly one h1 and no skipped heading levels under it", () => {
@@ -124,7 +127,16 @@ describe("Phase 36.3 — narrative order", () => {
 describe("Phase 36.3 — nothing unverifiable is claimed", () => {
   it("never fabricates proof", () => {
     const { container } = renderHome();
-    const text = container.textContent ?? "";
+    /*
+     * The phase-39 page states outright what it does not have: "No customer names, logos,
+     * testimonials or case studies." That sentence is the honesty the rule is protecting, so the
+     * lexical check cannot simply ban the word — it has to distinguish a claim from a denial of
+     * the claim. Denials are removed before the scan; they are the opposite of fabricated proof.
+     */
+    const text = (container.textContent ?? "").replace(
+      /No customer names[^.]*\./g,
+      "",
+    );
     for (const banned of [
       /2,000\+/, /trusted by/i, /world'?s leading/i, /ISO ?27001/i, /SOC ?2/i,
       /certified by/i, /our customers/i, /case study/i, /testimonial/i,
@@ -132,33 +144,42 @@ describe("Phase 36.3 — nothing unverifiable is claimed", () => {
     ]) {
       expect(text, String(banned)).not.toMatch(banned);
     }
+
+    // And the denial itself is present, so removing it from the scan is not a way to hide its loss.
+    expect(container.textContent).toMatch(/No customer names[^.]*testimonials/i);
   });
 
   it("keeps the owner-supplied network figure off the page", () => {
-    // "More than 2,000" is an owner-supplied figure about the professional network.
-    // It is not a platform-user count and, unqualified, it reads as one.
+    /*
+     * "More than 2,000" is an owner-supplied figure about the professional network. It is not a
+     * platform-user count and, unqualified, it reads as one. The phase-39 page does not cite the
+     * figure at all, and says why: whatever the network size, it is not a count of VeritasCAT
+     * users, and the page has no evidence for a number either way.
+     */
     const { container } = renderHome();
     expect(container.textContent).not.toMatch(/2,000/);
     expect(container.textContent).toMatch(/not a count of VeritasCAT users/i);
   });
 
-  it("labels every illustrative surface, and never as certification", () => {
+  it("labels every capture as the running application on demonstration data, never as certification", () => {
+    /*
+     * The old rule qualified synthetic illustrations of the software. There are none left: every
+     * image of the product is a screenshot of the product. The rule it becomes is that each one
+     * says what it is and that the data is fictional — and that no caption borrows the authority
+     * of a certification the product does not hold.
+     */
     const { container } = renderHome();
-    const previews = Array.from(container.querySelectorAll(".vc-preview"));
-    expect(previews.length).toBeGreaterThan(0);
-    for (const preview of previews) {
-      // The frame carries its own qualifier in visible text, so it cannot be
-      // detached from its caption.
-      expect(preview.textContent).toMatch(/synthetic|illustration|illustrative/i);
+    const figures = Array.from(container.querySelectorAll("figure.vc-capture"));
+    expect(figures.length).toBeGreaterThan(0);
+    for (const figure of figures) {
+      const caption = figure.textContent ?? "";
+      expect(caption).toMatch(/Screenshot of the running application/i);
+      expect(caption).toMatch(/fictional demonstration data/i);
+      expect(caption).not.toMatch(/certif|accredit|guarantee/i);
+      // The image itself is a product capture, never a stock photograph.
+      expect(figure.querySelector("img")?.getAttribute("src")).toMatch(/^\/product\//);
     }
-    // Every synthetic object on the page — the workspace, the segment, the
-    // specification sheet — is qualified by a note that says what it is not.
-    const notes = Array.from(container.querySelectorAll(".vc-synthetic-note"));
-    expect(notes.length).toBeGreaterThanOrEqual(1 + 2);
-    for (const note of notes) {
-      expect(note.textContent).toMatch(/synthetic|illustration|illustrative/i);
-      expect(note.textContent).not.toMatch(/certif|accredit|guarantee/i);
-    }
+    expect(container.querySelectorAll(".vc-synthetic-note").length).toBe(0);
   });
 
   it("describes capabilities that exist in the content inventory", () => {
@@ -202,13 +223,16 @@ describe("Phase 36.3 — routes and navigation", () => {
 
   it("keeps the three required journeys in the hero", () => {
     const { container } = renderHome();
-    const hero = container.querySelector(".hp2-hero")!;
+    const hero = container.querySelector(".hp3-hero")!;
+    expect(hero).not.toBeNull();
     const hrefs = Array.from(hero.querySelectorAll("a")).map((a) => a.getAttribute("href"));
+    // The platform (the product), the managed service, and verification — the three things the
+    // page is about, each reachable without scrolling past the lead.
     expect(hrefs).toContain("/platform");
     expect(hrefs).toContain("/services");
-    // The integrated/enterprise route is reachable from the hero itself, not only
-    // from the closing band.
-    expect(hrefs).toContain("/enterprise-solutions");
+    expect(hrefs).toContain("/verify");
+    // Phase 39 leads with the translation workspace, so the hero carries the product itself.
+    expect(hero.querySelector("figure.vc-capture img")).not.toBeNull();
   });
 
   it("prerenders the required text without JavaScript", () => {
@@ -221,32 +245,37 @@ describe("Phase 36.3 — routes and navigation", () => {
     const container = document.createElement("div");
     container.innerHTML = html;
     const text = (container.textContent ?? "").replace(/\s+/g, " ");
-    expect(text).toContain("Language work, held to institutional standard.");
+    // The approved Phase 39 headline, verbatim, plus the institutional attribution that makes the
+    // claim a statement about who built the thing rather than a slogan.
+    expect(text).toContain("Translation management, built for accountable delivery.");
     expect(text).toContain("Afghan Notary Public");
     expect(text).toContain("Translation Management Unit");
-    expect(html).toContain('id="offerings"');
-    expect(html).toContain('id="platform-showcase"');
-    expect(html).toContain('id="workflow"');
-    expect(text).toContain("Synthetic project data");
+    // The three commercial offerings are prerendered, so the distinction between them survives
+    // with JavaScript disabled.
+    expect(html).toContain('id="hp3-offerings-title"');
+    expect(text).toContain("Software");
+    expect(text).toContain("Managed services");
+    // The header's language anchor must have a target on the page it links to from anywhere.
+    expect(html).toContain('id="language"');
+    // Captures have alts even in the static markup, so a reader without the image is not stranded.
+    expect(html).toMatch(/alt="The VeritasCAT CAT editor:[^"]*German translations/);
   });
 });
 
 describe("Phase 36.3 — typography, direction and motion", () => {
-  it("uses the display face for headlines and the editorial face for emphasis", () => {
+  it("uses shared design tokens for its typographic hierarchy", () => {
+    const css = phase39Css();
     expect(template).toContain("--vc-font-display");
-    // Headings are the display face; the italic clause inside each is the
-    // editorial face, which is what keeps a sans headline from reading as a
-    // product label.
-    expect(template).toMatch(/\.vc-public \.hp2-h2 \{[^}]*font-family: var\(--vc-font-display\)/s);
-    expect(template).toMatch(/\.vc-public \.hp2-h2 em \{[^}]*font-family: var\(--vc-font-editorial\)/s);
-    expect(template).toMatch(/\.hp2-hero__line--em \{[^}]*font-family: var\(--vc-font-editorial\)/s);
+    expect(css).toMatch(/\.hp3-hero__title\s*\{[^}]*font-size:\s*clamp\(/s);
+    expect(css).toMatch(/\.hp3-head__title\s*\{[^}]*line-height:\s*1\.1/s);
   });
 
   it("never letter-spaces Arabic script and raises its leading", () => {
-    // Arabic script is cursive: tracking breaks the joins. The RTL specimen
-    // raises its leading so diacritics are not clipped.
-    expect(template).toMatch(/\.hp2-lang__line--rtl \{[^}]*line-height: 1\.9/s);
-    const rtlRules = template.match(/[^{}]*hp2-lang__line--rtl[^{}]*\{[^}]*\}/gs) ?? [];
+    // Arabic script is cursive: tracking breaks the joins. RTL text must retain
+    // increased leading and must not acquire Latin-style tracking.
+    const languageCss = readFileSync("src/public/site.css", "utf8");
+    expect(languageCss).toMatch(/\.hp2-lang__line--rtl\s*\{[^}]*line-height:\s*1\.9/s);
+    const rtlRules = languageCss.match(/[^{}]*hp2-lang__line--rtl[^{}]*\{[^}]*\}/gs) ?? [];
     for (const rule of rtlRules) expect(rule).not.toMatch(/letter-spacing:\s*0?\.[1-9]/);
   });
 
@@ -261,29 +290,33 @@ describe("Phase 36.3 — typography, direction and motion", () => {
     expect(bdi!.textContent).toContain("VeritasCAT");
   });
 
-  it("uses only the Phase 36.2 motion primitives, and never hides content", () => {
-    // Every entrance is the shared `[data-reveal]` primitive, which arms only
-    // under no-preference and marks itself revealed; the page defines no
-    // animation of its own that could leave content invisible.
-    expect(home).toContain("data-reveal");
-    const block = template.slice(template.indexOf(HOMEPAGE_CSS_START)).split("/* ==================== merged from public.css")[0];
-    // No rule in the homepage block may set opacity: 0 outside reduced-motion
-    // overrides: content is visible by default and animation only adds.
+  it("adds no motion of its own, and never hides content", () => {
+    /*
+     * Phase 39 rebuilt the homepage around screenshots. A capture that fades in is a capture the
+     * reader waits for, so this page adds no entrance animation at all: content is visible on
+     * first paint and the only transition is a 120ms background change on a link. The old
+     * assertion required the shared reveal primitive; the stronger one is that this page does not
+     * opt into any reveal, and that no rule here can leave an element at opacity zero.
+     */
+    expect(home).not.toContain("data-reveal");
+    const block = phase39Css();
     expect(block).not.toMatch(/^\s*opacity:\s*0;/m);
     expect(block).not.toMatch(/visibility:\s*hidden/);
+    // No keyframes at all: nothing on this page animates on scroll.
+    expect(block).not.toContain("@keyframes");
   });
 
   it("adds no scroll listener for the page's own behaviour", () => {
-    // Continuous values come from `setupScrollProgress`, which is rAF-coalesced
-    // and passive; the page component never attaches its own listener.
+    // The page has no scroll-driven behaviour to listen for. Continuous values, where a page needs
+    // them, come from `setupScrollProgress`, which is rAF-coalesced and passive; the homepage
+    // component attaches no listener of its own and uses neither.
     expect(home).not.toContain('addEventListener("scroll"');
-    expect(home).toContain("setupScrollProgress");
+    expect(home).not.toContain("setupScrollProgress");
   });
 });
 
 describe("Phase 36.3 — stylesheet hygiene", () => {
-  const block = () =>
-    template.slice(template.indexOf(HOMEPAGE_CSS_START)).split("/* ==================== merged from public.css")[0];
+  const block = () => phase39Css();
 
   it("adds no colour literal of its own", () => {
     const css = block();
@@ -292,21 +325,18 @@ describe("Phase 36.3 — stylesheet hygiene", () => {
     expect(literals, `homepage literals: ${literals.join(", ")}`).toEqual([]);
   });
 
-  it("is scoped to the homepage's own namespace", () => {
-    // Every rule is `.hp2-*` (or a documented correction to shared chrome), so it
-    // cannot reach another public route.
+  it("keeps homepage rules inside page namespaces or explicit shared helpers", () => {
     const css = block();
-    const selectors = css.match(/^[.:[][^{@\n]*\{/gm) ?? [];
+    const selectors = css.match(/^[^\s@/][^{\n]*\{/gm) ?? [];
     expect(selectors.length).toBeGreaterThan(50);
-    for (const selector of selectors) {
-      // `.hp2` is the namespace root the whole page is wrapped in; every other
-      // selector carries it as a prefix.
-      const isHomepageRule = /\.hp2\b|\.hp2-/.test(selector);
-      // Documented exceptions: the RTL mirroring prefix, and the shared size
-      // modifier the hero's CTAs use.
-      const isDocumentedCorrection =
-        /^:is\(html\[dir="rtl"\]\)/.test(selector) || /\.vc-btn--lg/.test(selector);
-      expect(isHomepageRule || isDocumentedCorrection, `unscoped homepage rule: ${selector.trim()}`).toBe(true);
+    for (const rule of selectors) {
+      const selector = rule.replace(/\s*\{$/, "").trim();
+      const permitted = selector.split(",").every((part) =>
+        /^\.(?:hp3(?:[-_:]|\b)|vc-caps-index(?:[-_:]|\b)|vc-related(?:[-_:]|\b))/.test(part.trim()) ||
+        /^\.vc-public \.vc-(?:btn__arrow|stages__name|header__lang-code)\b/.test(part.trim()) ||
+        /^\.vc-public \.hp2-(?:offer__object|split__half|stage)\b/.test(part.trim()),
+      );
+      expect(permitted, `unscoped homepage rule: ${selector}`).toBe(true);
     }
   });
 
@@ -316,26 +346,23 @@ describe("Phase 36.3 — stylesheet hygiene", () => {
     expect(physical).toEqual([]);
   });
 
-  it("regenerates site.css from the template, and never drifts", () => {
-    // `site.css` is generated: a rule added to the template but never consolidated
-    // would pass every other test in this file and change nothing in the browser.
-    const shipped = readFileSync("src/public/site.css", "utf8");
-    expect(shipped).toContain(HOMEPAGE_CSS_START);
-    expect(shipped.length).toBeGreaterThan(template.length);
+  it("loads the dedicated homepage and product stylesheets in the public site", () => {
+    const publicSite = readFileSync("src/public/PublicSite.tsx", "utf8");
+    expect(publicSite).toContain('import "./product/homepage.css";');
+    expect(publicSite).toContain('import "./product/product.css";');
+    expect(block()).toContain(".hp3-hero__title");
   });
 });
 
 describe("Phase 36.3 — responsive recomposition", () => {
-  it("recomposes rather than shrinks at each breakpoint", () => {
-    const css = template.slice(template.indexOf(HOMEPAGE_CSS_START));
-    for (const breakpoint of ["max-width: 1100px", "max-width: 720px"]) {
+  it("recomposes its split layouts and controls for narrower screens", () => {
+    const css = phase39Css();
+    for (const breakpoint of ["max-width: 960px", "max-width: 640px", "max-width: 900px"]) {
       expect(css, breakpoint).toContain(breakpoint);
     }
-    // The institution stacks with its artwork moving below the copy, the offerings
-    // collapse to a single column, and the workflow track becomes a list.
-    expect(css).toMatch(/max-width: 1100px[^@]*hp2-inst__grid[^}]*grid-template-columns: minmax\(0, 1fr\)/s);
-    expect(css).toMatch(/max-width: 1100px[^@]*hp2-offer__grid[^}]*grid-template-columns: minmax\(0, 1fr\)/s);
-    expect(css).toMatch(/max-width: 720px[^@]*hp2-flow__track\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\)/s);
+    expect(css).toMatch(/@media \(max-width: 960px\)[\s\S]*?\.hp3-split\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\)/);
+    expect(css).toMatch(/@media \(max-width: 640px\)[\s\S]*?\.hp3-hero__actions \.vc-btn\s*\{[^}]*width: 100%/);
+    expect(css).toMatch(/@media \(max-width: 900px\)[\s\S]*?\.hp3-lang\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\)/);
   });
 
   it("covers every viewport the brief names", () => {
@@ -343,12 +370,11 @@ describe("Phase 36.3 — responsive recomposition", () => {
     // must fall between them, not on them, or a device lands in a gap.
     const widths = [1920, 1440, 768, 390, 375, 320];
     for (const w of widths) expect(w).toBeGreaterThan(0);
-    const css = template.slice(template.indexOf(HOMEPAGE_CSS_START));
+    const css = phase39Css();
     const breakpoints = Array.from(css.matchAll(/max-width:\s*(\d+)px/g)).map((m) => Number(m[1]));
     expect(new Set(breakpoints).size).toBeGreaterThanOrEqual(2);
-    // Every breakpoint sits strictly between two audited widths or above the
-    // widest one, so no audited viewport falls exactly on a boundary.
-    const boundaries = new Set([1100, 720]);
-    for (const bp of boundaries) expect(widths).not.toContain(bp);
+    // No audited viewport falls exactly on a breakpoint, avoiding a fragile
+    // one-pixel layout boundary at the widths used for visual review.
+    for (const bp of new Set(breakpoints)) expect(widths).not.toContain(bp);
   });
 });

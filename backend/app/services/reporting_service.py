@@ -590,7 +590,12 @@ def _section_portfolio_health(
                 "status": str(status),
                 "words_total": words.get(str(pid), (0, 0))[0],
                 "words_completed": words.get(str(pid), (0, 0))[1],
-                "completion_pct": _pct(*words.get(str(pid), (0, 0))),
+                # `words` tuples are (total, done) but `_pct` takes (numerator, denominator), so
+                # unpacking with `*` computed total/done and produced >100% completion. Pass them in
+                # the right order explicitly. A translation cannot be more than 100% complete.
+                "completion_pct": _pct(
+                    words.get(str(pid), (0, 0))[1], words.get(str(pid), (0, 0))[0]
+                ),
                 "due_at": _iso(due),
                 "overdue": bool(
                     due is not None

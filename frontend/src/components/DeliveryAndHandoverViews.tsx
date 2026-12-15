@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { isOrgManagerRole } from "../types/cat";
+import { segmentsForAny } from "../types/statusCounts";
 import type {
   ClientHandoverListResponse,
   DeliveryAttestationBlock,
@@ -295,8 +296,7 @@ export const DocumentLifecycleModal: React.FC<{
                     : `${
                         doc.total_segments > 0
                           ? Math.round(
-                              (((doc.status_counts?.reviewed ?? 0) +
-                                (doc.status_counts?.locked ?? 0)) /
+                              (segmentsForAny(doc.status_counts, ["reviewed", "locked"]) /
                                 doc.total_segments) *
                                 100
                             )

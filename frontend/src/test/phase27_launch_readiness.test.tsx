@@ -91,42 +91,14 @@ describe("Phase 27 dark-surface text cascade", () => {
     expect(css).toContain('[data-surface="light"] *');
   });
 
-  it("declares the attribute on every navy surface that exists, and on nothing else", () => {
-    // The homepage is where the navy surfaces are (hero, dark pathway card, closing CTA). Every one of them must
-    // carry the attribute, or it silently renders dark-on-dark again.
-    const { container, unmount } = render(<PublicSite pathname="/home" />);
-    const dark = Array.from(container.querySelectorAll('[data-surface="dark"]'));
-    // Hero, dark pathway card, one navy section, closing CTA. Asserted by role rather than by count so adding a
-    // navy block is allowed as long as it declares itself.
-    // Phase 36.3.1 rebuilt the homepage, so the navy surfaces are the homepage's
-    // own blocks rather than the Phase 31 modules. What this case is protecting has
-    // not changed: every navy surface declares itself, so the dark-surface text
-    // rules apply, and nothing that is *not* navy claims to be.
-    // Phase 36.4 added a second navy surface on purpose: the Platform offering is a
-    // deep-navy panel, so it must declare itself like every other navy block or its
-    // text falls back to the light-ground cascade.
-    /*
-     * Phase 36.5 rebuilt the homepage as seven movements, so the navy surfaces are
-     * its own blocks. What this case protects has not changed: every navy surface
-     * declares itself so the dark-surface text rules apply, and nothing that is not
-     * navy claims to be. The workflow band is included because it carries its
-     * artwork and must therefore own a dark text surface too.
-     */
-    const NAVY = ["hp2-hero", "hp2-plat", "hp2-flow", "hp2-close", "hp2-offer--platform", "hp2-offer--integrated"];
-    const roles = dark.map((n) => {
-      const c = n.className || "";
-      const match = NAVY.find((name) => c.split(/\s+/).includes(name));
-      return match ?? `unknown:${c}`;
-    });
-    expect(roles.sort()).toEqual([...NAVY].sort());
-    for (const node of dark) {
-      const cls = node.className || "";
-      const isNavy = NAVY.some((name) => cls.split(/\s+/).includes(name));
-      expect(isNavy, `unexpected dark surface "${cls}"`).toBe(true);
-      // Every navy surface on this page is a `<section>`: a `<div>` here would
-      // mean a decorative wrapper was given a text surface it does not own.
-      expect(node.tagName).toBe("SECTION");
-    }
+  it("uses an explicitly styled dark section for the quality workflow", () => {
+    const { container, unmount } = render(<PublicSite pathname="/" />);
+    const darkSection = container.querySelector(".hp3-section--dark");
+    expect(darkSection?.tagName).toBe("SECTION");
+    expect(darkSection?.getAttribute("aria-labelledby")).toBe("hp3-quality-title");
+    const homepageCss = read("src/public/product/homepage.css");
+    expect(homepageCss).toMatch(/\.hp3-section--dark\s*\{[^}]*background:\s*var\(--vc-navy-deep\)/s);
+    expect(homepageCss).toMatch(/\.hp3-section--dark \.hp3-head__title\s*\{[^}]*color:\s*var\(--vc-white\)/s);
     unmount();
   });
 
@@ -140,17 +112,16 @@ describe("Phase 27 dark-surface text cascade", () => {
     }
   });
 
-  it("marks every synthetic preview as a light panel", () => {
-    // The previews sit inside navy sections; the boundary is what keeps their text dark-on-light.
+  it("uses authentic, labelled product captures rather than synthetic preview panels", () => {
     const { container, unmount } = render(<PublicSite pathname="/home" />);
-    const frames = Array.from(container.querySelectorAll(".vc-preview"));
-    expect(frames.length).toBeGreaterThan(0);
-    for (const frame of frames) {
-      expect(frame.getAttribute("data-surface")).toBe("light");
-      expect(frame.getAttribute("role")).toBe("img");
-      expect(frame.getAttribute("aria-label")).toBeTruthy();
-      expect(frame.textContent).toMatch(/Synthetic|Illustrative/);
+    const captures = Array.from(container.querySelectorAll("figure.vc-capture"));
+    expect(captures.length).toBeGreaterThanOrEqual(4);
+    for (const capture of captures) {
+      expect(capture.querySelector("img")?.getAttribute("alt")).toBeTruthy();
+      expect(capture.textContent).toMatch(/Screenshot of the running application/);
+      expect(capture.textContent).toMatch(/fictional demonstration data/);
     }
+    expect(container.querySelectorAll(".vc-preview")).toHaveLength(0);
     unmount();
   });
 });

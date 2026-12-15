@@ -17,21 +17,13 @@ afterEach(() => cleanup());
 
 describe("Phase 35 public inventory integration", () => {
   it("exposes a complete, unique public inventory", () => {
-    /*
-     * 38, not 37: Phase 36.3.2 adds `/home/prototype`, the motion prototype the
-     * owner reviews before authorising a rebuild. It is a real route so it can be
-     * prerendered and reviewed on a feature preview, but it is deliberately not
-     * linked from the site chrome and it is `noindex` like every other
-     * non-production path. The count is asserted, not the membership, because a
-     * forgotten addition is the failure this catches.
-     */
-    // Phase 36.5 adds the root as the homepage; `/home` remains its alias.
-    /*
-     * 39, not 38: Phase 36.5 makes `/` the homepage. `/home` is not a new page but
-     * its alias, and it is a real inventory entry so it renders rather than 404s.
-     */
-    expect(PUBLIC_PATHS.length).toBe(39);
+    // Phase 39 adds the product capability, audience and verification routes to the
+    // existing public inventory. The route guard separately validates nav coverage.
+    expect(PUBLIC_PATHS.length).toBe(50);
     expect(PUBLIC_PATHS).toContain("/home/prototype");
+    expect(PUBLIC_PATHS).toContain("/verify");
+    expect(PUBLIC_PATHS).toContain("/roles/translators");
+    expect(PUBLIC_PATHS).toContain("/solutions/institutions");
     expect(new Set(PUBLIC_PATHS).size).toBe(PUBLIC_PATHS.length);
     for (const path of ['/home', '/platform', '/commercial', '/pricing', '/services', '/services/process', '/services/inquiry', '/industries', '/enterprise-solutions', '/contact']) {
       expect(PUBLIC_PATHS, path).toContain(path);
@@ -88,24 +80,12 @@ describe("Phase 35 asset and layout-stability guards", () => {
     expect(source).toContain("tabIndex={0}");
   });
 
-  it("does not put a light-surface link inside a dark-hero text colour rule", () => {
-    /*
-     * `/home`'s offerings intro once inherited the hero's pale inline-link colour on
-     * white (1.24:1). The defect class is "a colour rule keyed on the hero's
-     * position, reaching a link that is no longer in the hero".
-     *
-     * Phase 36.5 removed `.p31-inline-link` from the homepage entirely: every link is
-     * either the standard button, the standard card link, or an explicitly on-dark
-     * variant. This asserts that the on-dark variant is only used inside dark
-     * surfaces, which is the property the old assertion was approximating.
-     */
+  it("keeps the homepage's dark-surface text rules inside its dedicated stylesheet", () => {
     const home = readFileSync("src/public/pages/HomePage.tsx", "utf8");
     expect(home).not.toContain("p31-inline-link");
-    expect(home).toContain("hp2-textlink--on-dark");
-    // Each on-dark link sits inside a section that declares a dark surface.
-    const css = readFileSync("src/public/site.template.css", "utf8");
-    const onDark = css.match(/\.hp2-textlink--on-dark\s*\{[^}]*\}/g) ?? [];
-    expect(onDark.length).toBe(1);
-    expect(onDark[0]).toContain("--vc-cyan-soft");
+    expect(home).toContain("hp3-section--dark");
+    const css = readFileSync("src/public/product/homepage.css", "utf8");
+    expect(css).toMatch(/\.hp3-section--dark \.hp3-head__title\s*\{[^}]*color:\s*var\(--vc-white\)/s);
+    expect(css).toMatch(/\.hp3-section--dark \.hp3-head__eyebrow\s*\{[^}]*color:\s*var\(--vc-text-on-dark-muted\)/s);
   });
 });

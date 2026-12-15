@@ -1,0 +1,17 @@
+{
+  "generatedAt": "2026-12-14T07:36:48.270Z",
+  "results": [
+    {
+      "id": "E01",
+      "file": "/tmp/phase38/evidence/evidence-E01-no-signing-authority.png",
+      "ok": true,
+      "gate": "body mentions not-signed/unauthenticated"
+    },
+    {
+      "id": "E02",
+      "file": "/tmp/phase38/evidence/evidence-E02-immutability-refusal.png",
+      "ok": true,
+      "gate": "body mentions locked-against-edits / reopen"
+    }
+  ]
+}

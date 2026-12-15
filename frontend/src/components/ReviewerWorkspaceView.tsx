@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { segmentsFor } from "../types/statusCounts";
 import { useRouter } from "../router";
 import { isOrgManagerRole } from "../types/cat";
 import type { DocumentSummary, ReviewerQueueSummaryResponse, UserRole } from "../types/cat";
@@ -223,7 +224,7 @@ export const ReviewerWorkspaceView: React.FC<ReviewerWorkspaceViewProps> = ({
                   const pendingTc = doc.pending_tracked_changes_count ?? 0;
                   const acceptedTc = doc.accepted_tracked_changes_count ?? 0;
                   const rejectedTc = doc.rejected_tracked_changes_count ?? 0;
-                  const reviewedSegs = doc.status_counts?.reviewed ?? 0;
+                  const reviewedSegs = segmentsFor(doc.status_counts, "reviewed");
                   const latestDec = doc.latest_review_decision;
                   const baseEditorUrl = `/projects/${doc.project_id}/documents/${doc.id}/editor`;
 

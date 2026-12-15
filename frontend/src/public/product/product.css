@@ -1,0 +1,453 @@
+/*
+ * Phase 39 — product evidence presentation.
+ *
+ * The visual argument: a screenshot is a document, so it is treated like one. It sits in a thin
+ * frame with a hairline rule, and beneath it is a caption with the route, the role, what the screen
+ * does and where it came from. No shadows to lift it off the page, no gradients behind it, no
+ * device mock-ups drawn around it. The frame is the only decoration, and it exists to say "this is
+ * a plate from the record", not to make a picture look expensive.
+ *
+ * Everything here is plain CSS in the same cascade layer discipline as the rest of the public site.
+ */
+
+.vc-capture,
+.vc-record {
+  margin: 0;
+  display: grid;
+  gap: 0;
+}
+
+.vc-capture__frame,
+.vc-record__frame {
+  position: relative;
+  border: 1px solid var(--vc-border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: #0b1220;
+}
+
+.vc-capture__frame img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+/* The hero plate is the same component at a larger scale; nothing is cropped, because a cropped
+   editor would hide the thing that makes it convincing. */
+.vc-capture--hero .vc-capture__frame {
+  border-radius: 8px;
+}
+
+.vc-capture__caption {
+  padding: 14px 2px 0;
+  display: grid;
+  gap: 6px;
+}
+
+.vc-capture__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px 14px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--vc-border);
+}
+
+.vc-capture__title {
+  font-size: 13px;
+  font-weight: 650;
+  letter-spacing: -0.005em;
+  color: var(--vc-ink);
+}
+
+.vc-capture__meta {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--vc-text-body, #4a6176);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+}
+
+.vc-capture__body {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--vc-text-body, #4a6176);
+  max-width: 78ch;
+}
+
+.vc-capture__note {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--vc-text-body, #4a6176);
+  padding-left: 10px;
+  border-left: 2px solid var(--vc-border-strong);
+  max-width: 78ch;
+}
+
+.vc-capture__provenance {
+  margin: 0;
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--vc-text-muted, #6b8296);
+  opacity: 0.72;
+}
+
+/* ── Recordings ──────────────────────────────────────────────────────────── */
+
+.vc-record__frame video {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.vc-record__toggle {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(10, 18, 34, 0.78);
+  color: #fff;
+  font-size: 11.5px;
+  letter-spacing: 0.02em;
+  padding: 5px 11px;
+  border-radius: 5px;
+  cursor: pointer;
+  backdrop-filter: blur(6px);
+}
+
+.vc-record__toggle:hover {
+  background: rgba(10, 18, 34, 0.92);
+}
+
+.vc-record__toggle:focus-visible {
+  outline: 2px solid var(--vc-cyan-deep);
+  outline-offset: 2px;
+}
+
+/* ── Limitation block ────────────────────────────────────────────────────── */
+
+.vc-limits {
+  margin: 40px 0 0;
+  padding: 20px 22px;
+  border: 1px solid var(--vc-border);
+  border-left: 3px solid var(--vc-ink);
+  border-radius: 0 6px 6px 0;
+  background: var(--vc-surface);
+}
+
+.vc-limits__title {
+  margin: 0 0 10px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--vc-ink);
+}
+
+.vc-limits__list {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 7px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--vc-text-body, #4a6176);
+}
+
+.vc-limits__list li::marker {
+  color: var(--vc-text-muted, #6b8296);
+}
+
+/* ── Capability rows ─────────────────────────────────────────────────────── */
+
+.vc-cap-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 0.9fr) minmax(0, 2fr) auto;
+  gap: 20px;
+  align-items: baseline;
+  padding: 15px 0;
+  border-top: 1px solid var(--vc-border);
+}
+
+.vc-cap-row:last-child {
+  border-bottom: 1px solid var(--vc-border);
+}
+
+.vc-cap-row__name {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--vc-ink);
+}
+
+.vc-cap-row__meaning {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--vc-text-body, #4a6176);
+}
+
+.vc-cap-row__evidence {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  color: var(--vc-text-body, #4a6176);
+  opacity: 0.75;
+  white-space: nowrap;
+}
+
+/* ── Page scaffold for product pages ─────────────────────────────────────── */
+
+.vc-product-page {
+  --vc-measure: 74ch;
+}
+
+.vc-product-head {
+  padding: 56px 0 34px;
+  border-bottom: 1px solid var(--vc-border);
+}
+
+.vc-product-eyebrow {
+  margin: 0 0 14px;
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--vc-text-body, #4a6176);
+}
+
+.vc-product-h1 {
+  margin: 0 0 16px;
+  font-size: clamp(30px, 3.6vw, 46px);
+  line-height: 1.08;
+  letter-spacing: -0.028em;
+  font-weight: 620;
+  color: var(--vc-ink);
+  max-width: 22ch;
+}
+
+.vc-product-lede {
+  margin: 0;
+  font-size: clamp(15px, 1.35vw, 17.5px);
+  line-height: 1.6;
+  color: var(--vc-text-body, #4a6176);
+  max-width: 62ch;
+}
+
+.vc-product-section {
+  padding: 44px 0;
+  border-bottom: 1px solid var(--vc-border);
+}
+
+.vc-product-section:last-child {
+  border-bottom: 0;
+}
+
+.vc-product-h2 {
+  margin: 0 0 18px;
+  font-size: clamp(19px, 2vw, 25px);
+  line-height: 1.2;
+  letter-spacing: -0.018em;
+  font-weight: 640;
+  color: var(--vc-ink);
+  max-width: 30ch;
+}
+
+.vc-product-body {
+  margin: 0 0 16px;
+  font-size: 14.5px;
+  line-height: 1.68;
+  color: var(--vc-text-body, #4a6176);
+  max-width: var(--vc-measure);
+}
+
+.vc-product-body:last-child {
+  margin-bottom: 0;
+}
+
+.vc-product-body strong {
+  color: var(--vc-ink);
+  font-weight: 620;
+}
+
+.vc-product-figure {
+  margin: 26px 0 0;
+}
+
+/* Two captures side by side on wide screens, stacked below. */
+.vc-product-pair {
+  display: grid;
+  gap: 26px;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  margin-top: 26px;
+}
+
+/* A definition-style list used for signing conditions, key handling and similar factual tables. */
+.vc-facts {
+  margin: 22px 0 0;
+  display: grid;
+  gap: 0;
+}
+
+.vc-fact {
+  display: grid;
+  grid-template-columns: minmax(160px, 0.8fr) minmax(0, 2.4fr);
+  gap: 22px;
+  padding: 13px 0;
+  border-top: 1px solid var(--vc-border);
+}
+
+.vc-fact:last-child {
+  border-bottom: 1px solid var(--vc-border);
+}
+
+.vc-fact__key {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  color: var(--vc-ink);
+}
+
+.vc-fact__value {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--vc-text-body, #4a6176);
+}
+
+.vc-fact__value code {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.92em;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.055);
+}
+
+/* Numbered process steps — the /verify page. */
+.vc-steps {
+  counter-reset: vc-step;
+  margin: 24px 0 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 0;
+}
+
+.vc-step {
+  counter-increment: vc-step;
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  gap: 18px;
+  padding: 18px 0;
+  border-top: 1px solid var(--vc-border);
+}
+
+.vc-step:last-child {
+  border-bottom: 1px solid var(--vc-border);
+}
+
+.vc-step::before {
+  content: counter(vc-step, decimal-leading-zero);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+  color: var(--vc-text-body, #4a6176);
+  padding-top: 2px;
+}
+
+.vc-step__title {
+  margin: 0 0 5px;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--vc-ink);
+}
+
+.vc-step__body {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.62;
+  color: var(--vc-text-body, #4a6176);
+  max-width: 70ch;
+}
+
+.vc-step__body code {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.92em;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.055);
+}
+
+/* ── Responsive ──────────────────────────────────────────────────────────── */
+
+@media (max-width: 900px) {
+  .vc-cap-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+
+  .vc-fact {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 5px;
+  }
+
+  .vc-product-head {
+    padding: 38px 0 26px;
+  }
+
+  .vc-product-section {
+    padding: 34px 0;
+  }
+}
+
+/*
+ * Below 720px a 1440-wide screenshot is unreadable at any reasonable crop, so the hero plate is
+ * shown taller and narrower by shifting the image inside its frame to the segment grid — the part of
+ * the editor that carries the claim — rather than shrinking the whole screen to a grey sliver.
+ */
+@media (max-width: 720px) {
+  /*
+   * A 1440x900 editor shrunk to 390px wide is an unreadable grey strip, so below this width the hero
+   * plate is cropped to the part that carries the claim: the segment grid and the target column. The
+   * image is scaled so the grid stays legible and the frame crops it, rather than showing the whole
+   * screen at 27% scale. `object-fit: cover` with a left-weighted position does this without a
+   * negative-margin hack that breaks when the frame's height changes.
+   */
+  .vc-capture--hero .vc-capture__frame {
+    aspect-ratio: 16 / 13;
+    max-height: 460px;
+    position: relative;
+  }
+
+  /*
+   * `object-fit: cover` cannot help here: the source is 1440x900 and the frame is 390 wide, so
+   * "cover" would shrink it to fit the height and letterbox the sides. The image must be scaled UP
+   * and cropped instead. Scaling to 260% of the frame width puts the segment grid at roughly the
+   * size it appears on a laptop, which is the only scale at which the target column is readable.
+   */
+  .vc-capture--hero .vc-capture__frame img {
+    position: absolute;
+    inset: 0;
+    width: 260%;
+    height: auto;
+    max-width: none;
+    object-fit: none;
+    object-position: top left;
+    transform: translate(-19%, -7%);
+  }
+
+  .vc-capture__head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 9px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vc-capture__frame img,
+  .vc-record__frame video {
+    transition: none;
+  }
+}

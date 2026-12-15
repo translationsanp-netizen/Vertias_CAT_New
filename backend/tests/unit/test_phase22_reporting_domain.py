@@ -236,3 +236,50 @@ def test_the_client_forbidden_field_list_is_not_empty_and_names_real_levers() ->
 def test_json_round_trips_through_the_canonical_form() -> None:
     payload = {"a": [1, 2, 3], "b": {"c": "d"}}
     assert json.loads(canonical_json(payload)) == payload
+
+
+# ---------------------------------------------------------------------------
+# Phase 38.1 — completion can never exceed 100%
+# ---------------------------------------------------------------------------
+#
+# Found by capturing the running application: the executive portfolio report showed
+# "110.4%" for a project of 77 source / 85 target words and "173.0%" for 215 / 372.
+# The per-project row called `_pct(*words[pid])` where `words` stores `(total, done)`
+# but `_pct` takes `(numerator, denominator)`, so it computed total/done. The
+# aggregate above it used the same `_pct` correctly with `(done_words, total_words)`,
+# which is why the headline read 63.9% while the rows around it were impossible.
+
+
+def test_pct_takes_numerator_first_so_completion_is_done_over_total() -> None:
+    from app.services.reporting_service import _pct
+
+    assert _pct(77, 85) == 90.59  # done=77 of total=85
+    assert _pct(85, 77) == 110.39  # the inverted order that produced the defect
+
+
+def test_completion_never_exceeds_one_hundred_percent() -> None:
+    """A translation cannot be more than fully translated.
+
+    ``_pct`` is a bare ratio and will happily return 110.4 for a numerator larger
+    than its denominator, so the guard has to be the caller passing them in the
+    documented order. This pins the contract for the two real seeded projects.
+    """
+    from app.services.reporting_service import _pct
+
+    # (total, done) as stored by the grouped word query. These are the two real seeded
+    # projects: Atteridge 85 total / 77 done, Northbridge 372 total / 215 done.
+    for total, done in ((85, 77), (372, 215), (85, 85), (0, 0)):
+        if total <= 0:
+            assert _pct(done, total) is None  # an empty scope is None, never 0.0
+            continue
+        value = _pct(done, total)
+        assert value is not None
+        assert 0.0 <= value <= 100.0, f"{done}/{total} produced {value}%"
+
+
+def test_pct_returns_none_for_an_empty_denominator() -> None:
+    """'No documents' and 'zero percent done' are different facts."""
+    from app.services.reporting_service import _pct
+
+    assert _pct(0, 0) is None
+    assert _pct(5, 0) is None
