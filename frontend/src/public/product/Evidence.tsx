@@ -169,16 +169,19 @@ export const CaptureBlock: React.FC<CaptureBlockProps> = ({
   note,
   className,
 }) => (
-  <figure className={`vc-capture vc-capture--${size}${className ? ` ${className}` : ""}`}>
+  <figure data-surface="light" className={`vc-capture vc-capture--${size}${className ? ` ${className}` : ""}`}>
     <div className="vc-capture__frame">
-      <img
-        src={capture.src}
-        alt={capture.alt}
-        width={1440}
-        height={900}
-        loading={size === "hero" ? "eager" : "lazy"}
-        decoding="async"
-      />
+      <picture>
+        <source srcSet={capture.src.replace(/\.png$/, ".webp")} type="image/webp" />
+        <img
+          src={capture.src}
+          alt={capture.alt}
+          width={1440}
+          height={900}
+          loading={size === "hero" ? "eager" : "lazy"}
+          decoding="async"
+        />
+      </picture>
     </div>
     <figcaption className="vc-capture__caption">
       <div className="vc-capture__head">

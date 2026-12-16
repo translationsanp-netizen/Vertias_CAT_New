@@ -26,7 +26,8 @@ describe("Phase 39 platform showcase", () => {
     expect(headTagsFor(path).find((tag) => tag.tag === "title")?.content).toBeTruthy();
     unmount();
     const staticHtml = renderToStaticMarkup(<PublicSite pathname={path} />);
-    expect(staticHtml).toMatch(heading);
+    const staticText = staticHtml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+    expect(staticText).toMatch(heading);
     expect(staticHtml).toContain("Screenshot of the running application");
     expect(staticHtml).toContain("fictional demonstration data");
   });
@@ -69,10 +70,10 @@ describe("Phase 39 platform showcase", () => {
   it("exposes capability links in the Product menu and keeps the RTL example accessible", async () => {
     const user = userEvent.setup();
     render(<PublicSite pathname="/" />);
-    const productTrigger = screen.getByTestId("nav-group-product");
+    const productTrigger = screen.getByTestId("nav-group-platform");
     productTrigger.focus();
     await user.keyboard("{Enter}");
-    const menu = document.getElementById("nav-menu-product")!;
+    const menu = document.getElementById("nav-menu-platform")!;
     expect(within(menu).getByText("Terminology").closest("a")?.getAttribute("href")).toBe("/platform/terminology");
     expect(within(menu).getByText("Delivery integrity").closest("a")?.getAttribute("href")).toBe("/platform/delivery");
     const rtl = document.querySelector('.hp2-lang__line--rtl[dir="rtl"][lang="fa-AF"]');

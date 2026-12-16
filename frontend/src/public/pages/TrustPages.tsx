@@ -12,17 +12,19 @@ const PageHead: React.FC<{
   lede: string;
   crumb: string;
   onNavigate: Nav;
-}> = ({ eyebrow, title, lede, crumb, onNavigate }) => (
+  aside?: React.ReactNode;
+}> = ({ eyebrow, title, lede, crumb, onNavigate, aside }) => (
   <div className="vc-page-head">
     <div className="vc-container">
       <Breadcrumbs trail={[{ label: "Home", to: "/" }, { label: crumb }]} onNavigate={onNavigate} />
-      <span className="vc-eyebrow">{eyebrow}</span>
-      <h1 className="vc-heading-lg" style={{ maxWidth: 880 }}>
-        {title}
-      </h1>
-      <p className="vc-lede" style={{ marginTop: 18 }}>
-        {lede}
-      </p>
+      <div className={`p40-page-head__layout${aside ? " p40-page-head__layout--aside" : ""}`}>
+        <div className="p40-page-head__copy">
+          <span className="vc-eyebrow">{eyebrow}</span>
+          <h1 className="vc-heading-lg">{title}</h1>
+          <p className="vc-lede">{lede}</p>
+        </div>
+        {aside ? <div className="p40-page-head__aside">{aside}</div> : null}
+      </div>
     </div>
   </div>
 );
@@ -37,6 +39,17 @@ export const IntegrationsPage: React.FC<{ onNavigate: Nav }> = ({ onNavigate }) 
       lede="VeritasCAT exposes the integration surface it actually implements. Nothing below is a roadmap item or a partner logo — each capability described here is part of the shipped platform."
       crumb="Integrations"
       onNavigate={onNavigate}
+      aside={
+        <div className="p40-assurance-panel">
+          <span className="p40-assurance-panel__label">Integration boundaries</span>
+          <ul>
+            <li><strong>API</strong><span>Scoped bearer credentials, idempotent writes.</span></li>
+            <li><strong>Webhooks</strong><span>Signed, bounded retry, attempt history.</span></li>
+            <li><strong>Identity</strong><span>OIDC and SCIM, configuration-gated.</span></li>
+            <li><strong>Connectors</strong><span>No pre-built third-party connectors claimed.</span></li>
+          </ul>
+        </div>
+      }
     />
 
     <Section>
@@ -179,6 +192,17 @@ export const SecurityPage: React.FC<{ onNavigate: Nav }> = ({ onNavigate }) => (
       lede="Security pages are usually a list of logos and a certification badge. This one describes the controls that exist in the software, and is explicit about the assurance we cannot yet offer."
       crumb="Security"
       onNavigate={onNavigate}
+      aside={
+        <div className="p40-assurance-panel">
+          <span className="p40-assurance-panel__label">Assurance status</span>
+          <ul>
+            <li><strong>Enforced controls</strong><span>The controls listed below are implemented and tested.</span></li>
+            <li><strong>Certification</strong><span>No SOC 2, ISO 27001 or third-party attestation is claimed.</span></li>
+            <li><strong>Availability</strong><span>No uptime commitment is published.</span></li>
+            <li><strong>Absence statement</strong><span>Stated here rather than hidden behind a badge.</span></li>
+          </ul>
+        </div>
+      }
     />
 
     <Section>
@@ -201,36 +225,11 @@ export const SecurityPage: React.FC<{ onNavigate: Nav }> = ({ onNavigate }) => (
         title="Separation that is enforced below the interface"
         lede="Hiding a link is not access control. The boundaries below are enforced in the application and, where it matters, in the database."
       />
-      <div className="vc-grid vc-grid--2">
-        <div className="vc-card">
-          <span className="vc-card__title">Tenant isolation</span>
-          <span className="vc-card__body">
-            Records belong to an organisation, and queries are scoped to the caller's organisation. A request for
-            another tenant's record is refused as not found rather than served and filtered.
-          </span>
-        </div>
-        <div className="vc-card">
-          <span className="vc-card__title">Role-based authorization</span>
-          <span className="vc-card__body">
-            Distinct roles for platform administration, organisation administration, project management, translation,
-            review and client handover. Sensitive administrative surfaces are restricted to organisation
-            administrators.
-          </span>
-        </div>
-        <div className="vc-card">
-          <span className="vc-card__title">Authentication</span>
-          <span className="vc-card__body">
-            Session-based authentication with password policy enforcement and login abuse protection, TOTP
-            multi-factor authentication with recovery codes, and OIDC federation for organisations that require it.
-          </span>
-        </div>
-        <div className="vc-card">
-          <span className="vc-card__title">Secret handling</span>
-          <span className="vc-card__body">
-            API credentials are stored as keyed hashes and shown once at issue time. Webhook signing secrets are
-            encrypted at rest and never returned again after issuance. Neither is written to logs or audit records.
-          </span>
-        </div>
+      <div className="p40-security-ledger">
+        <div><span>01</span><h3>Tenant isolation</h3><p>Records belong to an organisation, and queries are scoped to the caller's organisation. A request for another tenant's record is refused as not found rather than served and filtered.</p></div>
+        <div><span>02</span><h3>Role-based authorization</h3><p>Distinct roles for platform administration, organisation administration, project management, translation, review and client handover. Sensitive administrative surfaces are restricted to organisation administrators.</p></div>
+        <div><span>03</span><h3>Authentication</h3><p>Session-based authentication with password policy enforcement and login abuse protection, TOTP multi-factor authentication with recovery codes, and OIDC federation for organisations that require it.</p></div>
+        <div><span>04</span><h3>Secret handling</h3><p>API credentials are stored as keyed hashes and shown once at issue time. Webhook signing secrets are encrypted at rest and never returned again after issuance. Neither is written to logs or audit records.</p></div>
       </div>
     </Section>
 
@@ -240,28 +239,10 @@ export const SecurityPage: React.FC<{ onNavigate: Nav }> = ({ onNavigate }) => (
         title="Integrity you can check"
         lede="Content integrity and delivery integrity are separate problems, and both are addressed explicitly."
       />
-      <div className="vc-grid vc-grid--3">
-        <div className="vc-card">
-          <span className="vc-card__title">Audit records</span>
-          <span className="vc-card__body">
-            Administrative and security-relevant actions are recorded with the actor and the outcome, so a change can
-            be attributed rather than inferred.
-          </span>
-        </div>
-        <div className="vc-card">
-          <span className="vc-card__title">Delivery evidence</span>
-          <span className="vc-card__body">
-            Delivery packages record their contents, verify the assembled result, and can be signed so a
-            deliverable can be tied to the content it was built from.
-          </span>
-        </div>
-        <div className="vc-card">
-          <span className="vc-card__title">Outbound policy</span>
-          <span className="vc-card__body">
-            Webhook endpoints are restricted to HTTPS on approved ports, and the outbound request is pinned to the
-            address that was validated — so a hostname that resolves privately later cannot be reached.
-          </span>
-        </div>
+      <div className="p40-security-ledger p40-security-ledger--three">
+        <div><span>01</span><h3>Audit records</h3><p>Administrative and security-relevant actions are recorded with the actor and the outcome, so a change can be attributed rather than inferred.</p></div>
+        <div><span>02</span><h3>Delivery evidence</h3><p>Delivery packages record their contents, verify the assembled result, and can be signed so a deliverable can be tied to the content it was built from.</p></div>
+        <div><span>03</span><h3>Outbound policy</h3><p>Webhook endpoints are restricted to HTTPS on approved ports, and the outbound request is pinned to the address that was validated — so a hostname that resolves privately later cannot be reached.</p></div>
       </div>
     </Section>
 
@@ -297,6 +278,16 @@ export const AboutPage: React.FC<{ onNavigate: Nav }> = ({ onNavigate }) => (
       lede="VeritasCAT is a translation management and computer-assisted translation platform built for professional language operations — the kind where a deliverable has to be traceable to the workflow, terminology and quality decisions that produced it."
       crumb="About"
       onNavigate={onNavigate}
+      aside={
+        <div className="p40-assurance-panel">
+          <span className="p40-assurance-panel__label">Institutional chain</span>
+          <ol className="p40-institution-chain">
+            <li><span>01</span><strong>Afghan Notary Public</strong><p>The institutional foundation.</p></li>
+            <li><span>02</span><strong>Translation Management Unit</strong><p>The operating unit for language work and product development.</p></li>
+            <li><span>03</span><strong>VeritasCAT</strong><p>The software developed by TMU and offered to other organisations.</p></li>
+          </ol>
+        </div>
+      }
     />
 
     <Section>
@@ -365,6 +356,17 @@ export const ContactPage: React.FC<{ onNavigate: Nav }> = ({ onNavigate }) => (
       lede="Tell us how your translation operation runs today — the formats, the languages, the roles and the systems around it — and we will tell you honestly whether this platform fits."
       crumb="Contact"
       onNavigate={onNavigate}
+      aside={
+        <div className="p40-assurance-panel">
+          <span className="p40-assurance-panel__label">Before you write</span>
+          <ul>
+            <li><strong>No form</strong><span>There is no connected submission endpoint on this site.</span></li>
+            <li><strong>No sensitive data</strong><span>Do not send confidential source content in a first message.</span></li>
+            <li><strong>Approved channel</strong><span>A public contact mailbox is pending owner approval.</span></li>
+            <li><strong>Platform boundary</strong><span>Sign-in and account access remain in the application.</span></li>
+          </ul>
+        </div>
+      }
     />
 
     <Section>

@@ -35,17 +35,47 @@ const Section: React.FC<{ id: string; title: string; children: React.ReactNode }
 );
 
 export const VerifyPage: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => (
-  <div className="vc-product-page">
-    <div className="vc-container">
-      <div className="vc-product-head">
-        <p className="vc-product-eyebrow">Trust · Delivery verification</p>
-        <h1 className="vc-product-h1">Verify a delivery.</h1>
-        <p className="vc-product-lede">
-          A VeritasCAT delivery can be checked by the organisation receiving it, without asking the
-          organisation that sent it. This page describes exactly what is signed, how a recipient
-          checks it, and what the check does and does not prove.
-        </p>
+  <div className="vc-product-page p40-doc-page">
+    <header className="p40-doc-hero" data-surface="dark">
+      <div className="vc-container">
+        <nav className="p40-crumbs" aria-label="Breadcrumb">
+          <PublicLink to="/" onNavigate={onNavigate}>Home</PublicLink>
+          <span aria-hidden="true">/</span>
+          <PublicLink to="/library" onNavigate={onNavigate}>Resources</PublicLink>
+          <span aria-hidden="true">/</span>
+          <span aria-current="page">Verification</span>
+        </nav>
+        <div className="p40-doc-hero__grid">
+          <div>
+            <p className="p40-eyebrow"><span className="p40-eyebrow__dot" aria-hidden="true" />Trust · Delivery verification</p>
+            <h1 className="p40-doc-title">Verify a delivery.</h1>
+            <p className="p40-doc-lede">
+              A VeritasCAT delivery can be checked by the organisation receiving it, without asking
+              the organisation that sent it. This page describes exactly what is signed, how a
+              recipient checks it, and what the check does and does not prove.
+            </p>
+          </div>
+          <div className="p40-doc-hero__chain" aria-label="Verification sequence">
+            <div><span>01</span><strong>Receive</strong><p>Package and attestation</p></div>
+            <div><span>02</span><strong>Fetch key</strong><p>For the named key id</p></div>
+            <div><span>03</span><strong>Verify</strong><p>Ed25519 over the payload</p></div>
+            <div><span>04</span><strong>Compare</strong><p>Each file&rsquo;s digest</p></div>
+          </div>
+        </div>
       </div>
+    </header>
+
+    <div className="vc-container p40-doc-layout">
+      <aside className="p40-doc-toc" aria-label="On this page">
+        <span>On this page</span>
+        <a href="#verify-what">What a package contains</a>
+        <a href="#verify-steps">How to verify</a>
+        <a href="#verify-signed">What is signed</a>
+        <a href="#verify-conditional">Signing conditions</a>
+        <a href="#verify-immutable">Immutability</a>
+        <a href="#verify-proves">What it proves</a>
+      </aside>
+      <div className="p40-doc-body">
 
       <Section id="verify-what" title="What a delivery package contains">
         <p className="vc-product-body">
@@ -267,6 +297,7 @@ export const VerifyPage: React.FC<{ onNavigate: (to: string) => void }> = ({ onN
           </PublicLink>
         </p>
       </section>
+      </div>
     </div>
   </div>
 );

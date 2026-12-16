@@ -27,7 +27,7 @@ export const SITE_ORIGIN = RAW_SITE_ORIGIN.replace(/\/+$/, "");
  */
 export const INDEXING_ENABLED = RAW_ALLOW_INDEXING === "true" && SITE_ORIGIN.length > 0;
 
-export const OG_IMAGE_PATH = "/og/veritascat-og.png";
+export const OG_IMAGE_PATH = "/og/veritascat-og.jpg";
 
 /**
  * Icons for the public documents.

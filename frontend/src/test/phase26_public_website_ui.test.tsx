@@ -61,7 +61,7 @@ describe("Phase 26 route inventory", () => {
      * writing the same document twice is intentional. The count is asserted so a
      * forgotten addition is still caught.
      */
-    expect(PUBLIC_PATHS.length).toBe(50);
+    expect(PUBLIC_PATHS.length).toBe(52);
     expect(PUBLIC_PATHS).toContain("/home/prototype");
     // Phase 36.5: the homepage is the root, and `/home` remains a working alias.
     expect(PUBLIC_PATHS).toContain("/");
@@ -210,30 +210,22 @@ describe("Phase 26 navigation", () => {
     renderAt("/home");
     // Top-level dropdown triggers are <button> disclosures with no href, so they are filtered out;
     // what this test asserts is that every primary destination is a real link.
-    const hrefs = Array.from(document.querySelectorAll(".vc-nav a")).map((a) =>
+    /*
+     * Phase 40 restores a product-led five-part navigation: Platform, Solutions, Services,
+     * Resources, Company. Pricing remains a direct utility link in the header. A disclosure is a
+     * button, so its children are checked by opening the group below; every direct destination must
+     * still be a real href.
+     */
+    const directHrefs = Array.from(document.querySelectorAll(".vc-header a")).map((a) =>
       a.getAttribute("href"),
     );
-    /*
-     * Phase 39 restructured the top level around what is sold: Product, Who it is for, Managed
-     * services, Security, Verification, Pricing, About. The previous set mixed a product, a business
-     * model, a service and an audience at one level, which is what the restructure fixed. The
-     * assertion still checks that the primary destinations are real hrefs, which is the property
-     * that matters, not the specific list.
-     */
-    for (const expected of ["/security", "/pricing", "/about"]) {
-      expect(hrefs).toContain(expected);
-    }
+    expect(directHrefs).toContain("/pricing");
+    expect(directHrefs).toContain("/contact");
 
-    /*
-     * Product, Who it is for, Managed services and Verification are disclosure buttons rather than
-     * links, so their destinations live inside their menus. Assert the disclosures exist and are
-     * operable, which is what a keyboard user needs, and rely on the dropdown test below for the
-     * link inventory.
-     */
     const triggers = Array.from(document.querySelectorAll(".vc-nav button")).map((b) =>
       b.textContent?.trim(),
     );
-    for (const label of ["Product", "Who it is for", "Managed services", "Verification"]) {
+    for (const label of ["Platform", "Solutions", "Services", "Resources", "Company"]) {
       expect(triggers).toContain(label);
     }
     for (const button of Array.from(document.querySelectorAll(".vc-nav button"))) {
@@ -253,15 +245,15 @@ describe("Phase 26 navigation", () => {
     expect(document.querySelectorAll('meta[name="robots"]').length).toBe(1);
   });
 
-  it("opens the Product disclosure on click, lists real capability routes, and closes on Escape", async () => {
+  it("opens the Platform disclosure on click, lists real capability routes, and closes on Escape", async () => {
     const user = userEvent.setup();
     renderAt("/home");
-    const trigger = screen.getByTestId("nav-group-product");
+    const trigger = screen.getByTestId("nav-group-platform");
     expect(trigger.getAttribute("aria-expanded")).toBe("false");
 
     await user.click(trigger);
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
-    const menu = document.getElementById("nav-menu-product")!;
+    const menu = document.getElementById("nav-menu-platform")!;
     const links = within(menu).getAllByRole("link").map((a) => a.getAttribute("href"));
 
     // Every product capability page is reachable from the disclosure, and every one of them is a
@@ -309,7 +301,7 @@ describe("Phase 26 navigation", () => {
     renderAt("/home");
     await user.click(screen.getByTestId("mobile-menu-toggle"));
     expect(screen.getByTestId("mobile-menu").hidden).toBe(false);
-    await user.click(screen.getByTestId("mobile-nav-about"));
+    await user.click(screen.getByTestId("mobile-nav-company"));
     await waitFor(() => expect(window.location.pathname).toBe("/about"));
     expect(screen.getByTestId("mobile-menu").hidden).toBe(true);
   });

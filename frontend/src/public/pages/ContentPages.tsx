@@ -8,7 +8,8 @@ import {
   type SolutionContent,
 } from "../content";
 import { Breadcrumbs, PublicLink, Section, SectionHead } from "../PublicShell";
-import { CatEditorPreview, IntegrationPreview, QualityPreview, WorkflowPreview } from "../ProductPreview";
+import { IntegrationPreview } from "../ProductPreview";
+import { CAPTURES, CaptureBlock } from "../product/Evidence";
 
 type Nav = (to: string) => void;
 
@@ -242,7 +243,14 @@ export const SolutionPage: React.FC<{ content: SolutionContent; onNavigate: Nav 
             </ul>
           </div>
           <div className="vc-feature-block__media">
-            {isLsp ? <WorkflowPreview /> : <QualityPreview />}
+            <CaptureBlock
+              capture={isLsp ? CAPTURES.C09 : CAPTURES.C12}
+              note={
+                isLsp
+                  ? "A review queue with a recorded, attributed decision; delivery depends on it."
+                  : "Report families computed over a defined period and scope, with metric definitions attached."
+              }
+            />
           </div>
         </div>
       </Section>
@@ -256,13 +264,13 @@ export const SolutionPage: React.FC<{ content: SolutionContent; onNavigate: Nav 
 
 /* ── Feature pages ─────────────────────────────────────────────────────────── */
 
-const FEATURE_VISUALS: Record<string, React.ReactNode> = {
-  "/features/cat-editor": <CatEditorPreview />,
-  "/features/translation-memory": <CatEditorPreview note="Synthetic leverage data for illustration." />,
-  "/features/terminology": <CatEditorPreview note="Illustrative terminology with synthetic data." />,
-  "/features/delivery-reporting": <WorkflowPreview />,
-  "/features/quality": <QualityPreview />,
-  "/features/workflow": <WorkflowPreview />,
+const FEATURE_CAPTURES: Record<string, { id: string; note?: string }> = {
+  "/features/cat-editor": { id: "C05", note: "The editor on the demonstration project, with a context match and review badge." },
+  "/features/translation-memory": { id: "C05", note: "A translation-memory match offered with its score and origin; nothing is applied automatically." },
+  "/features/terminology": { id: "C08", note: "Approved concepts with preferred and admitted terms by language." },
+  "/features/delivery-reporting": { id: "C17", note: "A signed delivery record; signing is conditional on a configured authority." },
+  "/features/quality": { id: "C10", note: "Deterministic findings with rule identifiers and segment locations." },
+  "/features/workflow": { id: "C03", note: "Three documents at three stages of one project, each with its own quality gate." },
 };
 
 export const FeaturePage: React.FC<{ content: FeaturePageContent; onNavigate: Nav }> = ({
@@ -307,7 +315,14 @@ export const FeaturePage: React.FC<{ content: FeaturePageContent; onNavigate: Na
             </React.Fragment>
           ))}
         </div>
-        <div style={{ position: "sticky", top: 98 }}>{FEATURE_VISUALS[content.path]}</div>
+        <div style={{ position: "sticky", top: 108 }}>
+          {FEATURE_CAPTURES[content.path] ? (
+            <CaptureBlock
+              capture={CAPTURES[FEATURE_CAPTURES[content.path].id]}
+              note={FEATURE_CAPTURES[content.path].note}
+            />
+          ) : null}
+        </div>
       </div>
 
       <RelatedLinks items={content.related} onNavigate={onNavigate} />
