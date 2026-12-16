@@ -50,7 +50,7 @@ describe("Phase 39 homepage contract", () => {
     const user = userEvent.setup();
     render(<PublicSite pathname="/" />);
     await user.click(screen.getByTestId("mobile-menu-toggle"));
-    const link = screen.getByTestId("mobile-nav-managed services");
+    const link = screen.getByTestId("mobile-nav-services");
     expect(link.getAttribute("href")).toBe("/services");
   });
 

@@ -3,7 +3,6 @@ import { PublicLink } from "../PublicShell";
 import {
   CAPTURES,
   CaptureBlock,
-  CapabilityRow,
   LimitationBlock,
   type CaptureRecord,
 } from "../product/Evidence";
@@ -595,79 +594,202 @@ export const CapabilityPage: React.FC<{
   onNavigate: (to: string) => void;
 }> = ({ content, onNavigate }) => {
   const resolve = (id: string): CaptureRecord | undefined => CAPTURES[id];
+  const evidence = Array.from(
+    new Set(
+      [
+        ...content.sections.map((section) => section.capture).filter((id): id is string => Boolean(id)),
+        content.secondary?.capture,
+      ].filter((id): id is string => Boolean(id)),
+    ),
+  );
+  const capabilityName = content.eyebrow.split("·").pop()?.trim() ?? content.title;
+  const sectionId = (heading: string, index: number) =>
+    `cap-${index}-${heading.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "").slice(0, 40)}`;
 
   return (
-    <div className="vc-product-page">
-      <div className="vc-container">
-        <div className="vc-product-head">
-          <p className="vc-product-eyebrow">{content.eyebrow}</p>
-          <h1 className="vc-product-h1">{content.title}</h1>
-          <p className="vc-product-lede">{content.lede}</p>
+    <div className="vc-product-page p40-capability">
+      <header className="p40-cap-hero" data-surface="dark">
+        <div className="vc-container">
+          <nav className="p40-crumbs" aria-label="Breadcrumb">
+            <PublicLink to="/" onNavigate={onNavigate}>Home</PublicLink>
+            <span aria-hidden="true">/</span>
+            <PublicLink to="/platform" onNavigate={onNavigate}>Platform</PublicLink>
+            <span aria-hidden="true">/</span>
+            <span aria-current="page">{capabilityName}</span>
+          </nav>
+          <div className="p40-cap-hero__grid">
+            <div>
+              <p className="p40-eyebrow"><span className="p40-eyebrow__dot" aria-hidden="true" />{content.eyebrow}</p>
+              <h1 className="p40-cap-title">{content.title}</h1>
+              <p className="p40-cap-lede">{content.lede}</p>
+              <div className="p40-cap-hero__actions">
+                <a href="#cap-overview" className="vc-btn vc-btn--accent">
+                  Read the evidence <span aria-hidden="true">↓</span>
+                </a>
+                <PublicLink to="/platform" onNavigate={onNavigate} className="vc-btn vc-btn--ghost-on-dark">
+                  All capabilities
+                </PublicLink>
+              </div>
+            </div>
+            <aside className="p40-cap-meta" aria-label="Page evidence">
+              <div>
+                <span>Page type</span>
+                <strong>Capability record</strong>
+              </div>
+              <div>
+                <span>Captures</span>
+                <strong>{evidence.length > 0 ? evidence.join(" · ") : "No capture"}</strong>
+              </div>
+              <div>
+                <span>Capability rows</span>
+                <strong>{content.rows.length}</strong>
+              </div>
+              <div>
+                <span>Limitations</span>
+                <strong>{content.limitations.length} stated</strong>
+              </div>
+              <p>
+                Every image is the running application on fictional demonstration data. The page
+                states what the capability does not prove as well as what it does.
+              </p>
+            </aside>
+          </div>
         </div>
+      </header>
 
-        {content.sections.map((section, i) => {
-          const capture = section.capture ? resolve(section.capture) : undefined;
-          return (
-            <section className="vc-product-section" key={section.heading} aria-labelledby={`cap-${i}`}>
-              <h2 className="vc-product-h2" id={`cap-${i}`}>
-                {section.heading}
-              </h2>
-              {section.paragraphs.map((p, j) => (
-                <p className="vc-product-body" key={j}>
-                  {p}
-                </p>
-              ))}
-              {capture ? (
-                <div className="vc-product-figure">
-                  <CaptureBlock capture={capture} note={section.note} />
+      <div className="vc-container p40-cap-layout">
+        <aside className="p40-cap-toc" aria-label="On this page">
+          <span className="p40-cap-toc__label">On this page</span>
+          <a href="#cap-overview"><span>01</span>Overview</a>
+          {content.sections.length > 1 ? <a href="#cap-sections"><span>02</span>How it works</a> : null}
+          <a href="#cap-rows"><span>03</span>What it covers</a>
+          <a href="#cap-limits"><span>04</span>What it does not claim</a>
+          <a href="#cap-related"><span>05</span>Related</a>
+          <div className="p40-cap-toc__rule" />
+          <span className="p40-cap-toc__note">Evidence first. The limitation block is part of the record.</span>
+        </aside>
+
+        <div className="p40-cap-main">
+          <section className="p40-cap-section p40-cap-overview" id="cap-overview" aria-labelledby="cap-overview-title">
+            <div className="p40-cap-section__head">
+              <span className="p40-cap-section__num">01</span>
+              <div>
+                <p className="p40-eyebrow">Overview</p>
+                <h2 className="p40-cap-h2" id="cap-overview-title">{content.sections[0]?.heading}</h2>
+              </div>
+            </div>
+            {content.sections[0]?.paragraphs.map((paragraph, index) => (
+              <p className="p40-cap-body" key={index}>{paragraph}</p>
+            ))}
+            {content.sections[0]?.capture ? (
+              <div className="p40-cap-figure">
+                <CaptureBlock
+                  capture={resolve(content.sections[0].capture)!}
+                  note={content.sections[0].note}
+                />
+              </div>
+            ) : null}
+          </section>
+
+          {content.sections.length > 1 ? (
+            <section className="p40-cap-section p40-cap-sections" id="cap-sections" aria-labelledby="cap-sections-title">
+              <div className="p40-cap-section__head">
+                <span className="p40-cap-section__num">02</span>
+                <div>
+                  <p className="p40-eyebrow">How it works</p>
+                  <h2 className="p40-cap-h2" id="cap-sections-title">The detail behind the claim.</h2>
                 </div>
-              ) : null}
+              </div>
+              <div className="p40-cap-chapters">
+                {content.sections.slice(1).map((section, index) => {
+                  const capture = section.capture ? resolve(section.capture) : undefined;
+                  return (
+                    <article className="p40-cap-chapter" key={section.heading} id={sectionId(section.heading, index + 2)}>
+                      <div className="p40-cap-chapter__head">
+                        <span>{String(index + 2).padStart(2, "0")}</span>
+                        <h3>{section.heading}</h3>
+                      </div>
+                      {section.paragraphs.map((paragraph, paragraphIndex) => (
+                        <p className="p40-cap-body" key={paragraphIndex}>{paragraph}</p>
+                      ))}
+                      {capture ? (
+                        <div className="p40-cap-figure p40-cap-figure--secondary">
+                          <CaptureBlock capture={capture} note={section.note} />
+                        </div>
+                      ) : null}
+                    </article>
+                  );
+                })}
+              </div>
             </section>
-          );
-        })}
+          ) : null}
 
-        <section className="vc-product-section" aria-labelledby="cap-rows">
-          <h2 className="vc-product-h2" id="cap-rows">
-            What this capability covers
-          </h2>
-          {content.rows.map((r) => (
-            <CapabilityRow
-              key={r.capability}
-              capability={r.capability}
-              meaning={r.meaning}
-              evidence={r.evidence}
-            />
-          ))}
-        </section>
+          <section className="p40-cap-section p40-cap-rows-section" id="cap-rows" aria-labelledby="cap-rows">
+            <div className="p40-cap-section__head">
+              <span className="p40-cap-section__num">03</span>
+              <div>
+                <p className="p40-eyebrow">Capability record</p>
+                <h2 className="p40-cap-h2" id="cap-rows">What this capability covers.</h2>
+              </div>
+            </div>
+            <div className="p40-cap-rows">
+              {content.rows.map((row, index) => (
+                <div className="p40-cap-row" key={row.capability}>
+                  <span className="p40-cap-row__n">{String(index + 1).padStart(2, "0")}</span>
+                  <strong>{row.capability}</strong>
+                  <p>{row.meaning}</p>
+                  <span className="p40-cap-row__evidence">{row.evidence ?? "—"}</span>
+                </div>
+              ))}
+            </div>
+          </section>
 
-        {content.secondary ? (
-          <section className="vc-product-section">
-            <div className="vc-product-figure" style={{ marginTop: 0 }}>
+          {content.secondary ? (
+            <section className="p40-cap-section p40-cap-secondary" aria-label="Supporting capture">
               <CaptureBlock
                 capture={resolve(content.secondary.capture)!}
                 note={content.secondary.note}
               />
+            </section>
+          ) : null}
+
+          <section className="p40-cap-section p40-cap-limits" id="cap-limits" aria-labelledby="cap-limits-title">
+            <div className="p40-cap-section__head">
+              <span className="p40-cap-section__num p40-cap-section__num--muted">04</span>
+              <div>
+                <p className="p40-eyebrow">The boundary</p>
+                <h2 className="p40-cap-h2" id="cap-limits-title">What this page does not claim.</h2>
+              </div>
+            </div>
+            <LimitationBlock title="Specific limits" items={content.limitations} />
+          </section>
+
+          <section className="p40-cap-section p40-cap-related" id="cap-related" aria-labelledby="cap-related-title">
+            <div className="p40-cap-section__head">
+              <span className="p40-cap-section__num">05</span>
+              <div>
+                <p className="p40-eyebrow">Next</p>
+                <h2 className="p40-cap-h2" id="cap-related-title">Related capabilities.</h2>
+              </div>
+            </div>
+            <div className="p40-cap-related__grid">
+              {content.related.map((related) => (
+                <PublicLink key={related.to} to={related.to} onNavigate={onNavigate} className="p40-cap-related__link">
+                  <span>{related.label}</span>
+                  <Arrow />
+                </PublicLink>
+              ))}
+            </div>
+            <div className="p40-cap-related__actions">
+              <PublicLink to="/platform" onNavigate={onNavigate} className="vc-btn vc-btn--primary">
+                All platform capabilities
+              </PublicLink>
+              <PublicLink to="/contact" onNavigate={onNavigate} className="vc-btn vc-btn--secondary">
+                Talk to TMU
+              </PublicLink>
             </div>
           </section>
-        ) : null}
-
-        <LimitationBlock items={content.limitations} />
-
-        <section className="vc-product-section">
-          <h2 className="vc-product-h2">Related</h2>
-          <div className="vc-related">
-            {content.related.map((r) => (
-              <PublicLink key={r.to} to={r.to} onNavigate={onNavigate} className="vc-related__link">
-                {r.label} <Arrow />
-              </PublicLink>
-            ))}
-          </div>
-          <p style={{ marginTop: 26 }}>
-            <PublicLink to="/platform" onNavigate={onNavigate} className="vc-btn vc-btn--secondary">
-              All platform capabilities
-            </PublicLink>
-          </p>
-        </section>
+        </div>
       </div>
     </div>
   );

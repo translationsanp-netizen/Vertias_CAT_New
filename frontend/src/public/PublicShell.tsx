@@ -164,7 +164,7 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
             return (
               <div
                 key={item.label}
-                className={`vc-nav__item${open ? " vc-nav__item--open" : ""}`}
+                className={`vc-nav__item${open ? " vc-nav__item--open" : ""}${(item.children?.length ?? 0) > 5 ? " vc-nav__item--wide" : ""}`}
                 ref={(el) => {
                   groupRefs.current[item.label] = el;
                 }}
@@ -185,20 +185,35 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
                   <ChevronDown size={14} aria-hidden="true" />
                 </button>
                 {open && (
-                  <div className="vc-nav__menu" id={menuId}>
-                    {item.children.map((child) => (
-                      <PublicLink
-                        key={child.to}
-                        to={child.to}
-                        onNavigate={navigate}
-                        className="vc-nav__menu-item"
-                      >
-                        <span className="vc-nav__menu-label">{child.label}</span>
-                        {child.description && (
-                          <span className="vc-nav__menu-desc">{child.description}</span>
-                        )}
-                      </PublicLink>
-                    ))}
+                  <div className={`vc-nav__menu${item.label === "Platform" ? " vc-nav__menu--product" : ""}`} id={menuId}>
+                    <div className="vc-nav__menu-list">
+                      {item.children.map((child) => (
+                        <PublicLink
+                          key={`${child.label}-${child.to}`}
+                          to={child.to}
+                          onNavigate={navigate}
+                          className="vc-nav__menu-item"
+                        >
+                          <span className="vc-nav__menu-label">{child.label}</span>
+                          {child.description && (
+                            <span className="vc-nav__menu-desc">{child.description}</span>
+                          )}
+                        </PublicLink>
+                      ))}
+                    </div>
+                    {item.label === "Platform" ? (
+                      <div className="vc-nav__feature">
+                        <span className="vc-nav__feature-kicker">Product record</span>
+                        <strong>From source document to signed handover.</strong>
+                        <p>One environment for the work, the decisions and the package the client receives.</p>
+                        <PublicLink to="/" onNavigate={navigate} className="vc-nav__feature-link">
+                          See the product tour <span aria-hidden="true">→</span>
+                        </PublicLink>
+                        <PublicLink to="/verify" onNavigate={navigate} className="vc-nav__feature-link">
+                          How delivery is verified <span aria-hidden="true">→</span>
+                        </PublicLink>
+                      </div>
+                    ) : null}
                   </div>
                 )}
               </div>
@@ -207,6 +222,9 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
         </nav>
 
         <div className="vc-header__actions">
+          <PublicLink to="/pricing" onNavigate={navigate} className="vc-header__utility" testId="nav-pricing">
+            Pricing
+          </PublicLink>
           <PublicLink
             to={SIGN_IN_PATH}
             onNavigate={onNavigate}
@@ -215,13 +233,13 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
           >
             {SIGN_IN_LABEL}
           </PublicLink>
-          <PublicLink to="/platform" onNavigate={navigate} className="vc-btn vc-btn--primary vc-btn--sm vc-btn--mobile-keep">
-            Explore platform
+          <PublicLink to="/contact" onNavigate={navigate} className="vc-btn vc-btn--primary vc-btn--sm vc-btn--mobile-keep">
+            Talk to TMU
           </PublicLink>
           {/* The public site is served in English only. A language menu would be a
               control with nothing behind it, so the header states the fact and
               points to what actually exists: the languages we work in. */}
-          <a href="/home#language" className="vc-header__lang" aria-label="EN — English. See the languages VeritasCAT works in.">
+          <a href="/#language" className="vc-header__lang" aria-label="EN — English. See the languages VeritasCAT works in.">
             <span className="vc-header__lang-globe" aria-hidden="true">◍</span>
             <span className="vc-header__lang-code">EN</span>
           </a>
@@ -264,7 +282,7 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
                 <div className="vc-mobile-nav__sub">
                   {item.children.map((child) => (
                     <PublicLink
-                      key={child.to}
+                      key={`${child.label}-${child.to}`}
                       to={child.to}
                       onNavigate={navigate}
                       className="vc-mobile-nav__sublink"
@@ -277,11 +295,11 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
             </div>
           ))}
           <div className="vc-mobile-nav__actions">
-            <PublicLink to="/commercial" onNavigate={navigate} className="vc-btn vc-btn--secondary">Ways to work</PublicLink>
             <PublicLink to="/platform" onNavigate={navigate} className="vc-btn vc-btn--primary">
               Explore platform
             </PublicLink>
-            <PublicLink to="/services" onNavigate={navigate} className="vc-btn vc-btn--secondary">Explore services</PublicLink>
+            <PublicLink to="/contact" onNavigate={navigate} className="vc-btn vc-btn--secondary">Talk to TMU</PublicLink>
+            <PublicLink to="/pricing" onNavigate={navigate} className="vc-btn vc-btn--secondary">Pricing approach</PublicLink>
             <PublicLink to={SIGN_IN_PATH} onNavigate={onNavigate} className="vc-btn vc-btn--secondary">
               {SIGN_IN_LABEL}
             </PublicLink>
@@ -290,12 +308,12 @@ export const PublicHeader: React.FC<HeaderProps> = ({ pathname, onNavigate }) =>
               navigation breakpoint. Without these two lines the mobile menu would
               be the only primary navigation that cannot reach /pricing at all. */}
           <div className="vc-mobile-nav__meta">
-            <a href="/home#language" aria-label="EN — English. See the languages VeritasCAT works in.">EN · English</a>
+            <a href="/#language" aria-label="EN — English. See the languages VeritasCAT works in.">EN · English</a>
           </div>
         </div>
       </div>
       <noscript><style>{`.vc-public .vc-nav, .vc-public .vc-mobile-toggle { display: none !important; }`}</style><nav className="p31-nojs-nav vc-container" aria-label="Primary navigation without JavaScript">
-        <a href="/platform">Product</a><a href="/solutions/lsp">Who it is for</a><a href="/services">Managed services</a><a href="/security">Security</a><a href="/verify">Verification</a><a href="/pricing">Pricing</a><a href="/about">About</a><a href="/login">Sign in</a>
+        <a href="/platform">Platform</a><a href="/solutions">Solutions</a><a href="/services">Services</a><a href="/library">Resources</a><a href="/about">Company</a><a href="/pricing">Pricing</a><a href="/login">Sign in</a>
       </nav></noscript>
     </header>
   );
@@ -343,7 +361,7 @@ export const PublicFooter: React.FC<{ onNavigate: (to: string) => void }> = ({ o
         <div className="vc-footer__bottom">
           <span>© {year} VeritasCAT. All rights reserved.</span>
           <span className="vc-footer__status" data-testid="footer-pre-launch-status">
-            Pre-launch website · not yet indexed
+            Pre-launch public website
           </span>
         </div>
       </div>

@@ -152,31 +152,31 @@ describe("Phase 34 commercial content", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("exposes Product and Managed services as distinct navigation groups", async () => {
+  it("exposes Platform and Services as distinct navigation groups", async () => {
     const user = userEvent.setup();
     renderAt("/commercial");
-    const product = screen.getByTestId("nav-group-product");
+    const product = screen.getByTestId("nav-group-platform");
     product.focus();
     await user.keyboard("{Enter}");
-    const productMenu = document.getElementById("nav-menu-product")!;
+    const productMenu = document.getElementById("nav-menu-platform")!;
     expect(within(productMenu).getByText("Platform overview").closest("a")?.getAttribute("href")).toBe("/platform");
 
-    const services = screen.getByTestId("nav-group-managed services");
+    const services = screen.getByTestId("nav-group-services");
     services.focus();
     await user.keyboard("{Enter}");
-    const servicesMenu = document.getElementById("nav-menu-managed services")!;
+    const servicesMenu = document.getElementById("nav-menu-services")!;
     expect(within(servicesMenu).getByText("TMU translation services").closest("a")?.getAttribute("href")).toBe("/services");
-    expect(screen.getByTestId("mobile-nav-managed services").getAttribute("href")).toBe("/services");
+    expect(screen.getByTestId("mobile-nav-services").getAttribute("href")).toBe("/services");
   });
 
   it("reaches integrated enterprise solutions from navigation by keyboard", async () => {
     const user = userEvent.setup();
     renderAt("/home");
-    const trigger = screen.getByTestId("nav-group-managed services");
+    const trigger = screen.getByTestId("nav-group-services");
     trigger.focus();
     await user.keyboard("{Enter}");
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
-    const menu = document.getElementById("nav-menu-managed services")!;
+    const menu = document.getElementById("nav-menu-services")!;
     const integrated = within(menu).getByText("Integrated enterprise solutions").closest("a")!;
     expect(integrated.getAttribute("href")).toBe("/enterprise-solutions");
     await user.click(integrated);

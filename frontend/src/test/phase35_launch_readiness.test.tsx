@@ -19,7 +19,7 @@ describe("Phase 35 public inventory integration", () => {
   it("exposes a complete, unique public inventory", () => {
     // Phase 39 adds the product capability, audience and verification routes to the
     // existing public inventory. The route guard separately validates nav coverage.
-    expect(PUBLIC_PATHS.length).toBe(50);
+    expect(PUBLIC_PATHS.length).toBe(52);
     expect(PUBLIC_PATHS).toContain("/home/prototype");
     expect(PUBLIC_PATHS).toContain("/verify");
     expect(PUBLIC_PATHS).toContain("/roles/translators");

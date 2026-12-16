@@ -91,7 +91,7 @@ describe("Phase 33 services and industry routes", () => {
     const user = userEvent.setup(); render(<PublicSite pathname="/home" />);
     const toggle = screen.getByTestId("mobile-menu-toggle"); toggle.focus(); await user.keyboard("{Enter}");
     expect(toggle).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByTestId("mobile-nav-managed services")).toHaveAttribute("href", "/services");
+    expect(screen.getByTestId("mobile-nav-services")).toHaveAttribute("href", "/services");
     await user.keyboard("{Escape}"); expect(toggle).toHaveFocus();
   });
 
