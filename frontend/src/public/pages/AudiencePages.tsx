@@ -1,347 +1,289 @@
 import React from "react";
 import { PublicLink } from "../PublicShell";
 import { CAPTURES, LimitationBlock } from "../product/Evidence";
-import { ProductPlate } from "../product/ProductPlate";
+import { P41Arrow, P41Button, P41Capture, P41CtaBand, P41Eyebrow } from "../phase41/UI";
 
 /**
- * `/roles/translators` and `/solutions/institutions`.
+ * Phase 41 audience pages. One template, four real boundaries.
  *
- * Both are real audiences with different boundaries. The translator page never promises work,
- * payment or self-registration; access is granted by an organisation. The institutional page leads
- * with a package a recipient can verify, and states plainly that signing is conditional.
+ * The LSP page does not repeat Phrase's "we have no services business" claim: TMU does operate
+ * managed services. The boundary is stated explicitly rather than hidden in a footnote.
  */
 
-const Arrow = ({ size = 15 }: { size?: number }) => (
-  <svg width={size} height={size} viewBox="0 0 16 16" aria-hidden="true" className="vc-btn__arrow">
-    <path d="M2.5 8h11M9 3.5 13.5 8 9 12.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-  </svg>
-);
-
-const AccessPanel: React.FC<{ title: string; rows: Array<[string, string]>; note: string }> = ({
-  title,
-  rows,
-  note,
-}) => (
-  <aside className="p40-access-panel" aria-label={title}>
-    <span className="p40-access-panel__label">{title}</span>
-    <div className="p40-access-panel__rows">
-      {rows.map(([key, value]) => (
-        <div key={key}>
-          <span>{key}</span>
-          <strong>{value}</strong>
-        </div>
-      ))}
-    </div>
-    <p>{note}</p>
-  </aside>
-);
-
-const Story: React.FC<{
-  index: string;
+type Audience = {
+  slug: string;
+  field: "production" | "assets" | "control" | "evidence" | "assurance";
   eyebrow: string;
   title: React.ReactNode;
-  children: React.ReactNode;
-  plate: React.ReactNode;
-  reverse?: boolean;
-}> = ({ index, eyebrow, title, children, plate, reverse }) => (
-  <div className={`p40-story${reverse ? " p40-story--reverse" : ""}`}>
-    <div className="p40-story__copy">
-      <p className="p40-eyebrow"><span className="p40-eyebrow__index">{index}</span>{eyebrow}</p>
-      <h2 className="p40-story__title">{title}</h2>
-      {children}
+  lede: string;
+  capture: string;
+  captureNote: string;
+  meta: Array<[string, string]>;
+  problems: Array<{ title: string; body: string }>;
+  outcomes: string[];
+  proofCapture: string;
+  proofNote: string;
+  disclosure?: { title: string; body: string };
+  limitations: string[];
+  related: Array<{ label: string; to: string }>;
+};
+
+const AUDIENCES: Record<string, Audience> = {
+  lsp: {
+    slug: "lsp",
+    field: "control",
+    eyebrow: "Solutions · Language service providers",
+    title: <>Run more projects without adding more coordination.</>,
+    lede:
+      "Language service providers are paid for throughput and judged on consistency. VeritasCAT concentrates assignment, terminology, quality and delivery in the same system that holds the work.",
+    capture: "C01",
+    captureNote:
+      "The operations dashboard is the shared portfolio view. A project manager sees client work, completion and open quality findings; a translator sees assigned documents.",
+    meta: [["Operates", "Its own client work"], ["Access", "Role-scoped"], ["Delivery", "Its own records"]],
+    problems: [
+      { title: "Project state scattered across inboxes", body: "Workflow stages, assignments and transitions are recorded once and read by everyone entitled to see them." },
+      { title: "Terminology drift across a team", body: "Termbase concepts with per-language preferred and admitted terms keep an account consistent across linguists." },
+      { title: "Quality that is hard to evidence", body: "Deterministic findings and recorded reviewer decisions produce a trail that can be shown to a client." },
+      { title: "Delivery disputes after the fact", body: "Hashed packages, an immutable history and conditional attestation make the delivered bytes checkable." },
+    ],
+    outcomes: [
+      "One operational view of projects, stages and owners",
+      "Terminology and memory shared by the delivery team",
+      "Review and quality recorded as evidence",
+      "A handover the client can verify",
+    ],
+    proofCapture: "C09",
+    proofNote: "A review queue with an attributed decision and a written basis. Delivery depends on that record.",
+    disclosure: {
+      title: "TMU also operates managed services.",
+      body:
+        "VeritasCAT is the software. TMU is a managed translation unit and may bid for the same client work an LSP bids for. The software and the service are separate offerings: an LSP operates its own projects, client relationships and delivery record, and does not receive TMU's client data through the platform. This page does not claim that TMU never competes for managed work.",
+    },
+    limitations: [
+      "No promise of platform neutrality in managed bids: TMU may compete for managed work.",
+      "No customer volume, revenue, turnaround or growth statistics are published.",
+      "The screenshots show a fictional demonstration tenant, not an LSP client.",
+      "No pre-built connectors are claimed; the API and webhooks are the integration surface.",
+    ],
+    related: [
+      { label: "Enterprise teams", to: "/solutions/enterprise" },
+      { label: "Review and approval", to: "/platform/review" },
+      { label: "Delivery integrity", to: "/platform/delivery" },
+    ],
+  },
+  enterprise: {
+    slug: "enterprise",
+    field: "assurance",
+    eyebrow: "Solutions · Enterprise translation teams",
+    title: <>Centralized multilingual production with governed access.</>,
+    lede:
+      "Enterprise teams are asked to move faster while explaining exactly who can see what. VeritasCAT treats access, workflow and reporting as one governed system.",
+    capture: "C01",
+    captureNote:
+      "The operational dashboard is scoped by role and organisation. The data is a demonstration tenant, not a client environment.",
+    meta: [["Access", "Role + tenant scoped"], ["Identity", "OIDC and SCIM, config-gated"], ["Reporting", "5 families"]],
+    problems: [
+      { title: "Who can see which content", body: "Access is scoped by organisation and role and enforced in the application and database, not hidden in the interface." },
+      { title: "Identity that already exists", body: "OIDC single sign-on and SCIM provisioning can be configured per organisation; the site does not claim a named IdP works out of the box." },
+      { title: "Reporting that survives a board meeting", body: "Reports resolve a period and scope and attach their metric definitions, rather than recomputing a number on refresh." },
+      { title: "Systems that need to connect", body: "A credential-authenticated API with explicit scopes and signed webhooks is the integration surface." },
+    ],
+    outcomes: [
+      "Role and tenant separation enforced below the interface",
+      "Configuration-gated federated identity",
+      "Reproducible reports with definitions",
+      "Scoped API access and signed event delivery",
+    ],
+    proofCapture: "C12",
+    proofNote: "Five report families computed over a stated period and scope, with their definitions shown beside the figures.",
+    limitations: [
+      "SSO and SCIM require an external identity provider and are configuration-gated.",
+      "No SOC 2, ISO 27001, data-residency guarantee or uptime commitment is claimed.",
+      "No customer logos, named deployments or benchmark figures are published.",
+      "The API is documented as a platform surface; no 200+ integration catalogue is claimed.",
+    ],
+    related: [
+      { label: "Security and access", to: "/security" },
+      { label: "Reporting", to: "/platform/reporting" },
+      { label: "API and developers", to: "/integrations" },
+    ],
+  },
+  institutions: {
+    slug: "institutions",
+    field: "evidence",
+    eyebrow: "Solutions · Institutions and public bodies",
+    title: <>A delivery you can check, not one you have to trust.</>,
+    lede:
+      "An institution that issues, files or relies on translated documents has to establish later what was delivered, who approved it, and whether the copy in front of them is the copy that was signed.",
+    capture: "C17",
+    captureNote:
+      "The attestation names the algorithm, key identifier, schema version and manifest fingerprint. Signing is conditional on configuration.",
+    meta: [["Package", "Per-file SHA-256"], ["Approval", "Named reviewer"], ["Signature", "Conditional"]],
+    problems: [
+      { title: "The question a year later", body: "The package records what it contains, which revision was approved and an immutable history of the handover." },
+      { title: "A signature is not a quality score", body: "Verification proves the bytes and the record. It does not prove that the translation is accurate or legally certified." },
+      { title: "Edits after acknowledgement", body: "An acknowledged document refuses silent edits; reopening needs a written reason, permission and an audit event." },
+      { title: "No account needed to check", body: "A recipient checks the package with the attestation and the public key. The steps are documented publicly." },
+    ],
+    outcomes: [
+      "A package with per-file digests and an archive hash",
+      "Approval recorded against the delivered revision",
+      "Conditional Ed25519 attestation",
+      "A documented verification procedure",
+    ],
+    proofCapture: "C09",
+    proofNote: "The decision row records a named reviewer, the revision and the written basis for the decision.",
+    limitations: [
+      "No certification, accreditation, government approval or audit attestation is claimed.",
+      "Not every delivery is signed. Signing requires a configured authority; otherwise the delivery is unsigned and says so.",
+      "Signing proves integrity and origin of the package, not the accuracy or legal sufficiency of the translation.",
+      "The demonstration signing key is not a production authority.",
+    ],
+    related: [
+      { label: "Delivery verification", to: "/verify" },
+      { label: "Delivery integrity", to: "/platform/delivery" },
+      { label: "Security and access", to: "/security" },
+    ],
+  },
+  translators: {
+    slug: "translators",
+    field: "assets",
+    eyebrow: "Solutions · Individual translators",
+    title: <>A queue of your own, not the organisation’s portfolio.</>,
+    lede:
+      "Individual translators work inside VeritasCAT on access granted by an organisation. There is no public self-service sign-up. What an individual gets is a scoped workspace: assigned documents and nothing else.",
+    capture: "C06",
+    captureNote:
+      "Two documents, both assigned to the signed-in translator. The figures are that translator’s remaining words, not the project’s.",
+    meta: [["Access", "Granted by an organisation"], ["Scope", "Assigned documents"], ["Account", "No public registration"]],
+    problems: [
+      { title: "A queue that is yours", body: "My Work lists the documents assigned to you, with words pending, review state and due date. It does not show the rest of the portfolio." },
+      { title: "A revision for every edit", body: "Every edit creates a new revision; a reviewer’s decision is attached to the revision it was made against." },
+      { title: "Memory you can inspect", body: "Matches show their percentage and source memory. Nothing is applied without the translator choosing to insert it." },
+      { title: "The boundary of the role", body: "Approval, packaging and signing belong to the project and the organisation, not to the individual translator." },
+    ],
+    outcomes: [
+      "Assignment-scoped work queue",
+      "A revision-aware editor",
+      "Explainable memory and terminology",
+      "A clear organisational boundary",
+    ],
+    proofCapture: "C05",
+    proofNote: "Source and target side by side, with a context match from the same document and a review badge on the second revision.",
+    limitations: [
+      "There is no public registration, self-service trial or individual subscription.",
+      "No rates, minimum volumes or guaranteed work volume are stated.",
+      "The demonstration organisation is fictional.",
+      "Mobile applications are not claimed; the workspace is a web application.",
+    ],
+    related: [
+      { label: "Translation production", to: "/platform/translation-production" },
+      { label: "Translation memory", to: "/platform/translation-memory" },
+      { label: "Review and approval", to: "/platform/review" },
+    ],
+  },
+};
+
+const AudiencePage: React.FC<{ audience: Audience; onNavigate: (to: string) => void }> = ({ audience, onNavigate }) => (
+  <div className={`p41-audience-page p41-field--${audience.field}`}>
+    <section className="p41-page-hero p41-audience-hero">
+      <div className="p41-inner">
+        <nav className="p41-crumbs" aria-label="Breadcrumb">
+          <PublicLink to="/" onNavigate={onNavigate}>Home</PublicLink><span aria-hidden="true">/</span>
+          <PublicLink to="/solutions" onNavigate={onNavigate}>Solutions</PublicLink><span aria-hidden="true">/</span>
+          <span aria-current="page">{audience.eyebrow.split("·").pop()?.trim()}</span>
+        </nav>
+        <div className="p41-audience-hero__grid">
+          <div>
+            <P41Eyebrow dark>{audience.eyebrow}</P41Eyebrow>
+            <h1 className="p41-page-hero__title">{audience.title}</h1>
+            <p className="p41-page-hero__lede">{audience.lede}</p>
+            <div className="p41-audience-hero__actions">
+              <P41Button to="/platform" onNavigate={onNavigate} variant="accent">Explore the platform</P41Button>
+              <P41Button to="/contact" onNavigate={onNavigate} variant="ghost">Talk to TMU</P41Button>
+            </div>
+          </div>
+          <div className="p41-audience-hero__stage">
+            <P41Capture capture={CAPTURES[audience.capture]} crop="wide" loading="eager" note={audience.captureNote} darkCaption />
+            <div className="p41-audience-hero__meta">
+              {audience.meta.map(([key, value]) => <div key={key}><span>{key}</span><strong>{value}</strong></div>)}
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section className="p41-section p41-section--white">
+      <div className="p41-inner">
+        <div className="p41-audience-head">
+          <div>
+            <P41Eyebrow index="01">Where the pressure shows up</P41Eyebrow>
+            <h2 className="p41-h2">The problems worth <em>solving first.</em></h2>
+          </div>
+          <p>These are the operational failures that cost a language team time, and the ones the record is designed to remove.</p>
+        </div>
+        <div className="p41-audience-problems">
+          {audience.problems.map((problem, index) => (
+            <div key={problem.title}>
+              <span>0{index + 1}</span>
+              <h3>{problem.title}</h3>
+              <p>{problem.body}</p>
+            </div>
+          ))}
+        </div>
+      </div>
+    </section>
+
+    <section className="p41-section p41-section--paper">
+      <div className="p41-inner p41-audience-proof">
+        <div>
+          <P41Eyebrow index="02">What changes</P41Eyebrow>
+          <h2 className="p41-h2">The outcome, <em>stated plainly.</em></h2>
+          <ul>{audience.outcomes.map((outcome) => <li key={outcome}>{outcome}</li>)}</ul>
+          {audience.disclosure ? (
+            <div className="p41-audience-disclosure">
+              <span>Boundary</span>
+              <strong>{audience.disclosure.title}</strong>
+              <p>{audience.disclosure.body}</p>
+            </div>
+          ) : null}
+        </div>
+        <P41Capture capture={CAPTURES[audience.proofCapture]} note={audience.proofNote} />
+      </div>
+    </section>
+
+    <section className="p41-section p41-section--white">
+      <div className="p41-inner">
+        <LimitationBlock title="What this page does not claim" items={audience.limitations} />
+        <div className="p41-audience-related">
+          {audience.related.map((link) => (
+            <PublicLink key={link.to} to={link.to} onNavigate={onNavigate}>{link.label} <P41Arrow /></PublicLink>
+          ))}
+        </div>
+      </div>
+    </section>
+
+    <div className="p41-page__cta">
+      <P41CtaBand
+        title={<>Start with <em>the record.</em></>}
+        copy="See the platform with the evidence that matters to this team, or have a scoping conversation with TMU."
+        primary={{ label: "Explore the platform", to: "/platform" }}
+        secondary={{ label: "Talk to TMU", to: "/contact" }}
+        onNavigate={onNavigate}
+      />
     </div>
-    <div className="p40-story__figure">{plate}</div>
   </div>
 );
 
-const Cta: React.FC<{
-  to: string;
-  label: string;
-  onNavigate: (to: string) => void;
-  secondary?: boolean;
-  dark?: boolean;
-}> = ({ to, label, onNavigate, secondary, dark }) => (
-  <PublicLink
-    to={to}
-    onNavigate={onNavigate}
-    className={`vc-btn ${
-      dark ? "vc-btn--ghost-on-dark" : secondary ? "vc-btn--secondary" : "vc-btn--accent"
-    }`}
-  >
-    {label} <Arrow />
-  </PublicLink>
+export const LspPage: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => (
+  <AudiencePage audience={AUDIENCES.lsp} onNavigate={onNavigate} />
 );
-
-/* ── Individual translators ─────────────────────────────────────────────── */
-
-export const TranslatorsPage: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => (
-  <div className="p40-page p40-audience-page">
-    <header className="p40-page-hero">
-      <div className="vc-container">
-        <nav className="p40-crumbs" aria-label="Breadcrumb">
-          <PublicLink to="/" onNavigate={onNavigate}>Home</PublicLink>
-          <span aria-hidden="true">/</span>
-          <PublicLink to="/solutions" onNavigate={onNavigate}>Solutions</PublicLink>
-          <span aria-hidden="true">/</span>
-          <span aria-current="page">Individual translators</span>
-        </nav>
-        <div className="p40-page-hero__grid">
-          <div>
-            <p className="p40-eyebrow"><span className="p40-eyebrow__dot" aria-hidden="true" />Solutions · Individual translators</p>
-            <h1 className="p40-page-title">A queue of your own, <em>not the organisation&rsquo;s portfolio.</em></h1>
-            <p className="p40-page-lede">
-              Individual translators work inside VeritasCAT on access granted by an organisation.
-              There is no public self-service sign-up. What an individual gets is a scoped
-              workspace: the documents actually assigned to them, and nothing else.
-            </p>
-            <div className="p40-page-actions">
-              <Cta to="/platform/translation-production" label="Explore the editor" onNavigate={onNavigate} />
-              <Cta to="/platform/review" label="How review works" onNavigate={onNavigate} dark />
-            </div>
-          </div>
-          <AccessPanel
-            title="Access model"
-            rows={[
-              ["Access", "Granted by an organisation"],
-              ["Scope", "Assigned documents only"],
-              ["Account", "No public registration"],
-            ]}
-            note="No work volume, rate, availability or payment is promised by this page. Assignment depends on the organisation's projects."
-          />
-        </div>
-      </div>
-    </header>
-
-    <section className="p40-section">
-      <div className="vc-container">
-        <Story
-          index="01"
-          eyebrow="The queue"
-          title={<>Work is scoped by assignment, <em>not by tenant.</em></>}
-          plate={
-            <ProductPlate
-              capture={CAPTURES.C06}
-              crop="wide"
-              chrome
-              chromeLabel="app.veritascat.com · my work · demonstration workspace"
-              note="Two documents, both assigned to the signed-in translator. The figures are that translator's remaining words, not the project's."
-            />
-          }
-        >
-          <p>
-            My Work is a translator&rsquo;s own queue. It lists the documents assigned to that person,
-            with words pending, review state and due date. It does not show the rest of the project,
-            and it does not show another translator&rsquo;s work.
-          </p>
-          <p>
-            Assignment is enforced in the application, not only reflected in the navigation. A
-            translator cannot write to a document they are not assigned to.
-          </p>
-        </Story>
-      </div>
-    </section>
-
-    <section className="p40-section p40-paper">
-      <div className="vc-container">
-        <Story
-          index="02"
-          eyebrow="The editor"
-          title={<>The source, the target, <em>and the record around them.</em></>}
-          reverse
-          plate={
-            <ProductPlate
-              capture={CAPTURES.C05}
-              crop="wide"
-              chrome
-              chromeLabel="app.veritascat.com · CAT translation editor · demonstration workspace"
-              annotations={[{ label: "101% match", detail: "offered, not applied", place: "tr", tone: "cyan" }]}
-              note="Source and target side by side, with a context match from the same document and a review badge on the second revision."
-            />
-          }
-        >
-          <p>
-            The editor keeps the document structure around the sentence, so translation work is never
-            detached from the heading, table cell or footnote it belongs to. Every edit creates a new
-            revision; a reviewer&rsquo;s decision is attached to the revision it was made against.
-          </p>
-          <p>
-            Translation-memory matches appear with their percentage and source memory. They are
-            offered, not applied: nothing is written into a segment without the translator choosing
-            to insert it. Concordance search finds how a phrase was rendered elsewhere in the
-            project&rsquo;s history.
-          </p>
-        </Story>
-      </div>
-    </section>
-
-    <section className="p40-section">
-      <div className="vc-container">
-        <div className="p40-section-head">
-          <p className="p40-eyebrow"><span className="p40-eyebrow__index">03</span>The boundary</p>
-          <h2 className="p40-section-title">Translation is not <em>the whole of delivery.</em></h2>
-        </div>
-        <div className="p40-boundary">
-          <div><span>01</span><strong>Review belongs to the record</strong><p>A reviewer records the decision against the revision. It is not inferred from a comment.</p></div>
-          <div><span>02</span><strong>Packaging belongs to the project</strong><p>Delivery is assembled and checked by the organisation accountable for the work.</p></div>
-          <div><span>03</span><strong>Signing belongs to the authority</strong><p>A translator cannot sign a delivery. The signature is a statement by the party accepting responsibility.</p></div>
-        </div>
-        <div className="p40-story__actions">
-          <Cta to="/platform/translation-production" label="Translation production" onNavigate={onNavigate} />
-          <Cta to="/platform/translation-memory" label="Translation memory" onNavigate={onNavigate} secondary />
-          <Cta to="/platform/review" label="Review and approval" onNavigate={onNavigate} secondary />
-        </div>
-      </div>
-    </section>
-
-    <section className="p40-section p40-paper">
-      <div className="vc-container">
-        <LimitationBlock
-          title="What this page does not claim"
-          items={[
-            "There is no public registration, no self-service trial and no individual subscription. Individual access is granted by an organisation that uses the platform.",
-            "No rates, minimum volumes or guaranteed work volume are stated. Assignment depends on the organisation's projects.",
-            "The demonstration organisation is fictional. The screenshots show a seeded data set, not a client engagement.",
-            "Mobile applications are not claimed. The workspace is a web application.",
-          ]}
-        />
-      </div>
-    </section>
-  </div>
+export const EnterprisePage: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => (
+  <AudiencePage audience={AUDIENCES.enterprise} onNavigate={onNavigate} />
 );
-
-/* ── Institutions and public bodies ─────────────────────────────────────── */
-
 export const InstitutionsPage: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => (
-  <div className="p40-page p40-audience-page">
-    <header className="p40-page-hero">
-      <div className="vc-container">
-        <nav className="p40-crumbs" aria-label="Breadcrumb">
-          <PublicLink to="/" onNavigate={onNavigate}>Home</PublicLink>
-          <span aria-hidden="true">/</span>
-          <PublicLink to="/solutions" onNavigate={onNavigate}>Solutions</PublicLink>
-          <span aria-hidden="true">/</span>
-          <span aria-current="page">Institutions</span>
-        </nav>
-        <div className="p40-page-hero__grid">
-          <div>
-            <p className="p40-eyebrow"><span className="p40-eyebrow__dot" aria-hidden="true" />Solutions · Institutions and public bodies</p>
-            <h1 className="p40-page-title">A delivery you can check, <em>not one you have to trust.</em></h1>
-            <p className="p40-page-lede">
-              An institution that issues, files or relies on translated documents has a problem that
-              ordinary translation tools do not answer: a year later, someone has to establish what
-              was delivered, who approved it, and whether the copy in front of them is the copy that
-              was signed.
-            </p>
-            <div className="p40-page-actions">
-              <Cta to="/verify" label="Read the verification process" onNavigate={onNavigate} />
-              <Cta to="/platform/delivery" label="Delivery integrity" onNavigate={onNavigate} dark />
-            </div>
-          </div>
-          <AccessPanel
-            title="What can be established"
-            rows={[
-              ["Package", "Per-file SHA-256 and archive hash"],
-              ["Approval", "Named reviewer and revision"],
-              ["Signature", "Conditional on configured authority"],
-            ]}
-            note="Verification proves the bytes and the record. It does not prove that a translation is accurate or legally certified."
-          />
-        </div>
-      </div>
-    </header>
-
-    <section className="p40-section">
-      <div className="vc-container">
-        <Story
-          index="01"
-          eyebrow="Delivery evidence"
-          title={<>The question is not whether it was sent. <em>It is what arrived.</em></>}
-          plate={
-            <ProductPlate
-              capture={CAPTURES.C17}
-              crop="wide"
-              chrome
-              chromeLabel="app.veritascat.com · client handover · delivery attestation"
-              annotations={[{ label: "Signed & verified", detail: "Ed25519 · demo-key-1", place: "tr", tone: "green" }]}
-              note="The delivery attestation names the algorithm, key identifier, schema version and manifest fingerprint. Signing is conditional."
-            />
-          }
-        >
-          <p>
-            A signature is not a language-quality assessment; that judgement belongs to review and
-            remains distinct. The integrity question is whether the files match the delivery record.
-            Every package records per-file digests and an archive hash.
-          </p>
-          <p>
-            Where a signing authority is configured, an attestation binds that information to an
-            identified key; otherwise the delivery is explicitly unsigned and says so.
-          </p>
-        </Story>
-      </div>
-    </section>
-
-    <section className="p40-section p40-paper">
-      <div className="vc-container">
-        <Story
-          index="02"
-          eyebrow="Approval"
-          title={<>Approval is a record, <em>not a conversation.</em></>}
-          reverse
-          plate={
-            <ProductPlate
-              capture={CAPTURES.C09}
-              crop="wide"
-              chrome
-              chromeLabel="app.veritascat.com · review queue · demonstration workspace"
-              note="The decision row records a named reviewer, a revision and a written basis."
-            />
-          }
-        >
-          <p>
-            Delivery cannot proceed on a document that has not been approved. The approval carries
-            the reviewer&rsquo;s name, the time and their written basis, attached to the revision
-            they actually read. A document edited after approval is not the document that was
-            approved, and the lifecycle distinguishes the two states.
-          </p>
-          <p>
-            That distinction matters to an institution because it turns &ldquo;we reviewed it&rdquo;
-            into a record that can be produced later.
-          </p>
-        </Story>
-      </div>
-    </section>
-
-    <section className="p40-section">
-      <div className="vc-container">
-        <div className="p40-section-head">
-          <p className="p40-eyebrow"><span className="p40-eyebrow__index">03</span>Verification</p>
-          <h2 className="p40-section-title">No account is needed <em>to check a package.</em></h2>
-        </div>
-        <div className="p40-verify-steps">
-          <div><span>01</span><strong>Receive</strong><p>Package, manifest and attestation.</p></div>
-          <div><span>02</span><strong>Fetch the key</strong><p>Public key for the named key identifier.</p></div>
-          <div><span>03</span><strong>Verify</strong><p>Ed25519 signature over the canonical payload.</p></div>
-          <div><span>04</span><strong>Compare</strong><p>Every listed file against its digest.</p></div>
-        </div>
-        <div className="p40-story__actions">
-          <Cta to="/verify" label="How verification works" onNavigate={onNavigate} />
-          <Cta to="/security" label="Security and boundaries" onNavigate={onNavigate} secondary />
-        </div>
-      </div>
-    </section>
-
-    <section className="p40-section p40-paper">
-      <div className="vc-container">
-        <LimitationBlock
-          title="What this page does not claim"
-          items={[
-            "No certification, accreditation, government approval or audit attestation is claimed. The platform produces its own delivery attestation; it is not a third-party certification.",
-            "Not every delivery is signed. A package is signed when the deployment has a signing key configured; otherwise it is delivered unsigned, and the interface says so.",
-            "Signing proves integrity and origin of the package. It does not prove that the translation is correct, nor that the recipient is legally entitled to rely on it.",
-            "Signature status, key identification and failure behaviour are documented on the verification page. Read that page before relying on a delivery for an accountable process.",
-          ]}
-        />
-      </div>
-    </section>
-  </div>
+  <AudiencePage audience={AUDIENCES.institutions} onNavigate={onNavigate} />
+);
+export const TranslatorsPage: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => (
+  <AudiencePage audience={AUDIENCES.translators} onNavigate={onNavigate} />
 );

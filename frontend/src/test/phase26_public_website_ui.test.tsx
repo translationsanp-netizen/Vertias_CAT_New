@@ -61,7 +61,7 @@ describe("Phase 26 route inventory", () => {
      * writing the same document twice is intentional. The count is asserted so a
      * forgotten addition is still caught.
      */
-    expect(PUBLIC_PATHS.length).toBe(52);
+    expect(PUBLIC_PATHS.length).toBe(60);
     expect(PUBLIC_PATHS).toContain("/home/prototype");
     // Phase 36.5: the homepage is the root, and `/home` remains a working alias.
     expect(PUBLIC_PATHS).toContain("/");
@@ -216,19 +216,19 @@ describe("Phase 26 navigation", () => {
      * button, so its children are checked by opening the group below; every direct destination must
      * still be a real href.
      */
-    const directHrefs = Array.from(document.querySelectorAll(".vc-header a")).map((a) =>
+    const directHrefs = Array.from(document.querySelectorAll(".p41-header a")).map((a) =>
       a.getAttribute("href"),
     );
     expect(directHrefs).toContain("/pricing");
     expect(directHrefs).toContain("/contact");
 
-    const triggers = Array.from(document.querySelectorAll(".vc-nav button")).map((b) =>
+    const triggers = Array.from(document.querySelectorAll(".p41-nav button")).map((b) =>
       b.textContent?.trim(),
     );
-    for (const label of ["Platform", "Solutions", "Services", "Resources", "Company"]) {
+    for (const label of ["Platform", "Solutions", "Services", "Trust", "Resources", "Company"]) {
       expect(triggers).toContain(label);
     }
-    for (const button of Array.from(document.querySelectorAll(".vc-nav button"))) {
+    for (const button of Array.from(document.querySelectorAll(".p41-nav button"))) {
       expect(button.getAttribute("aria-expanded")).toBeTruthy();
       expect(button.getAttribute("aria-controls")).toBeTruthy();
     }
@@ -270,7 +270,7 @@ describe("Phase 26 navigation", () => {
       expect(links).toContain(expected);
     }
     for (const href of links) {
-      expect(PUBLIC_PATHS).toContain(href);
+      expect(PUBLIC_PATHS).toContain(href!.split("#")[0]);
     }
 
     await user.keyboard("{Escape}");

@@ -3,6 +3,7 @@ import { AlertTriangle, ArrowRight, CheckCircle2, Mail, ShieldCheck } from "luci
 import { SIGN_IN_LABEL, SIGN_IN_PATH } from "../content";
 import { Breadcrumbs, PublicLink, Section, SectionHead } from "../PublicShell";
 import { IntegrationPreview } from "../ProductPreview";
+import { P41Eyebrow } from "../phase41/UI";
 
 type Nav = (to: string) => void;
 
@@ -14,14 +15,14 @@ const PageHead: React.FC<{
   onNavigate: Nav;
   aside?: React.ReactNode;
 }> = ({ eyebrow, title, lede, crumb, onNavigate, aside }) => (
-  <div className="vc-page-head">
-    <div className="vc-container">
+  <div className="p41-page-hero vc-page-head">
+    <div className="vc-container p41-inner">
       <Breadcrumbs trail={[{ label: "Home", to: "/" }, { label: crumb }]} onNavigate={onNavigate} />
       <div className={`p40-page-head__layout${aside ? " p40-page-head__layout--aside" : ""}`}>
         <div className="p40-page-head__copy">
-          <span className="vc-eyebrow">{eyebrow}</span>
-          <h1 className="vc-heading-lg">{title}</h1>
-          <p className="vc-lede">{lede}</p>
+          <P41Eyebrow dark>{eyebrow}</P41Eyebrow>
+          <h1 className="p41-page-hero__title">{title}</h1>
+          <p className="p41-page-hero__lede">{lede}</p>
         </div>
         {aside ? <div className="p40-page-head__aside">{aside}</div> : null}
       </div>
@@ -321,7 +322,7 @@ export const AboutPage: React.FC<{ onNavigate: Nav }> = ({ onNavigate }) => (
             <span className="vc-card__title">At a glance</span>
             <ul className="vc-card__list">
               <li>Translation management and CAT in one application</li>
-              <li>Twenty-plus document and interchange formats</li>
+              <li>24 document and resource formats</li>
               <li>MQM-style linguistic quality with adjudication</li>
               <li>Workflow, delivery governance and signed evidence</li>
               <li>Federated identity, scoped API and signed webhooks</li>

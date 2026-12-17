@@ -80,7 +80,10 @@ async function open(context) {
 }
 
 async function signIn(page, spec) {
-  await page.goto(spec.frontend + '/', { waitUntil: 'domcontentloaded' });
+  // Phase 36.5 made `/` the public marketing homepage. The SSO workspace field
+  // exists only in the authenticated application's sign-in page, so the real
+  // product journey starts at `/login`; the public root is deliberately not used.
+  await page.goto(spec.frontend + '/login', { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('[data-testid=sso-organisation-input]', { timeout: spec.timeout });
   await page.fill('[data-testid=sso-organisation-input]', spec.slug);
   await page.click('[data-testid=sso-submit-btn]');
@@ -121,7 +124,7 @@ async function signIn(page, spec) {
     // A second browser: fresh context, no shared cookies, no handoff to spend.
     const second = await browser.newContext({ ignoreHTTPSErrors: true });
     const other = await open(second);
-    await other.page.goto(spec.frontend + '/', { waitUntil: 'domcontentloaded' });
+    await other.page.goto(spec.frontend + '/login', { waitUntil: 'domcontentloaded' });
     out.secondBrowserStatus = await other.page.evaluate(async (api) => {
       const r = await fetch(api + '/api/v1/auth/sso/handoff',
         { method: 'POST', credentials: 'include' });

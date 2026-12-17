@@ -1,11 +1,7 @@
 import React from "react";
 import { PublicLink } from "../PublicShell";
-import {
-  CAPTURES,
-  CaptureBlock,
-  LimitationBlock,
-  type CaptureRecord,
-} from "../product/Evidence";
+import { CAPTURES, LimitationBlock, type CaptureRecord } from "../product/Evidence";
+import { P41Arrow, P41Button, P41Capture, P41CtaBand, P41Eyebrow, P41Faq } from "../phase41/UI";
 
 /**
  * Phase 39 — the capability pages under `/platform`.
@@ -578,143 +574,198 @@ export const CAPABILITY_PAGES: CapabilityPageContent[] = [
       { label: "Translation production", to: "/platform/translation-production" },
     ],
   },
+  {
+    slug: "file-formats",
+    eyebrow: "Platform · File formats",
+    title: "The formats a language operation actually receives.",
+    lede:
+      "Documents and software resources enter the platform as files, not as an internal approximation. Structure, inline markup and package relationships are part of what is translated.",
+    sections: [
+      {
+        heading: "A format is a contract, not a file extension",
+        paragraphs: [
+          "A DOCX is an OPC package of XML parts. An XLIFF is a bilingual interchange document. An Android resource file is a keyed string table with formatting rules. Treating all three as 'text' loses the structure that makes the translated file usable.",
+          "The platform reports 24 document and resource formats. Some are round-trip workflows; some are interchange formats; some are extraction inputs. The page states the difference rather than implying every format has identical fidelity.",
+        ],
+        capture: "C03",
+        note:
+          "The project workspace records the source digest and workflow state for each ingested document. It does not, by itself, prove round-trip fidelity for every format.",
+      },
+      {
+        heading: "Structure is preserved where it is supported",
+        paragraphs: [
+          "The DOCX pipeline is a lossless Tier-A round-trip implementation: body paragraphs, tables, lists, hyperlinks, headers and footers, footnotes, comments and inline formatting are represented in the segment model and reconstructed on export. Untouched package entries are copied byte-for-byte.",
+          "The other formats have different boundaries. XLIFF variants are interchange; Android, Apple, PO, RESX, JSON, YAML, Markdown and HTML resource workflows have their own protection rules. The page lists the set; it does not claim feature parity across it.",
+        ],
+        capture: "C01",
+        note:
+          "The operations dashboard is the shared project record around ingestion, not a format-specific editor capture.",
+      },
+      {
+        heading: "Rejected, never silently converted",
+        paragraphs: [
+          "Legacy binary .doc, macro-enabled .docm, and formats outside the supported set are rejected with explicit diagnostics rather than silently converted. PDF processing and visual rendering depend on optional sidecars and are not claimed as part of the base format workflow.",
+        ],
+      },
+    ],
+    rows: [
+      { capability: "DOCX (OOXML) round-trip", meaning: "Document structure, inline formatting and untouched package parts are preserved on export.", evidence: "format register" },
+      { capability: "XLIFF 1.2, 2.0, 2.1 and 2.2", meaning: "Bilingual interchange with inline tags and segment context.", evidence: "24-format register" },
+      { capability: "Android and Apple resources", meaning: "Keyed string resources with plural, formatting and placeholder protection.", evidence: "24-format register" },
+      { capability: "PO/POT, RESX, JSON, YAML, Markdown and HTML", meaning: "Software and content resource workflows with structure-aware extraction.", evidence: "24-format register" },
+      { capability: "Office and design interchange", meaning: "XLSX, PPTX, IDML and related formats according to their documented boundaries.", evidence: "capability register" },
+      { capability: "Explicit rejection", meaning: "Unsupported, macro-enabled or insecure inputs fail with a diagnostic rather than a lossy conversion.", evidence: "capability register" },
+    ],
+    limitations: [
+      "Twenty-four formats is the count reported by the running system. It is not a claim that every format supports the same round-trip fidelity.",
+      "PDF/OCR and visual rendering are configuration-dependent sidecars and are not claimed here.",
+      "The page does not publish a capture of the ingestion form because the demonstration capture set contains no populated ingestion surface; the project and workflow evidence is shown instead.",
+      "Legacy binary .doc, macro-enabled .docm and formats outside the supported set are rejected.",
+    ],
+    related: [
+      { label: "Translation production", to: "/platform/translation-production" },
+      { label: "Workflow and lifecycle", to: "/platform/workflow" },
+      { label: "Platform overview", to: "/platform" },
+    ],
+  },
 ];
 
 export const capabilityPageFor = (pathname: string): CapabilityPageContent | undefined =>
   CAPABILITY_PAGES.find((p) => pathname === `/platform/${p.slug}`);
 
-const Arrow = () => (
-  <svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true" className="vc-btn__arrow">
-    <path d="M2.5 8h11M9 3.5 13.5 8 9 12.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-  </svg>
-);
+
+
+const FIELD_BY_SLUG: Record<string, string> = {
+  "translation-production": "production",
+  "translation-memory": "assets",
+  terminology: "assets",
+  quality: "control",
+  review: "control",
+  workflow: "control",
+  reporting: "evidence",
+  delivery: "evidence",
+  "file-formats": "production",
+};
 
 export const CapabilityPage: React.FC<{
   content: CapabilityPageContent;
   onNavigate: (to: string) => void;
 }> = ({ content, onNavigate }) => {
   const resolve = (id: string): CaptureRecord | undefined => CAPTURES[id];
-  const evidence = Array.from(
-    new Set(
-      [
-        ...content.sections.map((section) => section.capture).filter((id): id is string => Boolean(id)),
-        content.secondary?.capture,
-      ].filter((id): id is string => Boolean(id)),
-    ),
-  );
+  const field = FIELD_BY_SLUG[content.slug] ?? "production";
   const capabilityName = content.eyebrow.split("·").pop()?.trim() ?? content.title;
-  const sectionId = (heading: string, index: number) =>
-    `cap-${index}-${heading.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "").slice(0, 40)}`;
+  const heroCapture = content.sections[0]?.capture ? resolve(content.sections[0].capture) : undefined;
+  const evidence = Array.from(new Set([
+    ...content.sections.map((section) => section.capture).filter((id): id is string => Boolean(id)),
+    content.secondary?.capture,
+  ].filter((id): id is string => Boolean(id))));
+  const faq = [
+    {
+      question: `What does ${capabilityName.toLowerCase()} not claim?`,
+      answer: <p>{content.limitations[0]} The full boundary is stated below and in the <a href="/library">capability register</a>.</p>,
+    },
+    {
+      question: "Where does this sit in the project record?",
+      answer: <p>It works on the same document record as translation, review, quality and delivery. The <a href="/platform">platform overview</a> shows the four layers and how the record moves between them.</p>,
+    },
+    {
+      question: "Can I see the running product?",
+      answer: <p>The <a href="/#product-tour">product tour</a> shows five chapters from the seeded demonstration tenant, with the route, role and what each screen does not prove.</p>,
+    },
+  ];
 
   return (
-    <div className="vc-product-page p40-capability">
-      <header className="p40-cap-hero" data-surface="dark">
-        <div className="vc-container">
-          <nav className="p40-crumbs" aria-label="Breadcrumb">
+    <div className={`p41-capability p41-field--${field}`}>
+      <header className="p41-cap-hero">
+        <span className="p41-hero__glow" aria-hidden="true" />
+        <div className="p41-inner">
+          <nav className="p41-crumbs" aria-label="Breadcrumb">
             <PublicLink to="/" onNavigate={onNavigate}>Home</PublicLink>
             <span aria-hidden="true">/</span>
             <PublicLink to="/platform" onNavigate={onNavigate}>Platform</PublicLink>
             <span aria-hidden="true">/</span>
             <span aria-current="page">{capabilityName}</span>
           </nav>
-          <div className="p40-cap-hero__grid">
+          <div className="p41-cap-hero__grid">
             <div>
-              <p className="p40-eyebrow"><span className="p40-eyebrow__dot" aria-hidden="true" />{content.eyebrow}</p>
-              <h1 className="p40-cap-title">{content.title}</h1>
-              <p className="p40-cap-lede">{content.lede}</p>
-              <div className="p40-cap-hero__actions">
-                <a href="#cap-overview" className="vc-btn vc-btn--accent">
-                  Read the evidence <span aria-hidden="true">↓</span>
-                </a>
-                <PublicLink to="/platform" onNavigate={onNavigate} className="vc-btn vc-btn--ghost-on-dark">
-                  All capabilities
-                </PublicLink>
+              <P41Eyebrow dark>{content.eyebrow}</P41Eyebrow>
+              <h1 className="p41-cap-hero__title">{content.title}</h1>
+              <p className="p41-cap-hero__lede">{content.lede}</p>
+              <div className="p41-cap-hero__actions">
+                <P41Button to={`#cap-overview`} onNavigate={onNavigate} arrow={false}>Read the evidence <span aria-hidden="true">↓</span></P41Button>
+                <P41Button to="/platform" onNavigate={onNavigate} variant="ghost">All capabilities</P41Button>
+              </div>
+              <div className="p41-cap-hero__meta">
+                <span><b>{evidence.join(" · ") || "—"}</b> captures</span>
+                <span><b>{content.rows.length}</b> capability rows</span>
+                <span><b>{content.limitations.length}</b> stated limits</span>
               </div>
             </div>
-            <aside className="p40-cap-meta" aria-label="Page evidence">
-              <div>
-                <span>Page type</span>
-                <strong>Capability record</strong>
-              </div>
-              <div>
-                <span>Captures</span>
-                <strong>{evidence.length > 0 ? evidence.join(" · ") : "No capture"}</strong>
-              </div>
-              <div>
-                <span>Capability rows</span>
-                <strong>{content.rows.length}</strong>
-              </div>
-              <div>
-                <span>Limitations</span>
-                <strong>{content.limitations.length} stated</strong>
-              </div>
-              <p>
-                Every image is the running application on fictional demonstration data. The page
-                states what the capability does not prove as well as what it does.
-              </p>
-            </aside>
+            <div className="p41-cap-hero__stage">
+              {heroCapture ? (
+                <P41Capture
+                  capture={heroCapture}
+                  note={content.sections[0]?.note}
+                  darkCaption
+                  loading="eager"
+                  crop="wide"
+                />
+              ) : (
+                <div className="p41-cap-hero__empty">No capture is published for this page.</div>
+              )}
+            </div>
           </div>
         </div>
       </header>
 
-      <div className="vc-container p40-cap-layout">
-        <aside className="p40-cap-toc" aria-label="On this page">
-          <span className="p40-cap-toc__label">On this page</span>
-          <a href="#cap-overview"><span>01</span>Overview</a>
-          {content.sections.length > 1 ? <a href="#cap-sections"><span>02</span>How it works</a> : null}
-          <a href="#cap-rows"><span>03</span>What it covers</a>
-          <a href="#cap-limits"><span>04</span>What it does not claim</a>
-          <a href="#cap-related"><span>05</span>Related</a>
-          <div className="p40-cap-toc__rule" />
-          <span className="p40-cap-toc__note">Evidence first. The limitation block is part of the record.</span>
+      <div className="p41-inner p41-cap-layout">
+        <aside className="p41-cap-toc" aria-label="On this page">
+          <span>On this page</span>
+          <a href="#cap-overview"><b>01</b>Overview</a>
+          <a href="#cap-how"><b>02</b>How it works</a>
+          <a href="#cap-covers"><b>03</b>What it covers</a>
+          <a href="#cap-limits"><b>04</b>What it does not claim</a>
+          <a href="#cap-related"><b>05</b>Related</a>
+          <p>Every image is the running application on fictional demonstration data.</p>
         </aside>
 
-        <div className="p40-cap-main">
-          <section className="p40-cap-section p40-cap-overview" id="cap-overview" aria-labelledby="cap-overview-title">
-            <div className="p40-cap-section__head">
-              <span className="p40-cap-section__num">01</span>
-              <div>
-                <p className="p40-eyebrow">Overview</p>
-                <h2 className="p40-cap-h2" id="cap-overview-title">{content.sections[0]?.heading}</h2>
-              </div>
-            </div>
+        <div className="p41-cap-main">
+          <section className="p41-cap-section" id="cap-overview" aria-labelledby="cap-overview-title">
+            <P41Eyebrow index="01">Overview</P41Eyebrow>
+            <h2 className="p41-cap-h2" id="cap-overview-title">{content.sections[0]?.heading}</h2>
             {content.sections[0]?.paragraphs.map((paragraph, index) => (
-              <p className="p40-cap-body" key={index}>{paragraph}</p>
+              <p className="p41-cap-body" key={index}>{paragraph}</p>
             ))}
-            {content.sections[0]?.capture ? (
-              <div className="p40-cap-figure">
-                <CaptureBlock
-                  capture={resolve(content.sections[0].capture)!}
-                  note={content.sections[0].note}
-                />
-              </div>
-            ) : null}
+            <div className="p41-cap-proof">
+              {content.rows.slice(0, 3).map((row) => (
+                <div key={row.capability}>
+                  <span>{row.evidence ?? "record"}</span>
+                  <strong>{row.capability}</strong>
+                  <p>{row.meaning}</p>
+                </div>
+              ))}
+            </div>
           </section>
 
           {content.sections.length > 1 ? (
-            <section className="p40-cap-section p40-cap-sections" id="cap-sections" aria-labelledby="cap-sections-title">
-              <div className="p40-cap-section__head">
-                <span className="p40-cap-section__num">02</span>
-                <div>
-                  <p className="p40-eyebrow">How it works</p>
-                  <h2 className="p40-cap-h2" id="cap-sections-title">The detail behind the claim.</h2>
-                </div>
-              </div>
-              <div className="p40-cap-chapters">
+            <section className="p41-cap-section" id="cap-how" aria-labelledby="cap-how-title">
+              <P41Eyebrow index="02">How it works</P41Eyebrow>
+              <h2 className="p41-cap-h2" id="cap-how-title">The detail behind the claim.</h2>
+              <div className="p41-cap-chapters">
                 {content.sections.slice(1).map((section, index) => {
                   const capture = section.capture ? resolve(section.capture) : undefined;
                   return (
-                    <article className="p40-cap-chapter" key={section.heading} id={sectionId(section.heading, index + 2)}>
-                      <div className="p40-cap-chapter__head">
+                    <article className="p41-cap-chapter" key={section.heading}>
+                      <div className="p41-cap-chapter__head">
                         <span>{String(index + 2).padStart(2, "0")}</span>
                         <h3>{section.heading}</h3>
                       </div>
                       {section.paragraphs.map((paragraph, paragraphIndex) => (
-                        <p className="p40-cap-body" key={paragraphIndex}>{paragraph}</p>
+                        <p className="p41-cap-body" key={paragraphIndex}>{paragraph}</p>
                       ))}
                       {capture ? (
-                        <div className="p40-cap-figure p40-cap-figure--secondary">
-                          <CaptureBlock capture={capture} note={section.note} />
+                        <div className="p41-cap-chapter__figure">
+                          <P41Capture capture={capture} note={section.note} />
                         </div>
                       ) : null}
                     </article>
@@ -724,72 +775,64 @@ export const CapabilityPage: React.FC<{
             </section>
           ) : null}
 
-          <section className="p40-cap-section p40-cap-rows-section" id="cap-rows" aria-labelledby="cap-rows">
-            <div className="p40-cap-section__head">
-              <span className="p40-cap-section__num">03</span>
-              <div>
-                <p className="p40-eyebrow">Capability record</p>
-                <h2 className="p40-cap-h2" id="cap-rows">What this capability covers.</h2>
-              </div>
-            </div>
-            <div className="p40-cap-rows">
+          <section className="p41-cap-section" id="cap-covers" aria-labelledby="cap-covers-title">
+            <P41Eyebrow index="03">Capability record</P41Eyebrow>
+            <h2 className="p41-cap-h2" id="cap-covers-title">What this capability covers.</h2>
+            <div className="p41-cap-rows">
               {content.rows.map((row, index) => (
-                <div className="p40-cap-row" key={row.capability}>
-                  <span className="p40-cap-row__n">{String(index + 1).padStart(2, "0")}</span>
+                <div className="p41-cap-row" key={row.capability}>
+                  <span>{String(index + 1).padStart(2, "0")}</span>
                   <strong>{row.capability}</strong>
                   <p>{row.meaning}</p>
-                  <span className="p40-cap-row__evidence">{row.evidence ?? "—"}</span>
+                  <em>{row.evidence ?? "—"}</em>
                 </div>
               ))}
             </div>
           </section>
 
           {content.secondary ? (
-            <section className="p40-cap-section p40-cap-secondary" aria-label="Supporting capture">
-              <CaptureBlock
-                capture={resolve(content.secondary.capture)!}
-                note={content.secondary.note}
-              />
+            <section className="p41-cap-section p41-cap-secondary">
+              <P41Capture capture={resolve(content.secondary.capture)!} note={content.secondary.note} />
             </section>
           ) : null}
 
-          <section className="p40-cap-section p40-cap-limits" id="cap-limits" aria-labelledby="cap-limits-title">
-            <div className="p40-cap-section__head">
-              <span className="p40-cap-section__num p40-cap-section__num--muted">04</span>
-              <div>
-                <p className="p40-eyebrow">The boundary</p>
-                <h2 className="p40-cap-h2" id="cap-limits-title">What this page does not claim.</h2>
-              </div>
-            </div>
+          <section className="p41-cap-section p41-cap-limits" id="cap-limits" aria-labelledby="cap-limits-title">
+            <P41Eyebrow index="04">The boundary</P41Eyebrow>
+            <h2 className="p41-cap-h2" id="cap-limits-title">What this page does not claim.</h2>
             <LimitationBlock title="Specific limits" items={content.limitations} />
           </section>
 
-          <section className="p40-cap-section p40-cap-related" id="cap-related" aria-labelledby="cap-related-title">
-            <div className="p40-cap-section__head">
-              <span className="p40-cap-section__num">05</span>
-              <div>
-                <p className="p40-eyebrow">Next</p>
-                <h2 className="p40-cap-h2" id="cap-related-title">Related capabilities.</h2>
-              </div>
-            </div>
-            <div className="p40-cap-related__grid">
+          <section className="p41-cap-section p41-cap-faq" aria-labelledby="cap-faq-title">
+            <P41Eyebrow index="05">Questions</P41Eyebrow>
+            <P41Faq items={faq} title="Before you rely on this capability" />
+          </section>
+
+          <section className="p41-cap-section p41-cap-related" id="cap-related" aria-labelledby="cap-related-title">
+            <P41Eyebrow index="06">Next</P41Eyebrow>
+            <h2 className="p41-cap-h2" id="cap-related-title">Related capabilities.</h2>
+            <div className="p41-cap-related__grid">
               {content.related.map((related) => (
-                <PublicLink key={related.to} to={related.to} onNavigate={onNavigate} className="p40-cap-related__link">
-                  <span>{related.label}</span>
-                  <Arrow />
+                <PublicLink key={related.to} to={related.to} onNavigate={onNavigate}>
+                  <span>{related.label}</span><P41Arrow />
                 </PublicLink>
               ))}
             </div>
-            <div className="p40-cap-related__actions">
-              <PublicLink to="/platform" onNavigate={onNavigate} className="vc-btn vc-btn--primary">
-                All platform capabilities
-              </PublicLink>
-              <PublicLink to="/contact" onNavigate={onNavigate} className="vc-btn vc-btn--secondary">
-                Talk to TMU
-              </PublicLink>
+            <div className="p41-cap-related__actions">
+              <P41Button to="/platform" onNavigate={onNavigate} variant="navy">All platform capabilities</P41Button>
+              <P41Button to="/contact" onNavigate={onNavigate} variant="outline">Talk to TMU</P41Button>
             </div>
           </section>
         </div>
+      </div>
+
+      <div className="p41-cap-cta">
+        <P41CtaBand
+          title={<>Put the record <em>to work.</em></>}
+          copy="See this capability in the product tour, or read how the four layers share one project record."
+          primary={{ label: "See the product tour", to: "/#product-tour" }}
+          secondary={{ label: "Platform overview", to: "/platform" }}
+          onNavigate={onNavigate}
+        />
       </div>
     </div>
   );

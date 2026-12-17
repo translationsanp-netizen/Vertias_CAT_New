@@ -6,9 +6,13 @@ import { HomePage } from "./pages/HomePage";
 import { PlatformPage } from "./pages/PlatformPage";
 import { VerifyPage } from "./pages/VerifyPage";
 import { CapabilityPage, capabilityPageFor } from "./pages/CapabilityPages";
-import { InstitutionsPage, TranslatorsPage } from "./pages/AudiencePages";
+import { EnterprisePage, InstitutionsPage, LspPage, TranslatorsPage } from "./pages/AudiencePages";
 import { SolutionsOverview } from "./pages/SolutionsOverview";
 import { LibraryPage } from "./pages/LibraryPage";
+import { ProductTourPage } from "./pages/ProductTourPage";
+import { DevelopersPage } from "./pages/DevelopersPage";
+import { DocumentTranslationPage, OfficialDocumentsPage, QualityReviewPage, SoftwareLocalizationPage } from "./pages/UseCasePages";
+import { FaqPage } from "./pages/FaqPage";
 import { PrototypePage } from "./pages/PrototypePage";
 import { CommercialOverview, PricingPage } from "./pages/CommercialPages";
 import { EnterpriseSolutions, IndustriesOverview, IndustryPage, InquiryPage, ProcessPage, ServicePage, ServicesOverview } from "./pages/ServicesPages";
@@ -33,6 +37,7 @@ import "./motion.css";
 import "./product/product.css";
 import "./product/homepage.css";
 import "./phase40.css";
+import "./phase41.css";
 import { setupAmbientFocus, setupHeroSequence, setupMotion } from "./motion";
 
 /**
@@ -187,10 +192,19 @@ function renderPage(pathname: string, onNavigate: (to: string) => void): React.R
   if (pathname === "/platform") return <PlatformPage onNavigate={onNavigate} />;
   if (pathname === "/solutions") return <SolutionsOverview onNavigate={onNavigate} />;
   if (pathname === "/library") return <LibraryPage onNavigate={onNavigate} />;
+  if (pathname === "/product-tour") return <ProductTourPage onNavigate={onNavigate} />;
+  if (pathname === "/developers") return <DevelopersPage onNavigate={onNavigate} />;
+  if (pathname === "/library/faq") return <FaqPage onNavigate={onNavigate} />;
   if (pathname === "/verify") return <VerifyPage onNavigate={onNavigate} />;
   // Both of these are linked from the primary navigation, so they are real routes rather than
   // reserved paths; a nav item that resolves to the not-found page is a broken promise.
   if (pathname === "/roles/translators") return <TranslatorsPage onNavigate={onNavigate} />;
+  if (pathname === "/solutions/document-translation") return <DocumentTranslationPage onNavigate={onNavigate} />;
+  if (pathname === "/solutions/software-localization") return <SoftwareLocalizationPage onNavigate={onNavigate} />;
+  if (pathname === "/solutions/official-documents") return <OfficialDocumentsPage onNavigate={onNavigate} />;
+  if (pathname === "/solutions/quality-and-review") return <QualityReviewPage onNavigate={onNavigate} />;
+  if (pathname === "/solutions/lsp") return <LspPage onNavigate={onNavigate} />;
+  if (pathname === "/solutions/enterprise") return <EnterprisePage onNavigate={onNavigate} />;
   if (pathname === "/solutions/institutions") return <InstitutionsPage onNavigate={onNavigate} />;
   if (pathname === "/integrations") return <IntegrationsPage onNavigate={onNavigate} />;
   if (pathname === "/security") return <SecurityPage onNavigate={onNavigate} />;

@@ -10,6 +10,7 @@ import {
 import { Breadcrumbs, PublicLink, Section, SectionHead } from "../PublicShell";
 import { IntegrationPreview } from "../ProductPreview";
 import { CAPTURES, CaptureBlock } from "../product/Evidence";
+import { P41Eyebrow } from "../phase41/UI";
 
 type Nav = (to: string) => void;
 
@@ -39,16 +40,12 @@ const PageHead: React.FC<{
   trail: Array<{ label: string; to?: string }>;
   onNavigate: Nav;
 }> = ({ eyebrow, title, lede, trail, onNavigate }) => (
-  <div className="vc-page-head">
-    <div className="vc-container">
+  <div className="p41-page-hero vc-page-head">
+    <div className="vc-container p41-inner">
       <Breadcrumbs trail={trail} onNavigate={onNavigate} />
-      <span className="vc-eyebrow">{eyebrow}</span>
-      <h1 className="vc-heading-lg" style={{ maxWidth: 880 }}>
-        {title}
-      </h1>
-      <p className="vc-lede" style={{ marginTop: 18 }}>
-        {lede}
-      </p>
+      <P41Eyebrow dark>{eyebrow}</P41Eyebrow>
+      <h1 className="p41-page-hero__title">{title}</h1>
+      <p className="p41-page-hero__lede">{lede}</p>
     </div>
   </div>
 );

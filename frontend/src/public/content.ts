@@ -19,6 +19,8 @@ export interface NavItem {
   label: string;
   to: string;
   description?: string;
+  /** Optional mega-menu column grouping. Labels without a group render in one column. */
+  group?: string;
   children?: NavItem[];
 }
 
@@ -31,63 +33,70 @@ export const SIGN_IN_LABEL = "Sign in";
 
 export const PRIMARY_NAV: NavItem[] = [
   {
-    /*
-     * Phase 40 restores a product-led information architecture. The top level names what a buyer
-     * is looking for — the platform, the audience, the managed service, the evidence library, the
-     * company — rather than mixing products, services and audiences in one list. The three
-     * offerings remain separate: software under Platform, human services under Services, and the
-     * integrated engagement under Services and Solutions.
-     */
     label: "Platform", to: "/platform", children: [
-      { label: "Platform overview", to: "/platform", description: "Four layers on one shared project record." },
-      { label: "Translation production", to: "/platform/translation-production", description: "Segment-level editing with document structure, revision and memory." },
-      { label: "Review and approval", to: "/platform/review", description: "Attributed, dated decisions that gate delivery." },
-      { label: "Quality assurance", to: "/platform/quality", description: "Deterministic findings against the source and the termbase." },
-      { label: "Translation memory", to: "/platform/translation-memory", description: "Explainable leverage across project history." },
-      { label: "Terminology", to: "/platform/terminology", description: "The approved standard quality is measured against." },
-      { label: "Delivery integrity", to: "/platform/delivery", description: "Hashed packages, conditional attestation, immutable delivery." },
-      { label: "Reporting", to: "/platform/reporting", description: "Report families computed by query, with definitions attached." },
-      { label: "Workflow and lifecycle", to: "/platform/workflow", description: "Validated transitions and business calendars." },
+      { label: "Platform overview", to: "/platform", group: "Overview", description: "Four layers on one shared project record." },
+      { label: "Translation production", to: "/platform/translation-production", group: "Produce", description: "Segment editing with document structure and revision state." },
+      { label: "Translation memory", to: "/platform/translation-memory", group: "Produce", description: "Explainable leverage across project history." },
+      { label: "Terminology", to: "/platform/terminology", group: "Produce", description: "Approved terms, with status by language." },
+      { label: "File formats", to: "/platform/file-formats", group: "Produce", description: "24 formats, with structure-aware boundaries." },
+      { label: "Review and approval", to: "/platform/review", group: "Control", description: "Recorded decisions that gate delivery." },
+      { label: "Quality assurance", to: "/platform/quality", group: "Control", description: "Findings named by rule and located to a segment." },
+      { label: "Workflow and lifecycle", to: "/platform/workflow", group: "Control", description: "Validated transitions and business calendars." },
+      { label: "Reporting", to: "/platform/reporting", group: "Deliver", description: "Figures derived from records, with definitions." },
+      { label: "Delivery integrity", to: "/platform/delivery", group: "Deliver", description: "Hashed packages and conditional attestation." },
     ],
   },
   {
     label: "Solutions", to: "/solutions", children: [
-      { label: "Solutions overview", to: "/solutions", description: "Match the platform to the way your team works." },
-      { label: "Language service providers", to: "/solutions/lsp", description: "Run client work across many projects and linguists." },
-      { label: "Enterprise translation teams", to: "/solutions/enterprise", description: "Governed production for your own content." },
-      { label: "Individual translators", to: "/roles/translators", description: "Granted access, scoped to your assignments." },
-      { label: "Institutions and public bodies", to: "/solutions/institutions", description: "Verifiable delivery for accountable documents." },
-      { label: "Industry perspectives", to: "/industries", description: "Legal, public, technical and regulated contexts." },
+      { label: "Solutions overview", to: "/solutions", group: "By team", description: "Match the platform to the way the team works." },
+      { label: "Language service providers", to: "/solutions/lsp", group: "By team", description: "Run client work across projects and linguists." },
+      { label: "Enterprise translation teams", to: "/solutions/enterprise", group: "By team", description: "Governed production for your own content." },
+      { label: "Institutions and public bodies", to: "/solutions/institutions", group: "By team", description: "Verifiable delivery for accountable documents." },
+      { label: "Individual translators", to: "/roles/translators", group: "By team", description: "Granted access, scoped to assignments." },
+      { label: "Document translation", to: "/solutions/document-translation", group: "By content", description: "Structure-aware document workflows." },
+      { label: "Software resources", to: "/solutions/software-localization", group: "By content", description: "Keys, placeholders and resource formats." },
+      { label: "Official documents", to: "/solutions/official-documents", group: "By content", description: "Approval, handover and verification records." },
+      { label: "Quality and review", to: "/solutions/quality-and-review", group: "By content", description: "Computed findings and recorded decisions." },
+      { label: "Industries", to: "/industries", group: "By industry", description: "Legal, public, technical and regulated contexts." },
     ],
   },
   {
     label: "Services", to: "/services", children: [
-      { label: "TMU translation services", to: "/services", description: "Human language work coordinated by TMU." },
-      { label: "How a managed project runs", to: "/services/process", description: "Scope, assignment, review and handover." },
-      { label: "Translation", to: "/services/translation", description: "General and specialist document translation." },
-      { label: "Certified and official", to: "/services/certified-official", description: "Requirements considered for the receiving body." },
-      { label: "Interpretation", to: "/services/interpretation", description: "Professional language support, subject to availability." },
-      { label: "Editing and proofreading", to: "/services/editing-proofreading", description: "Bilingual revision and quality review." },
-      { label: "Localization", to: "/services/localization", description: "Language, terminology and presentation together." },
-      { label: "Integrated enterprise solutions", to: "/enterprise-solutions", description: "The platform and the managed service together." },
+      { label: "TMU translation services", to: "/services", group: "Managed services", description: "Human language work coordinated by TMU." },
+      { label: "How a managed project runs", to: "/services/process", group: "Managed services", description: "Scope, assignment, review and handover." },
+      { label: "Prepare an inquiry", to: "/services/inquiry", group: "Managed services", description: "What to prepare; no online submission is connected." },
+      { label: "Translation", to: "/services/translation", group: "Service lines", description: "General and specialist document translation." },
+      { label: "Certified and official", to: "/services/certified-official", group: "Service lines", description: "Requirements considered for the receiving body." },
+      { label: "Interpretation", to: "/services/interpretation", group: "Service lines", description: "Professional language support, subject to availability." },
+      { label: "Editing and proofreading", to: "/services/editing-proofreading", group: "Service lines", description: "Bilingual revision and quality review." },
+      { label: "Localization", to: "/services/localization", group: "Service lines", description: "Language, terminology and presentation together." },
+      { label: "Integrated enterprise solutions", to: "/enterprise-solutions", group: "Integrated", description: "The platform and the managed service together." },
+    ],
+  },
+  {
+    label: "Trust", to: "/security", children: [
+      { label: "Security and access", to: "/security", description: "Controls, boundaries and what is not claimed." },
+      { label: "Delivery verification", to: "/verify", description: "What a recipient checks, and what it proves." },
+      { label: "Capability register", to: "/library", description: "What is verified, limited or not claimed." },
     ],
   },
   {
     label: "Resources", to: "/library", children: [
-      { label: "Resource library", to: "/library", description: "Demonstrations, trust documentation and capability evidence." },
-      { label: "Product tour", to: "/#product-tour", description: "Five moments from intake to signed delivery." },
-      { label: "Delivery verification", to: "/verify", description: "What a recipient checks, and what it proves." },
-      { label: "Security and integrity", to: "/security", description: "Controls, boundaries and what is not claimed." },
-      { label: "Capability register", to: "/library", description: "What is verified, limited or not claimed." },
-      { label: "Integrations and API", to: "/integrations", description: "Scoped credentials, signed webhooks and identity." },
+      { label: "Resource library", to: "/library", group: "Evidence", description: "The small set of artefacts published for review." },
+      { label: "Product tour", to: "/product-tour", group: "Evidence", description: "Five chapters from the running application." },
+      { label: "Capability register", to: "/library", group: "Trust", description: "What is verified, limited or not claimed." },
+      { label: "FAQ", to: "/library/faq", group: "Trust", description: "Procurement questions and honest boundaries." },
     ],
   },
+  { label: "Developers", to: "/developers" },
+  { label: "Pricing", to: "/pricing" },
   {
     label: "Company", to: "/about", children: [
       { label: "About ANP and TMU", to: "/about", description: "The institution behind the platform." },
       { label: "Contact", to: "/contact", description: "Evaluation, technical and security enquiries." },
-      { label: "Pricing approach", to: "/pricing", description: "How subscription scope is assessed; no published prices." },
       { label: "Commercial overview", to: "/commercial", description: "Software, managed services and integrated engagements." },
+      { label: "Privacy notice", to: "/legal/privacy", description: "Publication status of the privacy notice." },
+      { label: "Terms of use", to: "/legal/terms", description: "Publication status of the terms of use." },
     ],
   },
 ];
@@ -98,6 +107,8 @@ export const FOOTER_COLUMNS: Array<{ title: string; items: NavItem[] }> = [
     items: [
       { label: "Overview", to: "/platform" },
       { label: "Translation production", to: "/platform/translation-production" },
+      { label: "Translation memory", to: "/platform/translation-memory" },
+      { label: "Terminology", to: "/platform/terminology" },
       { label: "Review and approval", to: "/platform/review" },
       { label: "Quality assurance", to: "/platform/quality" },
       { label: "Delivery integrity", to: "/platform/delivery" },
@@ -109,32 +120,32 @@ export const FOOTER_COLUMNS: Array<{ title: string; items: NavItem[] }> = [
     items: [
       { label: "Solutions overview", to: "/solutions" },
       { label: "Language service providers", to: "/solutions/lsp" },
-      { label: "Enterprise translation teams", to: "/solutions/enterprise" },
+      { label: "Enterprise teams", to: "/solutions/enterprise" },
       { label: "Individual translators", to: "/roles/translators" },
       { label: "Institutions", to: "/solutions/institutions" },
       { label: "Industries", to: "/industries" },
     ],
   },
   {
-    title: "Services",
+    title: "Services & trust",
     items: [
       { label: "TMU managed translation", to: "/services" },
       { label: "How a project runs", to: "/services/process" },
-      { label: "Certified and official", to: "/services/certified-official" },
-      { label: "Interpretation", to: "/services/interpretation" },
       { label: "Integrated solutions", to: "/enterprise-solutions" },
-      { label: "Pricing approach", to: "/pricing" },
+      { label: "Security", to: "/security" },
+      { label: "Delivery verification", to: "/verify" },
+      { label: "Resource library", to: "/library" },
     ],
   },
   {
-    title: "Trust & resources",
+    title: "Company",
     items: [
-      { label: "Resource library", to: "/library" },
-      { label: "Delivery verification", to: "/verify" },
-      { label: "Security", to: "/security" },
-      { label: "Integrations and API", to: "/integrations" },
       { label: "About", to: "/about" },
       { label: "Contact", to: "/contact" },
+      { label: "Pricing approach", to: "/pricing" },
+      { label: "Commercial overview", to: "/commercial" },
+      { label: "Developers and API", to: "/developers" },
+      { label: "Legal", to: "/legal/privacy" },
     ],
   },
 ];
@@ -661,6 +672,54 @@ export const PAGE_METADATA: PageMeta[] = [
       "Per-document lifecycle state with validated transitions, versioned process templates and due dates resolved against business calendars.",
   },
   {
+    path: "/platform/file-formats",
+    title: "File formats — VeritasCAT",
+    description:
+      "The 24 document and resource formats reported by the running VeritasCAT system, their structure-aware workflows and their explicit boundaries.",
+  },
+  {
+    path: "/solutions/document-translation",
+    title: "Document translation — VeritasCAT",
+    description:
+      "Structure-aware document translation with source identity, segment context and round-trip formats, including explicit fidelity boundaries.",
+  },
+  {
+    path: "/solutions/software-localization",
+    title: "Software localization — VeritasCAT",
+    description:
+      "Software resource localization for Android, Apple, XLIFF, PO, RESX, JSON and YAML, with keys, placeholders and inline markup preserved.",
+  },
+  {
+    path: "/solutions/official-documents",
+    title: "Official documents — VeritasCAT",
+    description:
+      "Review, approved revision, package integrity and conditional delivery attestation for accountable official documents.",
+  },
+  {
+    path: "/solutions/quality-and-review",
+    title: "Quality and review — VeritasCAT",
+    description:
+      "Deterministic quality findings, recorded reviewer decisions and reporting over the same document revision.",
+  },
+  {
+    path: "/developers",
+    title: "Developers and API — VeritasCAT",
+    description:
+      "The VeritasCAT API surface: scoped credentials, idempotent writes, signed webhooks and configuration-gated OIDC and SCIM identity.",
+  },
+  {
+    path: "/product-tour",
+    title: "Product tour — VeritasCAT",
+    description:
+      "Five chapters from the running VeritasCAT application: project control, translation, review, quality and delivery, with captions and boundaries.",
+  },
+  {
+    path: "/library/faq",
+    title: "FAQ — VeritasCAT",
+    description:
+      "Procurement questions about the VeritasCAT platform, its formats, conditional signing, security boundaries and relationship to TMU managed services.",
+  },
+  {
     path: "/verify",
     title: "Verify a delivery — VeritasCAT",
     description:
@@ -777,6 +836,8 @@ export const PUBLIC_NAMESPACES = [
   "/solutions",
   "/roles",
   "/library",
+  "/product-tour",
+  "/developers",
   "/features",
   "/integrations",
   "/security",

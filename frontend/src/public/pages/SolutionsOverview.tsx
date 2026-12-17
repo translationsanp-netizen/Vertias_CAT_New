@@ -1,153 +1,150 @@
 import React from "react";
 import { PublicLink } from "../PublicShell";
 import { CAPTURES } from "../product/Evidence";
-import { ProductPlate } from "../product/ProductPlate";
+import { INDUSTRIES } from "../phase33content";
+import { P41Arrow, P41Button, P41Capture, P41CtaBand, P41Eyebrow } from "../phase41/UI";
 
-const Arrow = () => (
-  <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true" className="vc-btn__arrow">
-    <path d="M2.5 8h11M9 3.5 13.5 8 9 12.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-  </svg>
-);
-
-const AUDIENCES = [
-  {
-    n: "01",
-    label: "Language service providers",
-    title: "Run client work without rebuilding the operation for every account.",
-    body:
-      "Projects, assignments, terminology, review and delivery sit in one system. The client-facing handover is a controlled view of the same record, not a separately assembled package of documents.",
-    proof: ["Project operations", "Assignment-scoped work", "Verifiable handover"],
-    to: "/solutions/lsp",
-    action: "For language service providers",
-  },
-  {
-    n: "02",
-    label: "Enterprise translation teams",
-    title: "Govern who can see, change and approve multilingual content.",
-    body:
-      "Tenant scope, role separation, reproducible reporting and configuration-gated identity federation are part of the platform's access model, not an integration assembled afterwards.",
-    proof: ["Role and tenant separation", "Reproducible reporting", "OIDC and SCIM, when configured"],
-    to: "/solutions/enterprise",
-    action: "For enterprise teams",
-  },
-  {
-    n: "03",
-    label: "Individual translators",
-    title: "Work in a queue that contains your assignments, and nothing else.",
-    body:
-      "A translator sees assigned documents with their due state and revision history. Access is granted by an organisation; there is no public self-service sign-up, and this page does not imply one.",
-    proof: ["Assignment-scoped queue", "Revision-aware editor", "Explainable memory matches"],
-    to: "/roles/translators",
-    action: "For individual translators",
-  },
-  {
-    n: "04",
-    label: "Institutions and public bodies",
-    title: "Establish what was delivered without relying on recollection.",
-    body:
-      "A delivery records the approved revision, a digest per file, an archive hash and an immutable state history. Where a signing authority is configured, the recipient verifies an attestation against a published key.",
-    proof: ["Recorded approvals", "Hashed packages", "Conditional Ed25519 attestation"],
-    to: "/solutions/institutions",
-    action: "For institutions",
-  },
+const TEAMS = [
+  { label: "Language service providers", to: "/solutions/lsp", copy: "Run client work across projects, linguists, terminology, review and delivery.", evidence: "C01 · C09 · C17" },
+  { label: "Enterprise translation teams", to: "/solutions/enterprise", copy: "Govern production, access, reporting and the content your teams own.", evidence: "C01 · C12 · C03" },
+  { label: "Institutions and public bodies", to: "/solutions/institutions", copy: "Establish what was delivered with a package a recipient can check.", evidence: "C17 · C09 · E02" },
+  { label: "Individual translators", to: "/roles/translators", copy: "Work in a queue scoped to your assignments, with revisions and memory.", evidence: "C06 · C05" },
 ];
 
-export const SolutionsOverview: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => (
-  <div className="p40-page p40-solutions-page">
-    <header className="p40-page-hero" data-surface="dark">
-      <div className="vc-container">
-        <nav className="p40-crumbs" aria-label="Breadcrumb">
-          <PublicLink to="/" onNavigate={onNavigate}>Home</PublicLink>
-          <span aria-hidden="true">/</span>
-          <span aria-current="page">Solutions</span>
-        </nav>
-        <div className="p40-page-hero__grid">
-          <div>
-            <p className="p40-eyebrow"><span className="p40-eyebrow__dot" aria-hidden="true" />Solutions</p>
-            <h1 className="p40-page-title">
-              Built for the people who <em>answer for the words.</em>
-            </h1>
-            <p className="p40-page-lede">
-              The platform is the same. The boundary around it changes with the organisation: a
-              language service provider runs client work, an enterprise team governs its own content,
-              an individual translator works a scoped queue, and an institution needs a handover it
-              can verify.
-            </p>
-            <div className="p40-page-actions">
-              <PublicLink to="/contact" onNavigate={onNavigate} className="vc-btn vc-btn--accent">
-                Talk to TMU <Arrow />
-              </PublicLink>
-              <PublicLink to="/platform" onNavigate={onNavigate} className="vc-btn vc-btn--ghost-on-dark">
-                Explore the platform
-              </PublicLink>
-            </div>
+const CONTENT = [
+  { label: "Document translation", to: "/solutions/document-translation", copy: "Structure-aware documents, source identity and round-trip formats.", field: "C03" },
+  { label: "Software resources", to: "/solutions/software-localization", copy: "Keys, placeholders and resource formats for software content.", field: "C05" },
+  { label: "Official documents", to: "/solutions/official-documents", copy: "Approval, package integrity and a handover that can be checked.", field: "C17" },
+  { label: "Quality and review", to: "/solutions/quality-and-review", copy: "Computed findings and recorded human decisions on the same revision.", field: "C09" },
+];
+
+const Hero: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => (
+  <section className="p41-page-hero p41-solutions-hero">
+    <div className="p41-inner">
+      <nav className="p41-crumbs" aria-label="Breadcrumb">
+        <PublicLink to="/" onNavigate={onNavigate}>Home</PublicLink><span aria-hidden="true">/</span>
+        <span aria-current="page">Solutions</span>
+      </nav>
+      <div className="p41-solutions-hero__grid">
+        <div>
+          <P41Eyebrow dark>Solutions</P41Eyebrow>
+          <h1 className="p41-page-hero__title">Built for the people who <em>answer for the words.</em></h1>
+          <p className="p41-page-hero__lede">
+            The platform is the same. The boundary around it changes with the organisation: a
+            language service provider runs client work, an enterprise team governs its own content,
+            an individual translator works a scoped queue, and an institution needs a handover it can
+            verify.
+          </p>
+          <div className="p41-solutions-hero__actions">
+            <P41Button to="/contact" onNavigate={onNavigate} variant="accent">Talk to TMU</P41Button>
+            <P41Button to="/platform" onNavigate={onNavigate} variant="ghost">Explore the platform</P41Button>
           </div>
-          <div className="p40-page-hero__figure">
-            <ProductPlate
-              capture={CAPTURES.C01}
-              crop="wide"
-              chrome
-              chromeLabel="app.veritascat.com · operations dashboard · demonstration workspace"
-              note="The same operational view is scoped by role. A project manager sees the portfolio; a translator sees assigned work; a client sees handover."
-            />
-          </div>
+        </div>
+        <div>
+          <P41Capture
+            capture={CAPTURES.C01}
+            crop="wide"
+            loading="eager"
+            note="The same operational view is scoped by role. A project manager sees the portfolio; a translator sees assigned work; a client sees handover."
+          />
         </div>
       </div>
-    </header>
+    </div>
+  </section>
+);
 
-    <section className="p40-section p40-audiences" aria-labelledby="p40-audiences-title">
-      <div className="vc-container">
-        <div className="p40-section-head">
-          <p className="p40-eyebrow"><span className="p40-eyebrow__index">01</span>Audience</p>
-          <h2 className="p40-section-title" id="p40-audiences-title">
-            Four operators. <em>One record, different boundaries.</em>
-          </h2>
+export const SolutionsOverview: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => (
+  <div className="p41-solutions-page">
+    <Hero onNavigate={onNavigate} />
+    <section className="p41-section p41-section--white">
+      <div className="p41-inner">
+        <div className="p41-solutions-head">
+          <div>
+            <P41Eyebrow index="01">By team</P41Eyebrow>
+            <h2 className="p41-h2">One record. <em>Four boundaries.</em></h2>
+          </div>
+          <p>Every team sees the same work under a different permission boundary. None of them sees a copy of the truth.</p>
         </div>
-        <div className="p40-audience-list">
-          {AUDIENCES.map((audience) => (
-            <article className="p40-audience" key={audience.n}>
-              <div className="p40-audience__index">
-                <span>{audience.n}</span>
-                <span>{audience.label}</span>
-              </div>
-              <div className="p40-audience__body">
-                <h3>{audience.title}</h3>
-                <p>{audience.body}</p>
-                <ul className="p40-audience__proof">
-                  {audience.proof.map((item) => <li key={item}>{item}</li>)}
-                </ul>
-              </div>
-              <PublicLink to={audience.to} onNavigate={onNavigate} className="p40-audience__link">
-                {audience.action} <Arrow />
-              </PublicLink>
-            </article>
+        <div className="p41-audiences__grid p41-solutions-teams">
+          {TEAMS.map((team, index) => (
+            <PublicLink key={team.to} to={team.to} onNavigate={onNavigate} className="p41-audience-card">
+              <span className="p41-audience-card__index">0{index + 1} / {team.evidence}</span>
+              <h3>{team.label}</h3>
+              <p>{team.copy}</p>
+              <span>Explore <P41Arrow size={12} /></span>
+            </PublicLink>
           ))}
         </div>
       </div>
     </section>
 
-    <section className="p40-section p40-audience-cta">
-      <div className="vc-container p40-audience-cta__inner">
-        <div>
-          <p className="p40-eyebrow"><span className="p40-eyebrow__index">02</span>Not sure which fits?</p>
-          <h2 className="p40-section-title">Start with <em>the work, not the packaging.</em></h2>
-        </div>
-        <div>
-          <p>
-            The platform, TMU managed services and an integrated engagement are separate offerings.
-            A scoping conversation starts with the content, languages, roles and evidence the
-            organisation actually needs.
-          </p>
-          <div className="p40-page-actions">
-            <PublicLink to="/pricing" onNavigate={onNavigate} className="vc-btn vc-btn--secondary">
-              How scope is assessed
-            </PublicLink>
-            <PublicLink to="/contact" onNavigate={onNavigate} className="p40-text-link">
-              Contact the team <Arrow />
-            </PublicLink>
+    <section className="p41-section p41-section--paper">
+      <div className="p41-inner">
+        <div className="p41-solutions-head">
+          <div>
+            <P41Eyebrow index="02">By content</P41Eyebrow>
+            <h2 className="p41-h2">The content decides <em>the workflow.</em></h2>
           </div>
+          <p>A contract, a software resource and a signed handover are not the same content. Each use case starts with the structure and evidence the material requires.</p>
+        </div>
+        <div className="p41-content-index">
+          {CONTENT.map((item, index) => (
+            <PublicLink key={item.to} to={item.to} onNavigate={onNavigate}>
+              <span>0{index + 1} / {item.field}</span>
+              <strong>{item.label}</strong>
+              <p>{item.copy}</p>
+              <P41Arrow />
+            </PublicLink>
+          ))}
         </div>
       </div>
     </section>
+
+    <section className="p41-section p41-section--white">
+      <div className="p41-inner">
+        <div className="p41-solutions-head">
+          <div>
+            <P41Eyebrow index="03">By industry</P41Eyebrow>
+            <h2 className="p41-h2">The context changes <em>the conversation.</em></h2>
+          </div>
+          <p>Industry pages describe the document, terminology and accountability questions that shape a language operation. They do not claim client work or sector deployments.</p>
+        </div>
+        <div className="p41-industry-index">
+          {INDUSTRIES.map((industry, index) => (
+            <PublicLink key={industry.slug} to={`/industries/${industry.slug}`} onNavigate={onNavigate}>
+              <span>0{index + 1}</span>
+              <strong>{industry.title}</strong>
+              <p>{industry.short}</p>
+              <P41Arrow />
+            </PublicLink>
+          ))}
+        </div>
+      </div>
+    </section>
+
+    <section className="p41-section p41-section--blue">
+      <div className="p41-inner p41-solutions-record">
+        <div>
+          <P41Eyebrow index="04">The shared record</P41Eyebrow>
+          <h2 className="p41-h2">Different boundaries. <em>One accountable record.</em></h2>
+          <p>An approval made by a reviewer is the record a delivery gate checks. A quality finding is the line in the report. A client handover is a controlled view of the same package.</p>
+          <P41Button to="/platform" onNavigate={onNavigate} variant="navy">See the platform architecture</P41Button>
+        </div>
+        <P41Capture
+          capture={CAPTURES.C09}
+          note="The review queue is a role-scoped view of the same document record. The decision shown is recorded with a named reviewer and a written basis."
+        />
+      </div>
+    </section>
+
+    <div className="p41-page__cta">
+      <P41CtaBand
+        title={<>Start with <em>the work.</em></>}
+        copy="Tell TMU what the organisation needs to translate, review and deliver. The platform, managed service and integrated engagement are separate conversations."
+        primary={{ label: "Talk to TMU", to: "/contact" }}
+        secondary={{ label: "Read the capability register", to: "/library" }}
+        onNavigate={onNavigate}
+      />
+    </div>
   </div>
 );

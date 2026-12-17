@@ -1,6 +1,7 @@
 import React from "react";
 import { PublicLink } from "../PublicShell";
 import { EVIDENCE, CaptureBlock, LimitationBlock } from "../product/Evidence";
+import { P41Eyebrow } from "../phase41/UI";
 
 /**
  * `/verify` — how a recipient checks a VeritasCAT delivery.
@@ -36,26 +37,26 @@ const Section: React.FC<{ id: string; title: string; children: React.ReactNode }
 
 export const VerifyPage: React.FC<{ onNavigate: (to: string) => void }> = ({ onNavigate }) => (
   <div className="vc-product-page p40-doc-page">
-    <header className="p40-doc-hero" data-surface="dark">
-      <div className="vc-container">
-        <nav className="p40-crumbs" aria-label="Breadcrumb">
+    <header className="p41-page-hero p41-verify-hero">
+      <div className="vc-container p41-inner">
+        <nav className="p41-crumbs" aria-label="Breadcrumb">
           <PublicLink to="/" onNavigate={onNavigate}>Home</PublicLink>
           <span aria-hidden="true">/</span>
           <PublicLink to="/library" onNavigate={onNavigate}>Resources</PublicLink>
           <span aria-hidden="true">/</span>
           <span aria-current="page">Verification</span>
         </nav>
-        <div className="p40-doc-hero__grid">
+        <div className="p41-verify-hero__grid">
           <div>
-            <p className="p40-eyebrow"><span className="p40-eyebrow__dot" aria-hidden="true" />Trust · Delivery verification</p>
-            <h1 className="p40-doc-title">Verify a delivery.</h1>
-            <p className="p40-doc-lede">
+            <P41Eyebrow dark>Trust · Delivery verification</P41Eyebrow>
+            <h1 className="p41-page-hero__title">Verify a delivery.</h1>
+            <p className="p41-page-hero__lede">
               A VeritasCAT delivery can be checked by the organisation receiving it, without asking
               the organisation that sent it. This page describes exactly what is signed, how a
               recipient checks it, and what the check does and does not prove.
             </p>
           </div>
-          <div className="p40-doc-hero__chain" aria-label="Verification sequence">
+          <div className="p41-doc-chain" aria-label="Verification sequence">
             <div><span>01</span><strong>Receive</strong><p>Package and attestation</p></div>
             <div><span>02</span><strong>Fetch key</strong><p>For the named key id</p></div>
             <div><span>03</span><strong>Verify</strong><p>Ed25519 over the payload</p></div>
