@@ -34,8 +34,8 @@ describe("Phase 39 platform showcase", () => {
 
   it("indexes eight real capability routes and links only to known pages", () => {
     const { container } = render(<PublicSite pathname="/platform" />);
-    const rows = container.querySelectorAll(".vc-caps-index__row");
-    expect(rows).toHaveLength(8);
+    const rows = container.querySelectorAll(".p41-explorer__item");
+    expect(rows).toHaveLength(9);
     for (const link of Array.from(container.querySelectorAll<HTMLAnchorElement>('main a[href]'))) {
       const href = link.getAttribute("href")!;
       if (href.startsWith("#")) expect(container.querySelector(href), href).not.toBeNull();

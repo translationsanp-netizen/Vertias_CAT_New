@@ -47,11 +47,14 @@ describe("Phase 40 — navigation and route integrity", () => {
       "Platform",
       "Solutions",
       "Services",
+      "Trust",
       "Resources",
+      "Developers",
+      "Pricing",
       "Company",
     ]);
     renderAt("/");
-    for (const label of ["Platform", "Solutions", "Services", "Resources", "Company"]) {
+    for (const label of ["Platform", "Solutions", "Services", "Trust", "Resources", "Company"]) {
       expect(screen.getByTestId(`nav-group-${label.toLowerCase()}`)).toBeTruthy();
     }
   });
@@ -70,9 +73,9 @@ describe("Phase 40 — navigation and route integrity", () => {
   it("opens the Resources disclosure without a full page load and reaches verification", async () => {
     const user = userEvent.setup();
     renderAt("/");
-    const trigger = screen.getByTestId("nav-group-resources");
+    const trigger = screen.getByTestId("nav-group-trust");
     await user.click(trigger);
-    const menu = document.getElementById("nav-menu-resources")!;
+    const menu = document.getElementById("nav-menu-trust")!;
     const verify = within(menu).getByText("Delivery verification").closest("a")!;
     expect(verify.getAttribute("href")).toBe("/verify");
     await user.click(verify);
@@ -89,7 +92,7 @@ describe("Phase 40 — navigation and route integrity", () => {
 describe("Phase 40 — homepage product story", () => {
   it("states the category and the approved headline in the first section", () => {
     const { container } = renderAt("/");
-    const hero = container.querySelector(".p40-hero")!;
+    const hero = container.querySelector(".p41-hero")!;
     expect(hero).toBeTruthy();
     expect(hero.textContent).toContain("Enterprise CAT & translation management");
     expect(hero.querySelector("h1")?.textContent).toContain(
@@ -184,9 +187,9 @@ describe("Phase 40 — solutions and resource library", () => {
     expect(container.querySelector("input, textarea, select")).toBeNull();
   });
 
-  it("publishes eight capability records and links each to a real page", () => {
+  it("publishes the capability records and links each to a real page", () => {
     const { container } = renderAt("/library");
-    expect(container.querySelectorAll(".p40-register__row")).toHaveLength(8);
+    expect(container.querySelectorAll(".p41-register__row")).toHaveLength(9);
     for (const link of Array.from(container.querySelectorAll<HTMLAnchorElement>("main a[href^='/']"))) {
       const href = link.getAttribute("href")!.split("#")[0];
       expect(isPublicPath(href), href).toBe(true);
