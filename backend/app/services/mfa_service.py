@@ -284,11 +284,21 @@ def resolve_mfa_encryption_keyring(settings: Settings) -> tuple[str, dict[str, b
     return DEFAULT_DEV_MFA_KEY_VERSION, {DEFAULT_DEV_MFA_KEY_VERSION: dev_bytes}
 
 
+def _log_mfa_unavailable(stage: str, exc: Exception) -> None:
+    """Log only a stable stage and exception class; never log exception text or MFA material."""
+    logger.error(
+        "mfa.unavailable stage=%s error_class=%s",
+        stage,
+        type(exc).__name__,
+    )
+
+
 def ensure_mfa_encryption_ready(settings: Settings) -> None:
     """Fail closed (`503 MFA_UNAVAILABLE`) if MFA encryption keyring is missing/unusable."""
     try:
         resolve_mfa_encryption_keyring(settings)
-    except MfaCryptoUnavailableError:
+    except MfaCryptoUnavailableError as exc:
+        _log_mfa_unavailable("keyring_readiness", exc)
         raise_mfa_service_unavailable()
 
 
@@ -1294,7 +1304,8 @@ def complete_mfa_login(
                 preview_user_id = str(row_prev[0])
                 preview_org_id = str(row_prev[1])
             session.rollback()
-        except SQLAlchemyError:
+        except SQLAlchemyError as exc:
+            _log_mfa_unavailable("challenge_preview_db", exc)
             session.rollback()
             raise_mfa_service_unavailable()
 
@@ -1329,7 +1340,8 @@ def complete_mfa_login(
         )
     except CatDomainError:
         raise
-    except SQLAlchemyError:
+    except SQLAlchemyError as exc:
+        _log_mfa_unavailable("rate_limit_db", exc)
         session.rollback()
         raise_mfa_service_unavailable()
 
@@ -1690,6 +1702,7 @@ def complete_mfa_login(
     except CatDomainError:
         raise
     except (MfaCryptoUnavailableError, MfaSecretIntegrityError) as exc:
+        _log_mfa_unavailable("factor_crypto", exc)
         session.rollback()
         _best_effort_crypto_error_audit(
             session,
@@ -1700,7 +1713,8 @@ def complete_mfa_login(
             error_kind=type(exc).__name__,
         )
         raise_mfa_service_unavailable()
-    except SQLAlchemyError:
+    except SQLAlchemyError as exc:
+        _log_mfa_unavailable("verification_db", exc)
         session.rollback()
         raise_mfa_service_unavailable()
 
@@ -4090,5 +4104,6 @@ def _best_effort_crypto_error_audit(
             metadata={"error_kind": error_kind},
         )
         session.commit()
-    except Exception:
+    except Exception as exc:
         session.rollback()
+        _log_mfa_unavailable("crypto_audit_write", exc)

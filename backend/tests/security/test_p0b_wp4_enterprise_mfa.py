@@ -2202,3 +2202,99 @@ def test_wp4_f02_fixed_300s_login_challenge_ttl_sqlite_and_postgres16(
             assert "access_token" in enr_conf_ok.json()
 
 
+def test_wp4_mfa_login_missing_keyring_returns_safe_503_and_logs_classification(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A missing hardened-runtime keyring stays fail-closed but is diagnosable without logging secrets."""
+    db_url = f"sqlite:///{(tmp_path / 'mfa_unavailable_observability.db').as_posix()}"
+    settings = _make_settings(
+        tmp_path,
+        db_url=db_url,
+        mfa_encryption_keys="",
+        mfa_require_encryption_key=False,
+    )
+    app = create_app(settings)
+    caplog.set_level(logging.ERROR, logger="app.services.mfa_service")
+
+    marker_challenge = "not-a-real-challenge-token"
+    marker_code = "739184"
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/auth/login/mfa",
+            json={"challenge_token": marker_challenge, "code": marker_code},
+        )
+
+    assert response.status_code == 503
+    assert response.json()["error_code"] == "MFA_UNAVAILABLE"
+    assert marker_challenge not in response.text
+    assert marker_code not in response.text
+
+    messages = "\n".join(record.getMessage() for record in caplog.records)
+    assert "mfa.unavailable stage=keyring_readiness error_class=MfaCryptoUnavailableError" in messages
+    assert marker_challenge not in messages
+    assert marker_code not in messages
+    assert "MFA encryption keyring (TMU_CAT_MFA_ENCRYPTION_KEYS) is required" not in messages
+
+
+def test_wp4_mfa_login_wrong_bytes_under_retained_key_version_is_classified_safely(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A same-version key mismatch is caught as secret-integrity failure without leaking MFA input."""
+    db_url = f"sqlite:///{(tmp_path / 'mfa_key_material_mismatch.db').as_posix()}"
+    original_settings = _make_settings(tmp_path, db_url=db_url)
+    app = create_app(original_settings)
+
+    with TestClient(app) as client:
+        login = client.post(
+            "/api/v1/auth/login",
+            json={"email": "admin@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+        )
+        assert login.status_code == 200
+        secret, recovery_codes = _enroll_user_mfa(client, login.json()["access_token"])
+
+    # Same key-version label, different valid AES key bytes: startup version checks pass,
+    # but AEAD authentication must reject the existing encrypted secret.
+    wrong_settings = _make_settings(
+        tmp_path,
+        db_url=db_url,
+        mfa_encryption_keys=f"v1:{TEST_KEY_V2_B64}",
+        mfa_encryption_active_key_version="v1",
+    )
+    caplog.set_level(logging.ERROR, logger="app.services.mfa_service")
+    marker_code = _totp_now(secret)
+
+    with TestClient(create_app(wrong_settings)) as client:
+        password_login = client.post(
+            "/api/v1/auth/login",
+            json={"email": "admin@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+        )
+        assert password_login.status_code == 200
+        challenge = password_login.json()["challenge_token"]
+        response = client.post(
+            "/api/v1/auth/login/mfa",
+            json={"challenge_token": challenge, "code": marker_code},
+        )
+
+    assert response.status_code == 503
+    assert response.json()["error_code"] == "MFA_UNAVAILABLE"
+    messages = "\n".join(record.getMessage() for record in caplog.records)
+    assert "mfa.unavailable stage=factor_crypto error_class=MfaSecretIntegrityError" in messages
+    assert marker_code not in messages
+    assert challenge not in messages
+    assert secret not in messages
+    assert all(recovery_code not in messages for recovery_code in recovery_codes)
+
+    engine = create_db_engine(db_url)
+    try:
+        with Session(engine) as db:
+            crypto_event = db.scalar(
+                select(AuthSecurityEvent)
+                .where(AuthSecurityEvent.event_type == "auth.mfa.crypto_unavailable")
+                .order_by(AuthSecurityEvent.created_at.desc())
+            )
+            assert crypto_event is not None
+            assert crypto_event.metadata_json["error_kind"] == "MfaSecretIntegrityError"
+    finally:
+        engine.dispose()
