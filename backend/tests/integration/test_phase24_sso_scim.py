@@ -2402,6 +2402,14 @@ def test_staging_mfa_suspension_allows_target_sso_but_does_not_mark_mfa_verified
         session.commit()
         admin_id, admin_org_id, session_auth_id = admin.id, admin.organisation_id, authenticator.id
 
+    # The other user's SSO-only local-login policy remains ahead of the suspension gate.
+    local_login = env.client.post(
+        "/api/v1/auth/login",
+        json={"email": "translator@tmu.local", "password": "Phase24Federation!2026"},
+    )
+    assert local_login.status_code == 403
+    assert local_login.json()["error_code"] == "IDENTITY_LOCAL_LOGIN_DISALLOWED"
+
     flow = begin_flow(
         env.client,
         provider=env.provider,

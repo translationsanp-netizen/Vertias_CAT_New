@@ -556,11 +556,15 @@ def _enforce_org_mfa_policy_if_required(
     required_roles = {str(r).strip().lower() for r in (raw_policy_roles or []) if r}
     role_requires_mfa = user.role.strip().lower() in required_roles
     administrator_session = user.role.strip().lower() in {"admin", "platform_admin"}
-    if not role_requires_mfa and not (session_id and administrator_session):
+    suspension_target = settings.staging_admin_mfa_suspension_targets_principal(
+        user_id=user.id,
+        organisation_id=user.organisation_id,
+    )
+    if not role_requires_mfa and not (session_id and (administrator_session or suspension_target)):
         return
 
     suspension_session = False
-    if session_id and administrator_session:
+    if session_id and (administrator_session or suspension_target):
         with session.no_autoflush:
             suspension_session = bool(
                 session.scalar(

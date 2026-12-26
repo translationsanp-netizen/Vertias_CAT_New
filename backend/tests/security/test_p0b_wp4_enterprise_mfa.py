@@ -2358,14 +2358,24 @@ def test_staging_admin_mfa_suspension_password_path_is_narrow_audited_and_not_ve
         session_factory = app.state.db_manager.session_factory
         with session_factory() as db:
             admin = db.get(User, settings.default_admin_id)
-            pm = db.scalar(select(User).where(User.email == "pm@tmu.local"))
-            assert admin is not None and pm is not None
+            translator = db.scalar(select(User).where(User.email == "translator@tmu.local"))
+            assert admin is not None and translator is not None
+            other_admin = User(
+                organisation_id=admin.organisation_id,
+                email="other-admin@mfa-test.local",
+                display_name="Second Test Administrator",
+                role=admin.role,
+                password_hash=hash_password("SecondAdmin!Pass2026"),
+                is_active=True,
+            )
+            db.add(other_admin)
+            db.flush()
             _install_enabled_test_authenticator(db, admin, settings)
-            _install_enabled_test_authenticator(db, pm, settings)
+            _install_enabled_test_authenticator(db, other_admin, settings)
             db.add(
                 OrganisationMfaPolicy(
                     organisation_id=admin.organisation_id,
-                    require_mfa_roles_json=[admin.role],
+                    require_mfa_roles_json=[admin.role, "translator"],
                     created_at=utcnow(),
                     updated_at=utcnow(),
                 )
@@ -2423,14 +2433,21 @@ def test_staging_admin_mfa_suspension_password_path_is_narrow_audited_and_not_ve
         with session_factory() as db:
             assert db.scalar(select(func.count(MfaStepUpGrant.id))) == 0
 
-        # A different enrolled account is not in scope and still receives an ordinary MFA challenge.
-        pm_login = client.post(
+        # Other enrolled administrators and a non-target role-mandated user keep ordinary MFA enforcement.
+        other_admin_login = client.post(
             "/api/v1/auth/login",
-            json={"email": "pm@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+            json={"email": "other-admin@mfa-test.local", "password": "SecondAdmin!Pass2026"},
         )
-        assert pm_login.status_code == 200
-        assert pm_login.json()["status"] == "mfa_required"
-        assert "access_token" not in pm_login.json()
+        assert other_admin_login.status_code == 200
+        assert other_admin_login.json()["status"] == "mfa_required"
+        assert "access_token" not in other_admin_login.json()
+        translator_login = client.post(
+            "/api/v1/auth/login",
+            json={"email": "translator@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+        )
+        assert translator_login.status_code == 200
+        assert translator_login.json()["status"] == "mfa_enrollment_required"
+        assert "access_token" not in translator_login.json()
 
         # Expiry restores normal MFA challenge and policy rejection for the unverified session.
         settings.staging_admin_mfa_suspension_expires_at = utcnow() - timedelta(seconds=1)
@@ -2442,12 +2459,30 @@ def test_staging_admin_mfa_suspension_password_path_is_narrow_audited_and_not_ve
         assert expired_login.json()["status"] == "mfa_required"
         assert client.get("/api/v1/auth/me", headers=admin_headers).status_code == 403
 
+        # A demoted target account cannot evade expiration while its exact suspension configuration remains.
+        with session_factory() as db:
+            target_user = db.get(User, admin_id)
+            assert target_user is not None
+            old_role = target_user.role
+            target_user.role = "pm"
+            db.commit()
+        assert client.get("/api/v1/auth/me", headers=admin_headers).status_code == 403
+        with session_factory() as db:
+            target_user = db.get(User, admin_id)
+            assert target_user is not None
+            target_user.role = old_role
+            db.commit()
+
         # Clearing the configuration does not turn a marked suspension session into a normal session.
         settings.staging_admin_mfa_suspension_user_id = None
         settings.staging_admin_mfa_suspension_organisation_id = None
         settings.staging_admin_mfa_suspension_starts_at = None
         settings.staging_admin_mfa_suspension_expires_at = None
         assert client.get("/api/v1/auth/me", headers=admin_headers).status_code == 403
+        assert client.post("/api/v1/auth/logout", headers=admin_headers).status_code == 200
+        with session_factory() as db:
+            closed_session = db.get(UserSession, admin_session_id)
+            assert closed_session is not None and closed_session.revoked_at is not None
 
 
 @pytest.mark.parametrize(
@@ -2566,3 +2601,39 @@ def test_staging_admin_mfa_suspension_is_default_off_and_exactly_time_bounded(tm
     )
     with pytest.raises(ValueError, match="at most 2 hours"):
         settings.validate_staging_admin_mfa_suspension()
+
+
+@pytest.mark.parametrize(
+    "timestamp",
+    [
+        "2026-10-27T12:00:00+00:00",
+        "2026-10-27 12:00:00Z",
+        "1793102400",
+        "2026-10-27",
+        "2026-02-30T12:00:00Z",
+    ],
+)
+def test_staging_admin_mfa_suspension_rejects_noncanonical_timestamp_text(
+    tmp_path: Path, timestamp: str
+):
+    with pytest.raises(ValueError):
+        _make_settings(
+            tmp_path,
+            staging_admin_mfa_suspension_user_id="00000000-0000-4000-8000-000000000010",
+            staging_admin_mfa_suspension_organisation_id="00000000-0000-4000-8000-000000000001",
+            staging_admin_mfa_suspension_starts_at=timestamp,
+            staging_admin_mfa_suspension_expires_at="2026-10-27T13:00:00Z",
+        )
+
+
+def test_staging_admin_mfa_suspension_accepts_canonical_utc_timestamp_text(tmp_path: Path):
+    settings = _make_settings(
+        tmp_path,
+        staging_admin_mfa_suspension_user_id="00000000-0000-4000-8000-000000000010",
+        staging_admin_mfa_suspension_organisation_id="00000000-0000-4000-8000-000000000001",
+        staging_admin_mfa_suspension_starts_at="2026-10-27T12:00:00Z",
+        staging_admin_mfa_suspension_expires_at="2026-10-27T13:00:00Z",
+    )
+    assert settings.staging_admin_mfa_suspension_starts_at == datetime(
+        2026, 10, 27, 12, tzinfo=timezone.utc
+    )
