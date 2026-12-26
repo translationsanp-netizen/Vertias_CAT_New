@@ -1014,6 +1014,31 @@ def evaluate_login_mfa_gate_in_tx(
             role=user.role,
         )
 
+    now = ensure_utc(now) or utcnow()
+    if has_enabled_mfa and settings.staging_admin_mfa_suspension_active(
+        user_id=user.id,
+        organisation_id=user.organisation_id,
+        role=user.role,
+        now=now,
+    ):
+        # This exception is not MFA verification: no UserSessionMfaState is created. Audit must flush
+        # in the same transaction before the caller is allowed to create a session.
+        record_auth_security_event(
+            session,
+            settings,
+            event_type="auth.mfa.staging_suspension_used",
+            outcome="success",
+            organisation_id=user.organisation_id,
+            user_id=user.id,
+            actor_id=user.id,
+            client_meta=req_meta,
+            metadata={
+                "assurance": "mfa_not_verified",
+                "suspension_expires_at": settings.staging_admin_mfa_suspension_expires_at.isoformat(),
+            },
+        )
+        return None
+
     if not has_enabled_mfa and not role_requires_mfa:
         return None
 

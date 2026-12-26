@@ -372,6 +372,11 @@ def build_enterprise_router(
             "session_id": sess_row.id,
             "expires_at": sess_row.expires_at.isoformat(),
             "idle_expires_at": session_idle_expires_at(sess_row, settings).isoformat(),
+            **(
+                {"mfa_suspension_applied": True, "mfa_verified": False}
+                if auth_result.mfa_suspension_applied
+                else {}
+            ),
             "user": _serialize_user(auth_result.user, db_session=session),
         }
 

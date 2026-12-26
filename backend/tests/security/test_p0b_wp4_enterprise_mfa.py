@@ -2298,3 +2298,271 @@ def test_wp4_mfa_login_wrong_bytes_under_retained_key_version_is_classified_safe
             assert crypto_event.metadata_json["error_kind"] == "MfaSecretIntegrityError"
     finally:
         engine.dispose()
+
+
+def _install_enabled_test_authenticator(session: Session, user: User, settings: Settings) -> bytes:
+    """Install a synthetic valid authenticator for MFA gate tests, without enrollment API side effects."""
+    raw_secret = secrets.token_bytes(20)
+    row = UserMfaAuthenticator(
+        organisation_id=user.organisation_id,
+        user_id=user.id,
+        status="enabled",
+        key_version="v1",
+        secret_nonce=b"pending",
+        secret_ciphertext=b"pending",
+        algorithm="SHA1",
+        digits=6,
+        period_seconds=30,
+        recovery_generation=0,
+        enrolled_at=utcnow(),
+        created_at=utcnow(),
+    )
+    session.add(row)
+    session.flush()
+    version, nonce, ciphertext = encrypt_totp_secret(
+        settings,
+        organisation_id=user.organisation_id,
+        user_id=user.id,
+        authenticator_id=row.id,
+        raw_secret_bytes=raw_secret,
+    )
+    row.key_version = version
+    row.secret_nonce = nonce
+    row.secret_ciphertext = ciphertext
+    session.flush()
+    return raw_secret
+
+
+def _enable_admin_mfa_suspension(settings: Settings, *, user_id: str, organisation_id: str) -> None:
+    now = utcnow()
+    settings.staging_admin_mfa_suspension_user_id = user_id
+    settings.staging_admin_mfa_suspension_organisation_id = organisation_id
+    settings.staging_admin_mfa_suspension_starts_at = now - timedelta(minutes=1)
+    settings.staging_admin_mfa_suspension_expires_at = now + timedelta(minutes=30)
+    settings.validate_staging_admin_mfa_suspension()
+
+
+def test_staging_admin_mfa_suspension_password_path_is_narrow_audited_and_not_verified(
+    tmp_path: Path,
+):
+    db_url = f"sqlite:///{(tmp_path / 'staging_mfa_suspension_password.db').as_posix()}"
+    settings = _make_settings(tmp_path, db_url=db_url)
+    _enable_admin_mfa_suspension(
+        settings,
+        user_id=settings.default_admin_id,
+        organisation_id=settings.default_org_id,
+    )
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        session_factory = app.state.db_manager.session_factory
+        with session_factory() as db:
+            admin = db.get(User, settings.default_admin_id)
+            pm = db.scalar(select(User).where(User.email == "pm@tmu.local"))
+            assert admin is not None and pm is not None
+            _install_enabled_test_authenticator(db, admin, settings)
+            _install_enabled_test_authenticator(db, pm, settings)
+            db.add(
+                OrganisationMfaPolicy(
+                    organisation_id=admin.organisation_id,
+                    require_mfa_roles_json=[admin.role],
+                    created_at=utcnow(),
+                    updated_at=utcnow(),
+                )
+            )
+            db.commit()
+            admin_id = admin.id
+
+        # Exact identity and organisation binding: a correct password is still required.
+        wrong_password = client.post(
+            "/api/v1/auth/login",
+            json={"email": "admin@tmu.local", "password": "Incorrect!Wrong!"},
+        )
+        assert wrong_password.status_code == 401
+        admin_login = client.post(
+            "/api/v1/auth/login",
+            json={"email": "admin@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+        )
+        assert admin_login.status_code == 200, admin_login.text
+        admin_body = admin_login.json()
+        assert admin_body["status"] == "authenticated"
+        assert admin_body["mfa_required"] is False
+        assert admin_body["mfa_suspension_applied"] is True
+        assert admin_body["mfa_verified"] is False
+        admin_session_id = admin_body["session_id"]
+
+        # This session passes role-policy authentication, but has no MFA-verification state.
+        admin_headers = {"Authorization": f"Bearer {admin_body['access_token']}"}
+        assert client.get("/api/v1/auth/me", headers=admin_headers).status_code == 200
+        with session_factory() as db:
+            assert db.get(UserSessionMfaState, admin_session_id) is None
+            bypass_event = db.scalar(
+                select(AuthSecurityEvent).where(
+                    AuthSecurityEvent.event_type == "auth.mfa.staging_suspension_used",
+                    AuthSecurityEvent.user_id == admin_id,
+                )
+            )
+            assert bypass_event is not None and bypass_event.outcome == "success"
+            login_event = db.scalar(
+                select(AuthSecurityEvent).where(
+                    AuthSecurityEvent.event_type == "auth.login.succeeded",
+                    AuthSecurityEvent.session_id == admin_session_id,
+                )
+            )
+            assert login_event is not None
+            assert login_event.metadata_json["mfa_suspension_applied"] is True
+            assert login_event.metadata_json["mfa_verified"] is False
+
+        # The bypass does not satisfy an actual-factor step-up requirement.
+        step_up = client.post(
+            "/api/v1/auth/mfa/challenge",
+            headers=admin_headers,
+            json={"current_password": DEFAULT_BOOTSTRAP_PW, "scope": "admin_mfa_policy"},
+        )
+        assert step_up.status_code in (400, 401, 503)
+        with session_factory() as db:
+            assert db.scalar(select(func.count(MfaStepUpGrant.id))) == 0
+
+        # A different enrolled account is not in scope and still receives an ordinary MFA challenge.
+        pm_login = client.post(
+            "/api/v1/auth/login",
+            json={"email": "pm@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+        )
+        assert pm_login.status_code == 200
+        assert pm_login.json()["status"] == "mfa_required"
+        assert "access_token" not in pm_login.json()
+
+        # Expiry restores normal MFA challenge and policy rejection for the unverified session.
+        settings.staging_admin_mfa_suspension_expires_at = utcnow() - timedelta(seconds=1)
+        expired_login = client.post(
+            "/api/v1/auth/login",
+            json={"email": "admin@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+        )
+        assert expired_login.status_code == 200
+        assert expired_login.json()["status"] == "mfa_required"
+        assert client.get("/api/v1/auth/me", headers=admin_headers).status_code == 403
+
+        # Clearing the configuration does not turn a marked suspension session into a normal session.
+        settings.staging_admin_mfa_suspension_user_id = None
+        settings.staging_admin_mfa_suspension_organisation_id = None
+        settings.staging_admin_mfa_suspension_starts_at = None
+        settings.staging_admin_mfa_suspension_expires_at = None
+        assert client.get("/api/v1/auth/me", headers=admin_headers).status_code == 403
+
+
+@pytest.mark.parametrize(
+    "failed_event_type",
+    ["auth.mfa.staging_suspension_used", "auth.mfa.staging_suspension_session"],
+)
+def test_staging_admin_mfa_suspension_audit_failure_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed_event_type: str
+):
+    db_url = f"sqlite:///{(tmp_path / 'staging_mfa_suspension_audit_failure.db').as_posix()}"
+    settings = _make_settings(tmp_path, db_url=db_url)
+    _enable_admin_mfa_suspension(
+        settings,
+        user_id=settings.default_admin_id,
+        organisation_id=settings.default_org_id,
+    )
+    app = create_app(settings)
+    import app.services.mfa_service as mfa_service
+    import app.services.login_abuse_service as login_abuse_service
+
+    def patch_audit(module):
+        real_record = module.record_auth_security_event
+
+        def fail_suspension_audit(session, settings, **kwargs):
+            if kwargs.get("event_type") == failed_event_type:
+                raise RuntimeError("synthetic audit write failure")
+            return real_record(session, settings, **kwargs)
+
+        monkeypatch.setattr(module, "record_auth_security_event", fail_suspension_audit)
+
+    # The decision event is written by the shared MFA gate; the session marker is written by
+    # the password-login settlement path. Fail either location independently.
+    patch_audit(mfa_service)
+    patch_audit(login_abuse_service)
+    with TestClient(app) as client:
+        with app.state.db_manager.session_factory() as db:
+            admin = db.get(User, settings.default_admin_id)
+            assert admin is not None
+            _install_enabled_test_authenticator(db, admin, settings)
+            db.commit()
+        result = client.post(
+            "/api/v1/auth/login",
+            json={"email": "admin@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+        )
+        assert result.status_code == 503
+        assert "access_token" not in result.json()
+        with app.state.db_manager.session_factory() as db:
+            assert db.scalar(
+                select(func.count(UserSession.id)).where(UserSession.user_id == settings.default_admin_id)
+            ) == 0
+
+
+def test_staging_admin_mfa_suspension_configuration_fails_closed(tmp_path: Path):
+    settings = _make_settings(tmp_path)
+    with pytest.raises(ValueError, match="requires user ID, organisation ID"):
+        settings.staging_admin_mfa_suspension_user_id = settings.default_admin_id
+        settings.validate_staging_admin_mfa_suspension()
+
+    _enable_admin_mfa_suspension(
+        settings,
+        user_id=settings.default_admin_id,
+        organisation_id=settings.default_org_id,
+    )
+    with pytest.raises(ValueError, match="only in 'staging'"):
+        settings.environment = "production"
+        settings.validate_staging_admin_mfa_suspension()
+
+
+def test_staging_admin_mfa_suspension_is_default_off_and_exactly_time_bounded(tmp_path: Path):
+    settings = _make_settings(tmp_path)
+    now = utcnow()
+    assert not settings.staging_admin_mfa_suspension_active(
+        user_id=settings.default_admin_id,
+        organisation_id=settings.default_org_id,
+        role="admin",
+        now=now,
+    )
+    _enable_admin_mfa_suspension(
+        settings,
+        user_id=settings.default_admin_id,
+        organisation_id=settings.default_org_id,
+    )
+    assert settings.staging_admin_mfa_suspension_active(
+        user_id=settings.default_admin_id,
+        organisation_id=settings.default_org_id,
+        role="admin",
+        now=now,
+    )
+    assert not settings.staging_admin_mfa_suspension_active(
+        user_id=str(uuid.uuid4()),
+        organisation_id=settings.default_org_id,
+        role="admin",
+        now=now,
+    )
+    assert not settings.staging_admin_mfa_suspension_active(
+        user_id=settings.default_admin_id,
+        organisation_id=str(uuid.uuid4()),
+        role="admin",
+        now=now,
+    )
+    assert not settings.staging_admin_mfa_suspension_active(
+        user_id=settings.default_admin_id,
+        organisation_id=settings.default_org_id,
+        role="translator",
+        now=now,
+    )
+    assert not settings.staging_admin_mfa_suspension_active(
+        user_id=settings.default_admin_id,
+        organisation_id=settings.default_org_id,
+        role="admin",
+        now=settings.staging_admin_mfa_suspension_expires_at,
+    )
+
+    settings.staging_admin_mfa_suspension_expires_at = (
+        settings.staging_admin_mfa_suspension_starts_at + timedelta(hours=2, seconds=1)
+    )
+    with pytest.raises(ValueError, match="at most 2 hours"):
+        settings.validate_staging_admin_mfa_suspension()

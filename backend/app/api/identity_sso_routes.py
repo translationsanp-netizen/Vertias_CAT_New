@@ -353,6 +353,11 @@ def build_identity_sso_router(
             "user_created": result.created_user,
             "linked_existing": result.linked_existing,
             "user": user_serializer(session, result.user),
+            **(
+                {"mfa_suspension_applied": True, "mfa_verified": False}
+                if result.mfa_suspension_applied
+                else {}
+            ),
         }
         if not wants_redirect:
             return body
