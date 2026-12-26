@@ -2368,7 +2368,15 @@ def test_staging_admin_mfa_suspension_password_path_is_narrow_audited_and_not_ve
                 password_hash=hash_password("SecondAdmin!Pass2026"),
                 is_active=True,
             )
-            db.add(other_admin)
+            ordinary_user = User(
+                organisation_id=admin.organisation_id,
+                email="ordinary-pm@mfa-test.local",
+                display_name="Ordinary Project Manager",
+                role="pm",
+                password_hash=hash_password("OrdinarySession!2026"),
+                is_active=True,
+            )
+            db.add_all([other_admin, ordinary_user])
             db.flush()
             _install_enabled_test_authenticator(db, admin, settings)
             _install_enabled_test_authenticator(db, other_admin, settings)
@@ -2400,6 +2408,14 @@ def test_staging_admin_mfa_suspension_password_path_is_narrow_audited_and_not_ve
         assert admin_body["mfa_suspension_applied"] is True
         assert admin_body["mfa_verified"] is False
         admin_session_id = admin_body["session_id"]
+
+        ordinary_login = client.post(
+            "/api/v1/auth/login",
+            json={"email": "ordinary-pm@mfa-test.local", "password": "OrdinarySession!2026"},
+        )
+        assert ordinary_login.status_code == 200, ordinary_login.text
+        assert "mfa_suspension_applied" not in ordinary_login.json()
+        ordinary_headers = {"Authorization": f"Bearer {ordinary_login.json()['access_token']}"}
 
         # This session passes role-policy authentication, but has no MFA-verification state.
         admin_headers = {"Authorization": f"Bearer {admin_body['access_token']}"}
@@ -2472,26 +2488,23 @@ def test_staging_admin_mfa_suspension_password_path_is_narrow_audited_and_not_ve
         assert expired_login.json()["status"] == "mfa_required"
         assert client.get("/api/v1/auth/me", headers=admin_headers).status_code == 403
 
-        # A demoted target account cannot evade expiration while its exact suspension configuration remains.
+        # Demotion plus removal of all four settings must not turn the marked session ordinary.
         with session_factory() as db:
             target_user = db.get(User, admin_id)
             assert target_user is not None
-            old_role = target_user.role
             target_user.role = "pm"
             db.commit()
         assert client.get("/api/v1/auth/me", headers=admin_headers).status_code == 403
-        with session_factory() as db:
-            target_user = db.get(User, admin_id)
-            assert target_user is not None
-            target_user.role = old_role
-            db.commit()
-
-        # Clearing the configuration does not turn a marked suspension session into a normal session.
         settings.staging_admin_mfa_suspension_user_id = None
         settings.staging_admin_mfa_suspension_organisation_id = None
         settings.staging_admin_mfa_suspension_starts_at = None
         settings.staging_admin_mfa_suspension_expires_at = None
         assert client.get("/api/v1/auth/me", headers=admin_headers).status_code == 403
+
+        # Unmarked ordinary sessions retain the normal no-policy-required behavior.
+        assert client.get("/api/v1/auth/me", headers=ordinary_headers).status_code == 200
+
+        # Logout/revocation remains available even after the marked session is invalidated.
         assert client.post("/api/v1/auth/logout", headers=admin_headers).status_code == 200
         with session_factory() as db:
             closed_session = db.get(UserSession, admin_session_id)

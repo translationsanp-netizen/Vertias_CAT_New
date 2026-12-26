@@ -2460,3 +2460,22 @@ def test_staging_mfa_suspension_allows_target_sso_but_does_not_mark_mfa_verified
         stored_auth = session.get(UserMfaAuthenticator, session_auth_id)
         assert stored_auth is not None and stored_auth.status == "enabled"
         assert stored_auth.user_id == admin_id and stored_auth.organisation_id == admin_org_id
+
+    headers = {"Authorization": f"Bearer {payload['access_token']}"}
+    env.settings.staging_admin_mfa_suspension_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    assert env.client.get("/api/v1/auth/me", headers=headers).status_code == 403
+
+    # Restore an active window, then demote and remove config: the durable SSO marker still denies access.
+    env.settings.staging_admin_mfa_suspension_starts_at = datetime.now(UTC) - timedelta(minutes=1)
+    env.settings.staging_admin_mfa_suspension_expires_at = datetime.now(UTC) + timedelta(minutes=30)
+    with env.session_factory() as session:
+        admin = session.get(User, admin_id)
+        assert admin is not None
+        admin.role = "pm"
+        session.commit()
+    env.settings.staging_admin_mfa_suspension_user_id = None
+    env.settings.staging_admin_mfa_suspension_organisation_id = None
+    env.settings.staging_admin_mfa_suspension_starts_at = None
+    env.settings.staging_admin_mfa_suspension_expires_at = None
+    assert env.client.get("/api/v1/auth/me", headers=headers).status_code == 403
+    assert env.client.post("/api/v1/auth/logout", headers=headers).status_code == 200

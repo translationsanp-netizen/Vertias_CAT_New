@@ -555,16 +555,12 @@ def _enforce_org_mfa_policy_if_required(
     """Enforce mandatory MFA and expire sessions that were created under the staging exception."""
     required_roles = {str(r).strip().lower() for r in (raw_policy_roles or []) if r}
     role_requires_mfa = user.role.strip().lower() in required_roles
-    administrator_session = user.role.strip().lower() in {"admin", "platform_admin"}
-    suspension_target = settings.staging_admin_mfa_suspension_targets_principal(
-        user_id=user.id,
-        organisation_id=user.organisation_id,
-    )
-    if not role_requires_mfa and not (session_id and (administrator_session or suspension_target)):
-        return
 
+    # This durable session marker must be checked independently of mutable role and config.
+    # Otherwise demoting the user and clearing the suspension settings could turn this
+    # unverified session into an ordinary session through the policy early return below.
     suspension_session = False
-    if session_id and (administrator_session or suspension_target):
+    if session_id:
         with session.no_autoflush:
             suspension_session = bool(
                 session.scalar(
@@ -579,41 +575,41 @@ def _enforce_org_mfa_policy_if_required(
                     )
                 )
             )
-        if suspension_session:
-            with session.no_autoflush:
-                has_enabled_mfa = bool(
-                    session.scalar(
-                        select(
-                            exists().where(
-                                UserMfaAuthenticator.organisation_id == user.organisation_id,
-                                UserMfaAuthenticator.user_id == user.id,
-                                UserMfaAuthenticator.status == "enabled",
-                            )
+    if suspension_session:
+        with session.no_autoflush:
+            has_enabled_mfa = bool(
+                session.scalar(
+                    select(
+                        exists().where(
+                            UserMfaAuthenticator.organisation_id == user.organisation_id,
+                            UserMfaAuthenticator.user_id == user.id,
+                            UserMfaAuthenticator.status == "enabled",
                         )
                     )
                 )
-            if has_enabled_mfa and settings.staging_admin_mfa_suspension_active(
-                user_id=user.id,
-                organisation_id=user.organisation_id,
-                role=user.role,
-            ):
-                # Session is explicitly classified by a durable audit row; it is not MFA-verified.
-                return
-            if not has_enabled_mfa:
-                raise CatDomainError(
-                    DiagnosticErrorCode.MFA_ENROLLMENT_REQUIRED,
-                    "This staging MFA-suspension session has expired; enroll MFA before continuing.",
-                    stage=ProcessingStage.UPLOAD_STREAM,
-                    http_status=403,
-                    diagnostics={"mfa_required": True, "mfa_enrollment_required": True},
-                )
+            )
+        if has_enabled_mfa and settings.staging_admin_mfa_suspension_active(
+            user_id=user.id,
+            organisation_id=user.organisation_id,
+            role=user.role,
+        ):
+            # Session is explicitly classified by a durable audit row; it is not MFA-verified.
+            return
+        if not has_enabled_mfa:
             raise CatDomainError(
-                DiagnosticErrorCode.MFA_CHALLENGE_REQUIRED,
-                "This staging MFA-suspension session has expired; sign in again and complete MFA.",
+                DiagnosticErrorCode.MFA_ENROLLMENT_REQUIRED,
+                "This staging MFA-suspension session is no longer valid; enroll MFA before continuing.",
                 stage=ProcessingStage.UPLOAD_STREAM,
                 http_status=403,
-                diagnostics={"mfa_required": True, "mfa_enrollment_required": False},
+                diagnostics={"mfa_required": True, "mfa_enrollment_required": True},
             )
+        raise CatDomainError(
+            DiagnosticErrorCode.MFA_CHALLENGE_REQUIRED,
+            "This staging MFA-suspension session is no longer valid; sign in again and complete MFA.",
+            stage=ProcessingStage.UPLOAD_STREAM,
+            http_status=403,
+            diagnostics={"mfa_required": True, "mfa_enrollment_required": False},
+        )
 
     if not role_requires_mfa:
         return
