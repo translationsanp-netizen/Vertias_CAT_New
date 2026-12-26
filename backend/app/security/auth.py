@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.db.models import (
+    AuthSecurityEvent,
     OrganisationMfaPolicy,
     User,
     UserMfaAuthenticator,
@@ -545,16 +546,72 @@ def _raise_invalid_session_401() -> None:
 
 def _enforce_org_mfa_policy_if_required(
     session: Session,
+    settings: Settings,
     *,
     user: User,
     raw_policy_roles: Any,
     session_id: str | None,
 ) -> None:
-    """Enforce organisation-level mandatory MFA policy on session & non-session actor resolution."""
-    if not raw_policy_roles:
-        return
-    required_roles = {str(r).strip().lower() for r in raw_policy_roles if r}
-    if user.role.strip().lower() not in required_roles:
+    """Enforce mandatory MFA and expire sessions that were created under the staging exception."""
+    required_roles = {str(r).strip().lower() for r in (raw_policy_roles or []) if r}
+    role_requires_mfa = user.role.strip().lower() in required_roles
+
+    # This durable session marker must be checked independently of mutable role and config.
+    # Otherwise demoting the user and clearing the suspension settings could turn this
+    # unverified session into an ordinary session through the policy early return below.
+    suspension_session = False
+    if session_id:
+        with session.no_autoflush:
+            suspension_session = bool(
+                session.scalar(
+                    select(
+                        exists().where(
+                            AuthSecurityEvent.session_id == session_id,
+                            AuthSecurityEvent.organisation_id == user.organisation_id,
+                            AuthSecurityEvent.user_id == user.id,
+                            AuthSecurityEvent.event_type == "auth.mfa.staging_suspension_session",
+                            AuthSecurityEvent.outcome == "success",
+                        )
+                    )
+                )
+            )
+    if suspension_session:
+        with session.no_autoflush:
+            has_enabled_mfa = bool(
+                session.scalar(
+                    select(
+                        exists().where(
+                            UserMfaAuthenticator.organisation_id == user.organisation_id,
+                            UserMfaAuthenticator.user_id == user.id,
+                            UserMfaAuthenticator.status == "enabled",
+                        )
+                    )
+                )
+            )
+        if has_enabled_mfa and settings.staging_admin_mfa_suspension_active(
+            user_id=user.id,
+            organisation_id=user.organisation_id,
+            role=user.role,
+        ):
+            # Session is explicitly classified by a durable audit row; it is not MFA-verified.
+            return
+        if not has_enabled_mfa:
+            raise CatDomainError(
+                DiagnosticErrorCode.MFA_ENROLLMENT_REQUIRED,
+                "This staging MFA-suspension session is no longer valid; enroll MFA before continuing.",
+                stage=ProcessingStage.UPLOAD_STREAM,
+                http_status=403,
+                diagnostics={"mfa_required": True, "mfa_enrollment_required": True},
+            )
+        raise CatDomainError(
+            DiagnosticErrorCode.MFA_CHALLENGE_REQUIRED,
+            "This staging MFA-suspension session is no longer valid; sign in again and complete MFA.",
+            stage=ProcessingStage.UPLOAD_STREAM,
+            http_status=403,
+            diagnostics={"mfa_required": True, "mfa_enrollment_required": False},
+        )
+
+    if not role_requires_mfa:
         return
 
     with session.no_autoflush:
@@ -727,6 +784,7 @@ def resolve_actor(
         if not allow_unverified_mfa_for_logout:
             _enforce_org_mfa_policy_if_required(
                 session,
+                settings,
                 user=user,
                 raw_policy_roles=pol_roles,
                 session_id=sess_row.id,
@@ -796,6 +854,7 @@ def resolve_actor(
     if not allow_unverified_mfa_for_logout:
         _enforce_org_mfa_policy_if_required(
             session,
+            settings,
             user=user,
             raw_policy_roles=pol_roles,
             session_id=None,
@@ -914,6 +973,7 @@ def revalidate_live_actor(
     try:
         _enforce_org_mfa_policy_if_required(
             session,
+            settings,
             user=live_user,
             raw_policy_roles=(live_pol.require_mfa_roles_json if live_pol else None),
             session_id=actor.session_id if actor.auth_method == "session" else None,

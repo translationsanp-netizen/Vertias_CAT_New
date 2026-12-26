@@ -20,12 +20,14 @@ from app.db.models import (
     IdentityAuthState,
     IdentityLink,
     IdentityProvider,
+    OrganisationMfaPolicy,
     ScimGroup,
     ScimGroupMember,
     ScimProvisioningToken,
     User,
     UserMfaAuthenticator,
     UserSession,
+    UserSessionMfaState,
 )
 from app.domain.diagnostics import CatDomainError
 from app.identity.oidc import b64url_encode
@@ -2373,3 +2375,107 @@ def test_an_unset_origin_is_never_derived_from_the_request_headers(tmp_path):
     for _host in ("attacker.example", "cat.example.org", "localhost:8000"):
         with pytest.raises(CatDomainError):
             build_redirect_uri(settings, provider_key="idp")
+
+
+def test_staging_mfa_suspension_allows_target_sso_but_does_not_mark_mfa_verified(phase24):
+    """The exact staging exception is shared by SSO but cannot satisfy verified-session assurance."""
+    env = phase24
+    created, _ = _active_provider(env)
+    now = datetime.now(UTC)
+    with env.session_factory() as session:
+        admin = session.scalar(select(User).where(User.email == "admin@tmu.local"))
+        assert admin is not None
+        env.settings.staging_admin_mfa_suspension_user_id = admin.id
+        env.settings.staging_admin_mfa_suspension_organisation_id = admin.organisation_id
+        env.settings.staging_admin_mfa_suspension_starts_at = now - timedelta(minutes=1)
+        env.settings.staging_admin_mfa_suspension_expires_at = now + timedelta(minutes=30)
+        env.settings.validate_staging_admin_mfa_suspension()
+        session.add(
+            OrganisationMfaPolicy(
+                organisation_id=admin.organisation_id,
+                require_mfa_roles_json=[admin.role],
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        authenticator, _ = _enabled_authenticator(admin, env.settings, session)
+        session.commit()
+        admin_id, admin_org_id, session_auth_id = admin.id, admin.organisation_id, authenticator.id
+
+    # The other user's SSO-only local-login policy remains ahead of the suspension gate.
+    local_login = env.client.post(
+        "/api/v1/auth/login",
+        json={"email": "translator@tmu.local", "password": "Phase24Federation!2026"},
+    )
+    assert local_login.status_code == 403
+    assert local_login.json()["error_code"] == "IDENTITY_LOCAL_LOGIN_DISALLOWED"
+
+    flow = begin_flow(
+        env.client,
+        provider=env.provider,
+        organisation_slug=_org_slug(env),
+        email="admin@tmu.local",
+    )
+    result = complete_flow(
+        env.client,
+        provider_key=created["provider_key"],
+        code=flow["code"],
+        state=flow["state"],
+    )
+    assert result.status_code == 200, result.text
+    payload = result.json()
+    assert payload["status"] == "authenticated"
+    assert payload["mfa_required"] is False
+    assert payload["mfa_suspension_applied"] is True
+    assert payload["mfa_verified"] is False
+    session_id = payload["session_id"]
+
+    with env.session_factory() as session:
+        assert session.get(UserSessionMfaState, session_id) is None
+        bypass_event = session.scalar(
+            select(AuthSecurityEvent).where(
+                AuthSecurityEvent.event_type == "auth.mfa.staging_suspension_used",
+                AuthSecurityEvent.user_id == admin_id,
+            )
+        )
+        assert bypass_event is not None
+        session_marker = session.scalar(
+            select(AuthSecurityEvent).where(
+                AuthSecurityEvent.event_type == "auth.mfa.staging_suspension_session",
+                AuthSecurityEvent.session_id == session_id,
+            )
+        )
+        assert session_marker is not None
+        assert session_marker.metadata_json["assurance"] == "mfa_not_verified"
+        login_event = session.scalar(
+            select(AuthSecurityEvent).where(
+                AuthSecurityEvent.event_type == "identity.sso.login_succeeded",
+                AuthSecurityEvent.session_id == session_id,
+            )
+        )
+        assert login_event is not None
+        assert login_event.metadata_json["mfa_suspension_applied"] is True
+        assert login_event.metadata_json["mfa_verified"] is False
+        # Verify that the authenticator evidence remained enabled and unchanged by the exception.
+        stored_auth = session.get(UserMfaAuthenticator, session_auth_id)
+        assert stored_auth is not None and stored_auth.status == "enabled"
+        assert stored_auth.user_id == admin_id and stored_auth.organisation_id == admin_org_id
+
+    headers = {"Authorization": f"Bearer {payload['access_token']}"}
+    env.settings.staging_admin_mfa_suspension_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    assert env.client.get("/api/v1/auth/me", headers=headers).status_code == 403
+
+    # Restore an active window, then demote and remove config: the durable SSO marker still denies access.
+    env.settings.staging_admin_mfa_suspension_starts_at = datetime.now(UTC) - timedelta(minutes=1)
+    env.settings.staging_admin_mfa_suspension_expires_at = datetime.now(UTC) + timedelta(minutes=30)
+    with env.session_factory() as session:
+        admin = session.get(User, admin_id)
+        assert admin is not None
+        admin.role = "pm"
+        session.commit()
+    env.settings.staging_admin_mfa_suspension_user_id = None
+    env.settings.staging_admin_mfa_suspension_organisation_id = None
+    env.settings.staging_admin_mfa_suspension_starts_at = None
+    env.settings.staging_admin_mfa_suspension_expires_at = None
+    assert env.client.get("/api/v1/auth/me", headers=headers).status_code == 403
+    assert env.client.post("/api/v1/auth/logout", headers=headers).status_code == 200

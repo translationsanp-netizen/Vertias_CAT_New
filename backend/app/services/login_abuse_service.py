@@ -82,6 +82,7 @@ class AuthenticatedLoginResult:
     challenge_token: str | None = None
     challenge_expires_at: datetime | None = None
     challenge_expires_in_seconds: int | None = None
+    mfa_suspension_applied: bool = False
 
 
 def _derive_rl_subkey(settings: Settings, domain_label: bytes) -> bytes:
@@ -1057,7 +1058,33 @@ def authenticate_with_login_abuse_protection(
             ip_masked=req_meta.ip_masked,
             user_agent_summary=req_meta.user_agent_summary,
         )
+        suspension_used = settings.staging_admin_mfa_suspension_active(
+            user_id=live_user.id,
+            organisation_id=live_user.organisation_id,
+            role=live_user.role,
+            now=phase3_now,
+        )
         success_meta: dict[str, Any] = {"role": live_user.role}
+        if suspension_used:
+            success_meta.update(
+                {"mfa_suspension_applied": True, "mfa_verified": False}
+            )
+            record_auth_security_event(
+                session,
+                settings,
+                event_type="auth.mfa.staging_suspension_session",
+                outcome="success",
+                organisation_id=live_user.organisation_id,
+                user_id=live_user.id,
+                actor_id=live_user.id,
+                session_id=sess_row.id,
+                email_for_hmac=live_user.email,
+                client_meta=req_meta,
+                metadata={
+                    "assurance": "mfa_not_verified",
+                    "suspension_expires_at": settings.staging_admin_mfa_suspension_expires_at.isoformat(),
+                },
+            )
         if prior_failures > 0 or prior_strikes > 0:
             success_meta["recovered_prior_failures"] = prior_failures
             success_meta["recovered_prior_strikes"] = prior_strikes
@@ -1084,6 +1111,7 @@ def authenticate_with_login_abuse_protection(
             user=live_user,
             raw_token=raw_token,
             session_row=sess_row,
+            mfa_suspension_applied=suspension_used,
         )
     except CatDomainError:
         raise

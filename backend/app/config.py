@@ -9,10 +9,12 @@ import ipaddress
 import os
 import re
 import tempfile
+import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app import site_scope
@@ -195,6 +197,39 @@ class Settings(BaseSettings):
     app_name: str = "TMU CAT Platform"
     app_version: str = "1.0.0"
     environment: str = Field(default_factory=_default_environment_name)
+
+    # Explicit, short-lived, staging-only MFA suspension for one known administrator. All four fields
+    # must be supplied together; defaults are unset so the exception is off unless deliberately configured.
+    staging_admin_mfa_suspension_user_id: str | None = None
+    staging_admin_mfa_suspension_organisation_id: str | None = None
+    staging_admin_mfa_suspension_starts_at: datetime | None = None
+    staging_admin_mfa_suspension_expires_at: datetime | None = None
+
+    @field_validator(
+        "staging_admin_mfa_suspension_starts_at",
+        "staging_admin_mfa_suspension_expires_at",
+        mode="before",
+    )
+    @classmethod
+    def _parse_canonical_staging_suspension_utc(cls, value: object) -> datetime | None:
+        """Require UTC `YYYY-MM-DDTHH:MM:SSZ` text for environment-supplied timestamps."""
+        if value is None:
+            return None
+        if isinstance(value, datetime):
+            if value.tzinfo is None or value.utcoffset() != timedelta(0):
+                raise ValueError("Staging MFA suspension datetime values must be timezone-aware UTC.")
+            return value
+        if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value
+        ):
+            raise ValueError(
+                "Staging MFA suspension timestamps must use canonical UTC ISO 8601 "
+                "YYYY-MM-DDTHH:MM:SSZ format."
+            )
+        try:
+            return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except ValueError as exc:
+            raise ValueError("Staging MFA suspension timestamp is not a valid UTC calendar time.") from exc
 
     # Persistence & artifact storage (isolated from any legacy VeritasCAT system)
     database_url: str = Field(default_factory=_default_database_url)
@@ -1568,12 +1603,86 @@ class Settings(BaseSettings):
                 "to be configured with at least one valid '<version>:<32-byte-key>' entry."
             )
 
+    def validate_staging_admin_mfa_suspension(self) -> None:
+        """Validate the explicit one-principal staging-only MFA suspension window."""
+        values = (
+            self.staging_admin_mfa_suspension_user_id,
+            self.staging_admin_mfa_suspension_organisation_id,
+            self.staging_admin_mfa_suspension_starts_at,
+            self.staging_admin_mfa_suspension_expires_at,
+        )
+        if not any(value is not None for value in values):
+            return
+        if not all(value is not None for value in values):
+            raise ValueError(
+                "Staging administrator MFA suspension requires user ID, organisation ID, "
+                "UTC start, and UTC expiry together."
+            )
+        if self.environment.strip().lower() != "staging":
+            raise ValueError("Staging administrator MFA suspension is permitted only in 'staging'.")
+        for label, raw_id in (
+            ("user ID", self.staging_admin_mfa_suspension_user_id),
+            ("organisation ID", self.staging_admin_mfa_suspension_organisation_id),
+        ):
+            try:
+                parsed = uuid.UUID(str(raw_id))
+            except (ValueError, TypeError, AttributeError) as exc:
+                raise ValueError(f"Staging administrator MFA suspension {label} must be a UUID.") from exc
+            if str(parsed) != str(raw_id):
+                raise ValueError(f"Staging administrator MFA suspension {label} must be lowercase canonical UUID form.")
+        starts_at = self.staging_admin_mfa_suspension_starts_at
+        expires_at = self.staging_admin_mfa_suspension_expires_at
+        assert starts_at is not None and expires_at is not None
+        for label, value in (("start", starts_at), ("expiry", expires_at)):
+            if value.tzinfo is None or value.utcoffset() != timedelta(0):
+                raise ValueError(f"Staging administrator MFA suspension {label} must be an explicit UTC timestamp.")
+        duration = expires_at - starts_at
+        if duration <= timedelta(0) or duration > timedelta(hours=2):
+            raise ValueError("Staging administrator MFA suspension duration must be >0 and at most 2 hours.")
+
+    def staging_admin_mfa_suspension_targets_principal(
+        self,
+        *,
+        user_id: str,
+        organisation_id: str,
+    ) -> bool:
+        """Match the configured staging principal, independent of later role changes."""
+        return bool(
+            self.environment.strip().lower() == "staging"
+            and self.staging_admin_mfa_suspension_user_id == user_id
+            and self.staging_admin_mfa_suspension_organisation_id == organisation_id
+            and self.staging_admin_mfa_suspension_starts_at is not None
+            and self.staging_admin_mfa_suspension_expires_at is not None
+        )
+
+    def staging_admin_mfa_suspension_active(
+        self,
+        *,
+        user_id: str,
+        organisation_id: str,
+        role: str,
+        now: datetime | None = None,
+    ) -> bool:
+        """Return true only for the exact configured admin principal during its UTC window."""
+        if role.strip().lower() not in {"admin", "platform_admin"}:
+            return False
+        if not self.staging_admin_mfa_suspension_targets_principal(
+            user_id=user_id,
+            organisation_id=organisation_id,
+        ):
+            return False
+        moment = now or datetime.now(timezone.utc)
+        if moment.tzinfo is None or moment.utcoffset() != timedelta(0):
+            return False
+        return self.staging_admin_mfa_suspension_starts_at <= moment < self.staging_admin_mfa_suspension_expires_at
+
     @model_validator(mode="after")
     def _validate_eager_invariants(self) -> Settings:
         self.validate_public_origin_configuration()
         self.validate_login_abuse_configuration()
         self.validate_password_reset_configuration()
         self.validate_mfa_configuration()
+        self.validate_staging_admin_mfa_suspension()
         self.validate_delivery_attestation_configuration()
         self.validate_notification_delivery_configuration()
         return self
@@ -1597,6 +1706,7 @@ class Settings(BaseSettings):
         self.validate_login_abuse_configuration()
         self.validate_password_reset_configuration()
         self.validate_mfa_configuration()
+        self.validate_staging_admin_mfa_suspension()
         self.validate_delivery_attestation_configuration()
         self.validate_notification_delivery_configuration()
 

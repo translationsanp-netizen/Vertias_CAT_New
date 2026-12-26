@@ -96,6 +96,7 @@ class SsoCallbackResult:
     challenge_expires_in_seconds: int | None = None
     created_user: bool = False
     linked_existing: bool = False
+    mfa_suspension_applied: bool = False
 
 
 def _transport_for(
@@ -537,6 +538,29 @@ def complete_sso(
         ip_masked=client_meta.ip_masked if client_meta else "",
         user_agent_summary=client_meta.user_agent_summary if client_meta else "",
     )
+    suspension_used = settings.staging_admin_mfa_suspension_active(
+        user_id=user.id,
+        organisation_id=user.organisation_id,
+        role=user.role,
+        now=moment,
+    )
+    if suspension_used:
+        record_auth_security_event(
+            session,
+            settings,
+            event_type="auth.mfa.staging_suspension_session",
+            outcome="success",
+            organisation_id=user.organisation_id,
+            user_id=user.id,
+            actor_id=user.id,
+            session_id=sess_row.id,
+            email_for_hmac=user.email,
+            client_meta=client_meta,
+            metadata={
+                "assurance": "mfa_not_verified",
+                "suspension_expires_at": settings.staging_admin_mfa_suspension_expires_at.isoformat(),
+            },
+        )
     _record_success(
         session,
         settings,
@@ -547,6 +571,8 @@ def complete_sso(
         event_type="identity.sso.login_succeeded",
         extra={
             "session_id": sess_row.id,
+            "mfa_suspension_applied": suspension_used,
+            **({"mfa_verified": False} if suspension_used else {}),
             "secret_needs_rotation": secret_needs_rotation(
                 settings, key_version=provider.client_secret_key_version
             ),
@@ -561,6 +587,7 @@ def complete_sso(
         session_row=sess_row,
         created_user=resolution.created_user,
         linked_existing=resolution.linked_existing,
+        mfa_suspension_applied=suspension_used,
     )
 
 
