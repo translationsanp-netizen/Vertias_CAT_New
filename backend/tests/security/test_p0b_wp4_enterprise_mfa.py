@@ -2404,6 +2404,19 @@ def test_staging_admin_mfa_suspension_password_path_is_narrow_audited_and_not_ve
         # This session passes role-policy authentication, but has no MFA-verification state.
         admin_headers = {"Authorization": f"Bearer {admin_body['access_token']}"}
         assert client.get("/api/v1/auth/me", headers=admin_headers).status_code == 200
+        second_bypass_login = client.post(
+            "/api/v1/auth/login",
+            json={"email": "admin@tmu.local", "password": DEFAULT_BOOTSTRAP_PW},
+        )
+        assert second_bypass_login.status_code == 200
+        second_bypass_session_id = second_bypass_login.json()["session_id"]
+        revoked_others = client.post(
+            "/api/v1/auth/sessions/revoke-others", headers=admin_headers
+        )
+        assert revoked_others.status_code == 200, revoked_others.text
+        with session_factory() as db:
+            assert db.get(UserSession, second_bypass_session_id).revoked_at is not None
+            assert db.get(UserSession, admin_session_id).revoked_at is None
         with session_factory() as db:
             assert db.get(UserSessionMfaState, admin_session_id) is None
             bypass_event = db.scalar(
@@ -2596,9 +2609,22 @@ def test_staging_admin_mfa_suspension_is_default_off_and_exactly_time_bounded(tm
         now=settings.staging_admin_mfa_suspension_expires_at,
     )
 
-    settings.staging_admin_mfa_suspension_expires_at = (
-        settings.staging_admin_mfa_suspension_starts_at + timedelta(hours=2, seconds=1)
-    )
+    start = now + timedelta(minutes=5)
+    expiry = start + timedelta(hours=2)
+    settings.staging_admin_mfa_suspension_starts_at = start
+    settings.staging_admin_mfa_suspension_expires_at = expiry
+    settings.validate_staging_admin_mfa_suspension()
+    args = {
+        "user_id": settings.default_admin_id,
+        "organisation_id": settings.default_org_id,
+        "role": "admin",
+    }
+    assert not settings.staging_admin_mfa_suspension_active(**args, now=start - timedelta(microseconds=1))
+    assert settings.staging_admin_mfa_suspension_active(**args, now=start)
+    assert settings.staging_admin_mfa_suspension_active(**args, now=expiry - timedelta(microseconds=1))
+    assert not settings.staging_admin_mfa_suspension_active(**args, now=expiry)
+
+    settings.staging_admin_mfa_suspension_expires_at = start + timedelta(hours=2, seconds=1)
     with pytest.raises(ValueError, match="at most 2 hours"):
         settings.validate_staging_admin_mfa_suspension()
 
@@ -2637,3 +2663,25 @@ def test_staging_admin_mfa_suspension_accepts_canonical_utc_timestamp_text(tmp_p
     assert settings.staging_admin_mfa_suspension_starts_at == datetime(
         2026, 10, 27, 12, tzinfo=timezone.utc
     )
+
+
+def test_staging_admin_mfa_suspension_rejects_invalid_uuid(tmp_path: Path):
+    with pytest.raises(ValueError):
+        _make_settings(
+            tmp_path,
+            staging_admin_mfa_suspension_user_id="administrator-id-not-a-uuid",
+            staging_admin_mfa_suspension_organisation_id="00000000-0000-4000-8000-000000000001",
+            staging_admin_mfa_suspension_starts_at="2026-10-27T12:00:00Z",
+            staging_admin_mfa_suspension_expires_at="2026-10-27T13:00:00Z",
+        )
+
+
+def test_staging_admin_mfa_suspension_rejects_nonpositive_window(tmp_path: Path):
+    settings = _make_settings(tmp_path)
+    now = utcnow()
+    settings.staging_admin_mfa_suspension_user_id = settings.default_admin_id
+    settings.staging_admin_mfa_suspension_organisation_id = settings.default_org_id
+    settings.staging_admin_mfa_suspension_starts_at = now
+    settings.staging_admin_mfa_suspension_expires_at = now
+    with pytest.raises(ValueError, match="duration must be >0"):
+        settings.validate_staging_admin_mfa_suspension()
